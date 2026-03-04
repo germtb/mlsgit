@@ -95,5 +95,4 @@ export interface CryptoState {
 /** App-level view state. */
 export type View =
   | { kind: "login" }
-  | { kind: "select-repo" }
   | { kind: "viewer"; owner: string; repo: string };

@@ -3,7 +3,6 @@ import { useAuth } from "./hooks/useAuth.js";
 import { useRepo } from "./hooks/useRepo.js";
 import { useCrypto } from "./hooks/useCrypto.js";
 import { AuthGate } from "./components/AuthGate.js";
-import { RepoSelector } from "./components/RepoSelector.js";
 import { Layout } from "./components/Layout.js";
 import { FileTree } from "./components/FileTree.js";
 import { FileViewer } from "./components/FileViewer.js";
@@ -15,11 +14,26 @@ import { b64Decode } from "./lib/base64.js";
 import { parseMemberTOML } from "./lib/mlsgit.js";
 import type { View, MemberInfo } from "./types/index.js";
 
+/** Parse owner/repo from the URL pathname (e.g. /germtb/encrypted-repository). */
+function viewFromURL(): { owner: string; repo: string } | null {
+  const parts = window.location.pathname.split("/").filter(Boolean);
+  if (parts.length >= 2 && parts[0] && parts[1]) {
+    return { owner: parts[0], repo: parts[1] };
+  }
+  return null;
+}
+
 export function App() {
   const { token, setToken, logout, isLoggedIn } = useAuth();
-  const [view, setView] = useState<View>(
-    isLoggedIn ? { kind: "select-repo" } : { kind: "login" },
-  );
+
+  const initialView = (): View => {
+    if (!isLoggedIn) return { kind: "login" };
+    const parsed = viewFromURL();
+    if (parsed) return { kind: "viewer", ...parsed };
+    return { kind: "login" };
+  };
+
+  const [view, setView] = useState<View>(initialView);
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [tab, setTab] = useState<"files" | "commits" | "members">("files");
   const [members, setMembers] = useState<Map<string, MemberInfo>>(new Map());
@@ -41,6 +55,16 @@ export function App() {
   const [hasStored, setHasStored] = useState(false);
   const checkedRef = useRef(false);
 
+  // Load repo on mount when URL has owner/repo and we're logged in
+  const initialLoadRef = useRef(false);
+  useEffect(() => {
+    if (view.kind === "viewer" && token && !initialLoadRef.current) {
+      initialLoadRef.current = true;
+      loadRepo(view.owner, view.repo);
+      loadCommits(view.owner, view.repo, 1);
+    }
+  }, [view, token, loadRepo, loadCommits]);
+
   // Check for stored state when entering viewer
   useEffect(() => {
     if (view.kind === "viewer" && !checkedRef.current) {
@@ -52,32 +76,18 @@ export function App() {
   const handleLogin = useCallback(
     (t: string) => {
       setToken(t);
-      setView({ kind: "select-repo" });
+      const parsed = viewFromURL();
+      if (parsed) {
+        setView({ kind: "viewer", ...parsed });
+      }
     },
     [setToken],
-  );
-
-  const handleSelectRepo = useCallback(
-    (o: string, r: string) => {
-      setView({ kind: "viewer", owner: o, repo: r });
-      setSelectedFile(null);
-      setTab("files");
-      checkedRef.current = false;
-      loadRepo(o, r);
-      loadCommits(o, r, 1);
-    },
-    [loadRepo, loadCommits],
   );
 
   const handleLogout = useCallback(() => {
     logout();
     setView({ kind: "login" });
   }, [logout]);
-
-  const handleBack = useCallback(() => {
-    setView({ kind: "select-repo" });
-    setSelectedFile(null);
-  }, []);
 
   // Load members from .mlsgit/members/
   useEffect(() => {
@@ -175,10 +185,6 @@ export function App() {
     return <AuthGate onToken={handleLogin} />;
   }
 
-  if (view.kind === "select-repo") {
-    return <RepoSelector onSelect={handleSelectRepo} onLogout={handleLogout} />;
-  }
-
   // Viewer
   const sidebar = (
     <div>
@@ -266,7 +272,6 @@ export function App() {
       content={content}
       owner={owner}
       repo={repo}
-      onBack={handleBack}
       onLogout={handleLogout}
     />
   );

@@ -505,6 +505,81 @@ func TestInitAlreadyInitializedFails(t *testing.T) {
 	}
 }
 
+func TestWelcomeFileNeverInMasterHistory(t *testing.T) {
+	_, aliceRepo, bobRepo, _, bobID := setupTwoUsers(t, map[string]string{
+		"secret.txt": "hello\n",
+	})
+
+	_ = bobID
+
+	// 1. Master HEAD tree must NOT contain any welcome files (in both repos).
+	for _, label := range []struct {
+		name string
+		repo string
+	}{
+		{"alice", aliceRepo},
+		{"bob", bobRepo},
+	} {
+		tree := git(t, label.repo, "ls-tree", "-r", "--name-only", "master")
+		for _, line := range strings.Split(tree, "\n") {
+			if strings.Contains(line, ".welcome.b64") {
+				t.Errorf("master HEAD tree contains welcome file in %s's repo: %s", label.name, line)
+			}
+		}
+	}
+
+	// 2. No commit reachable from master should contain any welcome file.
+	//    processWelcome squashes the welcome branch into a single commit on
+	//    master, so the intermediate commits (with the welcome file) are never
+	//    part of master's ancestry.
+	commits := git(t, bobRepo, "log", "master", "--pretty=format:%H")
+	for _, sha := range strings.Split(strings.TrimSpace(commits), "\n") {
+		if sha == "" {
+			continue
+		}
+		out, err := gitNoCheck(t, bobRepo, "ls-tree", "-r", sha, "--", ".mlsgit/group/welcome/")
+		if err != nil {
+			continue // path doesn't exist in this commit
+		}
+		if strings.Contains(out, ".welcome.b64") {
+			t.Errorf("commit %s reachable from master contains welcome file:\n%s", sha[:8], out)
+		}
+	}
+
+	// 3. The welcome branch should have been deleted after processing.
+	branchOut := git(t, bobRepo, "branch", "--list", "welcome/*")
+	if strings.TrimSpace(branchOut) != "" {
+		t.Errorf("welcome branch should be deleted after join, found: %s", branchOut)
+	}
+
+	// 4. The welcome directory should not exist on disk in either repo.
+	for _, repo := range []string{aliceRepo, bobRepo} {
+		welcomeDir := filepath.Join(repo, ".mlsgit", "group", "welcome")
+		if entries, err := os.ReadDir(welcomeDir); err == nil && len(entries) > 0 {
+			names := make([]string, len(entries))
+			for i, e := range entries {
+				names[i] = e.Name()
+			}
+			t.Errorf("welcome directory should be empty or absent, found: %v", names)
+		}
+	}
+
+	// 5. Verify from origin/master as well — no welcome files at HEAD.
+	git(t, aliceRepo, "fetch", "origin")
+	bareTree := git(t, aliceRepo, "ls-tree", "-r", "--name-only", "origin/master")
+	for _, line := range strings.Split(bareTree, "\n") {
+		if strings.Contains(line, ".welcome.b64") {
+			t.Errorf("origin/master HEAD contains welcome file: %s", line)
+		}
+	}
+
+	// 6. Sanity: the shared encrypted file still works for both users.
+	got := readFile(t, bobRepo, "secret.txt")
+	if got != "hello\n" {
+		t.Errorf("bob should read secret.txt: %q, want %q", got, "hello\n")
+	}
+}
+
 func TestJoinAlreadyMemberMessage(t *testing.T) {
 	repo := initMLSGitRepo(t, "alice")
 

@@ -226,19 +226,53 @@ func processWelcome(paths storage.MLSGitPaths, root string) error {
 			amendCmd.CombinedOutput()
 		}
 
-		// Move main branch to current commit without checkout (avoids smudge filter)
-		branchCmd := exec.Command("git", "branch", "-f", mainBranch, "HEAD")
+		// Squash the welcome branch into a single commit on master.
+		// This creates a new commit whose tree is HEAD's tree (welcome file
+		// already deleted) but whose only parent is the old master tip.
+		// The intermediate welcome-branch commits (which contain the ECIES-
+		// encrypted welcome file) never become part of master's history.
+		treeCmd := exec.Command("git", "rev-parse", "HEAD^{tree}")
+		treeCmd.Dir = root
+		treeOut, err := treeCmd.Output()
+		if err != nil {
+			return fmt.Errorf("rev-parse tree: %w", err)
+		}
+		treeSHA := strings.TrimSpace(string(treeOut))
+
+		masterCmd := exec.Command("git", "rev-parse", mainBranch)
+		masterCmd.Dir = root
+		masterOut, err := masterCmd.Output()
+		if err != nil {
+			return fmt.Errorf("rev-parse %s: %w", mainBranch, err)
+		}
+		masterSHA := strings.TrimSpace(string(masterOut))
+
+		commitTreeCmd := exec.Command("git", "commit-tree", treeSHA, "-p", masterSHA, "-m", "add member: "+memberID)
+		commitTreeCmd.Dir = root
+		newCommitOut, err := commitTreeCmd.Output()
+		if err != nil {
+			return fmt.Errorf("commit-tree: %w", err)
+		}
+		newCommitSHA := strings.TrimSpace(string(newCommitOut))
+
+		branchCmd := exec.Command("git", "branch", "-f", mainBranch, newCommitSHA)
 		branchCmd.Dir = root
 		if out, err := branchCmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("move %s to HEAD: %w\n%s", mainBranch, err, out)
+			return fmt.Errorf("move %s: %w\n%s", mainBranch, err, out)
 		}
 
-		// Switch to main (same commit, so no files change, no smudge filter runs)
+		// Switch to main (same tree, no file changes, no smudge filter runs)
 		checkoutCmd := exec.Command("git", "checkout", mainBranch)
 		checkoutCmd.Dir = root
 		if out, err := checkoutCmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("checkout %s: %w\n%s", mainBranch, err, out)
 		}
+
+		// Delete the welcome branch — its intermediate commits (which contain
+		// the welcome file) become unreachable and will be garbage collected.
+		delCmd := exec.Command("git", "branch", "-D", welcomeBranch)
+		delCmd.Dir = root
+		delCmd.CombinedOutput() // best-effort
 	}
 
 	// Force re-checkout to decrypt all files

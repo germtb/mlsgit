@@ -5,7 +5,6 @@ interface LayoutProps {
   content: ReactNode;
   owner: string;
   repo: string;
-  onBack: () => void;
   onLogout: () => void;
 }
 
@@ -14,20 +13,14 @@ export function Layout({
   content,
   owner,
   repo,
-  onBack,
   onLogout,
 }: LayoutProps) {
   return (
     <div style={styles.wrapper}>
       <header style={styles.header}>
-        <div style={styles.headerLeft}>
-          <button onClick={onBack} style={styles.backBtn}>
-            ← Repos
-          </button>
-          <span style={styles.repoName}>
-            {owner}/{repo}
-          </span>
-        </div>
+        <span style={styles.repoName}>
+          {owner}/{repo}
+        </span>
         <button onClick={onLogout} style={styles.logoutBtn}>
           Sign Out
         </button>
@@ -54,18 +47,6 @@ const styles: Record<string, React.CSSProperties> = {
     background: "#24292f",
     color: "#fff",
     fontSize: 14,
-  },
-  headerLeft: {
-    display: "flex",
-    alignItems: "center",
-    gap: 12,
-  },
-  backBtn: {
-    background: "none",
-    border: "none",
-    color: "#8b949e",
-    cursor: "pointer",
-    fontSize: 13,
   },
   repoName: {
     fontWeight: 600,
