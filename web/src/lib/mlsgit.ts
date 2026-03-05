@@ -5,7 +5,7 @@
  */
 
 import { diff_match_patch } from "diff-match-patch";
-import { b64UrlDecode, b64Decode } from "./base64.js";
+import { b64UrlDecode, b64Decode, b64Encode } from "./base64.js";
 import {
   deriveFileKey,
   aesGcmDecrypt,
@@ -14,12 +14,14 @@ import {
   advanceEpochSecret,
   exportEpochSecret,
   deriveArchiveKey,
+  sha256Bytes,
 } from "./crypto.js";
 import type {
   DeltaRecord,
   DeltaRecordJSON,
   EpochArchive,
   MemberInfo,
+  KeyPackageData,
 } from "../types/index.js";
 
 const DELTA_SEPARATOR = "\n---MLSGIT-DELTA---\n";
@@ -263,4 +265,60 @@ export async function buildEpochSecretLookup(
     archive.set(epoch, exported);
     return exported;
   };
+}
+
+/**
+ * Generate a member ID from a name.
+ * Matches Go's generateMemberID: SHA-256("<name>-<unix_seconds_float>")[:12] in hex.
+ * Go's %f formats float64 with 6 decimal places.
+ */
+export async function generateMemberID(name: string): Promise<string> {
+  const unixSec = Date.now() / 1000;
+  const raw = `${name}-${unixSec.toFixed(6)}`;
+  const hash = await sha256Bytes(new TextEncoder().encode(raw));
+  return Array.from(hash)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("")
+    .slice(0, 12);
+}
+
+/**
+ * Build a base64-encoded key package.
+ * Matches Go's json.Marshal(KeyPackageData{...}) then base64 standard encode.
+ * Go encodes []byte fields as standard base64 in JSON.
+ */
+export function buildKeyPackageB64(
+  identity: Uint8Array,
+  mlsSigPub: Uint8Array,
+  initPub: Uint8Array,
+): string {
+  const kp: KeyPackageData = {
+    identity: b64Encode(identity),
+    sig_pub: b64Encode(mlsSigPub),
+    init_pub: b64Encode(initPub),
+  };
+  const jsonStr = JSON.stringify(kp);
+  const jsonBytes = new TextEncoder().encode(jsonStr);
+  return b64Encode(jsonBytes);
+}
+
+/**
+ * Build a pending request TOML string.
+ * Matches Go's WritePendingRequest format in storage/dir.go.
+ */
+export function buildPendingRequestTOML(
+  memberID: string,
+  name: string,
+  pubKeyPEM: string,
+  keypackageB64: string,
+): string {
+  const timestamp = Math.floor(Date.now() / 1000);
+  return (
+    `[request]\n` +
+    `member_id = "${memberID}"\n` +
+    `name = "${name}"\n` +
+    `public_key = """\n${pubKeyPEM}\n"""\n` +
+    `keypackage = """\n${keypackageB64}\n"""\n` +
+    `timestamp = ${timestamp}\n`
+  );
 }

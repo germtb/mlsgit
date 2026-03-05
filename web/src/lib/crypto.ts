@@ -191,3 +191,136 @@ export async function deriveArchiveKey(
 ): Promise<CryptoKey> {
   return deriveFileKey(exportedEpochSecret, "mlsgit-archive", 0);
 }
+
+/** Generate an Ed25519 signing keypair. */
+export async function generateEd25519KeyPair(): Promise<{
+  publicKey: Uint8Array;
+  privatePkcs8: Uint8Array;
+}> {
+  const keyPair = (await crypto.subtle.generateKey("Ed25519", true, [
+    "sign",
+    "verify",
+  ])) as CryptoKeyPair;
+  const publicKey = new Uint8Array(
+    await crypto.subtle.exportKey("raw", keyPair.publicKey),
+  );
+  const privatePkcs8 = new Uint8Array(
+    await crypto.subtle.exportKey("pkcs8", keyPair.privateKey),
+  );
+  return { publicKey, privatePkcs8 };
+}
+
+/** Generate an X25519 key-agreement keypair. */
+export async function generateX25519KeyPair(): Promise<{
+  publicKey: Uint8Array;
+  privatePkcs8: Uint8Array;
+}> {
+  const keyPair = (await crypto.subtle.generateKey("X25519", true, [
+    "deriveBits",
+  ])) as CryptoKeyPair;
+  const publicKey = new Uint8Array(
+    await crypto.subtle.exportKey("raw", keyPair.publicKey),
+  );
+  const privatePkcs8 = new Uint8Array(
+    await crypto.subtle.exportKey("pkcs8", keyPair.privateKey),
+  );
+  return { publicKey, privatePkcs8 };
+}
+
+/**
+ * ECIES-decrypt a Welcome message.
+ * Wire format: ephPub(32) || nonce(12) || ciphertext+tag
+ * Matches Go's DecryptWelcome in internal/crypto/ecies.go.
+ */
+export async function eciesDecryptWelcome(
+  recipientPrivPkcs8: Uint8Array,
+  encrypted: Uint8Array,
+): Promise<Uint8Array> {
+  const EPH_PUB_SIZE = 32;
+  const NONCE_SIZE = 12;
+  const MIN_SIZE = EPH_PUB_SIZE + NONCE_SIZE + 16; // 16 = GCM tag
+  if (encrypted.length < MIN_SIZE) {
+    throw new Error(
+      `encrypted welcome too short: ${encrypted.length} bytes (minimum ${MIN_SIZE})`,
+    );
+  }
+
+  const ephPubBytes = encrypted.slice(0, EPH_PUB_SIZE);
+  const nonce = encrypted.slice(EPH_PUB_SIZE, EPH_PUB_SIZE + NONCE_SIZE);
+  const ct = encrypted.slice(EPH_PUB_SIZE + NONCE_SIZE);
+
+  // Import keys
+  const ephPubKey = await crypto.subtle.importKey(
+    "raw",
+    buf(ephPubBytes),
+    "X25519",
+    false,
+    [],
+  );
+  const privKey = await crypto.subtle.importKey(
+    "pkcs8",
+    buf(recipientPrivPkcs8),
+    "X25519",
+    false,
+    ["deriveBits"],
+  );
+
+  // ECDH
+  const sharedBits = await crypto.subtle.deriveBits(
+    { name: "X25519", public: ephPubKey },
+    privKey,
+    256,
+  );
+  const shared = new Uint8Array(sharedBits);
+
+  // KDF: HKDF(shared, salt=null, info="mlsgit-welcome") -> 32-byte AES key
+  const aesKeyBytes = await hkdfDerive(
+    shared,
+    null,
+    encoder.encode("mlsgit-welcome"),
+    32,
+  );
+  const aesKey = await crypto.subtle.importKey(
+    "raw",
+    buf(aesKeyBytes),
+    "AES-GCM",
+    false,
+    ["decrypt"],
+  );
+
+  // AES-GCM decrypt
+  return aesGcmDecrypt(aesKey, nonce, ct);
+}
+
+/**
+ * Convert a raw 32-byte Ed25519 public key to PEM format.
+ * Wraps in SPKI DER: 12-byte header + 32-byte key = 44 bytes.
+ */
+export function ed25519PublicKeyToPEM(raw32: Uint8Array): string {
+  // SPKI DER header for Ed25519: SEQUENCE { SEQUENCE { OID 1.3.101.112 }, BIT STRING }
+  const header = new Uint8Array([
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+  ]);
+  const der = concat(header, raw32);
+  let b64 = "";
+  for (let i = 0; i < der.length; i++) {
+    b64 += String.fromCharCode(der[i]!);
+  }
+  b64 = btoa(b64);
+  // Wrap at 64 chars per line
+  const lines: string[] = [];
+  for (let i = 0; i < b64.length; i += 64) {
+    lines.push(b64.slice(i, i + 64));
+  }
+  return (
+    "-----BEGIN PUBLIC KEY-----\n" +
+    lines.join("\n") +
+    "\n-----END PUBLIC KEY-----"
+  );
+}
+
+/** SHA-256 hash, returned as Uint8Array. */
+export async function sha256Bytes(data: Uint8Array): Promise<Uint8Array> {
+  const hash = await crypto.subtle.digest("SHA-256", buf(data));
+  return new Uint8Array(hash);
+}

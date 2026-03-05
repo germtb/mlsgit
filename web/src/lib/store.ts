@@ -3,9 +3,12 @@
  * Keys are encrypted with a user passphrase via PBKDF2 + AES-GCM.
  */
 
+import type { IdentityData } from "../types/index.js";
+
 const DB_NAME = "mlsgit-keys";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_NAME = "repos";
+const IDENTITY_STORE = "identities";
 
 interface StoredEntry {
   repoKey: string; // "owner/repo"
@@ -26,6 +29,9 @@ function openDB(): Promise<IDBDatabase> {
       const db = req.result;
       if (!db.objectStoreNames.contains(STORE_NAME)) {
         db.createObjectStore(STORE_NAME, { keyPath: "repoKey" });
+      }
+      if (!db.objectStoreNames.contains(IDENTITY_STORE)) {
+        db.createObjectStore(IDENTITY_STORE, { keyPath: "repoKey" });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -156,4 +162,62 @@ export async function deleteKeyData(repoKey: string): Promise<void> {
     tx.onerror = () => reject(tx.error);
   });
   db.close();
+}
+
+// --- Identity store (for web-client join flow, stored in the clear) ---
+
+interface StoredIdentityEntry {
+  repoKey: string;
+  data: IdentityData;
+}
+
+/** Save identity data for a repo (plaintext in IndexedDB). */
+export async function saveIdentity(
+  repoKey: string,
+  data: IdentityData,
+): Promise<void> {
+  const db = await openDB();
+  const tx = db.transaction(IDENTITY_STORE, "readwrite");
+  const store = tx.objectStore(IDENTITY_STORE);
+  const entry: StoredIdentityEntry = { repoKey, data };
+  store.put(entry);
+  await new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+  db.close();
+}
+
+/** Load identity data for a repo. */
+export async function loadIdentity(
+  repoKey: string,
+): Promise<IdentityData | null> {
+  const db = await openDB();
+  const tx = db.transaction(IDENTITY_STORE, "readonly");
+  const store = tx.objectStore(IDENTITY_STORE);
+  const entry = await new Promise<StoredIdentityEntry | undefined>(
+    (resolve, reject) => {
+      const req = store.get(repoKey);
+      req.onsuccess = () => resolve(req.result as StoredIdentityEntry | undefined);
+      req.onerror = () => reject(req.error);
+    },
+  );
+  db.close();
+
+  if (!entry) return null;
+  return entry.data;
+}
+
+/** Check if we have stored identity data for a repo. */
+export async function hasIdentity(repoKey: string): Promise<boolean> {
+  const db = await openDB();
+  const tx = db.transaction(IDENTITY_STORE, "readonly");
+  const store = tx.objectStore(IDENTITY_STORE);
+  const count = await new Promise<number>((resolve, reject) => {
+    const req = store.count(repoKey);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  db.close();
+  return count > 0;
 }

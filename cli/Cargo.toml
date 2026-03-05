@@ -1,0 +1,9 @@
+[package]
+name = "mlsgit"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+mlsgit-core = { path = "../core" }
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"

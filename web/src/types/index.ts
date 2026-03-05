@@ -96,3 +96,34 @@ export interface CryptoState {
 export type View =
   | { kind: "login" }
   | { kind: "viewer"; owner: string; repo: string };
+
+/** Join flow phases. */
+export type JoinPhase =
+  | "idle"
+  | "generating"
+  | "requested"
+  | "processing"
+  | "complete"
+  | "error";
+
+/** Identity data stored in IndexedDB for a web client join. */
+export interface IdentityData {
+  memberID: string;
+  name: string;
+  signingPrivPkcs8: number[];
+  signingPubRaw: number[];
+  mlsSigPrivPkcs8: number[];
+  mlsSigPubRaw: number[];
+  initPrivPkcs8: number[];
+  initPubRaw: number[];
+  phase: "requested" | "complete";
+  rawEpochSecret?: number[];
+  epoch?: number;
+}
+
+/** Key package data matching Go's mls.KeyPackageData JSON serialization. */
+export interface KeyPackageData {
+  identity: string; // standard base64
+  sig_pub: string;  // standard base64
+  init_pub: string; // standard base64
+}

@@ -1,16 +1,5 @@
-# Go
-bin/
-*.exe
-*.exe~
-*.dll
-*.so
-*.dylib
-
-# Test binary
-*.test
-
-# Go workspace
-vendor/
+# Rust
+/target/
 
 # IDE
 .idea/
@@ -27,13 +16,6 @@ Thumbs.db
 .git/mlsgit/
 *.plain
 *.ct
-
-# Legacy Python
-__pycache__/
-.venv/
-.pytest_cache/
-*.egg-info/
-
 
 # Web viewer
 web/node_modules/

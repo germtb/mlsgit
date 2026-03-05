@@ -39,7 +39,7 @@ export function AuthGate({ onToken }: AuthGateProps) {
             />
           </label>
           <p style={styles.hint}>
-            Needs <code>repo</code> scope for private repos.
+            Needs <code>repo</code> scope (classic) or <code>Contents: Read and write</code> (fine-grained) to join repositories.
           </p>
           <button type="submit" style={styles.button} disabled={!token.trim()}>
             Sign In

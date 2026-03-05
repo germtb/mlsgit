@@ -6,10 +6,27 @@ It works as a git clean/smudge filter. `git add` encrypts, `git checkout` decryp
 
 This is a prototype, not production software.
 
+## Prerequisites
+
+- [Rust](https://www.rust-lang.org/tools/install) (1.70+)
+- Git
+
 ## Install
 
+```bash
+# build (release binary in target/release/mlsgit)
+cargo build --release
+
+# or install into ~/.cargo/bin
+cargo install --path cli
 ```
-make build    # binary at bin/mlsgit
+
+You can also use the Makefile shortcuts:
+
+```bash
+make build    # cargo build --release
+make test     # cargo test
+make clean    # cargo clean
 ```
 
 ## Usage
@@ -35,19 +52,40 @@ git add .mlsgit/pending/ && git commit && git push
 
 # alice approves
 git pull
-mlsgit add <bob-id>
-git add . && git commit && git push
+mlsgit welcome <bob-id>
+git push
 
 # bob completes the join
 git pull && mlsgit join
 ```
 
-Other commands: `mlsgit remove <id>`, `mlsgit ls`, `mlsgit review`, `mlsgit seal`, `mlsgit verify`.
+Removing a member:
+
+```bash
+mlsgit remove <member-id>
+git push
+```
+
+## Commands
+
+| Command | Description |
+|---|---|
+| `mlsgit init --name <name>` | Initialize mlsgit in a git repo |
+| `mlsgit join --name <name>` | Create a join request (phase 1) |
+| `mlsgit join` | Process welcome and join the group (phase 2) |
+| `mlsgit welcome <member-id>` | Approve a pending join request |
+| `mlsgit remove <member-id>` | Remove a member from the group |
+| `mlsgit ls` | List group members |
+| `mlsgit review` | List pending join requests |
+| `mlsgit seal` | Compute and sign Merkle root over encrypted files |
+| `mlsgit verify` | Verify Merkle root and signature |
+| `mlsgit sync` | Fetch, process MLS commits, and re-decrypt |
 
 ## Testing
 
 ```bash
-make test-all
+cargo test          # all tests
+make test           # same thing
 ```
 
 ## References

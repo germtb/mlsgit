@@ -2,6 +2,7 @@ import { useState, useCallback, useEffect, useRef } from "react";
 import { useAuth } from "./hooks/useAuth.js";
 import { useRepo } from "./hooks/useRepo.js";
 import { useCrypto } from "./hooks/useCrypto.js";
+import { useJoin } from "./hooks/useJoin.js";
 import { AuthGate } from "./components/AuthGate.js";
 import { Layout } from "./components/Layout.js";
 import { FileTree } from "./components/FileTree.js";
@@ -52,7 +53,18 @@ export function App() {
     decryptFile,
   } = useCrypto();
 
+  const {
+    phase: joinPhase,
+    error: joinError,
+    memberID: joinMemberID,
+    createJoinRequest,
+    checkForWelcome,
+    resumeFromStore,
+    hasStoredIdentity,
+  } = useJoin();
+
   const [hasStored, setHasStored] = useState(false);
+  const [hasIdentity, setHasIdentity] = useState(false);
   const checkedRef = useRef(false);
 
   // Load repo on mount when URL has owner/repo and we're logged in
@@ -69,9 +81,11 @@ export function App() {
   useEffect(() => {
     if (view.kind === "viewer" && !checkedRef.current) {
       checkedRef.current = true;
-      hasStoredState(`${view.owner}/${view.repo}`).then(setHasStored);
+      const repoKey = `${view.owner}/${view.repo}`;
+      hasStoredState(repoKey).then(setHasStored);
+      hasStoredIdentity(repoKey).then(setHasIdentity);
     }
-  }, [view, hasStoredState]);
+  }, [view, hasStoredState, hasStoredIdentity]);
 
   const handleLogin = useCallback(
     (t: string) => {
@@ -161,6 +175,48 @@ export function App() {
     [view, unlockFromStore, loadArchiveData],
   );
 
+  // --- Join flow handlers ---
+  const handleCreateJoinRequest = useCallback(
+    async (name: string) => {
+      if (view.kind !== "viewer" || !token) return;
+      await createJoinRequest(view.owner, view.repo, name, token);
+    },
+    [view, token, createJoinRequest],
+  );
+
+  const handleCheckForWelcome = useCallback(
+    async (): Promise<boolean> => {
+      if (view.kind !== "viewer" || !token) return false;
+      const result = await checkForWelcome(
+        view.owner,
+        view.repo,
+        token,
+      );
+      if (result) {
+        const archiveData = await loadArchiveData();
+        await initFromWelcome(result.rawEpochSecret, result.epoch, archiveData);
+        return true;
+      }
+      return false;
+    },
+    [view, token, checkForWelcome, loadArchiveData, initFromWelcome],
+  );
+
+  const handleResumeFromStore = useCallback(
+    async (): Promise<boolean> => {
+      if (view.kind !== "viewer") return false;
+      const repoKey = `${view.owner}/${view.repo}`;
+      const result = await resumeFromStore(repoKey);
+      if (result) {
+        const archiveData = await loadArchiveData();
+        await initFromWelcome(result.rawEpochSecret, result.epoch, archiveData);
+        return true;
+      }
+      return false;
+    },
+    [view, resumeFromStore, loadArchiveData, initFromWelcome],
+  );
+
   const handleDecryptFile = useCallback(
     async (ciphertext: string, filePath: string): Promise<string | null> => {
       if (!token || view.kind !== "viewer") return ciphertext;
@@ -244,8 +300,15 @@ export function App() {
           owner={owner}
           repo={repo}
           onUnlock={handleUnlock}
-          hasStoredState={hasStored}
+          hasStoredKeyData={hasStored}
           onUnlockFromStore={handleUnlockFromStore}
+          hasStoredIdentity={hasIdentity}
+          joinPhase={joinPhase}
+          joinError={joinError}
+          joinMemberID={joinMemberID}
+          onCreateJoinRequest={handleCreateJoinRequest}
+          onCheckForWelcome={handleCheckForWelcome}
+          onResumeFromStore={handleResumeFromStore}
         />
       );
     }

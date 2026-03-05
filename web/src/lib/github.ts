@@ -189,6 +189,29 @@ export async function createBranch(
   }
 }
 
+/** Check if a file exists at the given path and ref. */
+export async function checkFileExists(
+  owner: string,
+  repo: string,
+  path: string,
+  ref: string,
+  opts: FetchOptions,
+): Promise<boolean> {
+  const res = await fetch(
+    `${API_BASE}/repos/${owner}/${repo}/contents/${encodeURIComponent(path)}?ref=${ref}`,
+    {
+      method: "HEAD",
+      headers: {
+        Authorization: `Bearer ${opts.token}`,
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+      },
+      signal: opts.signal,
+    },
+  );
+  return res.ok;
+}
+
 /** Create a pull request. */
 export async function createPullRequest(
   owner: string,
