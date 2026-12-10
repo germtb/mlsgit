@@ -365,7 +365,7 @@ fn attack_symlink_and_welcome_branch_smuggling() {
     // Now Bob (with hooks installed) creates a fake `welcome/smuggle` branch and tries to push plaintext.
     git(&bob, &["checkout", "-b", "welcome/smuggle"]);
     std::fs::write(bob.join("smuggled.txt"), "plaintext on welcome branch\n").unwrap();
-    git(&bob, &["-c", "filter.mlsgit.clean=cat", "add", "smuggled.txt"]);
+    git(&bob, &["-c", "filter.mlsgit.required=false", "-c", "filter.mlsgit.process=", "-c", "filter.mlsgit.clean=cat", "add", "smuggled.txt"]);
     git(&bob, &["commit", "--no-verify", "--no-gpg-sign", "-m", "smuggle"]);
     assert!(
         git_try(&bob, &["push", "origin", "welcome/smuggle"]).is_err(),
@@ -413,5 +413,38 @@ fn attack_removed_member_forged_commit_rejected_by_roster() {
         err.contains("not an active member in the MLS roster"),
         "expected roster rejection for evicted Bob, got: {}",
         err
+    );
+}
+
+#[test]
+fn stateless_server_audit_catches_unjoined_clone_plaintext_push() {
+    let tmp = TempDir::new().unwrap();
+    let (bare, alice) = setup_repo(tmp.path());
+
+    std::fs::write(alice.join("ok.txt"), "encrypted fine\n").unwrap();
+    git(&alice, &["add", "ok.txt"]);
+    git(&alice, &["commit", "-m", "encrypted commit"]);
+    git(&alice, &["push", "origin", "main"]);
+
+    // Stateless `mlsgit audit` directly on bare.git (zero private keys!) passes on legit history.
+    let audit_ok = mlsgit(&bare, &["audit", "main"]);
+    assert!(audit_ok.contains("Audit OK"));
+
+    // Unjoined fresh clone (no local hooks/filters!) pushes a brand-new plaintext file to bare.git.
+    let unjoined = tmp.path().join("unjoined_agent");
+    git(tmp.path(), &["clone", &bare.to_string_lossy(), "unjoined_agent"]);
+    git(&unjoined, &["config", "user.name", "CluelessAgent"]);
+    git(&unjoined, &["config", "user.email", "agent@test.local"]);
+    std::fs::write(unjoined.join("plain.txt"), "UNENCRYPTED_SECRET=123\n").unwrap();
+    git(&unjoined, &["add", "plain.txt"]);
+    git(&unjoined, &["commit", "-m", "unjoined plaintext commit"]);
+    git(&unjoined, &["push", "origin", "main"]);
+
+    // Server/CI stateless `mlsgit audit` on bare.git MUST reject the unjoined plaintext commit!
+    let audit_err = mlsgit_try(&bare, &["audit", "main"]).unwrap_err();
+    assert!(
+        audit_err.contains("audit failed"),
+        "stateless server audit must reject unjoined plaintext push, got: {}",
+        audit_err
     );
 }

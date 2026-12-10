@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Walk up from `start` (or cwd) to locate the repository root containing `.git`.
+/// Walk up from `start` (or cwd) to locate the repository root (standard, worktree, or bare).
 pub fn find_git_root(start: Option<&Path>) -> anyhow::Result<PathBuf> {
     let start = match start {
         Some(p) => p.to_path_buf(),
@@ -9,7 +9,9 @@ pub fn find_git_root(start: Option<&Path>) -> anyhow::Result<PathBuf> {
     };
     let mut cur = start.as_path();
     loop {
-        if cur.join(".git").exists() {
+        if cur.join(".git").exists()
+            || (cur.join("HEAD").is_file() && cur.join("objects").is_dir())
+        {
             return Ok(cur.to_path_buf());
         }
         cur = cur
@@ -160,6 +162,7 @@ pub fn install_git_config(root: &Path, binary: &str) -> anyhow::Result<()> {
 
     git_run(root, &["config", "filter.mlsgit.clean", &format!("{} filter clean %f", quoted)])?;
     git_run(root, &["config", "filter.mlsgit.smudge", &format!("{} filter smudge %f", quoted)])?;
+    git_run(root, &["config", "filter.mlsgit.process", &format!("{} filter process", quoted)])?;
     git_run(root, &["config", "filter.mlsgit.required", "true"])?;
 
     git_run(root, &["config", "diff.mlsgit.textconv", &format!("{} filter textconv", quoted)])?;

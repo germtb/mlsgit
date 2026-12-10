@@ -52,6 +52,12 @@ enum Commands {
         #[arg(default_value = "HEAD")]
         rev: String,
     },
+    /// Stateless audit of commits for CI / servers (no decryption keys needed; rejects plaintext/symlinks/missing seals)
+    Audit {
+        /// Git revision or range to audit (e.g. HEAD or origin/main..HEAD)
+        #[arg(default_value = "HEAD")]
+        rev_range: String,
+    },
     /// Fetch remote, process new MLS commits, pull, verify, and decrypt
     Sync,
     /// Internal git filter, diff, merge, signing, and hook subcommands
@@ -66,6 +72,8 @@ enum Commands {
 enum FilterCommands {
     Clean { file_path: String },
     Smudge { file_path: String },
+    /// Long-running Git filter process protocol v2 (single persistent process per Git command)
+    Process,
     Textconv { file_path: PathBuf },
     Merge {
         base: PathBuf,
@@ -104,6 +112,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Update => mlsgit_core::ops::update::update(&root),
         Commands::Ls => mlsgit_core::ops::ls::ls(&root),
         Commands::Verify { rev } => mlsgit_core::ops::verify::verify_revision(&root, &rev, true),
+        Commands::Audit { rev_range } => mlsgit_core::ops::audit::audit(&root, &rev_range).map(|_| ()),
         Commands::Sync => mlsgit_core::ops::sync::sync(&root),
         Commands::Filter { command } => {
             let paths = mlsgit_core::paths::MlsGitPaths::new(&root);
@@ -121,6 +130,13 @@ fn main() -> anyhow::Result<()> {
                     let out = mlsgit_core::filter::smudge(&file_path, &buf, &paths)?;
                     std::io::stdout().write_all(&out)?;
                     Ok(())
+                }
+                FilterCommands::Process => {
+                    let stdin = std::io::stdin();
+                    let stdout = std::io::stdout();
+                    let mut r = std::io::BufReader::new(stdin.lock());
+                    let mut w = std::io::BufWriter::new(stdout.lock());
+                    mlsgit_core::filter::run_process(&paths, &mut r, &mut w)
                 }
                 FilterCommands::Textconv { file_path } => {
                     let out = mlsgit_core::filter::textconv(&file_path, &paths)?;

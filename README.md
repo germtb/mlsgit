@@ -71,6 +71,7 @@ mlsgit verify [rev]
 | `mlsgit ls` | List active members from the OpenMLS roster |
 | `mlsgit sync` | Explicitly fetch, apply new MLS commits, pull, verify, decrypt |
 | `mlsgit verify [rev]` | Verify commit `gpgsig` Merkle seal, ciphertext, and MLS roster signature |
+| `mlsgit audit [range]` | Stateless CI/server audit (no keys needed; rejects plaintext, symlinks, missing seals) |
 
 ## Testing
 

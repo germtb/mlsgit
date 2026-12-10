@@ -139,6 +139,10 @@ fn push_welcome_to_branch(
         root,
         &[
             "-c",
+            "filter.mlsgit.required=false",
+            "-c",
+            "filter.mlsgit.process=",
+            "-c",
             "filter.mlsgit.clean=cat",
             "-c",
             "filter.mlsgit.smudge=cat",
@@ -159,6 +163,10 @@ fn push_welcome_to_branch(
             &wt_dir,
             &[
                 "-c",
+                "filter.mlsgit.required=false",
+                "-c",
+                "filter.mlsgit.process=",
+                "-c",
                 "filter.mlsgit.clean=cat",
                 "-c",
                 "filter.mlsgit.smudge=cat",
@@ -169,6 +177,10 @@ fn push_welcome_to_branch(
         git::git_run(
             &wt_dir,
             &[
+                "-c",
+                "filter.mlsgit.required=false",
+                "-c",
+                "filter.mlsgit.process=",
                 "-c",
                 "filter.mlsgit.clean=cat",
                 "-c",

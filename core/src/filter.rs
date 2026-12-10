@@ -124,7 +124,15 @@ fn max_commit_epoch_in_ref(root: &Path, rev: &str) -> Option<u64> {
 /// Clean filter: plaintext -> SGitChar ciphertext (called by `git add`).
 pub fn clean(file_path: &str, plaintext: &[u8], paths: &MlsGitPaths) -> anyhow::Result<Vec<u8>> {
     let ctx = load_context(paths)?;
+    clean_with_ctx(&ctx, file_path, plaintext, paths)
+}
 
+fn clean_with_ctx(
+    ctx: &FilterContext,
+    file_path: &str,
+    plaintext: &[u8],
+    paths: &MlsGitPaths,
+) -> anyhow::Result<Vec<u8>> {
     let ciphertext = match delta::cache_get(paths, file_path) {
         Some((old_plain, old_ct)) if old_plain == plaintext => old_ct,
         Some((old_plain, old_ct)) => {
@@ -157,7 +165,7 @@ pub fn clean(file_path: &str, plaintext: &[u8], paths: &MlsGitPaths) -> anyhow::
         None => {
             // Cache miss (e.g. after epoch change): compare against index blob so unchanged files stay clean.
             if let Ok(index_ct) = git::show_index_blob(&paths.root, file_path) {
-                if let Ok(index_plain) = decrypt_with_ctx(&ctx, file_path, &index_ct) {
+                if let Ok(index_plain) = decrypt_with_ctx(ctx, file_path, &index_ct) {
                     if index_plain == plaintext {
                         if let Ok(ct_str) = std::str::from_utf8(&index_ct) {
                             let _ = delta::cache_put(paths, file_path, plaintext, ct_str);
@@ -182,20 +190,183 @@ pub fn clean(file_path: &str, plaintext: &[u8], paths: &MlsGitPaths) -> anyhow::
 
 /// Smudge filter: SGitChar ciphertext -> plaintext (called by `git checkout`). Fail-closed.
 pub fn smudge(file_path: &str, ciphertext: &[u8], paths: &MlsGitPaths) -> anyhow::Result<Vec<u8>> {
-    // Allow non-members (e.g. initial clone before `mlsgit join`) to check out raw ciphertext.
-    if !paths.mls_sqlite().exists() || !paths.identity_toml().exists() {
+    if is_unjoined_clone(paths)? {
         return Ok(ciphertext.to_vec());
+    }
+    let ctx = load_context(paths)?;
+    smudge_with_ctx(&ctx, file_path, ciphertext, paths)
+}
+
+fn is_unjoined_clone(paths: &MlsGitPaths) -> anyhow::Result<bool> {
+    if !paths.mls_sqlite().exists() || !paths.identity_toml().exists() {
+        return Ok(true);
     }
     let identity = LocalIdentity::read(&paths.identity_toml())?;
-    if identity.group_id.is_empty() {
-        return Ok(ciphertext.to_vec());
-    }
+    Ok(identity.group_id.is_empty())
+}
 
-    let ctx = load_context(paths)?;
-    let plaintext = decrypt_with_ctx(&ctx, file_path, ciphertext)?;
+fn smudge_with_ctx(
+    ctx: &FilterContext,
+    file_path: &str,
+    ciphertext: &[u8],
+    paths: &MlsGitPaths,
+) -> anyhow::Result<Vec<u8>> {
+    let plaintext = decrypt_with_ctx(ctx, file_path, ciphertext)?;
     let ct_str = std::str::from_utf8(ciphertext)?;
     delta::cache_put(paths, file_path, &plaintext, ct_str)?;
     Ok(plaintext)
+}
+
+/// Git long-running filter process protocol v2 (`filter.mlsgit.process`).
+/// Keeps MLS SQLite + EpochKeyArchive loaded in memory across all files in a Git invocation.
+pub fn run_process(
+    paths: &MlsGitPaths,
+    reader: &mut impl std::io::Read,
+    writer: &mut impl std::io::Write,
+) -> anyhow::Result<()> {
+    // 1. Handshake: expect git-filter-client + version=2 + flush.
+    let mut saw_client = false;
+    let mut saw_v2 = false;
+    while let Some(pkt) = read_pkt_line(reader)? {
+        if pkt == b"git-filter-client\n" {
+            saw_client = true;
+        } else if pkt == b"version=2\n" {
+            saw_v2 = true;
+        }
+    }
+    if !saw_client || !saw_v2 {
+        anyhow::bail!("unexpected git filter process handshake");
+    }
+    write_pkt_line(writer, b"git-filter-server\n")?;
+    write_pkt_line(writer, b"version=2\n")?;
+    write_flush(writer)?;
+    writer.flush()?;
+
+    // 2. Capabilities negotiation.
+    let mut caps = Vec::new();
+    while let Some(pkt) = read_pkt_line(reader)? {
+        if pkt == b"capability=clean\n" || pkt == b"capability=smudge\n" {
+            caps.push(pkt);
+        }
+    }
+    for cap in &caps {
+        write_pkt_line(writer, cap)?;
+    }
+    write_flush(writer)?;
+    writer.flush()?;
+
+    // 3. Process file requests in a loop with cached FilterContext.
+    let mut cached_ctx: Option<FilterContext> = None;
+    loop {
+        let headers = match read_header_lines(reader)? {
+            Some(h) => h,
+            None => break, // EOF
+        };
+        let mut command = String::new();
+        let mut pathname = String::new();
+        for line in headers {
+            let trimmed = line.trim_end_matches('\n');
+            if let Some(val) = trimmed.strip_prefix("command=") {
+                command = val.to_string();
+            } else if let Some(val) = trimmed.strip_prefix("pathname=") {
+                pathname = val.to_string();
+            }
+        }
+
+        // Read all content pkt-lines until flush.
+        let mut content = Vec::new();
+        while let Some(chunk) = read_pkt_line(reader)? {
+            content.extend_from_slice(&chunk);
+        }
+
+        let res = (|| -> anyhow::Result<Vec<u8>> {
+            if command == "smudge" && is_unjoined_clone(paths)? {
+                return Ok(content.clone());
+            }
+            if cached_ctx.is_none() {
+                cached_ctx = Some(load_context(paths)?);
+            }
+            let ctx = cached_ctx.as_ref().unwrap();
+            match command.as_str() {
+                "clean" => clean_with_ctx(ctx, &pathname, &content, paths),
+                "smudge" => smudge_with_ctx(ctx, &pathname, &content, paths),
+                other => anyhow::bail!("unsupported filter command '{}'", other),
+            }
+        })();
+
+        match res {
+            Ok(out) => {
+                write_pkt_line(writer, b"status=success\n")?;
+                write_flush(writer)?;
+                for chunk in out.chunks(65516) {
+                    write_pkt_line(writer, chunk)?;
+                }
+                write_flush(writer)?;
+                write_flush(writer)?; // empty trailing status list keeps "success"
+                writer.flush()?;
+            }
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                write_pkt_line(writer, b"status=error\n")?;
+                write_flush(writer)?;
+                writer.flush()?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Read one pkt-line; returns Ok(None) on flush (`0000`).
+fn read_pkt_line(reader: &mut impl std::io::Read) -> anyhow::Result<Option<Vec<u8>>> {
+    let mut len_buf = [0u8; 4];
+    reader.read_exact(&mut len_buf)?;
+    let len = usize::from_str_radix(std::str::from_utf8(&len_buf)?, 16)?;
+    if len == 0 {
+        return Ok(None);
+    }
+    if len < 4 {
+        anyhow::bail!("invalid pkt-line length: {}", len);
+    }
+    let mut data = vec![0u8; len - 4];
+    reader.read_exact(&mut data)?;
+    Ok(Some(data))
+}
+
+/// Read header lines until flush, returning Ok(None) cleanly on EOF before first packet.
+fn read_header_lines(reader: &mut impl std::io::Read) -> anyhow::Result<Option<Vec<String>>> {
+    let mut len_buf = [0u8; 4];
+    match reader.read_exact(&mut len_buf) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let mut lines = Vec::new();
+    let len = usize::from_str_radix(std::str::from_utf8(&len_buf)?, 16)?;
+    if len == 0 {
+        return Ok(Some(lines));
+    }
+    if len < 4 {
+        anyhow::bail!("invalid pkt-line length: {}", len);
+    }
+    let mut first = vec![0u8; len - 4];
+    reader.read_exact(&mut first)?;
+    lines.push(String::from_utf8(first)?);
+    while let Some(pkt) = read_pkt_line(reader)? {
+        lines.push(String::from_utf8(pkt)?);
+    }
+    Ok(Some(lines))
+}
+
+fn write_pkt_line(writer: &mut impl std::io::Write, payload: &[u8]) -> anyhow::Result<()> {
+    let total = payload.len() + 4;
+    write!(writer, "{:04x}", total)?;
+    writer.write_all(payload)?;
+    Ok(())
+}
+
+fn write_flush(writer: &mut impl std::io::Write) -> anyhow::Result<()> {
+    writer.write_all(b"0000")?;
+    Ok(())
 }
 
 /// Read-only `git diff` / `git show` textconv driver: decrypt ciphertext blobs, pass worktree plaintext.

@@ -268,7 +268,7 @@ fn agent_plaintext_leak_airlocks() {
     // 1. Agent bypasses clean filter (or edits .gitattributes) and runs `git commit --no-verify`.
     //    gpg.program plaintext guardrail MUST abort the commit!
     std::fs::write(alice.join("leaked.txt"), "SECRET_API_KEY=sk-live-12345\n").unwrap();
-    git(&alice, &["-c", "filter.mlsgit.clean=cat", "add", "leaked.txt"]);
+    git(&alice, &["-c", "filter.mlsgit.required=false", "-c", "filter.mlsgit.process=", "-c", "filter.mlsgit.clean=cat", "add", "leaked.txt"]);
     let commit_res = git_try(&alice, &["commit", "--no-verify", "-m", "accidental leak"]);
     assert!(
         commit_res.is_err(),

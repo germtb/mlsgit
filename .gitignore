@@ -25,5 +25,10 @@ web/dist/
 encrypted-repository/
 encrypted-repository-2/
 
+# Fuzzing artifacts
+fuzz/corpus/
+fuzz/artifacts/
+fuzz/target/
+
 # Claude
 .claude/

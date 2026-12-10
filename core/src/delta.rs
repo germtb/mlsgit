@@ -1,9 +1,15 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine};
 use serde::{Deserialize, Serialize};
+use similar::{ChangeTag, TextDiff};
 
 use crate::config::{DELTA_SEPARATOR, PROTOCOL_VERSION};
-use crate::crypto::{aead_decrypt, aead_encrypt, derive_file_key};
+use crate::crypto::{aead_decrypt, aead_encrypt, derive_file_key, NONCE_SIZE};
 use crate::paths::MlsGitPaths;
+
+/// Upper bound on reconstructed delta output to prevent zip-bomb / memory exhaustion attacks.
+const MAX_RECONSTRUCTED_BYTES: usize = 64 * 1024 * 1024;
+/// Minimum AES-256-GCM ciphertext length (16-byte authentication tag).
+const GCM_TAG_SIZE: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -21,6 +27,17 @@ impl BlockKind {
             BlockKind::Binary => "binary",
         }
     }
+}
+
+/// Exact, deterministic, bounds-checked edit operation (replaces fuzzy diff-match-patch).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EditOp {
+    #[serde(rename = "e")]
+    Equal(usize),
+    #[serde(rename = "d")]
+    Delete(usize),
+    #[serde(rename = "i")]
+    Insert(String),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -52,6 +69,89 @@ fn block_aad(
     aad.extend_from_slice(&epoch.to_be_bytes());
     aad.extend_from_slice(&seq.to_be_bytes());
     aad
+}
+
+/// Compute an exact, coalesced char-level edit script transforming `old_text` into `new_text`.
+pub fn compute_ops(old_text: &str, new_text: &str) -> Vec<EditOp> {
+    let diff = TextDiff::from_chars(old_text, new_text);
+    let mut ops: Vec<EditOp> = Vec::new();
+    for change in diff.iter_all_changes() {
+        let s = change.value();
+        let len = s.len();
+        match change.tag() {
+            ChangeTag::Equal => match ops.last_mut() {
+                Some(EditOp::Equal(n)) => *n += len,
+                _ => ops.push(EditOp::Equal(len)),
+            },
+            ChangeTag::Delete => match ops.last_mut() {
+                Some(EditOp::Delete(n)) => *n += len,
+                _ => ops.push(EditOp::Delete(len)),
+            },
+            ChangeTag::Insert => match ops.last_mut() {
+                Some(EditOp::Insert(buf)) => buf.push_str(s),
+                _ => ops.push(EditOp::Insert(s.to_string())),
+            },
+        }
+    }
+    ops
+}
+
+/// Apply an exact edit script with strict bounds, UTF-8, and output-size checks (zero panics).
+pub fn apply_ops(old_bytes: &[u8], ops: &[EditOp]) -> anyhow::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(old_bytes.len().min(MAX_RECONSTRUCTED_BYTES));
+    let mut pos: usize = 0;
+
+    for op in ops {
+        match op {
+            EditOp::Equal(n) => {
+                let end = pos
+                    .checked_add(*n)
+                    .ok_or_else(|| anyhow::anyhow!("delta Equal offset overflow"))?;
+                let slice = old_bytes
+                    .get(pos..end)
+                    .ok_or_else(|| anyhow::anyhow!("delta Equal out of bounds"))?;
+                if out.len().saturating_add(slice.len()) > MAX_RECONSTRUCTED_BYTES {
+                    anyhow::bail!("reconstructed file exceeds maximum allowed size");
+                }
+                out.extend_from_slice(slice);
+                pos = end;
+            }
+            EditOp::Delete(n) => {
+                let end = pos
+                    .checked_add(*n)
+                    .ok_or_else(|| anyhow::anyhow!("delta Delete offset overflow"))?;
+                if end > old_bytes.len() {
+                    anyhow::bail!("delta Delete out of bounds");
+                }
+                pos = end;
+            }
+            EditOp::Insert(s) => {
+                let bytes = s.as_bytes();
+                if out.len().saturating_add(bytes.len()) > MAX_RECONSTRUCTED_BYTES {
+                    anyhow::bail!("reconstructed file exceeds maximum allowed size");
+                }
+                out.extend_from_slice(bytes);
+            }
+        }
+    }
+
+    if pos != old_bytes.len() {
+        anyhow::bail!(
+            "delta did not cover full source ({} of {} bytes consumed)",
+            pos,
+            old_bytes.len()
+        );
+    }
+    // Verify reconstructed bytes remain valid UTF-8.
+    std::str::from_utf8(&out)
+        .map_err(|_| anyhow::anyhow!("reconstructed delta output is not valid UTF-8"))?;
+    Ok(out)
+}
+
+/// Deserialize JSON edit ops and apply them (exposed for fuzzing).
+pub fn apply_ops_json(old_bytes: &[u8], delta_json: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let ops: Vec<EditOp> = serde_json::from_slice(delta_json)?;
+    apply_ops(old_bytes, &ops)
 }
 
 fn encode_block(
@@ -121,6 +221,63 @@ fn decode_block(
     Ok((wire.kind, plaintext))
 }
 
+/// Stateless structural ciphertext validation (no decryption keys needed — for CI / server `audit`).
+pub fn validate_ciphertext_structure(ciphertext: &[u8], expected_path: &str) -> anyhow::Result<()> {
+    let ct_str = std::str::from_utf8(ciphertext)
+        .map_err(|_| anyhow::anyhow!("blob for '{}' is not valid UTF-8 ciphertext", expected_path))?;
+    let blocks: Vec<&str> = ct_str.split(DELTA_SEPARATOR).collect();
+    if blocks.is_empty() || blocks[0].trim().is_empty() {
+        anyhow::bail!("empty ciphertext for '{}'", expected_path);
+    }
+
+    let first = parse_wire(blocks[0])?;
+    validate_wire_fields(&first, expected_path, 0)?;
+    match first.kind {
+        BlockKind::Delta => anyhow::bail!("chain for '{}' cannot start with a delta block", expected_path),
+        BlockKind::Binary => {
+            if blocks.len() != 1 {
+                anyhow::bail!("binary blob '{}' cannot have delta blocks", expected_path);
+            }
+        }
+        BlockKind::Base => {
+            for (i, block) in blocks.iter().enumerate().skip(1) {
+                let w = parse_wire(block)?;
+                validate_wire_fields(&w, expected_path, i as u64)?;
+                if w.kind != BlockKind::Delta {
+                    anyhow::bail!("expected delta block at seq {} for '{}'", i, expected_path);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_wire_fields(wire: &RecordWire, expected_path: &str, expected_seq: u64) -> anyhow::Result<()> {
+    if wire.path != expected_path {
+        anyhow::bail!(
+            "ciphertext path mismatch: block claims '{}', expected '{}'",
+            wire.path,
+            expected_path
+        );
+    }
+    if wire.seq != expected_seq {
+        anyhow::bail!("ciphertext seq mismatch: expected {}, got {}", expected_seq, wire.seq);
+    }
+    let iv = B64URL
+        .decode(&wire.iv)
+        .map_err(|_| anyhow::anyhow!("invalid base64 IV in '{}'", expected_path))?;
+    if iv.len() != NONCE_SIZE {
+        anyhow::bail!("invalid IV length in '{}': {}", expected_path, iv.len());
+    }
+    let ct = B64URL
+        .decode(&wire.ct)
+        .map_err(|_| anyhow::anyhow!("invalid base64 ciphertext in '{}'", expected_path))?;
+    if ct.len() < GCM_TAG_SIZE {
+        anyhow::bail!("ciphertext too short in '{}' (< 16B GCM tag)", expected_path);
+    }
+    Ok(())
+}
+
 /// Extract the self-described file path from block 0 (for read-only `git diff` textconv).
 pub fn peek_path(ciphertext: &[u8]) -> Option<String> {
     let ct_str = std::str::from_utf8(ciphertext).ok()?;
@@ -144,7 +301,7 @@ pub fn encrypt_full(
     encode_block(kind, plaintext, epoch_secret, group_id, file_path, epoch, 0)
 }
 
-/// Append an encrypted char-level delta onto an existing ciphertext chain.
+/// Append an exact encrypted char-level delta onto an existing ciphertext chain.
 pub fn encrypt_delta(
     old_text: &str,
     new_text: &str,
@@ -155,12 +312,11 @@ pub fn encrypt_delta(
     epoch: u64,
     seq: u64,
 ) -> anyhow::Result<String> {
-    let dmp = dmp::new();
-    let patches = dmp.patch_make1(old_text, new_text);
-    let patch_text = dmp.patch_to_text(&patches);
+    let ops = compute_ops(old_text, new_text);
+    let delta_bytes = serde_json::to_vec(&ops)?;
     let block = encode_block(
         BlockKind::Delta,
-        patch_text.as_bytes(),
+        &delta_bytes,
         epoch_secret,
         group_id,
         file_path,
@@ -170,7 +326,7 @@ pub fn encrypt_delta(
     Ok(format!("{}{}{}", prev_ciphertext, DELTA_SEPARATOR, block))
 }
 
-/// Decrypt a ciphertext chain (base + deltas, or single binary block). Fail-closed.
+/// Decrypt a ciphertext chain (base + exact deltas, or single binary block). Fail-closed.
 pub fn decrypt_chain(
     ciphertext: &[u8],
     get_epoch_secret: &dyn Fn(u64) -> anyhow::Result<Vec<u8>>,
@@ -198,27 +354,17 @@ pub fn decrypt_chain(
             anyhow::bail!("ciphertext chain for '{}' cannot start with a delta block", file_path);
         }
         BlockKind::Base => {
-            let mut text = String::from_utf8(first_plain)?;
-            let dmp = dmp::new();
+            std::str::from_utf8(&first_plain)?;
+            let mut cur = first_plain;
             for (i, block) in blocks.iter().enumerate().skip(1) {
                 let (kind, delta_bytes) =
                     decode_block(block, get_epoch_secret, group_id, file_path, i as u64)?;
                 if kind != BlockKind::Delta {
                     anyhow::bail!("expected delta block at seq {} for '{}'", i, file_path);
                 }
-                let delta_text = String::from_utf8(delta_bytes)?;
-                let patches = dmp
-                    .patch_from_text(delta_text)
-                    .map_err(|e| anyhow::anyhow!("failed to parse delta patch: {:?}", e))?;
-                let (chars, ok) = dmp
-                    .patch_apply(&patches, &text)
-                    .map_err(|e| anyhow::anyhow!("failed to apply delta patch: {:?}", e))?;
-                if ok.iter().any(|&applied| !applied) {
-                    anyhow::bail!("failed to apply delta {} for '{}'", i, file_path);
-                }
-                text = chars.into_iter().collect();
+                cur = apply_ops_json(&cur, &delta_bytes)?;
             }
-            Ok(text.into_bytes())
+            Ok(cur)
         }
     }
 }
@@ -279,7 +425,7 @@ mod tests {
         let ct0 = encrypt_full(b"hello world\n", &s0, gid, "notes.txt", 0).unwrap();
         let ct1 = encrypt_delta(
             "hello world\n",
-            "hello encrypted world\n",
+            "hello 🌍 encrypted world\n",
             &ct0,
             &s1,
             gid,
@@ -290,13 +436,16 @@ mod tests {
         .unwrap();
 
         assert_eq!(count_deltas(&ct1), 1);
+        validate_ciphertext_structure(ct1.as_bytes(), "notes.txt").unwrap();
         let plain = decrypt_chain(ct1.as_bytes(), &lookup, gid, "notes.txt").unwrap();
-        assert_eq!(plain, b"hello encrypted world\n");
+        assert_eq!(plain, "hello 🌍 encrypted world\n".as_bytes());
 
-        // Swapping file path must fail AAD + key derivation
+        // Swapping file path must fail AAD + key derivation + structural check
         assert!(decrypt_chain(ct1.as_bytes(), &lookup, gid, "other.txt").is_err());
+        assert!(validate_ciphertext_structure(ct1.as_bytes(), "other.txt").is_err());
         // Plaintext input must fail closed
         assert!(decrypt_chain(b"plaintext injection", &lookup, gid, "notes.txt").is_err());
+        assert!(validate_ciphertext_structure(b"plaintext injection", "notes.txt").is_err());
     }
 
     #[test]
@@ -305,7 +454,16 @@ mod tests {
         let s0 = b"epoch-0-secret-32-bytes!!!!!!!!!".to_vec();
         let bin: Vec<u8> = vec![0x89, 0x50, 0x4e, 0x47, 0xff, 0x00, 0xfe, 0x80];
         let ct = encrypt_full(&bin, &s0, gid, "img.png", 0).unwrap();
+        validate_ciphertext_structure(ct.as_bytes(), "img.png").unwrap();
         let dec = decrypt_chain(ct.as_bytes(), &|_| Ok(s0.clone()), gid, "img.png").unwrap();
         assert_eq!(dec, bin);
+    }
+
+    #[test]
+    fn malformed_ops_never_panic() {
+        assert!(apply_ops(b"abc", &[EditOp::Equal(usize::MAX)]).is_err());
+        assert!(apply_ops(b"abc", &[EditOp::Delete(4)]).is_err());
+        assert!(apply_ops(b"abc", &[EditOp::Equal(2)]).is_err()); // unconsumed byte
+        assert!(apply_ops("🌍".as_bytes(), &[EditOp::Equal(1), EditOp::Delete(3)]).is_err()); // invalid UTF-8 split
     }
 }
