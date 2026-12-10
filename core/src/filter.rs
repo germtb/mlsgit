@@ -35,40 +35,50 @@ pub fn load_context(paths: &MlsGitPaths) -> anyhow::Result<FilterContext> {
 
     let provider = mls::SqliteProvider::open(&paths.mls_sqlite())?;
     let mut group = mls::load_group(&provider, &group_id)?;
-    let mut evicted_at = None;
+    let mut identity = identity;
+    let mut evicted_at = identity.evicted_at_epoch;
 
-    // Silently apply newer authenticated MLS commits (e.g. during `git pull`) under an exclusive lock.
-    if has_newer_commits(paths, group.epoch().as_u64()) {
+    // Silently apply newer authenticated MLS commits unless we already recorded eviction.
+    if evicted_at.is_none() && has_newer_commits(paths, group.epoch().as_u64()) {
         let lock_file = OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .open(paths.sync_lock())?;
         lock_file.lock()?;
-        // Reload after acquiring lock in case a sibling filter process already synced.
+        // Reload identity & group after lock in case a sibling process already synced or recorded eviction.
+        identity = LocalIdentity::read(&paths.identity_toml())?;
+        evicted_at = identity.evicted_at_epoch;
         group = mls::load_group(&provider, &group_id)?;
-        let sync_res = (|| -> anyhow::Result<()> {
-            sync::apply_commits_from_disk(paths, &provider, &mut group)?;
-            if let Ok(main_branch) = git::get_main_branch(&paths.root) {
-                let remote_main = format!("origin/{}", main_branch);
-                if git::git_run(&paths.root, &["rev-parse", "--verify", &remote_main]).is_ok() {
-                    sync::apply_commits_from_ref(&paths.root, &provider, &mut group, &remote_main)?;
+        let sync_res = if evicted_at.is_none() {
+            (|| -> anyhow::Result<()> {
+                sync::apply_commits_from_disk(paths, &provider, &mut group)?;
+                if let Ok(main_branch) = git::get_main_branch(&paths.root) {
+                    let remote_main = format!("origin/{}", main_branch);
+                    if git::git_run(&paths.root, &["rev-parse", "--verify", &remote_main]).is_ok() {
+                        sync::apply_commits_from_ref(&paths.root, &provider, &mut group, &remote_main)?;
+                    }
                 }
-            }
-            if git::git_run(&paths.root, &["rev-parse", "--verify", "FETCH_HEAD"]).is_ok() {
-                sync::apply_commits_from_ref(&paths.root, &provider, &mut group, "FETCH_HEAD")?;
-            }
+                if git::git_run(&paths.root, &["rev-parse", "--verify", "FETCH_HEAD"]).is_ok() {
+                    sync::apply_commits_from_ref(&paths.root, &provider, &mut group, "FETCH_HEAD")?;
+                }
+                Ok(())
+            })()
+        } else {
             Ok(())
-        })();
-        lock_file.unlock()?;
+        };
 
         if let Err(err) = sync_res {
             if let Some(ev) = err.downcast_ref::<mls::EvictedError>() {
                 evicted_at = Some(ev.0);
+                identity.evicted_at_epoch = Some(ev.0);
+                let _ = identity.write(&paths.identity_toml());
             } else {
+                lock_file.unlock()?;
                 return Err(err);
             }
         }
+        lock_file.unlock()?;
     }
 
     let local_epoch = group.epoch().as_u64();

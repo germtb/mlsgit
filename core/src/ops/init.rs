@@ -38,6 +38,7 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
         name: name.to_string(),
         group_id: config.group_id.clone(),
         public_key: B64.encode(keys.public()),
+        evicted_at_epoch: None,
     }
     .write(&paths.identity_toml())?;
 

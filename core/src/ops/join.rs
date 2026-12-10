@@ -50,6 +50,7 @@ fn phase1_request(root: &Path, paths: &MlsGitPaths, name: &str) -> anyhow::Resul
         name: name.to_string(),
         group_id: String::new(),
         public_key: B64.encode(keys.public()),
+        evicted_at_epoch: None,
     }
     .write(&paths.identity_toml())?;
 

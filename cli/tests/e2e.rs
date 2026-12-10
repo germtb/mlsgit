@@ -358,11 +358,12 @@ fn remove_forward_secrecy_duplicate_names_and_pcs_update() {
     // Bob silently pulls Carol's epoch via plain `git pull`.
     git(&bob, &["pull", "--ff-only"]);
 
-    // Alice writes a pre-removal file, then removes Bob with --reencrypt.
+    // Alice writes a pre-removal file, Bob pulls it, then Alice removes Bob with --reencrypt.
     std::fs::write(alice.join("shared.txt"), "before removal\n").unwrap();
     git(&alice, &["add", "shared.txt"]);
     git(&alice, &["commit", "-m", "shared"]);
     git(&alice, &["push", "origin", "main"]);
+    git(&bob, &["pull", "--ff-only"]);
 
     mlsgit(&alice, &["remove", &bob_id, "--reencrypt"]);
 
@@ -377,11 +378,22 @@ fn remove_forward_secrecy_duplicate_names_and_pcs_update() {
     git(&carol, &["commit", "-m", "after removal"]);
     git(&carol, &["push", "origin", "main"]);
 
-    // Bob cannot pull or sync past his own removal, and can cleanly recover his pre-removal HEAD.
-    let pull_err = git_try(&bob, &["pull", "--ff-only"]).unwrap_err();
-    assert!(pull_err.contains("removed from this mlsgit group"), "got: {}", pull_err);
+    // Bob cannot pull or sync past his own removal (even on repeated pulls),
+    // and the suggested recovery command cleanly restores his last accessible working tree.
+    let pull_err1 = git_try(&bob, &["pull", "--ff-only"]).unwrap_err();
+    assert!(pull_err1.contains("removed from this mlsgit group"), "got: {}", pull_err1);
     git(&bob, &["reset", "--hard", "HEAD"]);
-    assert!(mlsgit_try(&bob, &["sync"]).is_err());
+    git(&bob, &["clean", "-fd", ".mlsgit/commits"]);
+    assert_eq!(
+        std::fs::read_to_string(bob.join("shared.txt")).unwrap(),
+        "before removal\n"
+    );
+    let pull_err2 = git_try(&bob, &["pull", "--ff-only"]).unwrap_err();
+    assert!(pull_err2.contains("removed from this mlsgit group"), "got: {}", pull_err2);
+    git(&bob, &["reset", "--hard", "HEAD"]);
+    git(&bob, &["clean", "-fd", ".mlsgit/commits"]);
+    let sync_err = mlsgit_try(&bob, &["sync"]).unwrap_err();
+    assert!(sync_err.contains("removed from this mlsgit group"), "got: {}", sync_err);
 
     // Carol rotates leaf keypair (PCS); Alice runs plain `git pull` and stays in sync.
     mlsgit(&carol, &["update"]);

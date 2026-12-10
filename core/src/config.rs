@@ -48,6 +48,8 @@ pub struct LocalIdentity {
     pub name: String,
     pub group_id: String, // standard base64; populated on init or join phase 2
     pub public_key: String, // standard base64 of raw 32-byte Ed25519 public key
+    #[serde(default)]
+    pub evicted_at_epoch: Option<u64>,
 }
 
 impl LocalIdentity {

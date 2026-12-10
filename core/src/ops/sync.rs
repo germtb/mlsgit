@@ -12,9 +12,12 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
     let paths = MlsGitPaths::new(root);
     let config = RepoConfig::read(&paths.config_toml())?;
     let group_id = config.group_id_bytes()?;
-    let identity = LocalIdentity::read(&paths.identity_toml())?;
+    let mut identity = LocalIdentity::read(&paths.identity_toml())?;
     if identity.group_id != config.group_id {
         anyhow::bail!("local identity group_id does not match .mlsgit/config.toml");
+    }
+    if let Some(ep) = identity.evicted_at_epoch {
+        return Err(mls::EvictedError(ep).into());
     }
 
     let provider = SqliteProvider::open(&paths.mls_sqlite())?;
@@ -27,7 +30,13 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
         let remote_ref = format!("origin/{}", branch);
         if git::git_run(root, &["rev-parse", "--verify", &remote_ref]).is_ok() {
             // Apply MLS commits from remote ref BEFORE merging so smudge has the new epoch key.
-            apply_commits_from_ref(root, &provider, &mut group, &remote_ref)?;
+            if let Err(err) = apply_commits_from_ref(root, &provider, &mut group, &remote_ref) {
+                if let Some(ev) = err.downcast_ref::<mls::EvictedError>() {
+                    identity.evicted_at_epoch = Some(ev.0);
+                    let _ = identity.write(&paths.identity_toml());
+                }
+                return Err(err);
+            }
             git::git_run(root, &["merge", "--ff-only", &remote_ref])?;
         }
     }

@@ -22,7 +22,7 @@ impl std::fmt::Display for EvictedError {
             f,
             "you have been removed from this mlsgit group at epoch {} (cannot decrypt newer commits).\n\
              If a git pull aborted mid-checkout, restore your last accessible state with:\n\
-               git reset --hard HEAD",
+               git reset --hard HEAD && git clean -fd .mlsgit/commits",
             self.0
         )
     }
