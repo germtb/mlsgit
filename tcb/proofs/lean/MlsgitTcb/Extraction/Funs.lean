@@ -218,7 +218,7 @@ def delta.MAX_RECONSTRUCTED_BYTES : RustM Std.Usize := do
   i * 1024#usize
 
 /-- [mlsgit_tcb::delta::apply_one_op]: loop body 0:
-    Source: 'tcb/src/delta.rs', lines 109:20-112:21 -/
+    Source: 'tcb/src/delta.rs', lines 113:32-116:33 -/
 @[rust_loop_body]
 def delta.apply_one_op_loop0.body
   (old_bytes : Slice Std.U8) («end» : Std.Usize) (out : alloc.vec.Vec Std.U8)
@@ -235,7 +235,7 @@ def delta.apply_one_op_loop0.body
   else ok (done out)
 
 /-- [mlsgit_tcb::delta::apply_one_op]: loop 0:
-    Source: 'tcb/src/delta.rs', lines 109:20-112:21 -/
+    Source: 'tcb/src/delta.rs', lines 113:32-116:33 -/
 @[rust_loop]
 def delta.apply_one_op_loop0
   (old_bytes : Slice Std.U8) (out : alloc.vec.Vec Std.U8) («end» : Std.Usize)
@@ -247,7 +247,7 @@ def delta.apply_one_op_loop0
     (out, k)
 
 /-- [mlsgit_tcb::delta::apply_one_op]: loop body 1:
-    Source: 'tcb/src/delta.rs', lines 135:16-138:17 -/
+    Source: 'tcb/src/delta.rs', lines 145:24-148:25 -/
 @[rust_loop_body]
 def delta.apply_one_op_loop1.body
   (bytes : Slice Std.U8) (out : alloc.vec.Vec Std.U8) (k : Std.Usize) :
@@ -264,7 +264,7 @@ def delta.apply_one_op_loop1.body
   else ok (done out)
 
 /-- [mlsgit_tcb::delta::apply_one_op]: loop 1:
-    Source: 'tcb/src/delta.rs', lines 135:16-138:17 -/
+    Source: 'tcb/src/delta.rs', lines 145:24-148:25 -/
 @[rust_loop]
 def delta.apply_one_op_loop1
   (out : alloc.vec.Vec Std.U8) (bytes : Slice Std.U8) (k : Std.Usize) :
@@ -275,7 +275,7 @@ def delta.apply_one_op_loop1
     (out, k)
 
 /-- [mlsgit_tcb::delta::apply_one_op]:
-    Source: 'tcb/src/delta.rs', lines 93:0-143:1 -/
+    Source: 'tcb/src/delta.rs', lines 93:0-155:1 -/
 def delta.apply_one_op
   (old_bytes : Slice Std.U8) (op : delta.EditOp) (out : alloc.vec.Vec Std.U8)
   (pos : Std.Usize) :
@@ -292,13 +292,16 @@ def delta.apply_one_op
       then ok (2#u8, out, pos)
       else
         let i1 ← alloc.vec.Vec.len out
-        let i2 ← core.num.Usize.saturating_add i1 n
-        let i3 ← delta.MAX_RECONSTRUCTED_BYTES
-        if i2 > i3
-        then ok (3#u8, out, pos)
-        else
-          let out1 ← delta.apply_one_op_loop0 old_bytes out «end» pos
-          ok (0#u8, out1, «end»)
+        let o1 ← core.num.Usize.checked_add i1 n
+        match o1 with
+        | core.option.Option.None => ok (3#u8, out, pos)
+        | core.option.Option.Some new_len =>
+          let i2 ← delta.MAX_RECONSTRUCTED_BYTES
+          if new_len > i2
+          then ok (3#u8, out, pos)
+          else
+            let out1 ← delta.apply_one_op_loop0 old_bytes out «end» pos
+            ok (0#u8, out1, «end»)
   | delta.EditOp.Delete n =>
     let o ← core.num.Usize.checked_add pos n
     match o with
@@ -312,16 +315,19 @@ def delta.apply_one_op
     let bytes ← alloc.string.String.as_bytes s
     let i ← alloc.vec.Vec.len out
     let i1 ← core.slice.Slice.len bytes
-    let i2 ← core.num.Usize.saturating_add i i1
-    let i3 ← delta.MAX_RECONSTRUCTED_BYTES
-    if i2 > i3
-    then ok (3#u8, out, pos)
-    else
-      let out1 ← delta.apply_one_op_loop1 out bytes 0#usize
-      ok (0#u8, out1, pos)
+    let o ← core.num.Usize.checked_add i i1
+    match o with
+    | core.option.Option.None => ok (3#u8, out, pos)
+    | core.option.Option.Some new_len =>
+      let i2 ← delta.MAX_RECONSTRUCTED_BYTES
+      if new_len > i2
+      then ok (3#u8, out, pos)
+      else
+        let out1 ← delta.apply_one_op_loop1 out bytes 0#usize
+        ok (0#u8, out1, pos)
 
 /-- [mlsgit_tcb::delta::apply_ops_bytes]: loop body 0:
-    Source: 'tcb/src/delta.rs', lines 157:4-160:5
+    Source: 'tcb/src/delta.rs', lines 169:4-172:5
     Visibility: public -/
 @[rust_loop_body]
 def delta.apply_ops_bytes_loop.body
@@ -344,7 +350,7 @@ def delta.apply_ops_bytes_loop.body
   else ok (done (out, pos, err_code))
 
 /-- [mlsgit_tcb::delta::apply_ops_bytes]: loop 0:
-    Source: 'tcb/src/delta.rs', lines 157:4-160:5
+    Source: 'tcb/src/delta.rs', lines 169:4-172:5
     Visibility: public -/
 @[rust_loop]
 def delta.apply_ops_bytes_loop
@@ -359,7 +365,7 @@ def delta.apply_ops_bytes_loop
     (out, pos, err_code, idx)
 
 /-- [mlsgit_tcb::delta::apply_ops_bytes]:
-    Source: 'tcb/src/delta.rs', lines 146:0-174:1
+    Source: 'tcb/src/delta.rs', lines 158:0-189:1
     Visibility: public -/
 def delta.apply_ops_bytes
   (old_bytes : Slice Std.U8) (ops : Slice delta.EditOp) :
@@ -373,23 +379,29 @@ def delta.apply_ops_bytes
   let out ← alloc.vec.Vec.with_capacity Std.U8 cap
   let (out1, pos, err_code) ←
     delta.apply_ops_bytes_loop old_bytes ops out 0#usize 0#u8 0#usize
-  match err_code with
-  | 1#uscalar =>
-    ok (core.result.Result.Err (toStr "delta Equal offset overflow"))
-  | 2#uscalar =>
-    ok (core.result.Result.Err (toStr "delta Equal out of bounds"))
-  | 3#uscalar =>
-    ok (core.result.Result.Err (toStr
-      "reconstructed file exceeds maximum allowed size"))
-  | 4#uscalar =>
-    ok (core.result.Result.Err (toStr "delta Delete offset overflow"))
-  | 5#uscalar =>
-    ok (core.result.Result.Err (toStr "delta Delete out of bounds"))
-  | _ =>
-    let i2 ← core.slice.Slice.len old_bytes
-    if pos != i2
-    then ok (core.result.Result.Err (toStr "delta did not cover full source"))
-    else ok (core.result.Result.Ok out1)
+  if err_code = 1#u8
+  then ok (core.result.Result.Err (toStr "delta Equal offset overflow"))
+  else
+    if err_code = 2#u8
+    then ok (core.result.Result.Err (toStr "delta Equal out of bounds"))
+    else
+      if err_code = 3#u8
+      then
+        ok (core.result.Result.Err (toStr
+          "reconstructed file exceeds maximum allowed size"))
+      else
+        if err_code = 4#u8
+        then ok (core.result.Result.Err (toStr "delta Delete offset overflow"))
+        else
+          if err_code = 5#u8
+          then ok (core.result.Result.Err (toStr "delta Delete out of bounds"))
+          else
+            let i2 ← core.slice.Slice.len old_bytes
+            if pos != i2
+            then
+              ok (core.result.Result.Err (toStr
+                "delta did not cover full source"))
+            else ok (core.result.Result.Ok out1)
 
 /-- [mlsgit_tcb::seal::is_valid_git_oid_bytes::{impl core::ops::function::FnMut<(&'_0 u8,), bool> for mlsgit_tcb::seal::is_valid_git_oid_bytes::{closure}<'_0>}::call_mut]:
     Source: 'tcb/src/seal.rs', lines 141:17-141:60 -/

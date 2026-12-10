@@ -102,16 +102,23 @@ fn apply_one_op(
             Some(end) => {
                 if end > old_bytes.len() {
                     2
-                } else if out.len().saturating_add(*n) > MAX_RECONSTRUCTED_BYTES {
-                    3
                 } else {
-                    let mut k = *pos;
-                    while k < end {
-                        out.push(old_bytes[k]);
-                        k += 1;
+                    match out.len().checked_add(*n) {
+                        None => 3,
+                        Some(new_len) => {
+                            if new_len > MAX_RECONSTRUCTED_BYTES {
+                                3
+                            } else {
+                                let mut k = *pos;
+                                while k < end {
+                                    out.push(old_bytes[k]);
+                                    k += 1;
+                                }
+                                *pos = end;
+                                0
+                            }
+                        }
                     }
-                    *pos = end;
-                    0
                 }
             }
         },
@@ -128,15 +135,20 @@ fn apply_one_op(
         },
         EditOp::Insert(s) => {
             let bytes = s.as_bytes();
-            if out.len().saturating_add(bytes.len()) > MAX_RECONSTRUCTED_BYTES {
-                3
-            } else {
-                let mut k = 0;
-                while k < bytes.len() {
-                    out.push(bytes[k]);
-                    k += 1;
+            match out.len().checked_add(bytes.len()) {
+                None => 3,
+                Some(new_len) => {
+                    if new_len > MAX_RECONSTRUCTED_BYTES {
+                        3
+                    } else {
+                        let mut k = 0;
+                        while k < bytes.len() {
+                            out.push(bytes[k]);
+                            k += 1;
+                        }
+                        0
+                    }
                 }
-                0
             }
         }
     }
@@ -159,13 +171,16 @@ pub fn apply_ops_bytes(old_bytes: &[u8], ops: &[EditOp]) -> Result<Vec<u8>, &'st
         idx += 1;
     }
 
-    match err_code {
-        1 => return Err("delta Equal offset overflow"),
-        2 => return Err("delta Equal out of bounds"),
-        3 => return Err("reconstructed file exceeds maximum allowed size"),
-        4 => return Err("delta Delete offset overflow"),
-        5 => return Err("delta Delete out of bounds"),
-        _ => {}
+    if err_code == 1 {
+        return Err("delta Equal offset overflow");
+    } else if err_code == 2 {
+        return Err("delta Equal out of bounds");
+    } else if err_code == 3 {
+        return Err("reconstructed file exceeds maximum allowed size");
+    } else if err_code == 4 {
+        return Err("delta Delete offset overflow");
+    } else if err_code == 5 {
+        return Err("delta Delete out of bounds");
     }
     if pos != old_bytes.len() {
         return Err("delta did not cover full source");

@@ -53,3 +53,26 @@ jobs:
       - run: |
           eval $(opam env --switch=cv)
           cryptoverif formal/mlsgit.ocv | grep -q "All queries proved."
+
+  lean:
+    name: hax → Lean 4 Proofs (Extracted Rust TCB Loop Invariants)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install elan (Lean 4)
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Install cargo-hax
+        run: cargo install --locked cargo-hax
+      - name: Cache Lean .lake packages
+        uses: actions/cache@v4
+        with:
+          path: tcb/proofs/lean/.lake
+          key: lake-${{ hashFiles('tcb/proofs/lean/lean-toolchain', 'tcb/proofs/lean/lake-manifest.json') }}
+      - name: Extract Rust TCB & verify Lean 4 proofs (zero sorry)
+        run: |
+          make lean
+          ! grep -rn '\bsorry\b' tcb/proofs/lean/MlsgitTcb/Verification/
