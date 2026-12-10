@@ -24,12 +24,19 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
     let parsed = parse_git_commit(commit_payload)?;
     let ctx = filter::load_context(&paths)?;
 
-    // Inspect every blob in the commit's tree: reject plaintext and build SHA-256 MerkleDAG.
-    let tree_paths = git::ls_tree_all(root, &parsed.tree)?;
+    // Inspect every entry in the commit's tree: reject symlinks/submodules/plaintext and build SHA-256 MerkleDAG.
+    let tree_entries = git::ls_tree_entries(root, &parsed.tree)?;
     let mut leaves = Vec::new();
     let mut content_count = 0usize;
 
-    for path in &tree_paths {
+    for (mode, path) in &tree_entries {
+        if !git::is_regular_file_mode(mode) {
+            anyhow::bail!(
+                "refusing to commit non-regular git entry '{}' (mode {}); symlinks and submodules are not permitted",
+                path,
+                mode
+            );
+        }
         if is_forbidden_private_path(path) {
             anyhow::bail!("refusing to commit private mlsgit file '{}'", path);
         }

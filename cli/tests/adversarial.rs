@@ -1,0 +1,417 @@
+//! Adversarial malicious-Git-server E2E test suite.
+//!
+//! Directly mutates raw Git objects/trees/commits/refs on `bare.git` (simulating an active
+//! malicious Git hosting server or rogue insider) and asserts fail-closed rejection across
+//! `verify`, `smudge`, `gpg.program`, and `pre-push`.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use tempfile::TempDir;
+
+const MLSGIT_BIN: &str = env!("CARGO_BIN_EXE_mlsgit");
+
+fn run_cmd(dir: &Path, bin: &str, args: &[&str]) -> std::process::Output {
+    Command::new(bin)
+        .args(args)
+        .current_dir(dir)
+        .env("MLSGIT_BIN", MLSGIT_BIN)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run {} {:?}: {}", bin, args, e))
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = run_cmd(dir, "git", args);
+    assert!(
+        out.status.success(),
+        "git {:?} failed in {}:\nstdout: {}\nstderr: {}",
+        args,
+        dir.display(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn git_try(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let out = run_cmd(dir, "git", args);
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        Err(format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ))
+    }
+}
+
+fn git_stdin(dir: &Path, args: &[&str], stdin_bytes: &[u8]) -> String {
+    let mut child = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(stdin_bytes).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn mlsgit(dir: &Path, args: &[&str]) -> String {
+    let out = run_cmd(dir, MLSGIT_BIN, args);
+    assert!(
+        out.status.success(),
+        "mlsgit {:?} failed in {}:\nstdout: {}\nstderr: {}",
+        args,
+        dir.display(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn mlsgit_try(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let out = run_cmd(dir, MLSGIT_BIN, args);
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+fn setup_repo(tmp: &Path) -> (PathBuf, PathBuf) {
+    let bare = tmp.join("bare.git");
+    std::fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "--bare"]);
+    git(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+
+    let alice = tmp.join("alice");
+    std::fs::create_dir_all(&alice).unwrap();
+    git(&alice, &["init", "-b", "main"]);
+    git(&alice, &["config", "user.name", "Alice"]);
+    git(&alice, &["config", "user.email", "alice@test.local"]);
+    git(&alice, &["remote", "add", "origin", &bare.to_string_lossy()]);
+
+    mlsgit(&alice, &["init", "--name", "alice"]);
+    git(&alice, &["add", "."]);
+    git(&alice, &["commit", "-m", "init"]);
+    git(&alice, &["push", "-u", "origin", "main"]);
+    (bare, alice)
+}
+
+/// Craft a raw commit object in `repo` copying `orig_commit`'s headers/gpgsig onto a tampered `new_tree`.
+fn forge_commit_with_stolen_gpgsig(repo: &Path, orig_commit: &str, new_tree: &str) -> String {
+    let raw = git(repo, &["cat-file", "commit", orig_commit]);
+    let old_tree = git(repo, &["rev-parse", &format!("{orig_commit}^{{tree}}")]);
+    let forged = raw.replacen(&format!("tree {old_tree}"), &format!("tree {new_tree}"), 1);
+    git_stdin(repo, &["hash-object", "-t", "commit", "-w", "--stdin"], forged.as_bytes())
+}
+
+#[test]
+fn attack_blob_path_swap_and_silent_file_deletion() {
+    let tmp = TempDir::new().unwrap();
+    let (_bare, alice) = setup_repo(tmp.path());
+
+    std::fs::write(alice.join("a.txt"), "secret A\n").unwrap();
+    std::fs::write(alice.join("b.txt"), "secret B\n").unwrap();
+    git(&alice, &["add", "a.txt", "b.txt"]);
+    git(&alice, &["commit", "-m", "add a and b"]);
+    let good_sha = git(&alice, &["rev-parse", "HEAD"]);
+    mlsgit(&alice, &["verify"]);
+
+    // 1. Malicious server swaps encrypted blobs between a.txt and b.txt (keeping Alice's gpgsig!).
+    let a_oid = git(&alice, &["rev-parse", "HEAD:a.txt"]);
+    let b_oid = git(&alice, &["rev-parse", "HEAD:b.txt"]);
+    let tree_listing = git(&alice, &["ls-tree", "HEAD"]);
+    let swapped_tree_spec: String = tree_listing
+        .lines()
+        .map(|line| {
+            if line.ends_with("\ta.txt") {
+                line.replace(&a_oid, &b_oid)
+            } else if line.ends_with("\tb.txt") {
+                line.replace(&b_oid, &a_oid)
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let swapped_tree = git_stdin(&alice, &["mktree"], swapped_tree_spec.as_bytes());
+    let swapped_commit = forge_commit_with_stolen_gpgsig(&alice, &good_sha, &swapped_tree);
+
+    // `verify` MUST reject path-swapped tree (both ciphertext path AAD and Merkle root catch it).
+    assert!(mlsgit_try(&alice, &["verify", &swapped_commit]).is_err());
+
+    // Direct `smudge` of b.txt's blob under path "a.txt" MUST ALSO fail closed.
+    let b_blob = git(&alice, &["show", "HEAD:b.txt"]);
+    let paths = mlsgit_core::paths::MlsGitPaths::new(&alice);
+    assert!(mlsgit_core::filter::smudge("a.txt", b_blob.as_bytes(), &paths).is_err());
+
+    // 2. Malicious server silently deletes b.txt from tree while keeping Alice's gpgsig.
+    let deleted_tree_spec: String = tree_listing
+        .lines()
+        .filter(|line| !line.ends_with("\tb.txt"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let deleted_tree = git_stdin(&alice, &["mktree"], deleted_tree_spec.as_bytes());
+    let deleted_commit = forge_commit_with_stolen_gpgsig(&alice, &good_sha, &deleted_tree);
+    assert!(mlsgit_try(&alice, &["verify", &deleted_commit]).is_err());
+}
+
+#[test]
+fn attack_delta_truncation_reordering_and_splicing() {
+    let tmp = TempDir::new().unwrap();
+    let (_bare, alice) = setup_repo(tmp.path());
+
+    // Build a 2-delta chain on a.txt and a separate file b.txt.
+    std::fs::write(alice.join("a.txt"), "v0\n").unwrap();
+    std::fs::write(alice.join("b.txt"), "other0\n").unwrap();
+    git(&alice, &["add", "a.txt", "b.txt"]);
+    git(&alice, &["commit", "-m", "v0"]);
+
+    std::fs::write(alice.join("a.txt"), "v0\nv1\n").unwrap();
+    std::fs::write(alice.join("b.txt"), "other0\nother1\n").unwrap();
+    git(&alice, &["add", "a.txt", "b.txt"]);
+    git(&alice, &["commit", "-m", "v1"]);
+
+    std::fs::write(alice.join("a.txt"), "v0\nv1\nv2\n").unwrap();
+    git(&alice, &["add", "a.txt"]);
+    git(&alice, &["commit", "-m", "v2"]);
+    let good_sha = git(&alice, &["rev-parse", "HEAD"]);
+
+    let sep = mlsgit_core::config::DELTA_SEPARATOR;
+    let a_ct = git(&alice, &["show", "HEAD:a.txt"]);
+    let b_ct = git(&alice, &["show", "HEAD:b.txt"]);
+    let a_blocks: Vec<&str> = a_ct.split(sep).collect();
+    let b_blocks: Vec<&str> = b_ct.split(sep).collect();
+    assert_eq!(a_blocks.len(), 3);
+    assert_eq!(b_blocks.len(), 2);
+
+    let paths = mlsgit_core::paths::MlsGitPaths::new(&alice);
+
+    // 1. Reorder delta 1 and delta 2 -> `smudge` fails closed.
+    let reordered = format!("{}{sep}{}{sep}{}", a_blocks[0], a_blocks[2], a_blocks[1]);
+    assert!(mlsgit_core::filter::smudge("a.txt", reordered.as_bytes(), &paths).is_err());
+
+    // 2. Splice delta 1 from b.txt onto a.txt's base -> `smudge` fails closed (path AAD).
+    let spliced = format!("{}{sep}{}", a_blocks[0], b_blocks[1]);
+    assert!(mlsgit_core::filter::smudge("a.txt", spliced.as_bytes(), &paths).is_err());
+
+    // 3. Truncate a.txt back to base block only inside server commit -> `verify` catches via MerkleDAG!
+    let trunc_oid = git_stdin(&alice, &["hash-object", "-w", "--stdin"], a_blocks[0].as_bytes());
+    let old_a_oid = git(&alice, &["rev-parse", "HEAD:a.txt"]);
+    let tree_listing = git(&alice, &["ls-tree", "HEAD"]);
+    let trunc_tree_spec = tree_listing.replace(&old_a_oid, &trunc_oid) + "\n";
+    let trunc_tree = git_stdin(&alice, &["mktree"], trunc_tree_spec.as_bytes());
+    let trunc_commit = forge_commit_with_stolen_gpgsig(&alice, &good_sha, &trunc_tree);
+    assert!(mlsgit_try(&alice, &["verify", &trunc_commit]).is_err());
+}
+
+#[test]
+fn attack_gitattributes_tampering_and_epoch_archive_downgrade() {
+    let tmp = TempDir::new().unwrap();
+    let (_bare, alice) = setup_repo(tmp.path());
+
+    let epoch0_archive_oid = git(&alice, &["rev-parse", "HEAD:.mlsgit/epoch_keys.enc"]);
+    mlsgit(&alice, &["update"]); // advances to epoch 1
+
+    std::fs::write(alice.join("secret.txt"), "epoch 1 secret\n").unwrap();
+    git(&alice, &["add", "secret.txt"]);
+    git(&alice, &["commit", "-m", "epoch 1 file"]);
+    let good_sha = git(&alice, &["rev-parse", "HEAD"]);
+    mlsgit(&alice, &["verify"]);
+
+    // 1. Malicious server tampers with `.gitattributes` (strips `* filter=mlsgit`) keeping Alice's gpgsig.
+    let bad_attr_oid = git_stdin(&alice, &["hash-object", "-w", "--stdin"], b"* -filter\n");
+    let old_attr_oid = git(&alice, &["rev-parse", "HEAD:.gitattributes"]);
+    let tree_listing = git(&alice, &["ls-tree", "HEAD"]);
+    let bad_attr_tree = git_stdin(
+        &alice,
+        &["mktree"],
+        (tree_listing.replace(&old_attr_oid, &bad_attr_oid) + "\n").as_bytes(),
+    );
+    let bad_attr_commit = forge_commit_with_stolen_gpgsig(&alice, &good_sha, &bad_attr_tree);
+    assert!(mlsgit_try(&alice, &["verify", &bad_attr_commit]).is_err());
+
+    // 2. Rogue local agent deletes `.gitattributes` and tries to commit new plaintext -> `gpg.program` blocks!
+    std::fs::remove_file(alice.join(".gitattributes")).unwrap();
+    std::fs::write(alice.join("oops.txt"), "leaked secret").unwrap();
+    git(&alice, &["add", "-A"]);
+    assert!(
+        git_try(&alice, &["commit", "--no-verify", "-m", "deleted gitattributes"]).is_err(),
+        "gpg.program must block plaintext even if .gitattributes was deleted"
+    );
+    git(&alice, &["reset", "--hard", "HEAD"]);
+    let _ = std::fs::remove_file(alice.join("oops.txt"));
+
+    // 3. Malicious server downgrades `.mlsgit/epoch_keys.enc` from epoch 1 back to epoch 0!
+    let mlsgit_tree = git(&alice, &["ls-tree", "HEAD:.mlsgit"]);
+    let old_arch_oid = git(&alice, &["rev-parse", "HEAD:.mlsgit/epoch_keys.enc"]);
+    let bad_mlsgit_tree = git_stdin(
+        &alice,
+        &["mktree"],
+        (mlsgit_tree.replace(&old_arch_oid, &epoch0_archive_oid) + "\n").as_bytes(),
+    );
+    let old_mlsgit_tree_oid = git(&alice, &["rev-parse", "HEAD:.mlsgit"]);
+    let bad_root_tree = git_stdin(
+        &alice,
+        &["mktree"],
+        (tree_listing.replace(&old_mlsgit_tree_oid, &bad_mlsgit_tree) + "\n").as_bytes(),
+    );
+    let downgrade_commit = forge_commit_with_stolen_gpgsig(&alice, &good_sha, &bad_root_tree);
+    assert!(mlsgit_try(&alice, &["verify", &downgrade_commit]).is_err());
+}
+
+#[test]
+fn attack_crafted_commit_headers_and_message_tampering() {
+    let tmp = TempDir::new().unwrap();
+    let (_bare, alice) = setup_repo(tmp.path());
+
+    std::fs::write(alice.join("data.txt"), "hello\n").unwrap();
+    git(&alice, &["add", "data.txt"]);
+    git(&alice, &["commit", "-m", "authentic message"]);
+    let raw = git(&alice, &["cat-file", "commit", "HEAD"]);
+
+    // 1. Modify commit message while keeping Alice's valid gpgsig -> MUST fail (commit hash bound in seal).
+    let tampered_msg = raw.replace("authentic message", "tampered message");
+    let tampered_sha = git_stdin(
+        &alice,
+        &["hash-object", "-t", "commit", "-w", "--stdin"],
+        tampered_msg.as_bytes(),
+    );
+    assert!(mlsgit_try(&alice, &["verify", &tampered_sha]).is_err());
+
+    // 2. Duplicate `gpgsig` header injection -> `parse_git_commit` MUST reject!
+    let (headers, body) = raw.split_once("\n\n").unwrap();
+    let dup_gpgsig = format!(
+        "{headers}\ngpgsig -----BEGIN PGP SIGNATURE-----\n -----END PGP SIGNATURE-----\n\n{body}"
+    );
+    let dup_sha = git_stdin(
+        &alice,
+        &["hash-object", "-t", "commit", "-w", "--stdin"],
+        dup_gpgsig.as_bytes(),
+    );
+    assert!(mlsgit_try(&alice, &["verify", &dup_sha]).is_err());
+
+    // 3. Commit with a fake `gpgsig` pasted into the commit body (and NO real header) -> MUST fail.
+    let stripped: String = headers
+        .lines()
+        .filter(|l| !l.starts_with("gpgsig ") && !l.starts_with(' '))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let body_spoof = format!(
+        "{stripped}\n\nfake body\ngpgsig -----BEGIN PGP SIGNATURE-----\n -----END PGP SIGNATURE-----\n"
+    );
+    let spoof_sha = git_stdin(
+        &alice,
+        &["hash-object", "-t", "commit", "-w", "--stdin"],
+        body_spoof.as_bytes(),
+    );
+    assert!(mlsgit_try(&alice, &["verify", &spoof_sha]).is_err());
+}
+
+#[test]
+fn attack_symlink_and_welcome_branch_smuggling() {
+    let tmp = TempDir::new().unwrap();
+    let (bare, alice) = setup_repo(tmp.path());
+
+    // 1. Symlink injection (mode 120000) MUST be blocked at commit time AND rejected by verify.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("/etc/passwd", alice.join("evil_link")).unwrap();
+        git(&alice, &["add", "evil_link"]);
+        let res = git_try(&alice, &["commit", "--no-verify", "-m", "add symlink"]);
+        assert!(res.is_err(), "symlinks must be rejected by gpg.program");
+
+        // Even if forced locally with --no-gpg-sign, `verify` and `pre-push` MUST block it!
+        git(&alice, &["commit", "--no-verify", "--no-gpg-sign", "-m", "forced symlink"]);
+        assert!(mlsgit_try(&alice, &["verify"]).is_err());
+        assert!(git_try(&alice, &["push", "origin", "main"]).is_err());
+        git(&alice, &["reset", "--hard", "HEAD~1"]);
+    }
+
+    // 2. `welcome/*` branch smuggling: trying to push a plaintext file on a `welcome/*` branch
+    //    MUST be blocked by `pre-push`!
+    let bob = tmp.path().join("bob");
+    git(tmp.path(), &["clone", &bare.to_string_lossy(), "bob"]);
+    git(&bob, &["config", "user.name", "Bob"]);
+    git(&bob, &["config", "user.email", "bob@test.local"]);
+    mlsgit(&bob, &["join", "--name", "bob"]);
+    let bob_id = {
+        let s = std::fs::read_to_string(bob.join(".git/mlsgit/identity.toml")).unwrap();
+        toml::from_str::<toml::Value>(&s).unwrap()["member_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    git(&bob, &["push", "-u", "origin", &format!("welcome/{bob_id}")]);
+    mlsgit(&alice, &["welcome", &bob_id]);
+    mlsgit(&bob, &["join"]);
+
+    // Now Bob (with hooks installed) creates a fake `welcome/smuggle` branch and tries to push plaintext.
+    git(&bob, &["checkout", "-b", "welcome/smuggle"]);
+    std::fs::write(bob.join("smuggled.txt"), "plaintext on welcome branch\n").unwrap();
+    git(&bob, &["-c", "filter.mlsgit.clean=cat", "add", "smuggled.txt"]);
+    git(&bob, &["commit", "--no-verify", "--no-gpg-sign", "-m", "smuggle"]);
+    assert!(
+        git_try(&bob, &["push", "origin", "welcome/smuggle"]).is_err(),
+        "pre-push must reject non-pending/welcome files on welcome/* branches"
+    );
+}
+
+#[test]
+fn attack_removed_member_forged_commit_rejected_by_roster() {
+    let tmp = TempDir::new().unwrap();
+    let (bare, alice) = setup_repo(tmp.path());
+
+    // Onboard Bob.
+    let bob = tmp.path().join("bob");
+    git(tmp.path(), &["clone", &bare.to_string_lossy(), "bob"]);
+    git(&bob, &["config", "user.name", "Bob"]);
+    git(&bob, &["config", "user.email", "bob@test.local"]);
+    mlsgit(&bob, &["join", "--name", "bob"]);
+    let bob_id = {
+        let s = std::fs::read_to_string(bob.join(".git/mlsgit/identity.toml")).unwrap();
+        toml::from_str::<toml::Value>(&s).unwrap()["member_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    git(&bob, &["push", "-u", "origin", &format!("welcome/{bob_id}")]);
+    mlsgit(&alice, &["welcome", &bob_id]);
+    mlsgit(&bob, &["join"]);
+
+    // Alice removes Bob (advancing to epoch 2).
+    mlsgit(&alice, &["remove", &bob_id]);
+
+    // Bob (still locally at epoch 1) creates a validly-signed commit on a rogue branch and pushes it
+    // directly to bare.git (simulating a colluding server accepting a revoked member's branch).
+    git(&bob, &["checkout", "-b", "rogue-bob"]);
+    std::fs::write(bob.join("from_evicted_bob.txt"), "rogue payload\n").unwrap();
+    git(&bob, &["add", "from_evicted_bob.txt"]);
+    git(&bob, &["commit", "-m", "commit by evicted bob"]);
+    git(&bob, &["push", "origin", "rogue-bob"]);
+
+    // Alice fetches rogue-bob and runs `mlsgit verify origin/rogue-bob` -> MUST REJECT (Bob not in roster!).
+    git(&alice, &["fetch", "origin", "rogue-bob"]);
+    let err = mlsgit_try(&alice, &["verify", "FETCH_HEAD"]).unwrap_err();
+    assert!(
+        err.contains("not an active member in the MLS roster"),
+        "expected roster rejection for evicted Bob, got: {}",
+        err
+    );
+}

@@ -91,10 +91,18 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool) -> anyhow::Result<
         })?;
 
     // Recompute domain-separated SHA-256 MerkleDAG and verify every content blob is valid ciphertext.
-    let tree_paths = git::ls_tree_all(root, &parsed.tree)?;
+    let tree_entries = git::ls_tree_entries(root, &parsed.tree)?;
     let mut leaves = Vec::new();
     let mut content_count = 0usize;
-    for path in &tree_paths {
+    for (mode, path) in &tree_entries {
+        if !git::is_regular_file_mode(mode) {
+            anyhow::bail!(
+                "commit {} contains forbidden non-regular git entry '{}' (mode {})",
+                rev,
+                path,
+                mode
+            );
+        }
         if super::sign::is_forbidden_private_path(path) {
             anyhow::bail!("commit {} contains forbidden private file '{}'", rev, path);
         }

@@ -48,6 +48,29 @@ pub fn ls_index_all(root: &Path) -> anyhow::Result<Vec<String>> {
         .collect())
 }
 
+/// List `(mode, path)` entries in a commit or tree (`git ls-tree -r -z <rev>`).
+pub fn ls_tree_entries(root: &Path, rev: &str) -> anyhow::Result<Vec<(String, String)>> {
+    let out = git_run(root, &["ls-tree", "-r", "-z", rev])?;
+    let mut entries = Vec::new();
+    for rec in out.split('\0').filter(|s| !s.is_empty()) {
+        // Format: "<mode> <type> <oid>\t<path>"
+        let (meta, path) = rec
+            .split_once('\t')
+            .ok_or_else(|| anyhow::anyhow!("malformed git ls-tree entry: {}", rec))?;
+        let mode = meta
+            .split_whitespace()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("missing mode in git ls-tree entry: {}", rec))?;
+        entries.push((mode.to_string(), path.to_string()));
+    }
+    Ok(entries)
+}
+
+/// True for regular Git file modes (`100644` non-executable, `100755` executable).
+pub fn is_regular_file_mode(mode: &str) -> bool {
+    mode == "100644" || mode == "100755"
+}
+
 /// List all tracked paths in a commit tree (`git ls-tree -r -z --name-only <rev>`).
 pub fn ls_tree_all(root: &Path, rev: &str) -> anyhow::Result<Vec<String>> {
     let out = git_run(root, &["ls-tree", "-r", "-z", "--name-only", rev])?;
