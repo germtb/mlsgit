@@ -24,7 +24,7 @@ enum Commands {
         #[arg(long)]
         name: Option<String>,
     },
-    /// List pending join requests and their KeyPackage fingerprints
+    /// List pending and welcomed (awaiting join) requests with KeyPackage fingerprints
     Review,
     /// Approve a pending member into the MLS group
     Welcome {

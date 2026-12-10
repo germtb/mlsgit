@@ -12,6 +12,24 @@ use serde::{de::DeserializeOwned, Deserialize as SerdeDeserialize, Serialize};
 pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
 pub const EPOCH_SECRET_LABEL: &str = "mlsgit-epoch-secret";
 
+/// Returned when an MLS Commit removes the local member (local SQLite state is kept at last valid epoch).
+#[derive(Debug)]
+pub struct EvictedError(pub u64);
+
+impl std::fmt::Display for EvictedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "you have been removed from this mlsgit group at epoch {} (cannot decrypt newer commits).\n\
+             If a git pull aborted mid-checkout, restore your last accessible state with:\n\
+               git reset --hard HEAD",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for EvictedError {}
+
 /// JSON codec for OpenMLS SQLite storage.
 #[derive(Default)]
 pub struct JsonCodec;
@@ -310,6 +328,10 @@ pub fn process_commit(
         .map_err(|e| anyhow::anyhow!("MLS process_message failed: {}", e))?;
     match processed.into_content() {
         ProcessedMessageContent::StagedCommitMessage(staged) => {
+            if staged.self_removed() {
+                // Leave local SQLite at the last authorized epoch so `git reset --hard HEAD` works.
+                return Err(EvictedError(group.epoch().as_u64() + 1).into());
+            }
             group
                 .merge_staged_commit(provider, *staged)
                 .map_err(|e| anyhow::anyhow!("MLS merge_staged_commit failed: {}", e))?;

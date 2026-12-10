@@ -17,6 +17,8 @@ pub struct FilterContext {
     pub epoch_secret: Vec<u8>,
     pub archive: EpochKeyArchive,
     pub compaction_threshold: usize,
+    /// Set if an incoming commit evicted us (so pre-removal epochs remain restorable via `git reset`).
+    pub evicted_at: Option<u64>,
 }
 
 /// Load MLS & archive state, auto-applying any newer authenticated commits under a file lock.
@@ -33,6 +35,7 @@ pub fn load_context(paths: &MlsGitPaths) -> anyhow::Result<FilterContext> {
 
     let provider = mls::SqliteProvider::open(&paths.mls_sqlite())?;
     let mut group = mls::load_group(&provider, &group_id)?;
+    let mut evicted_at = None;
 
     // Silently apply newer authenticated MLS commits (e.g. during `git pull`) under an exclusive lock.
     if has_newer_commits(paths, group.epoch().as_u64()) {
@@ -44,17 +47,28 @@ pub fn load_context(paths: &MlsGitPaths) -> anyhow::Result<FilterContext> {
         lock_file.lock()?;
         // Reload after acquiring lock in case a sibling filter process already synced.
         group = mls::load_group(&provider, &group_id)?;
-        let _ = sync::apply_commits_from_disk(paths, &provider, &mut group)?;
-        if let Ok(main_branch) = git::get_main_branch(&paths.root) {
-            let remote_main = format!("origin/{}", main_branch);
-            if git::git_run(&paths.root, &["rev-parse", "--verify", &remote_main]).is_ok() {
-                sync::apply_commits_from_ref(&paths.root, &provider, &mut group, &remote_main)?;
+        let sync_res = (|| -> anyhow::Result<()> {
+            sync::apply_commits_from_disk(paths, &provider, &mut group)?;
+            if let Ok(main_branch) = git::get_main_branch(&paths.root) {
+                let remote_main = format!("origin/{}", main_branch);
+                if git::git_run(&paths.root, &["rev-parse", "--verify", &remote_main]).is_ok() {
+                    sync::apply_commits_from_ref(&paths.root, &provider, &mut group, &remote_main)?;
+                }
+            }
+            if git::git_run(&paths.root, &["rev-parse", "--verify", "FETCH_HEAD"]).is_ok() {
+                sync::apply_commits_from_ref(&paths.root, &provider, &mut group, "FETCH_HEAD")?;
+            }
+            Ok(())
+        })();
+        lock_file.unlock()?;
+
+        if let Err(err) = sync_res {
+            if let Some(ev) = err.downcast_ref::<mls::EvictedError>() {
+                evicted_at = Some(ev.0);
+            } else {
+                return Err(err);
             }
         }
-        if git::git_run(&paths.root, &["rev-parse", "--verify", "FETCH_HEAD"]).is_ok() {
-            let _ = sync::apply_commits_from_ref(&paths.root, &provider, &mut group, "FETCH_HEAD");
-        }
-        lock_file.unlock()?;
     }
 
     let local_epoch = group.epoch().as_u64();
@@ -67,6 +81,7 @@ pub fn load_context(paths: &MlsGitPaths) -> anyhow::Result<FilterContext> {
         epoch_secret,
         archive,
         compaction_threshold: config.compaction_threshold,
+        evicted_at,
     })
 }
 
@@ -309,10 +324,15 @@ fn decrypt_with_ctx(
     delta::decrypt_chain(
         ciphertext,
         &|epoch| {
-            ctx.archive
-                .get(epoch)
-                .map(|s| s.to_vec())
-                .ok_or_else(|| anyhow::anyhow!("missing epoch {} secret in epoch_keys.enc", epoch))
+            if let Some(secret) = ctx.archive.get(epoch) {
+                return Ok(secret.to_vec());
+            }
+            if let Some(evicted_ep) = ctx.evicted_at {
+                if epoch >= evicted_ep {
+                    return Err(mls::EvictedError(evicted_ep).into());
+                }
+            }
+            anyhow::bail!("missing epoch {} secret in epoch_keys.enc", epoch)
         },
         &ctx.group_id,
         file_path,

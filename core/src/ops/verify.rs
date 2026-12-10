@@ -39,6 +39,11 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool) -> anyhow::Result<
     if seal.v != PROTOCOL_VERSION {
         anyhow::bail!("unsupported mlsgit seal version: {}", seal.v);
     }
+    if let Some(evicted_ep) = ctx.evicted_at {
+        if seal.epoch >= evicted_ep {
+            return Err(mls::EvictedError(evicted_ep).into());
+        }
+    }
     if seal.group_id != config.group_id {
         anyhow::bail!(
             "seal group_id mismatch: commit={}, local={}",

@@ -377,8 +377,10 @@ fn remove_forward_secrecy_duplicate_names_and_pcs_update() {
     git(&carol, &["commit", "-m", "after removal"]);
     git(&carol, &["push", "origin", "main"]);
 
-    // Bob cannot pull or sync past his own removal.
-    assert!(git_try(&bob, &["pull", "--ff-only"]).is_err());
+    // Bob cannot pull or sync past his own removal, and can cleanly recover his pre-removal HEAD.
+    let pull_err = git_try(&bob, &["pull", "--ff-only"]).unwrap_err();
+    assert!(pull_err.contains("removed from this mlsgit group"), "got: {}", pull_err);
+    git(&bob, &["reset", "--hard", "HEAD"]);
     assert!(mlsgit_try(&bob, &["sync"]).is_err());
 
     // Carol rotates leaf keypair (PCS); Alice runs plain `git pull` and stays in sync.

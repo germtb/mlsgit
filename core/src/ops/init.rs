@@ -67,7 +67,7 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
     println!("Next steps:");
     println!("  1. git add .mlsgit .gitattributes .gitignore");
     println!("  2. git commit -m 'init mlsgit'");
-    println!("  3. Standard git add/commit/push now encrypt and sign files automatically.");
+    println!("  3. Standard git add/commit/push now encrypt and sign automatically (use `git diff` for plaintext diffs).");
     Ok(())
 }
 
