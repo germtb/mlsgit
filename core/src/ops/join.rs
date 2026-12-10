@@ -79,7 +79,7 @@ fn phase1_request(root: &Path, paths: &MlsGitPaths, name: &str) -> anyhow::Resul
     println!("  1. git push -u origin {}", branch);
     println!("  2. Share your fingerprint with an existing member and ask them to run:");
     println!("     mlsgit welcome {}", member_id);
-    println!("  3. Once welcomed, run: mlsgit join");
+    println!("  3. Once welcomed, run: mlsgit join (fetches automatically)");
     Ok(())
 }
 

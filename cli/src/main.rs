@@ -14,20 +14,26 @@ struct Cli {
 enum Commands {
     /// Initialize mlsgit in a git repository
     Init {
+        /// Display name for your member credential
         #[arg(long)]
         name: String,
     },
     /// Request to join (with --name) or complete join after welcome
     Join {
+        /// Display name for your join request (omit when completing a welcomed join)
         #[arg(long)]
         name: Option<String>,
     },
     /// List pending join requests and their KeyPackage fingerprints
     Review,
     /// Approve a pending member into the MLS group
-    Welcome { member_id: String },
+    Welcome {
+        /// Member ID from `mlsgit review`
+        member_id: String,
+    },
     /// Remove a member from the MLS group
     Remove {
+        /// Member ID from `mlsgit ls`
         member_id: String,
         /// Immediately compact and re-encrypt all tracked files under the new epoch
         #[arg(long)]
@@ -39,6 +45,7 @@ enum Commands {
     Ls,
     /// Verify a commit's embedded Merkle seal and MLS roster signature (defaults to HEAD)
     Verify {
+        /// Git revision to verify
         #[arg(default_value = "HEAD")]
         rev: String,
     },

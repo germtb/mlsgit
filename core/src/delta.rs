@@ -84,9 +84,9 @@ fn encode_block(
 fn parse_wire(b64: &str) -> anyhow::Result<RecordWire> {
     let json_bytes = B64URL
         .decode(b64.trim())
-        .map_err(|e| anyhow::anyhow!("invalid mlsgit ciphertext block (base64): {}", e))?;
+        .map_err(|_| anyhow::anyhow!("file is plaintext or not valid mlsgit ciphertext"))?;
     let wire: RecordWire = serde_json::from_slice(&json_bytes)
-        .map_err(|e| anyhow::anyhow!("invalid mlsgit ciphertext block (json): {}", e))?;
+        .map_err(|_| anyhow::anyhow!("file is plaintext or not valid mlsgit ciphertext"))?;
     if wire.v != PROTOCOL_VERSION {
         anyhow::bail!("unsupported ciphertext block version: {}", wire.v);
     }

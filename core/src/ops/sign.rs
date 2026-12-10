@@ -38,10 +38,14 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
             // Plaintext guardrail: every content file MUST be authentic mlsgit ciphertext.
             filter::validate_ciphertext(&ctx, path, &blob).map_err(|e| {
                 anyhow::anyhow!(
-                    "refusing to commit unencrypted/invalid content file '{}': {}\n\
-                     (check .gitattributes and ensure mlsgit clean filter is active)",
+                    "mlsgit blocked plaintext commit: '{}' is not encrypted ({})\n\
+                     Enforced at commit signing (even with --no-verify).\n\
+                     To fix: ensure .gitattributes has `* filter=mlsgit`, then re-stage:\n\
+                       git restore --staged -- '{}' && git add -- '{}'",
                     path,
-                    e
+                    e,
+                    path,
+                    path
                 )
             })?;
             leaves.push(compute_leaf(LeafKind::File, path, &blob));
