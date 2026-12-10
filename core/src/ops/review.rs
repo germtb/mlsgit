@@ -1,76 +1,53 @@
-use crate::git;
-use crate::paths::MlsGitPaths;
-use crate::storage;
+use std::path::Path;
 
-/// Review pending join requests (local + remote welcome branches).
-pub fn review(root: &std::path::Path) -> anyhow::Result<()> {
+use crate::crypto::key_package_fingerprint;
+use crate::git;
+use crate::mls;
+use crate::paths::MlsGitPaths;
+
+/// List pending join requests (local and remote `welcome/*` branches) with KeyPackage fingerprints.
+pub fn review(root: &Path) -> anyhow::Result<()> {
     let paths = MlsGitPaths::new(root);
     let mut found = false;
 
-    // Check local pending requests
-    let local_ids = storage::pending::list_pending_ids(&paths.pending_dir())?;
-    for id in &local_ids {
-        let request = storage::pending::read_pending(&paths.pending_request(id))?;
-        println!(
-            "  {} - {} (local, {})",
-            request.member_id,
-            request.name,
-            format_timestamp(request.timestamp),
-        );
-        found = true;
+    // Check local pending KeyPackages first.
+    if paths.pending_dir().exists() {
+        for entry in std::fs::read_dir(paths.pending_dir())? {
+            let path = entry?.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("kp") {
+                let kp_bytes = std::fs::read(&path)?;
+                let cred = mls::inspect_key_package(&kp_bytes)?;
+                let fp = key_package_fingerprint(&kp_bytes);
+                println!("  {} - {} (local)", cred.member_id, cred.name);
+                println!("    fingerprint: {}", fp);
+                found = true;
+            }
+        }
     }
 
-    // Fetch and check remote welcome branches
-    let _ = git::git_run(root, &["fetch", "origin", "refs/heads/welcome/*:refs/remotes/origin/welcome/*"]);
+    // Fetch and inspect remote welcome/* branches.
+    if super::has_origin(root) {
+        let _ = git::git_run(
+            root,
+            &["fetch", "origin", "refs/heads/welcome/*:refs/remotes/origin/welcome/*"],
+        );
+    }
 
-    // List remote welcome branches
-    let refs_output = git::git_run(
+    if let Ok(refs) = git::git_run(
         root,
         &["for-each-ref", "--format=%(refname:short)", "refs/remotes/origin/welcome/"],
-    );
-
-    if let Ok(refs) = refs_output {
-        for ref_name in refs.lines() {
-            let ref_name = ref_name.trim();
-            if ref_name.is_empty() {
+    ) {
+        for ref_name in refs.lines().map(str::trim).filter(|s| !s.is_empty()) {
+            let Some(member_id) = ref_name.strip_prefix("origin/welcome/") else {
                 continue;
-            }
-
-            // Extract member ID from branch name
-            let branch_id = ref_name
-                .strip_prefix("origin/welcome/")
-                .unwrap_or(ref_name);
-
-            // Skip if we already have this as a local request
-            if local_ids.contains(&branch_id.to_string()) {
-                continue;
-            }
-
-            // Try to read the pending request from the branch
-            let spec = format!(
-                "{}:.mlsgit/pending/{}.request.toml",
-                ref_name, branch_id
-            );
-            if let Ok(content) = git::git_run(root, &["show", &spec]) {
-                if let Ok(file) = toml::from_str::<toml::Value>(&content) {
-                    if let Some(request) = file.get("request") {
-                        let name = request
-                            .get("name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("unknown");
-                        let timestamp = request
-                            .get("timestamp")
-                            .and_then(|v| v.as_integer())
-                            .unwrap_or(0) as u64;
-                        println!(
-                            "  {} - {} (welcome branch, {})",
-                            branch_id,
-                            name,
-                            format_timestamp(timestamp),
-                        );
-                        found = true;
-                    }
-                }
+            };
+            let kp_path = format!(".mlsgit/pending/{}.kp", member_id);
+            if let Ok(kp_bytes) = git::show_rev_blob(root, ref_name, &kp_path) {
+                let cred = mls::inspect_key_package(&kp_bytes)?;
+                let fp = key_package_fingerprint(&kp_bytes);
+                println!("  {} - {} (branch welcome/{})", cred.member_id, cred.name, member_id);
+                println!("    fingerprint: {}", fp);
+                found = true;
             }
         }
     }
@@ -78,13 +55,5 @@ pub fn review(root: &std::path::Path) -> anyhow::Result<()> {
     if !found {
         println!("No pending join requests.");
     }
-
     Ok(())
-}
-
-fn format_timestamp(ts: u64) -> String {
-    if ts == 0 {
-        return "unknown date".to_string();
-    }
-    format!("ts:{}", ts)
 }

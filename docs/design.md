@@ -1,0 +1,181 @@
+# MLSGit Design
+
+End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://eprint.iacr.org/2025/1208)) with **MLS (RFC 9420)** via `openmls`.
+
+## 1. Core Contributions
+
+1. **Dynamic group key lifecycle (`sgit` §6 open problem):** Replaces `sgit`'s static owner-managed ACL (`f_acs`) with RFC 9420 MLS — enabling dynamic member add/remove, forward secrecy after removal, and post-compromise security (PCS) via leaf key updates.
+2. **Zero external infrastructure (Git as Delivery Service):** MLS `KeyPackage`s, `Welcome`s, and `Commit`s travel as ordinary files/branches inside the Git repository over standard `git push`/`git pull`. No key server or separate Delivery Service is required.
+3. **Silent & agent-proof Git integration:** Day-to-day operations (`git add`, `git commit`, `git commit --no-verify`, `git diff`, `git pull`, `git merge`, `git rebase`, `git cherry-pick`, `git push`) work natively without wrappers, while `gpg.program` and `pre-push` airlocks prevent accidental plaintext leaks.
+
+**Scope:** Rust `core/` library and `cli/` binary. Web viewer is out of scope for now.
+
+---
+
+## 2. Threat Model & Boundaries
+
+**Adversary:** Controls the Git server (read, inject, delete, reorder objects and refs) and may compromise or be a revoked member.
+
+**Security guarantees:**
+- **Confidentiality:** IND-CPA file encryption; `SGitChar` append-only encrypted deltas hide edit positions and operations.
+- **Repository unforgeability & integrity:** Only current authenticated MLS group members can produce valid signed commits; file deletion, modification, path swapping, or history rewriting is detected.
+- **Forward secrecy (post-removal):** Removed members cannot derive future epoch secrets or decrypt new epochs.
+- **Post-compromise security (PCS):** Members rotate leaf keys via `mlsgit update` (MLS `SelfUpdate`).
+
+**Explicit boundaries (inherent to an untrusted Git server):**
+- **Authentication Service (first-join MITM):** A malicious server could swap a joiner's `KeyPackage` before approval. Mitigated by displaying a KeyPackage fingerprint during `review`/`welcome` for out-of-band confirmation (or TOFU).
+- **Equivocation (split-view):** A malicious server can serve divergent linear histories to different members until they compare commit/epoch hashes.
+- **Metadata:** File paths, sizes, commit timestamps, and member counts remain visible.
+- **History access:** New members receive past epoch secrets via `epoch_keys.enc` to read Git history; removed members retain access to pre-removal epochs (unavoidable without rewriting Git history).
+- **Fresh unjoined clones:** Git never runs remote config/hooks on `git clone`. Plaintext airlocks activate once `mlsgit init` or `mlsgit join` configures `.git/config` and hooks in a checkout (shared automatically across linked git worktrees).
+
+---
+
+## 3. Cryptographic Stack
+
+Unmodified upstream primitives only:
+
+- **MLS:** `openmls` + `openmls_rust_crypto` + `openmls_basic_credential` + `openmls_sqlite_storage`
+- **Ciphersuite:** `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519` (`0x0001`)
+- **Symmetric AEAD:** AES-256-GCM (`aes-gcm`)
+- **KDF / Hashing:** HKDF-SHA-256 (`hkdf`, `sha2`)
+- **Signatures:** Member's MLS Ed25519 signing key (verified strictly against the authenticated MLS roster)
+- **Text diffing:** `diff-match-patch` (character-level patches for UTF-8 files)
+
+---
+
+## 4. Identity & Group Addressing
+
+- **`group_id`:** 16 random bytes generated once at `init`, stored base64-encoded in `.mlsgit/config.toml` and used as the MLS `GroupId`. Never derived from local paths.
+- **`member_id`:** 16 random bytes (32 hex chars) generated once at `init`/`join`.
+- **MLS `BasicCredential`:** Canonical JSON `{"member_id":"...","name":"..."}`. All roster lookups match on `member_id` (or `signature_key`), never display `name`.
+- **KeyPackage fingerprint:** `SHA-256(key_package_tls_bytes)` displayed as grouped hex during `review`/`welcome`.
+
+---
+
+## 5. Repository Layout
+
+Strict separation between **public/ciphertext tracked files** and **private local state**. Private keys and MLS `GroupState` are **never** committed to Git.
+
+### Tracked in Git (`.mlsgit/`)
+
+```text
+.mlsgit/
+  .gitattributes            # "* -filter !diff !merge"
+  config.toml               # version, group_id, cipher_suite, compaction_threshold
+  epoch_keys.enc            # encrypted archive of epoch secrets {0..E}
+  commits/
+    00000001.mls            # MLS Commit (TLS bytes) transitioning epoch 0 -> 1
+    00000002.mls            # MLS Commit transitioning epoch 1 -> 2
+  pending/                  # transient, lives on welcome/<member_id> branch only
+    <member_id>.kp          # TLS-encoded MLS KeyPackage
+  welcome/                  # transient, lives on welcome/<member_id> branch only
+    <member_id>.mls         # TLS-encoded MLS Welcome (HPKE-encrypted to joiner)
+```
+
+No `.mlsgit/group/state.b64`, no `.mlsgit/members/*.toml`, and no `.mlsgit/merkle.toml`:
+- The **OpenMLS ratchet tree** is the sole authenticated member roster.
+- Commit seals live inside Git's native `gpgsig` commit header (matching `sgit` Figure 6's `f_tag`), avoiding merge conflicts and surviving `merge`/`rebase`/`cherry-pick`.
+
+### Local Only (`<git_common_dir>/mlsgit/` — never tracked, shared across worktrees)
+
+```text
+.git/mlsgit/
+  mls.sqlite                # openmls_sqlite_storage DB (group state, leaf keys, signing key, pending KP secrets)
+  identity.toml             # member_id, name, group_id, public_key
+  gpg-sign.sh               # repo-local gpg.program wrapper -> `mlsgit filter gpg`
+  sync.lock                 # exclusive lock for concurrent filter auto-sync
+  cache/                    # local (plaintext, ciphertext) cache for delta computation
+```
+
+---
+
+## 6. Key Derivation & `SGitChar` Data Plane
+
+### Key Schedule
+
+1. **Epoch secret** (32 bytes, per MLS epoch `E`):
+   ```text
+   epoch_secret[E] = MlsGroup::export_secret("mlsgit-epoch-secret", &[], 32)
+   ```
+2. **Per-file encryption key** (32 bytes):
+   ```text
+   file_key = HKDF-SHA256(
+       ikm  = epoch_secret[E],
+       salt = file_path_utf8_bytes,
+       info = "mlsgit-file-key" || group_id_bytes || E.to_be_bytes()
+   )
+   ```
+3. **Epoch archive key** (32 bytes):
+   ```text
+   archive_key = HKDF-SHA256(
+       ikm  = epoch_secret[E_current],
+       salt = group_id_bytes,
+       info = "mlsgit-epoch-archive" || E_current.to_be_bytes()
+   )
+   ```
+
+### Epoch Key Archive (`.mlsgit/epoch_keys.enc`)
+
+- Wire format: `E_current (u64 BE) || nonce (12B) || AES-256-GCM(archive_key, AAD = "mlsgit-archive-v1\0" || group_id || E_current, JSON({epoch -> b64url(secret)}))`.
+- Re-encrypted under `E_current` on every epoch transition (`welcome`, `remove`, `update`).
+
+### Ciphertext Chain Format (`SGitChar`)
+
+Blocks are URL-safe base64 JSON separated by `\n---MLSGIT-DELTA---\n`:
+
+```json
+{ "v": 1, "kind": "base|delta|binary", "path": "src/main.rs", "epoch": 3, "seq": 0, "iv": "...", "ct": "..." }
+```
+
+- **AEAD AAD:** `"mlsgit-block\0" || v || kind || group_id || file_path || epoch_be64 || seq_be64`.
+- **UTF-8 text files:** base block + appended char-level `diff-match-patch` deltas, compacted after `compaction_threshold` deltas.
+- **Binary files (non-UTF-8):** encrypted whole as `kind = "binary", seq = 0`.
+- **Fail-closed `smudge`:** rejects plaintext or tampered/path-swapped blocks.
+- **Plaintext `git diff` / `git show`:** `diff.mlsgit.textconv` reads `path` from block 0 and decrypts read-only for display.
+
+---
+
+## 7. Integrity, Unforgeability, & Plaintext Airlocks
+
+Mirrors `sgit`'s `MerkleDAG(f_ct, f_acs)` embedded in every commit's `gpgsig` header via `commit.gpgsign = true` + `gpg.program = .git/mlsgit/gpg-sign.sh`:
+
+### Merkle Tree (SHA-256, domain-separated)
+
+- **Content leaves:** `SHA-256(0x00 || "file\0" || path || "\0" || SHA-256(ciphertext_blob))`
+- **Metadata leaves** (`.mlsgit/config.toml`, `.mlsgit/epoch_keys.enc`, `.mlsgit/commits/*.mls`, `.gitattributes`):
+  `SHA-256(0x00 || "meta\0" || path || "\0" || SHA-256(blob))`
+- **Internal nodes:** `SHA-256(0x01 || left || right)` (odd node duplicated).
+
+### Embedded `CommitSeal` (PGP-armored JSON in `gpgsig`)
+
+```json
+{ "v": 1, "group_id": "...", "epoch": 3, "author_id": "...", "parents": ["..."], "file_count": 12, "root_hash": "...", "sig": "..." }
+```
+
+**Signed payload:**
+```text
+SHA-256("mlsgit-seal-v1\0" || group_id || 0x00 || epoch_be64 || author_id || 0x00 || parents_len || parents... || root_hash || 0x00 || SHA-256(unsigned_commit_object))
+```
+
+### Two-Layer Plaintext Airlock
+
+1. **Commit-time (`gpg.program` = `mlsgit filter gpg`):** Runs on `git commit`, `git commit --no-verify`, `git merge`, `git rebase`, `git cherry-pick`, and `git commit --amend`. Refuses to sign (aborting the commit) if any content blob in the tree is plaintext/invalid ciphertext or any private file is present.
+2. **Push-time (`pre-push` hook = `mlsgit filter pre-push`):** Scans every commit about to be pushed and rejects the push if any commit lacks a valid MLS-roster seal or contains plaintext/private files (catches `--no-gpg-sign` bypasses).
+
+### Verification (`mlsgit verify [rev]`) — Fail-Closed
+
+1. Extract `gpgsig` and exact unsigned commit payload via `git cat-file commit <rev>`.
+2. Check `seal.group_id == local_group_id` and `seal.parents == commit_parents`.
+3. Look up `seal.author_id` strictly in the **authenticated OpenMLS roster** (zero fallbacks).
+4. Validate every content blob in `<rev>`'s tree is authentic ciphertext, recompute SHA-256 `MerkleDAG`, and assert exact match.
+5. Verify Ed25519 signature using the roster member's `signature_key`.
+
+---
+
+## 8. Protocol Flows & Concurrency
+
+- **Linear MLS epochs on `main`:** `welcome`, `remove [--reencrypt]`, and `update` snapshot `mls.sqlite` + `HEAD` before advancing `E → E+1` and pushing `main`. If Git rejects a non-fast-forward push (concurrent epoch change), local `mls.sqlite` and `HEAD` roll back atomically.
+- **Silent `git pull`:** When `smudge`/`clean`/`verify` sees newer sequential commits in disk, `origin/<main>`, or `FETCH_HEAD`, it acquires `.git/mlsgit/sync.lock` and applies authenticated MLS commits into `mls.sqlite` before decrypting. Removed members and forged commits fail closed.
+- **Encrypted 3-way merges (`sgit` §4.3):** `merge.mlsgit.driver` decrypts `base`/`ours`/`theirs`, runs `git merge-file`, and re-encrypts the result (including encrypted conflict markers on conflict so `smudge` stays fail-closed). Clean merges and conflict resolutions are sealed automatically via `gpg.program`.
+- **Onboarding (`welcome/<member_id>`):** Joiner pushes `.mlsgit/pending/<id>.kp` (`--no-gpg-sign`); existing member inspects fingerprint via `review` and runs `welcome <id>` (pushes Commit on `main`, then HPKE-encrypted `.mlsgit/welcome/<id>.mls` on `welcome/<id>`); joiner runs `mlsgit join` to join OpenMLS, switch to `main`, verify `epoch_keys.enc` history without overwriting it, delete `welcome/<id>` locally & remotely, install git config/hooks, decrypt working tree, and verify `HEAD`.

@@ -1,37 +1,73 @@
+use std::path::Path;
+
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::{Deserialize, Serialize};
 
-/// Separator between delta blocks in a ciphertext chain.
+pub const PROTOCOL_VERSION: u32 = 1;
 pub const DELTA_SEPARATOR: &str = "\n---MLSGIT-DELTA---\n";
-
-/// Default number of deltas before automatic compaction.
 pub const DEFAULT_COMPACTION_THRESHOLD: usize = 50;
-
-/// MLS ciphersuite identifier (MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519).
 pub const MLS_CIPHERSUITE_ID: u16 = 0x0001;
 
-/// Protocol version string.
-pub const VERSION: &str = "0.1.0";
-
-/// Configuration stored in .mlsgit/config.toml.
+/// Tracked repository configuration (.mlsgit/config.toml).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MlsGitConfig {
-    pub version: String,
+pub struct RepoConfig {
+    pub version: u32,
+    pub group_id: String, // standard base64 of 16 random bytes
     pub cipher_suite: u16,
     pub compaction_threshold: usize,
 }
 
-impl Default for MlsGitConfig {
-    fn default() -> Self {
+impl RepoConfig {
+    pub fn new(group_id_bytes: &[u8]) -> Self {
         Self {
-            version: VERSION.to_string(),
+            version: PROTOCOL_VERSION,
+            group_id: B64.encode(group_id_bytes),
             cipher_suite: MLS_CIPHERSUITE_ID,
             compaction_threshold: DEFAULT_COMPACTION_THRESHOLD,
         }
     }
+
+    pub fn group_id_bytes(&self) -> anyhow::Result<Vec<u8>> {
+        Ok(B64.decode(&self.group_id)?)
+    }
+
+    pub fn read(path: &Path) -> anyhow::Result<Self> {
+        Ok(toml::from_str(&std::fs::read_to_string(path)?)?)
+    }
+
+    pub fn write(&self, path: &Path) -> anyhow::Result<()> {
+        std::fs::write(path, toml::to_string_pretty(self)?)?;
+        Ok(())
+    }
 }
 
-/// Wrapper for TOML serialization: `[mlsgit] ...`
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ConfigFile {
-    pub mlsgit: MlsGitConfig,
+/// Local untracked member identity (.git/mlsgit/identity.toml).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalIdentity {
+    pub member_id: String,
+    pub name: String,
+    pub group_id: String, // standard base64; populated on init or join phase 2
+    pub public_key: String, // standard base64 of raw 32-byte Ed25519 public key
+}
+
+impl LocalIdentity {
+    pub fn read(path: &Path) -> anyhow::Result<Self> {
+        Ok(toml::from_str(&std::fs::read_to_string(path)?)?)
+    }
+
+    pub fn write(&self, path: &Path) -> anyhow::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, toml::to_string_pretty(self)?)?;
+        Ok(())
+    }
+
+    pub fn public_key_bytes(&self) -> anyhow::Result<Vec<u8>> {
+        Ok(B64.decode(&self.public_key)?)
+    }
+
+    pub fn group_id_bytes(&self) -> anyhow::Result<Vec<u8>> {
+        Ok(B64.decode(&self.group_id)?)
+    }
 }

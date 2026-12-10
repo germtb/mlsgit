@@ -1,49 +1,28 @@
+use std::path::Path;
+
+use crate::config::{LocalIdentity, RepoConfig};
+use crate::mls::{self, SqliteProvider};
 use crate::paths::MlsGitPaths;
-use crate::storage;
 
-/// List members of the group.
-pub fn ls(root: &std::path::Path) -> anyhow::Result<()> {
+/// List active group members directly from the authenticated OpenMLS roster.
+pub fn ls(root: &Path) -> anyhow::Result<()> {
     let paths = MlsGitPaths::new(root);
+    let config = RepoConfig::read(&paths.config_toml())?;
+    let group_id = config.group_id_bytes()?;
+    let identity = LocalIdentity::read(&paths.identity_toml())?;
 
-    if !paths.mlsgit_dir().exists() {
-        anyhow::bail!("this repository is not initialized with mlsgit");
-    }
+    let provider = SqliteProvider::open(&paths.mls_sqlite())?;
+    let group = mls::load_group(&provider, &group_id)?;
+    let roster = mls::roster(&group)?;
 
-    // Load current identity for "(you)" marker
-    let my_id = if paths.identity_toml().exists() {
-        storage::identity::read_identity(&paths.identity_toml())
-            .ok()
-            .map(|i| i.member_id)
-    } else {
-        None
-    };
-
-    // List members
-    let member_ids = storage::members::list_member_ids(&paths.members_dir())?;
-    if member_ids.is_empty() {
-        println!("No members.");
-        return Ok(());
-    }
-
-    println!("Members:");
-    for id in &member_ids {
-        let info = storage::members::read_member(&paths.member_toml(id))?;
-        let you_marker = if my_id.as_deref() == Some(id) {
+    println!("Group {} (epoch {}):", config.group_id, group.epoch().as_u64());
+    for m in &roster {
+        let you = if m.member_id == identity.member_id {
             " (you)"
         } else {
             ""
         };
-        println!(
-            "  {} - {} (joined epoch {}, added by {}){}",
-            id, info.name, info.joined_epoch, info.added_by, you_marker
-        );
+        println!("  {} - {}{}", m.member_id, m.name, you);
     }
-
-    // Show pending count
-    let pending_ids = storage::pending::list_pending_ids(&paths.pending_dir())?;
-    if !pending_ids.is_empty() {
-        println!("\n{} pending request(s)", pending_ids.len());
-    }
-
     Ok(())
 }

@@ -1,75 +1,137 @@
-use crate::crypto::encoding::b64_decode;
-use crate::crypto::merkle::{compute_file_hash, compute_merkle_root, compute_sign_payload};
-use crate::crypto::signing;
+use std::path::Path;
+
+use crate::config::{LocalIdentity, RepoConfig, PROTOCOL_VERSION};
+use crate::crypto::{
+    compute_leaf, compute_merkle_root, parse_git_commit, seal_payload, verify_ed25519, CommitSeal,
+    LeafKind,
+};
+use crate::filter;
 use crate::git;
+use crate::mls::{self, SqliteProvider};
 use crate::paths::MlsGitPaths;
-use crate::storage;
 
-/// Verify the Merkle root and signature from merkle.toml.
-pub fn verify(root: &std::path::Path) -> anyhow::Result<()> {
+/// Verify HEAD's embedded `gpgsig` CommitSeal fail-closed against the authenticated OpenMLS roster.
+pub fn verify(root: &Path) -> anyhow::Result<()> {
+    verify_revision(root, "HEAD", true)
+}
+
+/// Verify a specific commit's `gpgsig` seal, SHA-256 MerkleDAG, ciphertext blobs, parents, and signer.
+pub fn verify_revision(root: &Path, rev: &str, verbose: bool) -> anyhow::Result<()> {
     let paths = MlsGitPaths::new(root);
-
-    // Read manifest
-    let manifest = storage::merkle_io::read_merkle(&paths.merkle_toml())?;
-
-    // Recompute Merkle root from current git index
-    let files = git::git_ls_files(root)?;
-    let mut file_hashes = Vec::new();
-    for file in &files {
-        let blob = git::git_show_blob(root, file)?;
-        file_hashes.push(compute_file_hash(file, &blob));
+    let config = RepoConfig::read(&paths.config_toml())?;
+    let local_group_id = config.group_id_bytes()?;
+    let identity = LocalIdentity::read(&paths.identity_toml())?;
+    if identity.group_id != config.group_id {
+        anyhow::bail!("local identity group_id does not match .mlsgit/config.toml");
     }
-    let computed_root = compute_merkle_root(file_hashes);
 
-    // Compare roots
-    if computed_root != manifest.root_hash {
+    // Ensure MLS state is synced before checking roster & ciphertext.
+    let ctx = filter::load_context(&paths)?;
+
+    let raw_commit = git::cat_file_commit(root, rev)?;
+    let parsed = parse_git_commit(&raw_commit)?;
+    let armor = parsed
+        .gpgsig
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("commit {} is missing mlsgit signature (gpgsig)", rev))?;
+    let seal = CommitSeal::from_pgp_armor(armor)?;
+
+    if seal.v != PROTOCOL_VERSION {
+        anyhow::bail!("unsupported mlsgit seal version: {}", seal.v);
+    }
+    if seal.group_id != config.group_id {
         anyhow::bail!(
-            "Merkle root MISMATCH: computed={}, manifest={}",
-            computed_root,
-            manifest.root_hash,
+            "seal group_id mismatch: commit={}, local={}",
+            seal.group_id,
+            config.group_id
+        );
+    }
+    if seal.parents != parsed.parents {
+        anyhow::bail!(
+            "seal parents mismatch: seal={:?}, commit={:?}",
+            seal.parents,
+            parsed.parents
         );
     }
 
-    // Look up the author's public key from their member TOML
-    let author_member_path = paths.member_toml(&manifest.author);
-    let vk = if author_member_path.exists() {
-        let member_info = storage::members::read_member(&author_member_path)?;
-        if let Some(ref pk_b64) = member_info.public_key {
-            let pk_bytes = b64_decode(pk_b64, false)?;
-            signing::verifying_key_from_bytes(&pk_bytes)?
-        } else {
-            // Fallback: if no public key stored, try own key (legacy)
-            let signing_key_bytes = std::fs::read(paths.signing_key_bin())?;
-            let sk = signing::signing_key_from_seed(&signing_key_bytes)?;
-            sk.verifying_key()
+    // Look up signer strictly in the authenticated OpenMLS roster (zero fallbacks).
+    let provider = SqliteProvider::open(&paths.mls_sqlite())?;
+    let group = mls::load_group(&provider, &local_group_id)?;
+    let roster = mls::roster(&group)?;
+    let signer = roster
+        .iter()
+        .find(|m| m.member_id == seal.author_id)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "commit {} author '{}' is not an active member in the MLS roster",
+                rev,
+                seal.author_id
+            )
+        })?;
+
+    // Recompute domain-separated SHA-256 MerkleDAG and verify every content blob is valid ciphertext.
+    let tree_paths = git::ls_tree_all(root, &parsed.tree)?;
+    let mut leaves = Vec::new();
+    let mut content_count = 0usize;
+    for path in &tree_paths {
+        if super::sign::is_forbidden_private_path(path) {
+            anyhow::bail!("commit {} contains forbidden private file '{}'", rev, path);
         }
-    } else {
-        // Author not found in members, fall back to own key
-        let signing_key_bytes = std::fs::read(paths.signing_key_bin())?;
-        let sk = signing::signing_key_from_seed(&signing_key_bytes)?;
-        sk.verifying_key()
-    };
-
-    // Verify signature — try enhanced format first, fall back to legacy
-    let sig_bytes = b64_decode(&manifest.signature, false)?;
-    let verified = if let (Some(ref gid), Some(ref pc)) = (&manifest.group_id, &manifest.parent_commit) {
-        // Enhanced format: verify SHA256(group_id || member_id || parent_commit || merkle_root)
-        let payload = compute_sign_payload(gid, &manifest.author, pc, &manifest.root_hash);
-        signing::verify(&vk, &payload, &sig_bytes)?
-    } else {
-        // Legacy format: verify bare root_hash
-        signing::verify(&vk, manifest.root_hash.as_bytes(), &sig_bytes)?
-    };
-
-    if !verified {
-        anyhow::bail!("Signature verification FAILED");
+        if git::is_content_file(path) {
+            let blob = git::show_rev_blob(root, &parsed.tree, path)?;
+            filter::validate_ciphertext(&ctx, path, &blob).map_err(|e| {
+                anyhow::anyhow!(
+                    "commit {} contains unencrypted/invalid content file '{}': {}",
+                    rev,
+                    path,
+                    e
+                )
+            })?;
+            leaves.push(compute_leaf(LeafKind::File, path, &blob));
+            content_count += 1;
+        } else if git::is_merkle_meta_file(path) {
+            let blob = git::show_rev_blob(root, &parsed.tree, path)?;
+            leaves.push(compute_leaf(LeafKind::Meta, path, &blob));
+        }
     }
 
-    println!("Verification OK");
-    println!("  Merkle root: {}", manifest.root_hash);
-    println!("  Author:      {}", manifest.author);
-    println!("  Epoch:       {}", manifest.epoch);
-    println!("  File count:  {}", manifest.file_count);
+    let computed_root = compute_merkle_root(leaves);
+    if computed_root != seal.root_hash {
+        anyhow::bail!(
+            "Merkle root MISMATCH on {}: computed={}, seal={}",
+            rev,
+            computed_root,
+            seal.root_hash
+        );
+    }
+    if content_count != seal.file_count {
+        anyhow::bail!(
+            "Merkle file_count mismatch on {}: computed={}, seal={}",
+            rev,
+            content_count,
+            seal.file_count
+        );
+    }
 
+    let payload = seal_payload(
+        &local_group_id,
+        seal.epoch,
+        &seal.author_id,
+        &seal.parents,
+        &seal.root_hash,
+        &parsed.unsigned_payload,
+    );
+    let sig_bytes = seal.signature_bytes()?;
+    if !verify_ed25519(&signer.signature_key, &payload, &sig_bytes)? {
+        anyhow::bail!("Ed25519 signature verification FAILED on {}", rev);
+    }
+
+    if verbose {
+        println!("Verification OK ({})", rev);
+        println!("  Author:      {} ({})", signer.name, signer.member_id);
+        println!("  Epoch:       {}", seal.epoch);
+        println!("  Files:       {}", seal.file_count);
+        println!("  Merkle root: {}", seal.root_hash);
+    }
     Ok(())
 }

@@ -4,10 +4,13 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-mls-rs = { version = "0.53", default-features = false, features = ["std", "rfc_compliant", "tree_index", "fast_serialize"] }
-mls-rs-core = "0.25"
-mls-rs-crypto-openssl = "0.19"
-mls-rs-codec = "0.7"
+openmls = "0.9"
+openmls_rust_crypto = "0.6"
+openmls_basic_credential = "0.6"
+openmls_sqlite_storage = "0.3"
+openmls_traits = "0.6"
+rusqlite = { version = "0.37", features = ["bundled"] }
+tls_codec = "0.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
@@ -15,10 +18,9 @@ base64 = "0.22"
 sha2 = "0.10"
 hkdf = "0.12"
 aes-gcm = "0.10"
-ed25519-dalek = { version = "2", features = ["rand_core", "pem", "pkcs8"] }
+ed25519-dalek = "2"
 rand = "0.8"
 dmp = "0.2"
-thiserror = "2"
 anyhow = "1"
 
 [dev-dependencies]
