@@ -90,37 +90,82 @@ pub fn compute_ops(old_text: &str, new_text: &str) -> Vec<EditOp> {
     ops
 }
 
-/// Pure bounds-checked op application (Kani-verified panic/overflow-free).
-pub fn apply_ops_bytes(old_bytes: &[u8], ops: &[EditOp]) -> Result<Vec<u8>, &'static str> {
-    let mut out = Vec::with_capacity(old_bytes.len().min(MAX_RECONSTRUCTED_BYTES));
-    let mut pos: usize = 0;
-
-    for op in ops {
-        match op {
-            EditOp::Equal(n) => {
-                let end = pos.checked_add(*n).ok_or("delta Equal offset overflow")?;
-                let slice = old_bytes.get(pos..end).ok_or("delta Equal out of bounds")?;
-                if out.len().saturating_add(slice.len()) > MAX_RECONSTRUCTED_BYTES {
-                    return Err("reconstructed file exceeds maximum allowed size");
-                }
-                out.extend_from_slice(slice);
-                pos = end;
-            }
-            EditOp::Delete(n) => {
-                let end = pos.checked_add(*n).ok_or("delta Delete offset overflow")?;
+fn apply_one_op(
+    old_bytes: &[u8],
+    op: &EditOp,
+    out: &mut Vec<u8>,
+    pos: &mut usize,
+) -> u8 {
+    match op {
+        EditOp::Equal(n) => match (*pos).checked_add(*n) {
+            None => 1,
+            Some(end) => {
                 if end > old_bytes.len() {
-                    return Err("delta Delete out of bounds");
+                    2
+                } else if out.len().saturating_add(*n) > MAX_RECONSTRUCTED_BYTES {
+                    3
+                } else {
+                    let mut k = *pos;
+                    while k < end {
+                        out.push(old_bytes[k]);
+                        k += 1;
+                    }
+                    *pos = end;
+                    0
                 }
-                pos = end;
             }
-            EditOp::Insert(s) => {
-                let bytes = s.as_bytes();
-                if out.len().saturating_add(bytes.len()) > MAX_RECONSTRUCTED_BYTES {
-                    return Err("reconstructed file exceeds maximum allowed size");
+        },
+        EditOp::Delete(n) => match (*pos).checked_add(*n) {
+            None => 4,
+            Some(end) => {
+                if end > old_bytes.len() {
+                    5
+                } else {
+                    *pos = end;
+                    0
                 }
-                out.extend_from_slice(bytes);
+            }
+        },
+        EditOp::Insert(s) => {
+            let bytes = s.as_bytes();
+            if out.len().saturating_add(bytes.len()) > MAX_RECONSTRUCTED_BYTES {
+                3
+            } else {
+                let mut k = 0;
+                while k < bytes.len() {
+                    out.push(bytes[k]);
+                    k += 1;
+                }
+                0
             }
         }
+    }
+}
+
+/// Pure bounds-checked op application (Kani & hax/Lean verified panic/overflow-free).
+pub fn apply_ops_bytes(old_bytes: &[u8], ops: &[EditOp]) -> Result<Vec<u8>, &'static str> {
+    let cap = if old_bytes.len() < MAX_RECONSTRUCTED_BYTES {
+        old_bytes.len()
+    } else {
+        MAX_RECONSTRUCTED_BYTES
+    };
+    let mut out = Vec::with_capacity(cap);
+    let mut pos: usize = 0;
+    let mut err_code: u8 = 0;
+    let mut idx: usize = 0;
+
+    while idx < ops.len() && err_code == 0 {
+        err_code = apply_one_op(old_bytes, &ops[idx], &mut out, &mut pos);
+        idx += 1;
+    }
+
+    match err_code {
+        1 => return Err("delta Equal offset overflow"),
+        2 => return Err("delta Equal out of bounds"),
+        3 => return Err("reconstructed file exceeds maximum allowed size"),
+        4 => return Err("delta Delete offset overflow"),
+        5 => return Err("delta Delete out of bounds"),
+        _ => {}
     }
     if pos != old_bytes.len() {
         return Err("delta did not cover full source");

@@ -24,16 +24,26 @@ pub fn generate_member_id() -> String {
     hex_encode(&random_bytes::<16>())
 }
 
-/// Parse 64 hex chars into a 32-byte key (panic-free, Kani-verified).
+/// Parse 64 hex chars into a 32-byte key (panic-free, Kani & hax/Lean verified).
 pub fn parse_hex_32(hex: &[u8]) -> Result<[u8; 32], &'static str> {
     if hex.len() != 64 {
         return Err("expected 64 hex chars for 32-byte key");
     }
     let mut out = [0u8; 32];
-    for i in 0..32 {
-        out[i] = (hex_nibble(hex[i * 2])? << 4) | hex_nibble(hex[i * 2 + 1])?;
+    let mut ok = true;
+    let mut i: usize = 0;
+    while i < 32 {
+        match (hex_nibble(hex[i * 2]), hex_nibble(hex[i * 2 + 1])) {
+            (Ok(hi), Ok(lo)) => out[i] = (hi << 4) | lo,
+            _ => ok = false,
+        }
+        i += 1;
     }
-    Ok(out)
+    if ok {
+        Ok(out)
+    } else {
+        Err("invalid hex character")
+    }
 }
 
 fn hex_nibble(b: u8) -> Result<u8, &'static str> {
