@@ -2,6 +2,7 @@
 
 End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://eprint.iacr.org/2025/1208)) with **RFC 9420 MLS** (`openmls`).
 
+- **`SGitChar` encrypted deltas:** Text edits are stored as append-only encrypted char-level deltas (binary files whole) with AES-256-GCM + AAD, sealed by a domain-separated SHA-256 Merkle root.
 - **MLS for group key lifecycle:** Dynamic add/remove, forward secrecy after removal, and PCS leaf key rotation (`mlsgit update`).
 - **Git as the MLS Delivery Service:** `KeyPackage`s, HPKE-encrypted `Welcome`s, and `Commit`s travel inside the repo over standard `git push`/`git pull` — no external key server required.
 - **Silent & agent-proof Git workflow:** Once initialized/joined, day-to-day `git add`, `git commit` (even `--no-verify`), `git diff`, `git pull`, `git merge`, `git rebase`, `git cherry-pick`, and `git push` work natively. Every commit is validated against plaintext leaks and sealed in its `gpgsig` header, with a `pre-push` airlock as the final safeguard.
@@ -9,6 +10,8 @@ End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://epri
 See [docs/design.md](docs/design.md) for the full specification and threat model.
 
 ## Install
+
+Requires Rust **1.91+** and Git.
 
 ```bash
 cargo build --release
