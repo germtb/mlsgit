@@ -299,6 +299,22 @@ fn agent_plaintext_leak_airlocks() {
         git_try(&alice, &["push", "origin", "main"]).is_err(),
         "pre-push must block unsigned commits even if blobs are encrypted"
     );
+
+    // 5. Server epoch rollback attack: advance to epoch 1, verify, then rewind HEAD to valid epoch-0 commit.
+    git(&alice, &["reset", "--hard", "HEAD~1"]);
+    let epoch0_sha = git(&alice, &["rev-parse", "HEAD"]);
+    mlsgit(&alice, &["update"]);
+    mlsgit(&alice, &["verify"]);
+    // Explicit historical verification still succeeds:
+    mlsgit(&alice, &["verify", &epoch0_sha]);
+    // Rewinding HEAD to epoch 0 MUST be caught as an epoch rollback:
+    git(&alice, &["reset", "--hard", &epoch0_sha]);
+    let rollback_err = mlsgit_try(&alice, &["verify"]).unwrap_err();
+    assert!(
+        rollback_err.contains("epoch rollback detected"),
+        "expected rollback detection, got: {}",
+        rollback_err
+    );
 }
 
 #[test]
@@ -317,13 +333,25 @@ fn full_join_welcome_local_clone_and_history_decryption() {
     let raw_before_join = std::fs::read_to_string(bob.join("epoch0.txt")).unwrap();
     assert!(!raw_before_join.contains("created at epoch zero"));
 
-    // Bob requests join -> Alice welcomes -> Bob completes join.
+    // Bob requests join -> Alice welcomes -> Bob completes join with mutual-auth fingerprint check.
     mlsgit(&bob, &["join", "--name", "bob"]);
     let bob_id = read_member_id(&bob);
     git(&bob, &["push", "-u", "origin", &format!("welcome/{}", bob_id)]);
 
-    mlsgit(&alice, &["welcome", &bob_id]);
-    mlsgit(&bob, &["join"]);
+    let welcome_out = mlsgit(&alice, &["welcome", &bob_id]);
+    let alice_fp = welcome_out
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Your key fp:"))
+        .unwrap()
+        .trim()
+        .to_string();
+
+    // Wrong welcomer fingerprint MUST be rejected and roll back joiner's SQLite state cleanly.
+    let bad_join = mlsgit_try(&bob, &["join", "--expect-member-fp", "0000:0000:0000:0000:0000:0000:0000:0000"]);
+    assert!(bad_join.is_err(), "rogue welcomer fingerprint must be rejected");
+
+    // Real Alice fingerprint succeeds cleanly on retry.
+    mlsgit(&bob, &["join", "--expect-member-fp", &alice_fp]);
 
     // Bob decrypts epoch-0 history and welcome branch was cleaned up.
     assert_eq!(

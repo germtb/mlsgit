@@ -27,15 +27,44 @@ pub fn generate_member_id() -> String {
     hex_encode(&random_bytes::<16>())
 }
 
-/// Compute a human-readable fingerprint for a TLS-encoded KeyPackage.
+/// Compute a human-readable 128-bit fingerprint (grouped hex) for key material.
 pub fn key_package_fingerprint(kp_bytes: &[u8]) -> String {
-    let digest = Sha256::digest(kp_bytes);
+    short_fingerprint(kp_bytes)
+}
+
+/// Compute a human-readable 128-bit fingerprint for a member's Ed25519 signing public key.
+pub fn public_key_fingerprint(pk_bytes: &[u8]) -> String {
+    short_fingerprint(pk_bytes)
+}
+
+fn short_fingerprint(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
     let hex = hex_encode(&digest[..16]);
     hex.as_bytes()
         .chunks(4)
         .map(|c| std::str::from_utf8(c).unwrap())
         .collect::<Vec<_>>()
         .join(":")
+}
+
+/// Append a u32-BE length-prefixed byte slice for injective canonical framing.
+pub fn write_len_prefixed(buf: &mut Vec<u8>, data: &[u8]) {
+    let len: u32 = data
+        .len()
+        .try_into()
+        .expect("framed field length exceeds u32::MAX");
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(data);
+}
+
+/// Hash a u32-BE length-prefixed byte slice for injective canonical hashing.
+pub fn hash_len_prefixed(h: &mut Sha256, data: &[u8]) {
+    let len: u32 = data
+        .len()
+        .try_into()
+        .expect("hashed field length exceeds u32::MAX");
+    h.update(len.to_be_bytes());
+    h.update(data);
 }
 
 /// Derive a 32-byte per-file AES-256-GCM key from an MLS epoch secret.
@@ -46,9 +75,9 @@ pub fn derive_file_key(
     epoch: u64,
 ) -> [u8; AES_KEY_SIZE] {
     let hk = Hkdf::<Sha256>::new(Some(file_path.as_bytes()), epoch_secret);
-    let mut info = Vec::with_capacity(15 + group_id.len() + 8);
+    let mut info = Vec::with_capacity(19 + group_id.len() + 8);
     info.extend_from_slice(b"mlsgit-file-key");
-    info.extend_from_slice(group_id);
+    write_len_prefixed(&mut info, group_id);
     info.extend_from_slice(&epoch.to_be_bytes());
     let mut key = [0u8; AES_KEY_SIZE];
     hk.expand(&info, &mut key)
@@ -126,10 +155,10 @@ pub enum LeafKind {
 }
 
 impl LeafKind {
-    fn tag(self) -> &'static [u8] {
+    fn tag(self) -> u8 {
         match self {
-            LeafKind::File => b"file\0",
-            LeafKind::Meta => b"meta\0",
+            LeafKind::File => 0x01,
+            LeafKind::Meta => 0x02,
         }
     }
 }
@@ -140,14 +169,12 @@ pub struct MerkleLeaf {
     pub hash: [u8; 32],
 }
 
-/// Compute domain-separated leaf hash: SHA256(0x00 || kind_tag || path || 0x00 || SHA256(blob)).
+/// Compute domain-separated leaf hash: SHA256(0x00 || kind_byte || lp(path) || SHA256(blob)).
 pub fn compute_leaf(kind: LeafKind, path: &str, blob: &[u8]) -> MerkleLeaf {
     let content_hash = Sha256::digest(blob);
     let mut h = Sha256::new();
-    h.update([0x00]);
-    h.update(kind.tag());
-    h.update(path.as_bytes());
-    h.update([0x00]);
+    h.update([0x00, kind.tag()]);
+    hash_len_prefixed(&mut h, path.as_bytes());
     h.update(content_hash);
     MerkleLeaf {
         kind,
@@ -215,29 +242,47 @@ impl CommitSeal {
         ))
     }
 
-    /// Parse a CommitSeal from an extracted `gpgsig` armored block.
+    /// Parse a CommitSeal from an extracted `gpgsig` armored block (strict: rejects trailing junk).
     pub fn from_pgp_armor(armor: &str) -> anyhow::Result<Self> {
         let mut b64 = String::new();
-        let mut in_body = false;
+        let mut state = 0u8; // 0 = before begin, 1 = in body, 2 = after end
         for line in armor.lines() {
             let trimmed = line.trim();
-            if trimmed == "-----BEGIN PGP SIGNATURE-----" {
-                in_body = true;
-                continue;
-            }
-            if trimmed == "-----END PGP SIGNATURE-----" {
-                break;
-            }
-            if in_body && !trimmed.is_empty() && !trimmed.contains(':') {
-                b64.push_str(trimmed);
+            match state {
+                0 => {
+                    if trimmed == "-----BEGIN PGP SIGNATURE-----" {
+                        state = 1;
+                    } else if !trimmed.is_empty() {
+                        anyhow::bail!("unexpected content before PGP signature header");
+                    }
+                }
+                1 => {
+                    if trimmed == "-----END PGP SIGNATURE-----" {
+                        state = 2;
+                    } else if !trimmed.is_empty() && !trimmed.contains(':') {
+                        b64.push_str(trimmed);
+                    }
+                }
+                _ => {
+                    if !trimmed.is_empty() {
+                        anyhow::bail!("unexpected trailing data after PGP signature footer");
+                    }
+                }
             }
         }
-        if b64.is_empty() {
+        if state != 2 || b64.is_empty() {
             anyhow::bail!("empty or malformed mlsgit commit signature block");
         }
         let json = B64.decode(&b64)?;
         Ok(serde_json::from_slice(&json)?)
     }
+}
+
+fn is_valid_git_oid(oid: &str) -> bool {
+    (oid.len() == 40 || oid.len() == 64)
+        && oid
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Parsed fields of a raw Git commit object (from `git cat-file commit` or `gpg.program` stdin).
@@ -248,7 +293,7 @@ pub struct ParsedCommit {
     pub unsigned_payload: Vec<u8>,
 }
 
-/// Parse a raw Git commit object, separating `gpgsig` (if present) from the exact signed payload.
+/// Parse a raw Git commit object strictly, rejecting duplicate `tree`/`gpgsig` or malformed OIDs.
 pub fn parse_git_commit(raw: &[u8]) -> anyhow::Result<ParsedCommit> {
     let text = std::str::from_utf8(raw)
         .map_err(|_| anyhow::anyhow!("git commit object is not valid UTF-8"))?;
@@ -259,7 +304,7 @@ pub fn parse_git_commit(raw: &[u8]) -> anyhow::Result<ParsedCommit> {
         None => (text, ""),
     };
 
-    let mut tree = None;
+    let mut tree: Option<String> = None;
     let mut parents = Vec::new();
     let mut gpgsig_lines: Option<Vec<String>> = None;
     let mut in_gpgsig = false;
@@ -275,14 +320,28 @@ pub fn parse_git_commit(raw: &[u8]) -> anyhow::Result<ParsedCommit> {
             }
         }
         if let Some(rest) = line.strip_prefix("gpgsig ") {
+            if gpgsig_lines.is_some() {
+                anyhow::bail!("commit contains duplicate `gpgsig` headers");
+            }
             in_gpgsig = true;
             gpgsig_lines = Some(vec![rest.to_string()]);
             continue;
         }
         if let Some(oid) = line.strip_prefix("tree ") {
-            tree = Some(oid.trim().to_string());
+            if tree.is_some() {
+                anyhow::bail!("commit contains duplicate `tree` headers");
+            }
+            let oid = oid.trim();
+            if !is_valid_git_oid(oid) {
+                anyhow::bail!("commit has invalid `tree` OID '{}'", oid);
+            }
+            tree = Some(oid.to_string());
         } else if let Some(oid) = line.strip_prefix("parent ") {
-            parents.push(oid.trim().to_string());
+            let oid = oid.trim();
+            if !is_valid_git_oid(oid) {
+                anyhow::bail!("commit has invalid `parent` OID '{}'", oid);
+            }
+            parents.push(oid.to_string());
         }
         unsigned_headers.push(line);
     }
@@ -301,7 +360,7 @@ pub fn parse_git_commit(raw: &[u8]) -> anyhow::Result<ParsedCommit> {
     })
 }
 
-/// Canonical payload signed in CommitSeal (binds group, epoch, author, parents, Merkle root, and commit object).
+/// Canonical length-prefixed payload signed in CommitSeal.
 pub fn seal_payload(
     group_id: &[u8],
     epoch: u64,
@@ -312,19 +371,15 @@ pub fn seal_payload(
 ) -> [u8; 32] {
     let commit_hash = Sha256::digest(unsigned_commit_payload);
     let mut h = Sha256::new();
-    h.update(b"mlsgit-seal-v1\0");
-    h.update(group_id);
-    h.update([0x00]);
+    h.update(b"mlsgit-seal-v1");
+    hash_len_prefixed(&mut h, group_id);
     h.update(epoch.to_be_bytes());
-    h.update(author_id.as_bytes());
-    h.update([0x00]);
+    hash_len_prefixed(&mut h, author_id.as_bytes());
     h.update((parents.len() as u64).to_be_bytes());
     for p in parents {
-        h.update(p.as_bytes());
-        h.update([0x00]);
+        hash_len_prefixed(&mut h, p.as_bytes());
     }
-    h.update(root_hash.as_bytes());
-    h.update([0x00]);
+    hash_len_prefixed(&mut h, root_hash.as_bytes());
     h.update(commit_hash);
     h.finalize().into()
 }
@@ -335,7 +390,7 @@ mod tests {
 
     #[test]
     fn aead_aad_prevents_tampering() {
-        let key = derive_file_key(b"secret", b"gid", "a.txt", 1);
+        let key = derive_file_key(b"secret", b"gid\0with\0nulls!", "a.txt", 1);
         let (nonce, ct) = aead_encrypt(&key, b"hello", b"aad1").unwrap();
         assert_eq!(aead_decrypt(&key, &nonce, &ct, b"aad1").unwrap(), b"hello");
         assert!(aead_decrypt(&key, &nonce, &ct, b"aad2").is_err());
@@ -351,5 +406,30 @@ mod tests {
         let a2 = compute_leaf(LeafKind::File, "a.txt", b"ct1");
         let r2 = compute_merkle_root(vec![b2, a2]);
         assert_eq!(r1, r2);
+    }
+
+    #[test]
+    fn parse_git_commit_rejects_duplicate_and_malformed_headers() {
+        let oid1 = "0123456789abcdef0123456789abcdef01234567";
+        let oid2 = "fedcba9876543210fedcba9876543210fedcba98";
+
+        let dup_gpgsig = format!(
+            "tree {oid1}\nauthor a <a@a> 0 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n -----END PGP SIGNATURE-----\ngpgsig -----BEGIN PGP SIGNATURE-----\n -----END PGP SIGNATURE-----\n\nmsg\n"
+        );
+        assert!(parse_git_commit(dup_gpgsig.as_bytes()).is_err());
+
+        let dup_tree = format!("tree {oid1}\ntree {oid2}\nauthor a <a@a> 0 +0000\n\nmsg\n");
+        assert!(parse_git_commit(dup_tree.as_bytes()).is_err());
+
+        let bad_parent = format!("tree {oid1}\nparent not-a-hex-oid\nauthor a <a@a> 0 +0000\n\nmsg\n");
+        assert!(parse_git_commit(bad_parent.as_bytes()).is_err());
+
+        // Fake `gpgsig ` line inside commit body MUST remain untouched as body, not parsed as header.
+        let body_spoof = format!(
+            "tree {oid1}\nparent {oid2}\nauthor a <a@a> 0 +0000\n\nmsg\ngpgsig -----BEGIN PGP SIGNATURE-----\n"
+        );
+        let parsed = parse_git_commit(body_spoof.as_bytes()).unwrap();
+        assert!(parsed.gpgsig.is_none());
+        assert_eq!(parsed.unsigned_payload, body_spoof.as_bytes());
     }
 }

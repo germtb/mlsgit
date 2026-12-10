@@ -23,6 +23,9 @@ enum Commands {
         /// Display name for your join request (omit when completing a welcomed join)
         #[arg(long)]
         name: Option<String>,
+        /// Expected signing-key fingerprint of an existing member (blocks rogue-Welcome injection)
+        #[arg(long)]
+        expect_member_fp: Option<String>,
     },
     /// List pending and welcomed (awaiting join) requests with KeyPackage fingerprints
     Review,
@@ -88,7 +91,10 @@ fn main() -> anyhow::Result<()> {
 
     match cli.command {
         Commands::Init { name } => mlsgit_core::ops::init::init(&root, &name),
-        Commands::Join { name } => mlsgit_core::ops::join::join(&root, name.as_deref()),
+        Commands::Join {
+            name,
+            expect_member_fp,
+        } => mlsgit_core::ops::join::join(&root, name.as_deref(), expect_member_fp.as_deref()),
         Commands::Review => mlsgit_core::ops::review::review(&root),
         Commands::Welcome { member_id } => mlsgit_core::ops::welcome::welcome(&root, &member_id),
         Commands::Remove {

@@ -41,9 +41,9 @@ impl EpochKeyArchive {
     }
 
     fn aad(group_id: &[u8], current_epoch: u64) -> Vec<u8> {
-        let mut out = Vec::with_capacity(18 + group_id.len() + 8);
-        out.extend_from_slice(b"mlsgit-archive-v1\0");
-        out.extend_from_slice(group_id);
+        let mut out = Vec::with_capacity(21 + group_id.len() + 8);
+        out.extend_from_slice(b"mlsgit-archive-v1");
+        crate::crypto::write_len_prefixed(&mut out, group_id);
         out.extend_from_slice(&current_epoch.to_be_bytes());
         out
     }

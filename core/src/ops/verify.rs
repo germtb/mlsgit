@@ -20,7 +20,7 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool) -> anyhow::Result<
     let paths = MlsGitPaths::new(root);
     let config = RepoConfig::read(&paths.config_toml())?;
     let local_group_id = config.group_id_bytes()?;
-    let identity = LocalIdentity::read(&paths.identity_toml())?;
+    let mut identity = LocalIdentity::read(&paths.identity_toml())?;
     if identity.group_id != config.group_id {
         anyhow::bail!("local identity group_id does not match .mlsgit/config.toml");
     }
@@ -43,6 +43,22 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool) -> anyhow::Result<
         if seal.epoch >= evicted_ep {
             return Err(mls::EvictedError(evicted_ep).into());
         }
+    }
+    if seal.epoch > ctx.epoch {
+        anyhow::bail!(
+            "commit {} claims future epoch {} (local MLS state is at epoch {}; run `mlsgit sync`)",
+            rev,
+            seal.epoch,
+            ctx.epoch
+        );
+    }
+    // Enforce monotonic epoch progression on HEAD to detect server rollback attacks.
+    if rev == "HEAD" && seal.epoch < identity.max_verified_epoch {
+        anyhow::bail!(
+            "epoch rollback detected: HEAD is signed at epoch {}, but local state already verified epoch {}",
+            seal.epoch,
+            identity.max_verified_epoch
+        );
     }
     if seal.group_id != config.group_id {
         anyhow::bail!(
@@ -129,6 +145,12 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool) -> anyhow::Result<
     let sig_bytes = seal.signature_bytes()?;
     if !verify_ed25519(&signer.signature_key, &payload, &sig_bytes)? {
         anyhow::bail!("Ed25519 signature verification FAILED on {}", rev);
+    }
+
+    // Persist monotonic high-water mark when verifying HEAD.
+    if rev == "HEAD" && seal.epoch > identity.max_verified_epoch {
+        identity.max_verified_epoch = seal.epoch;
+        let _ = identity.write(&paths.identity_toml());
     }
 
     if verbose {

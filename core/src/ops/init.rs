@@ -39,6 +39,7 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
         group_id: config.group_id.clone(),
         public_key: B64.encode(keys.public()),
         evicted_at_epoch: None,
+        max_verified_epoch: epoch,
     }
     .write(&paths.identity_toml())?;
 
@@ -61,9 +62,10 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
     git::install_hooks(root, &binary)?;
 
     println!("Initialized mlsgit for '{}'", name);
-    println!("  Member ID: {}", member_id);
-    println!("  Group ID:  {}", config.group_id);
-    println!("  Epoch:     {}", epoch);
+    println!("  Member ID:   {}", member_id);
+    println!("  Fingerprint: {}", crate::crypto::public_key_fingerprint(keys.public()));
+    println!("  Group ID:    {}", config.group_id);
+    println!("  Epoch:       {}", epoch);
     println!();
     println!("Next steps:");
     println!("  1. git add .mlsgit .gitattributes .gitignore");

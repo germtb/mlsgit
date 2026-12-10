@@ -10,7 +10,11 @@ use crate::mls::{self, MemberCredential, SqliteProvider};
 use crate::paths::MlsGitPaths;
 
 /// Join an mlsgit repository (Phase 1: publish KeyPackage; Phase 2: process Welcome).
-pub fn join(root: &Path, name: Option<&str>) -> anyhow::Result<()> {
+pub fn join(
+    root: &Path,
+    name: Option<&str>,
+    expect_member_fp: Option<&str>,
+) -> anyhow::Result<()> {
     let paths = MlsGitPaths::new(root);
     if !paths.config_toml().exists() {
         anyhow::bail!("this repository is not initialized with mlsgit");
@@ -24,7 +28,7 @@ pub fn join(root: &Path, name: Option<&str>) -> anyhow::Result<()> {
         if !identity.group_id.is_empty() {
             anyhow::bail!("you are already a member of this group");
         }
-        phase2_complete(root, &paths, identity)
+        phase2_complete(root, &paths, identity, expect_member_fp)
     }
 }
 
@@ -51,6 +55,7 @@ fn phase1_request(root: &Path, paths: &MlsGitPaths, name: &str) -> anyhow::Resul
         group_id: String::new(),
         public_key: B64.encode(keys.public()),
         evicted_at_epoch: None,
+        max_verified_epoch: 0,
     }
     .write(&paths.identity_toml())?;
 
@@ -84,11 +89,12 @@ fn phase1_request(root: &Path, paths: &MlsGitPaths, name: &str) -> anyhow::Resul
     Ok(())
 }
 
-/// Phase 2: fetch Welcome, join OpenMLS group, sync to main, decrypt tree, verify.
+/// Phase 2: fetch Welcome, join OpenMLS group, optionally verify welcomer fingerprint, sync, decrypt, verify.
 fn phase2_complete(
     root: &Path,
     paths: &MlsGitPaths,
     mut identity: LocalIdentity,
+    expect_member_fp: Option<&str>,
 ) -> anyhow::Result<()> {
     let member_id = identity.member_id.clone();
     let welcome_branch = format!("welcome/{}", member_id);
@@ -117,9 +123,39 @@ fn phase2_complete(
             )
         })?;
 
+    // Snapshot mls.sqlite so a failed mutual-auth fingerprint check leaves joiner state intact.
+    let db_bak = paths.local_dir().join("mls.sqlite.join.bak");
+    std::fs::copy(paths.mls_sqlite(), &db_bak)?;
+
     // Join the OpenMLS group using the private KeyPackage stored in mls.sqlite.
     let provider = SqliteProvider::open(&paths.mls_sqlite())?;
-    let mut group = mls::join_from_welcome(&provider, &welcome_bytes)?;
+    let mut group = match mls::join_from_welcome(&provider, &welcome_bytes) {
+        Ok(g) => g,
+        Err(e) => {
+            let _ = std::fs::copy(&db_bak, paths.mls_sqlite());
+            let _ = std::fs::remove_file(&db_bak);
+            return Err(e);
+        }
+    };
+
+    // Mutual authentication (prevents rogue-group Welcome injection by malicious Git server).
+    if let Some(expected_fp) = expect_member_fp {
+        let roster = mls::roster(&group)?;
+        let matched = roster.iter().any(|m| {
+            m.member_id != member_id
+                && crate::crypto::public_key_fingerprint(&m.signature_key)
+                    .eq_ignore_ascii_case(expected_fp.trim())
+        });
+        if !matched {
+            let _ = std::fs::copy(&db_bak, paths.mls_sqlite());
+            let _ = std::fs::remove_file(&db_bak);
+            anyhow::bail!(
+                "Welcome rejected: no existing group member matches expected fingerprint '{}'",
+                expected_fp
+            );
+        }
+    }
+    let _ = std::fs::remove_file(&db_bak);
     let joined_group_id = group.group_id().as_slice().to_vec();
 
     // Switch to main and pull latest changes (applying any commits newer than our join epoch).

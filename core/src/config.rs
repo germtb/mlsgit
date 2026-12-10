@@ -50,6 +50,8 @@ pub struct LocalIdentity {
     pub public_key: String, // standard base64 of raw 32-byte Ed25519 public key
     #[serde(default)]
     pub evicted_at_epoch: Option<u64>,
+    #[serde(default)]
+    pub max_verified_epoch: u64,
 }
 
 impl LocalIdentity {

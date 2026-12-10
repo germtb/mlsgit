@@ -27,10 +27,11 @@ pub fn ls(root: &Path) -> anyhow::Result<()> {
         if awaiting.contains(&m.member_id) {
             tags.push("awaiting join");
         }
+        let fp = crate::crypto::public_key_fingerprint(&m.signature_key);
         if tags.is_empty() {
-            println!("  {} - {}", m.member_id, m.name);
+            println!("  {} - {} [{}]", m.member_id, m.name, fp);
         } else {
-            println!("  {} - {} ({})", m.member_id, m.name, tags.join(", "));
+            println!("  {} - {} ({}) [{}]", m.member_id, m.name, tags.join(", "), fp);
         }
     }
     Ok(())

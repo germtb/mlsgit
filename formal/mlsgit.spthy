@@ -1,0 +1,329 @@
+/*
+ * Formal Symbolic Security Model of MLSGit (OpenMLS + SGitChar + Git-as-DS)
+ *
+ * Verified with Tamarin Prover (https://tamarin-prover.com/).
+ * Run: tamarin-prover --prove formal/mlsgit.spthy
+ *
+ * Models:
+ *   - Untrusted Git server as a full Dolev-Yao network adversary (In/Out).
+ *   - Authenticated OpenMLS group epochs (Init, Welcome/Join, Remove, Update/PCS)
+ *     with out-of-band KeyPackage fingerprint verification on first join.
+ *   - Encrypted EpochKeyArchive (epoch_keys.enc) enabling historical reads.
+ *   - SGitChar per-file AEAD with length-prefixed AAD binding (kind, gid, path, epoch, seq).
+ *   - CommitSeal (gpgsig) binding SHA-256 MerkleDAG over content + metadata, signed by
+ *     an authenticated MLS roster member.
+ */
+
+theory MLSGit
+begin
+
+builtins: hashing, signing, asymmetric-encryption
+
+functions:
+    aead_enc/3,
+    aead_dec/3,
+    kdf_file/4,
+    kdf_archive/3,
+    kdf_epoch/2,
+    merkle_leaf/2,
+    merkle_root/2,
+    seal_msg/5
+
+equations:
+    aead_dec(aead_enc(m, k, aad), k, aad) = m
+
+// =========================================================================
+// 1. Member Registration, KeyPackage Publication, and Compromise Oracles
+// =========================================================================
+
+// Each member generates a long-term Ed25519 signing key and an HPKE KeyPackage key.
+// Public keys are published to the untrusted Git server; fingerprint verification is
+// modeled via !VerifiedKP (out-of-band SAS / fingerprint confirmation).
+rule Register_Member:
+    [ Fr(~sk_sig), Fr(~sk_kp) ]
+  --[ Registered($M, pk(~sk_sig), pk(~sk_kp)) ]->
+    [ !MemberKeys($M, ~sk_sig, ~sk_kp)
+    , !VerifiedKP($M, pk(~sk_sig), pk(~sk_kp))
+    , Out(<$M, pk(~sk_sig), pk(~sk_kp)>)
+    ]
+
+// Adversary compromises a member's local .git/mlsgit/mls.sqlite (signing + HPKE keys).
+rule Compromise_Member:
+    [ !MemberKeys($M, ~sk_sig, ~sk_kp) ]
+  --[ Compromised($M) ]->
+    [ Out(<~sk_sig, ~sk_kp>) ]
+
+// Adversary compromises a specific epoch secret (used to test PCS after Update/Remove).
+rule Leak_Epoch_Secret:
+    [ !EpochSecretFact(~gid, e, s) ]
+  --[ LeakedEpochSecret(~gid, e) ]->
+    [ Out(s) ]
+
+// =========================================================================
+// 2. MLS Group Lifecycle over Untrusted Git Transport
+// =========================================================================
+
+// Founder $A initializes group ~gid at epoch 'e0'.
+// Only encrypted archive (never private state or signing key) goes to Git (Out).
+rule Init_Group:
+    let
+        arch_aad = <'archive', ~gid, 'e0'>
+        arch_ct  = aead_enc(<'e0', ~s0>, kdf_archive(~s0, ~gid, 'e0'), arch_aad)
+    in
+    [ !MemberKeys($A, ~skA, ~kpA)
+    , Fr(~gid)
+    , Fr(~s0)
+    ]
+  --[ GroupInit($A, ~gid, 'e0')
+    , ActiveInEpoch($A, ~gid, 'e0')
+    , UniqueInit(~gid)
+    ]->
+    [ GroupHead($A, ~gid, 'e0', ~s0)
+    , !MemberEpoch($A, ~gid, 'e0', ~s0)
+    , !RosterMember(~gid, 'e0', $A, pk(~skA))
+    , !EpochSecretFact(~gid, 'e0', ~s0)
+    , !PublishedArchive(~gid, 'e0', arch_ct)
+    , Out(<~gid, 'e0', arch_ct>)
+    ]
+
+// $A welcomes $B after verifying $B's KeyPackage fingerprint out-of-band (!VerifiedKP).
+// Advances epoch 'e0' -> 'e1', signs GroupInfo/Welcome with ~skA (RFC 9420), HPKE-encrypts
+// Welcome to pk_kpB, and publishes updated EpochKeyArchive encrypted under s1.
+rule Welcome_Member:
+    let
+        s1       = kdf_epoch(s0, ~add_ent)
+        arch_aad = <'archive', ~gid, 'e1'>
+        arch_ct  = aead_enc(<'e0', s0, 'e1', s1>, kdf_archive(s1, ~gid, 'e1'), arch_aad)
+        sig_w    = sign(<'welcome_gi', ~gid, 'e1', s1>, ~skA)
+        welcome  = aenc(<'welcome', ~gid, 'e1', s1, $A, sig_w>, pk_kpB)
+    in
+    [ GroupHead($A, ~gid, 'e0', s0)
+    , !MemberKeys($A, ~skA, ~kpA)
+    , !VerifiedKP($B, pk_sigB, pk_kpB)
+    , Fr(~add_ent)
+    ]
+  --[ Welcomed($A, $B, ~gid, 'e1')
+    , ActiveInEpoch($A, ~gid, 'e1')
+    , ActiveInEpoch($B, ~gid, 'e1')
+    ]->
+    [ GroupHead($A, ~gid, 'e1', s1)
+    , !MemberEpoch($A, ~gid, 'e1', s1)
+    , !RosterMember(~gid, 'e1', $A, pk(~skA))
+    , !RosterMember(~gid, 'e1', $B, pk_sigB)
+    , !EpochSecretFact(~gid, 'e1', s1)
+    , !PublishedArchive(~gid, 'e1', arch_ct)
+    , Out(<welcome, arch_ct>)
+    ]
+
+// $B completes Phase 2 join from the untrusted Git welcome/<B> branch, verifies the
+// GroupInfo signature against their expected welcomer $A's authenticated public key
+// (mutual out-of-band authentication — prevents rogue-group Welcome injection by a
+// malicious Git server!), and fail-closed decrypts epoch_keys.enc.
+rule Join_From_Welcome:
+    let
+        welcome_plain = <'welcome', gid, 'e1', s1, $A, sig_w>
+        arch_aad      = <'archive', gid, 'e1'>
+        arch_ct       = aead_enc(arch_plain, kdf_archive(s1, gid, 'e1'), arch_aad)
+    in
+    [ !MemberKeys($B, ~skB, ~kpB)
+    , In(aenc(welcome_plain, pk(~kpB)))
+    , In(arch_ct)
+    , !VerifiedKP($A, pkA, pk_kpA)
+    ]
+  --[ Eq(verify(sig_w, <'welcome_gi', gid, 'e1', s1>, pkA), true)
+    , Joined($B, gid, 'e1')
+    , TrustedWelcomer($B, gid, $A)
+    , RecoveredHistory($B, gid, 'e0', arch_plain)
+    ]->
+    [ !MemberEpoch($B, gid, 'e1', s1)
+    , !HistoricSecret($B, gid, 'e0', arch_plain)
+    ]
+
+// $A removes $B (epoch 'e1' -> 'e2_rem') with fresh TreeKEM entropy ~rem_ent.
+// $B is excluded from the new epoch secret s2 and from the 'e2_rem' MLS roster.
+rule Remove_Member:
+    let
+        s2       = kdf_epoch(s1, ~rem_ent)
+        arch_aad = <'archive', ~gid, 'e2_rem'>
+        arch_ct  = aead_enc(<'e1', s1, 'e2_rem', s2>, kdf_archive(s2, ~gid, 'e2_rem'), arch_aad)
+    in
+    [ GroupHead($A, ~gid, 'e1', s1)
+    , !MemberKeys($A, ~skA, ~kpA)
+    , !RosterMember(~gid, 'e1', $B, pk_sigB)
+    , Fr(~rem_ent)
+    ]
+  --[ Removed($A, $B, ~gid, 'e2_rem')
+    , ActiveInEpoch($A, ~gid, 'e2_rem')
+    ]->
+    [ GroupHead($A, ~gid, 'e2_rem', s2)
+    , !MemberEpoch($A, ~gid, 'e2_rem', s2)
+    , !RosterMember(~gid, 'e2_rem', $A, pk(~skA))
+    , !EpochSecretFact(~gid, 'e2_rem', s2)
+    , !PublishedArchive(~gid, 'e2_rem', arch_ct)
+    , Out(<'commit_remove', ~gid, 'e2_rem', arch_ct>)
+    ]
+
+// $A performs PCS leaf key rotation (`mlsgit update`: 'e0' -> 'e1_upd') with fresh ~upd_ent.
+rule Update_Leaf_PCS:
+    let
+        s1       = kdf_epoch(s0, ~upd_ent)
+        arch_aad = <'archive', ~gid, 'e1_upd'>
+        arch_ct  = aead_enc(<'e0', s0, 'e1_upd', s1>, kdf_archive(s1, ~gid, 'e1_upd'), arch_aad)
+    in
+    [ GroupHead($A, ~gid, 'e0', s0)
+    , !MemberKeys($A, ~skA, ~kpA)
+    , Fr(~upd_ent)
+    ]
+  --[ UpdatedPCS($A, ~gid, 'e1_upd')
+    , ActiveInEpoch($A, ~gid, 'e1_upd')
+    ]->
+    [ GroupHead($A, ~gid, 'e1_upd', s1)
+    , !MemberEpoch($A, ~gid, 'e1_upd', s1)
+    , !RosterMember(~gid, 'e1_upd', $A, pk(~skA))
+    , !EpochSecretFact(~gid, 'e1_upd', s1)
+    , !PublishedArchive(~gid, 'e1_upd', arch_ct)
+    , Out(<'commit_update', ~gid, 'e1_upd', arch_ct>)
+    ]
+
+// =========================================================================
+// 3. SGitChar File Encryption, CommitSeal (gpgsig), and Fail-Closed Verify
+// =========================================================================
+
+// Active member $M encrypts fresh file ~pt at path $path in epoch e,
+// computes Merkle root covering (file_ct, arch_ct), signs CommitSeal into gpgsig,
+// and pushes everything to the untrusted Git server.
+rule Commit_Encrypted_File:
+    let
+        fkey   = kdf_file(s, gid, $path, e)
+        aad    = <'base', gid, $path, e, '0'>
+        ct     = aead_enc(~pt, fkey, aad)
+        rh     = merkle_root(merkle_leaf($path, ct), arch_ct)
+        sig    = sign(seal_msg(gid, e, $M, $parent, rh), ~skM)
+    in
+    [ !MemberEpoch($M, gid, e, s)
+    , !MemberKeys($M, ~skM, ~kpM)
+    , !PublishedArchive(gid, e, arch_ct)
+    , Fr(~pt)
+    ]
+  --[ CommittedFile($M, gid, e, $path, ~pt)
+    , SecretFile(gid, e, ~pt)
+    ]->
+    [ Out(<gid, e, $M, $parent, $path, ct, arch_ct, sig>) ]
+
+// Honest member $V receives a commit from the untrusted Git server, verifies:
+//   1. $author is in $V's authenticated MLS roster for epoch e
+//   2. Ed25519 signature over CommitSeal (gid, e, author, parent, MerkleDAG(ct, arch_ct))
+//   3. Fail-closed AEAD decryption bound to (gid, path, e, '0')
+rule Verify_And_Decrypt_Commit:
+    let
+        fkey = kdf_file(s, gid, $path, e)
+        aad  = <'base', gid, $path, e, '0'>
+        ct   = aead_enc(pt, fkey, aad)
+        rh   = merkle_root(merkle_leaf($path, ct), arch_ct)
+    in
+    [ !MemberEpoch($V, gid, e, s)
+    , !RosterMember(gid, e, $author, pk_author)
+    , In(<gid, e, $author, $parent, $path, ct, arch_ct, sig>)
+    ]
+  --[ Eq(verify(sig, seal_msg(gid, e, $author, $parent, rh), pk_author), true)
+    , VerifiedFile($V, gid, e, $author, $path, pt)
+    ]->
+    []
+
+// =========================================================================
+// 4. Restrictions
+// =========================================================================
+
+restriction Equality:
+    "All x y #i. Eq(x, y) @ i ==> x = y"
+
+restriction UniqueGroupInit:
+    "All gid #i #j. UniqueInit(gid) @ i & UniqueInit(gid) @ j ==> #i = #j"
+
+// =========================================================================
+// 5. Executability Lemmas (Anti-Vacuity Sanity Checks)
+// =========================================================================
+
+lemma exec_welcome_join_commit_verify:
+    exists-trace
+    "Ex A B gid path pt #i #j #k #m.
+        Welcomed(A, B, gid, 'e1') @ i
+      & Joined(B, gid, 'e1') @ j
+      & CommittedFile(B, gid, 'e1', path, pt) @ k
+      & VerifiedFile(A, gid, 'e1', B, path, pt) @ m
+      & not (Ex X #c. Compromised(X) @ c)
+      & not (Ex e #l. LeakedEpochSecret(gid, e) @ l)"
+
+lemma exec_remove_and_post_removal_commit:
+    exists-trace
+    "Ex A B gid path pt #r #c #v.
+        Removed(A, B, gid, 'e2_rem') @ r
+      & CommittedFile(A, gid, 'e2_rem', path, pt) @ c
+      & VerifiedFile(A, gid, 'e2_rem', A, path, pt) @ v
+      & not (Ex X #k. Compromised(X) @ k)
+      & not (Ex e #l. LeakedEpochSecret(gid, e) @ l)"
+
+lemma exec_pcs_update_and_commit:
+    exists-trace
+    "Ex A gid path pt #u #c #v.
+        UpdatedPCS(A, gid, 'e1_upd') @ u
+      & CommittedFile(A, gid, 'e1_upd', path, pt) @ c
+      & VerifiedFile(A, gid, 'e1_upd', A, path, pt) @ v"
+
+// =========================================================================
+// 6. Core Security Theorems
+// =========================================================================
+
+// Theorem 1a: Epoch-0 confidentiality against untrusted Git server.
+// Adversary never learns an epoch-0 file unless a member who had access to epoch 0
+// (directly or via the epoch-1 archive) was compromised, or an epoch secret leaked.
+lemma confidentiality_epoch0:
+    "All gid pt #i #k.
+        SecretFile(gid, 'e0', pt) @ i
+      & K(pt) @ k
+      ==> (Ex M #m #c. ActiveInEpoch(M, gid, 'e0') @ m & Compromised(M) @ c)
+        | (Ex M #m #c. ActiveInEpoch(M, gid, 'e1') @ m & Compromised(M) @ c)
+        | (Ex e #l. LeakedEpochSecret(gid, e) @ l)"
+
+// Theorem 1b: Epoch-1 confidentiality against untrusted Git server.
+// Requires mutual out-of-band authentication (welcomer trusted by joiner was not compromised).
+lemma confidentiality_epoch1:
+    "All gid pt #i #k.
+        SecretFile(gid, 'e1', pt) @ i
+      & K(pt) @ k
+      ==> (Ex M #m #c. ActiveInEpoch(M, gid, 'e1') @ m & Compromised(M) @ c)
+        | (Ex B W #t #c. TrustedWelcomer(B, gid, W) @ t & Compromised(W) @ c)
+        | (Ex e #l. LeakedEpochSecret(gid, e) @ l)"
+
+// Theorem 2: Post-Removal Forward Secrecy.
+// Even if removed member B's keys are COMPROMISED (adversary gets B's Welcome, s1, and skB),
+// files committed after B is removed ('e2_rem') remain completely secret!
+lemma post_removal_forward_secrecy:
+    "All A B gid pt #r #c #k.
+        Removed(A, B, gid, 'e2_rem') @ r
+      & SecretFile(gid, 'e2_rem', pt) @ c
+      & K(pt) @ k
+      ==> (Ex #l. LeakedEpochSecret(gid, 'e2_rem') @ l)"
+
+// Theorem 3: Post-Compromise Security (PCS) after `mlsgit update`.
+// Even if the epoch-0 secret s0 leaked completely to the adversary, files committed
+// after an honest `mlsgit update` ('e1_upd') remain completely secret!
+lemma post_compromise_security:
+    "All A gid pt #u #c #k.
+        UpdatedPCS(A, gid, 'e1_upd') @ u
+      & SecretFile(gid, 'e1_upd', pt) @ c
+      & K(pt) @ k
+      ==> (Ex #l. LeakedEpochSecret(gid, 'e1_upd') @ l)"
+
+// Theorem 4: Commit Unforgeability & Path-Swap Resistance.
+// Any file accepted by an honest verifier V as authored by `author` at `(gid, e, path)`
+// MUST have been genuinely committed by `author` at that exact `(gid, e, path, pt)`
+// (no content modification, no file-path swapping, no impersonation), unless `author`
+// was compromised.
+lemma commit_unforgeability:
+    "All V gid e author path pt #v.
+        VerifiedFile(V, gid, e, author, path, pt) @ v
+      ==> (Ex #c. CommittedFile(author, gid, e, path, pt) @ c)
+        | (Ex #k. Compromised(author) @ k)"
+
+end

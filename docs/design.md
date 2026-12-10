@@ -23,8 +23,8 @@ End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://epri
 - **Post-compromise security (PCS):** Members rotate leaf keys via `mlsgit update` (MLS `SelfUpdate`).
 
 **Explicit boundaries (inherent to an untrusted Git server):**
-- **Authentication Service (first-join MITM):** A malicious server could swap a joiner's `KeyPackage` before approval. Mitigated by displaying a KeyPackage fingerprint during `review`/`welcome` for out-of-band confirmation (or TOFU).
-- **Equivocation (split-view):** A malicious server can serve divergent linear histories to different members until they compare commit/epoch hashes.
+- **Authentication Service (first-join MITM / rogue-Welcome):** A malicious server could swap a joiner's `KeyPackage` OR inject a rogue-group `Welcome` with the same `group_id`. Mitigated via **mutual out-of-band fingerprint verification**: existing members verify the joiner's KeyPackage fingerprint in `review`/`welcome`, and joiners verify an existing member's signing-key fingerprint via `mlsgit join --expect-member-fp <fp>` (printed by `init`/`welcome`/`ls`).
+- **Equivocation (split-view):** A malicious server can serve divergent linear histories to different members until they compare commit/epoch hashes. Local `max_verified_epoch` detects monotonic epoch rollbacks on `HEAD`.
 - **Metadata:** File paths, sizes, commit timestamps, and member counts remain visible.
 - **History access:** New members receive past epoch secrets via `epoch_keys.enc` to read Git history; removed members retain access to pre-removal epochs (unavoidable without rewriting Git history).
 - **Fresh unjoined clones:** Git never runs remote config/hooks on `git clone`. Plaintext airlocks activate once `mlsgit init` or `mlsgit join` configures `.git/config` and hooks in a checkout (shared automatically across linked git worktrees).
@@ -178,4 +178,16 @@ SHA-256("mlsgit-seal-v1\0" || group_id || 0x00 || epoch_be64 || author_id || 0x0
 - **Linear MLS epochs on `main`:** `welcome`, `remove [--reencrypt]`, and `update` snapshot `mls.sqlite` + `HEAD` before advancing `E → E+1` and pushing `main`. If Git rejects a non-fast-forward push (concurrent epoch change), local `mls.sqlite` and `HEAD` roll back atomically.
 - **Silent `git pull`:** When `smudge`/`clean`/`verify` sees newer sequential commits in disk, `origin/<main>`, or `FETCH_HEAD`, it acquires `.git/mlsgit/sync.lock` and applies authenticated MLS commits into `mls.sqlite` before decrypting. Removed members and forged commits fail closed.
 - **Encrypted 3-way merges (`sgit` §4.3):** `merge.mlsgit.driver` decrypts `base`/`ours`/`theirs`, runs `git merge-file`, and re-encrypts the result (including encrypted conflict markers on conflict so `smudge` stays fail-closed). Clean merges and conflict resolutions are sealed automatically via `gpg.program`.
-- **Onboarding (`welcome/<member_id>`):** Joiner pushes `.mlsgit/pending/<id>.kp` (`--no-gpg-sign`); existing member inspects fingerprint via `review` and runs `welcome <id>` (pushes Commit on `main`, then HPKE-encrypted `.mlsgit/welcome/<id>.mls` on `welcome/<id>`); joiner runs `mlsgit join` to join OpenMLS, switch to `main`, verify `epoch_keys.enc` history without overwriting it, delete `welcome/<id>` locally & remotely, install git config/hooks, decrypt working tree, and verify `HEAD`.
+- **Onboarding (`welcome/<member_id>`):** Joiner pushes `.mlsgit/pending/<id>.kp` (`--no-gpg-sign`); existing member inspects fingerprint via `review` and runs `welcome <id>` (pushes Commit on `main`, then HPKE-encrypted `.mlsgit/welcome/<id>.mls` on `welcome/<id>`); joiner runs `mlsgit join [--expect-member-fp <fp>]` to join OpenMLS, verify welcomer fingerprint, switch to `main`, verify `epoch_keys.enc` history without overwriting it, delete `welcome/<id>` locally & remotely, install git config/hooks, decrypt working tree, and verify `HEAD`.
+
+---
+
+## 9. Formal Verification
+
+A symbolic Dolev-Yao model of the protocol (`formal/mlsgit.spthy`) is verified with **Tamarin Prover** (`tamarin-prover --prove formal/mlsgit.spthy`):
+
+- **Executability (anti-vacuity):** `welcome`/`join`/`commit`/`verify`, `remove` + post-removal commit, and `update` (PCS) + commit all verified reachable.
+- **Confidentiality (`epoch 0`, `epoch 1`):** File plaintexts remain secret against an active malicious Git server (Tamarin directly surfaced the need for mutual welcomer authentication on `join`, now enforced via `--expect-member-fp`).
+- **Post-removal forward secrecy:** Files encrypted after a member is removed remain secret even if the removed member's keys are compromised.
+- **Post-compromise security (PCS):** Files encrypted after `mlsgit update` remain secret even if an earlier epoch secret leaked.
+- **Commit unforgeability:** Every verified file matches an exact `(author, gid, epoch, path, pt)` committed by `author` unless `author` was compromised.

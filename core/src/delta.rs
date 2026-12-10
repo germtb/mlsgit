@@ -34,7 +34,7 @@ struct RecordWire {
     ct: String,
 }
 
-/// Build canonical AEAD AAD binding version, kind, group_id, path, epoch, and seq.
+/// Build canonical length-prefixed AEAD AAD binding version, kind, group_id, path, epoch, and seq.
 fn block_aad(
     version: u32,
     kind: BlockKind,
@@ -43,15 +43,12 @@ fn block_aad(
     epoch: u64,
     seq: u64,
 ) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(32 + group_id.len() + file_path.len());
-    aad.extend_from_slice(b"mlsgit-block\0");
+    let mut aad = Vec::with_capacity(48 + group_id.len() + file_path.len());
+    aad.extend_from_slice(b"mlsgit-block-v1");
     aad.extend_from_slice(&version.to_be_bytes());
-    aad.extend_from_slice(kind.as_str().as_bytes());
-    aad.push(0);
-    aad.extend_from_slice(group_id);
-    aad.push(0);
-    aad.extend_from_slice(file_path.as_bytes());
-    aad.push(0);
+    crate::crypto::write_len_prefixed(&mut aad, kind.as_str().as_bytes());
+    crate::crypto::write_len_prefixed(&mut aad, group_id);
+    crate::crypto::write_len_prefixed(&mut aad, file_path.as_bytes());
     aad.extend_from_slice(&epoch.to_be_bytes());
     aad.extend_from_slice(&seq.to_be_bytes());
     aad

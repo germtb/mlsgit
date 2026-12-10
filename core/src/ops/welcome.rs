@@ -86,8 +86,9 @@ pub fn welcome(root: &Path, member_id: &str) -> anyhow::Result<()> {
     }
 
     println!("Welcomed '{}' ({})", cred.name, member_id);
-    println!("  Fingerprint: {}", fp);
-    println!("  New epoch:   {}", new_epoch);
+    println!("  Member KP fp:  {}", fp);
+    println!("  Your key fp:   {}", crate::crypto::public_key_fingerprint(keys.public()));
+    println!("  New epoch:     {}", new_epoch);
     Ok(())
 }
 
