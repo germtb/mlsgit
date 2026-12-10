@@ -1,5 +1,9 @@
+use std::cell::RefCell;
 use std::path::Path;
 
+use aes_gcm::aead::{Aead, Payload};
+use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+use hkdf::Hkdf;
 use openmls::prelude::tls_codec::{Deserialize, Serialize as TlsSerialize};
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
@@ -8,9 +12,107 @@ use openmls_sqlite_storage::{Codec, Connection, SqliteStorageProvider};
 use openmls_traits::signatures::Signer;
 use openmls_traits::OpenMlsProvider;
 use serde::{de::DeserializeOwned, Deserialize as SerdeDeserialize, Serialize};
+use sha2::Sha256;
+use zeroize::Zeroizing;
+
+use crate::keychain::StorageKey;
 
 pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
 pub const EPOCH_SECRET_LABEL: &str = "mlsgit-epoch-secret";
+const SQLITE_MAGIC: &[u8; 5] = b"MLSE1";
+const SQLITE_AAD: &[u8] = b"mlsgit-sqlite-v1";
+
+thread_local! {
+    static ACTIVE_STORAGE_KEY: RefCell<Option<StorageKey>> = const { RefCell::new(None) };
+}
+
+#[derive(Debug)]
+pub struct CodecError(String);
+
+impl std::fmt::Display for CodecError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CodecError {}
+
+/// AES-256-GCM-SIV encrypted JSON codec for OpenMLS SQLite storage.
+/// Deterministic synthetic nonce preserves SQLite primary-key equality lookups while encrypting
+/// every key and value at rest under the OS Keychain storage key.
+#[derive(Default)]
+pub struct EncryptedJsonCodec;
+
+impl EncryptedJsonCodec {
+    fn derive_siv_nonce(key: &[u8; 32], plaintext: &[u8]) -> [u8; 12] {
+        let hk = Hkdf::<Sha256>::new(Some(b"mlsgit-sqlite-siv-v1"), key);
+        let mut nonce = [0u8; 12];
+        // Hash plaintext first so arbitrarily large blobs stay within HKDF info limits.
+        let pt_hash = <Sha256 as sha2::Digest>::digest(plaintext);
+        hk.expand(&pt_hash, &mut nonce)
+            .expect("HKDF expand for 12-byte SIV nonce cannot fail");
+        nonce
+    }
+}
+
+impl Codec for EncryptedJsonCodec {
+    type Error = CodecError;
+
+    fn to_vec<T: Serialize>(value: &T) -> Result<Vec<u8>, Self::Error> {
+        let json = serde_json::to_vec(value).map_err(|e| CodecError(e.to_string()))?;
+        ACTIVE_STORAGE_KEY.with(|slot| {
+            let guard = slot.borrow();
+            let key = guard
+                .as_ref()
+                .ok_or_else(|| CodecError("MLS SQLite store is locked".into()))?;
+            let nonce_bytes = Self::derive_siv_nonce(key, &json);
+            let cipher = Aes256Gcm::new_from_slice(&key[..])
+                .map_err(|e| CodecError(format!("AES key error: {}", e)))?;
+            let ct = cipher
+                .encrypt(
+                    Nonce::from_slice(&nonce_bytes),
+                    Payload {
+                        msg: &json,
+                        aad: SQLITE_AAD,
+                    },
+                )
+                .map_err(|e| CodecError(format!("SQLite encrypt error: {}", e)))?;
+            let mut out = Vec::with_capacity(SQLITE_MAGIC.len() + 12 + ct.len());
+            out.extend_from_slice(SQLITE_MAGIC);
+            out.extend_from_slice(&nonce_bytes);
+            out.extend_from_slice(&ct);
+            Ok(out)
+        })
+    }
+
+    fn from_slice<T: DeserializeOwned>(slice: &[u8]) -> Result<T, Self::Error> {
+        if slice.len() < SQLITE_MAGIC.len() + 12 + 16 || &slice[..5] != SQLITE_MAGIC {
+            return Err(CodecError(
+                "unencrypted or corrupted MLS SQLite entry (wrong storage key?)".into(),
+            ));
+        }
+        let nonce = &slice[5..17];
+        let ct = &slice[17..];
+        let json = ACTIVE_STORAGE_KEY.with(|slot| {
+            let guard = slot.borrow();
+            let key = guard
+                .as_ref()
+                .ok_or_else(|| CodecError("MLS SQLite store is locked".into()))?;
+            let cipher = Aes256Gcm::new_from_slice(&key[..])
+                .map_err(|e| CodecError(format!("AES key error: {}", e)))?;
+            cipher
+                .decrypt(
+                    Nonce::from_slice(nonce),
+                    Payload {
+                        msg: ct,
+                        aad: SQLITE_AAD,
+                    },
+                )
+                .map_err(|_| CodecError("failed to decrypt MLS SQLite entry (wrong keychain key)".into()))
+        })?;
+        serde_json::from_slice(&json).map_err(|e| CodecError(e.to_string()))
+    }
+}
 
 /// Returned when an MLS Commit removes the local member (local SQLite state is kept at last valid epoch).
 #[derive(Debug)]
@@ -30,51 +132,48 @@ impl std::fmt::Display for EvictedError {
 
 impl std::error::Error for EvictedError {}
 
-/// JSON codec for OpenMLS SQLite storage.
-#[derive(Default)]
-pub struct JsonCodec;
-
-impl Codec for JsonCodec {
-    type Error = serde_json::Error;
-
-    fn to_vec<T: Serialize>(value: &T) -> Result<Vec<u8>, Self::Error> {
-        serde_json::to_vec(value)
-    }
-
-    fn from_slice<T: DeserializeOwned>(slice: &[u8]) -> Result<T, Self::Error> {
-        serde_json::from_slice(slice)
-    }
-}
-
-/// OpenMLS provider backed by RustCrypto and local SQLite storage.
+/// OpenMLS provider backed by RustCrypto and encrypted local SQLite storage.
 pub struct SqliteProvider {
     crypto: RustCrypto,
-    storage: SqliteStorageProvider<JsonCodec, Connection>,
+    storage: SqliteStorageProvider<EncryptedJsonCodec, Connection>,
+    prev_key: Option<StorageKey>,
 }
 
 impl SqliteProvider {
-    /// Open (or create) the SQLite MLS store and run schema migrations.
-    pub fn open(db_path: &Path) -> anyhow::Result<Self> {
+    /// Open (or create) the encrypted SQLite MLS store with `storage_key` and run schema migrations.
+    pub fn open(db_path: &Path, storage_key: &StorageKey) -> anyhow::Result<Self> {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let prev_key = ACTIVE_STORAGE_KEY
+            .with(|slot| slot.borrow_mut().replace(Zeroizing::new(**storage_key)));
+
         let conn = Connection::open(db_path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        let mut storage = SqliteStorageProvider::<JsonCodec, Connection>::new(conn);
-        storage
-            .run_migrations()
-            .map_err(|e| anyhow::anyhow!("MLS sqlite migration failed: {}", e))?;
+        let mut storage = SqliteStorageProvider::<EncryptedJsonCodec, Connection>::new(conn);
+        if let Err(e) = storage.run_migrations() {
+            ACTIVE_STORAGE_KEY.with(|slot| *slot.borrow_mut() = prev_key);
+            anyhow::bail!("MLS sqlite migration failed: {}", e);
+        }
         Ok(Self {
             crypto: RustCrypto::default(),
             storage,
+            prev_key,
         })
+    }
+}
+
+impl Drop for SqliteProvider {
+    fn drop(&mut self) {
+        let prev = self.prev_key.take();
+        ACTIVE_STORAGE_KEY.with(|slot| *slot.borrow_mut() = prev);
     }
 }
 
 impl OpenMlsProvider for SqliteProvider {
     type CryptoProvider = RustCrypto;
     type RandProvider = RustCrypto;
-    type StorageProvider = SqliteStorageProvider<JsonCodec, Connection>;
+    type StorageProvider = SqliteStorageProvider<EncryptedJsonCodec, Connection>;
 
     fn storage(&self) -> &Self::StorageProvider {
         &self.storage
@@ -383,18 +482,31 @@ mod tests {
         let bob_cred = MemberCredential { member_id: "m-bob".into(), name: "bob".into() };
         let carol_cred = MemberCredential { member_id: "m-carol".into(), name: "carol".into() };
 
-        // Alice creates group and reloads from SQLite
+        let alice_key = Zeroizing::new([0x11u8; 32]);
+        let bob_key = Zeroizing::new([0x22u8; 32]);
+        let carol_key = Zeroizing::new([0x33u8; 32]);
+
+        // Alice creates group and reloads from encrypted SQLite
         let alice_pk = {
-            let p = SqliteProvider::open(&alice_db).unwrap();
+            let p = SqliteProvider::open(&alice_db, &alice_key).unwrap();
             let k = generate_signing_keys(&p).unwrap();
             let g = create_group(&p, &k, &gid, &alice_cred).unwrap();
             assert_eq!(g.epoch().as_u64(), 0);
             k.to_public_vec()
         };
 
+        // Verify encrypted-at-rest: raw SQLite file must not contain plaintext identity and wrong key must fail.
+        let raw_db = std::fs::read(&alice_db).unwrap();
+        assert!(!raw_db.windows(7).any(|w| w == b"m-alice"));
+        {
+            let wrong_key = Zeroizing::new([0xffu8; 32]);
+            let p = SqliteProvider::open(&alice_db, &wrong_key).unwrap();
+            assert!(load_group(&p, &gid).is_err());
+        }
+
         // Bob generates KeyPackage
         let (bob_kp_bytes, bob_pk) = {
-            let p = SqliteProvider::open(&bob_db).unwrap();
+            let p = SqliteProvider::open(&bob_db, &bob_key).unwrap();
             let k = generate_signing_keys(&p).unwrap();
             let kp = generate_key_package(&p, &k, &bob_cred).unwrap();
             (kp, k.to_public_vec())
@@ -402,7 +514,7 @@ mod tests {
 
         // Alice adds Bob (epoch 0 -> 1)
         let (_c1, w1, e1) = {
-            let p = SqliteProvider::open(&alice_db).unwrap();
+            let p = SqliteProvider::open(&alice_db, &alice_key).unwrap();
             let k = load_signing_keys(&p, &alice_pk).unwrap();
             let mut g = load_group(&p, &gid).unwrap();
             let (kp, cred) = parse_key_package(&p, &bob_kp_bytes).unwrap();
@@ -413,55 +525,56 @@ mod tests {
 
         // Bob joins from Welcome and exports matching epoch secret
         {
-            let bp = SqliteProvider::open(&bob_db).unwrap();
+            let bp = SqliteProvider::open(&bob_db, &bob_key).unwrap();
             let bg = join_from_welcome(&bp, &w1).unwrap();
-            let ap = SqliteProvider::open(&alice_db).unwrap();
+            let bob_secret = export_epoch_secret(&bp, &bg).unwrap();
+            drop(bp);
+            let ap = SqliteProvider::open(&alice_db, &alice_key).unwrap();
             let ag = load_group(&ap, &gid).unwrap();
-            assert_eq!(
-                export_epoch_secret(&ap, &ag).unwrap(),
-                export_epoch_secret(&bp, &bg).unwrap()
-            );
+            let alice_secret = export_epoch_secret(&ap, &ag).unwrap();
+            assert_eq!(alice_secret, bob_secret);
         }
 
         // Bob performs self_update (epoch 1 -> 2), Alice processes commit
         let (c2, e2) = {
-            let bp = SqliteProvider::open(&bob_db).unwrap();
+            let bp = SqliteProvider::open(&bob_db, &bob_key).unwrap();
             let bk = load_signing_keys(&bp, &bob_pk).unwrap();
             let mut bg = load_group(&bp, &gid).unwrap();
             self_update(&bp, &mut bg, &bk).unwrap()
         };
         assert_eq!(e2, 2);
         {
-            let ap = SqliteProvider::open(&alice_db).unwrap();
+            let ap = SqliteProvider::open(&alice_db, &alice_key).unwrap();
             let mut ag = load_group(&ap, &gid).unwrap();
             assert_eq!(process_commit(&ap, &mut ag, &c2).unwrap(), 2);
         }
 
         // Carol joins (epoch 2 -> 3), then Alice removes Bob (epoch 3 -> 4)
         let carol_kp_bytes = {
-            let p = SqliteProvider::open(&carol_db).unwrap();
+            let p = SqliteProvider::open(&carol_db, &carol_key).unwrap();
             let k = generate_signing_keys(&p).unwrap();
             generate_key_package(&p, &k, &carol_cred).unwrap()
         };
         let (c3, w3, _) = {
-            let ap = SqliteProvider::open(&alice_db).unwrap();
+            let ap = SqliteProvider::open(&alice_db, &alice_key).unwrap();
             let ak = load_signing_keys(&ap, &alice_pk).unwrap();
             let mut ag = load_group(&ap, &gid).unwrap();
             let (kp, _) = parse_key_package(&ap, &carol_kp_bytes).unwrap();
             add_member(&ap, &mut ag, &ak, kp).unwrap()
         };
         {
-            let cp = SqliteProvider::open(&carol_db).unwrap();
+            let cp = SqliteProvider::open(&carol_db, &carol_key).unwrap();
             let cg = join_from_welcome(&cp, &w3).unwrap();
             assert_eq!(cg.epoch().as_u64(), 3);
-            let bp = SqliteProvider::open(&bob_db).unwrap();
+            drop(cp);
+            let bp = SqliteProvider::open(&bob_db, &bob_key).unwrap();
             let mut bg = load_group(&bp, &gid).unwrap();
             assert_eq!(process_commit(&bp, &mut bg, &c3).unwrap(), 3);
         }
 
         // Alice removes Bob; Carol processes commit and matches Alice; Bob cannot join epoch 4
         let (c4, e4) = {
-            let ap = SqliteProvider::open(&alice_db).unwrap();
+            let ap = SqliteProvider::open(&alice_db, &alice_key).unwrap();
             let ak = load_signing_keys(&ap, &alice_pk).unwrap();
             let mut ag = load_group(&ap, &gid).unwrap();
             let bob_idx = roster(&ag)
@@ -474,15 +587,15 @@ mod tests {
         };
         assert_eq!(e4, 4);
 
-        let ap = SqliteProvider::open(&alice_db).unwrap();
-        let ag = load_group(&ap, &gid).unwrap();
-        let cp = SqliteProvider::open(&carol_db).unwrap();
+        let alice_secret = {
+            let ap = SqliteProvider::open(&alice_db, &alice_key).unwrap();
+            let ag = load_group(&ap, &gid).unwrap();
+            export_epoch_secret(&ap, &ag).unwrap()
+        };
+        let cp = SqliteProvider::open(&carol_db, &carol_key).unwrap();
         let mut cg = load_group(&cp, &gid).unwrap();
         assert_eq!(process_commit(&cp, &mut cg, &c4).unwrap(), 4);
-        assert_eq!(
-            export_epoch_secret(&ap, &ag).unwrap(),
-            export_epoch_secret(&cp, &cg).unwrap()
-        );
+        assert_eq!(alice_secret, export_epoch_secret(&cp, &cg).unwrap());
         assert_eq!(roster(&cg).unwrap().len(), 2);
     }
 }

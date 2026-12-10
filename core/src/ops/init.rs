@@ -10,7 +10,7 @@ use crate::mls::{self, MemberCredential, SqliteProvider};
 use crate::paths::MlsGitPaths;
 
 /// Initialize mlsgit in a git repository at epoch 0.
-pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
+pub fn init(root: &Path, name: &str, require_touchid: bool) -> anyhow::Result<()> {
     let paths = MlsGitPaths::new(root);
     if paths.mlsgit_dir().exists() {
         anyhow::bail!("mlsgit is already initialized in this repository");
@@ -24,8 +24,9 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
         name: name.to_string(),
     };
 
-    // Create OpenMLS group and store private keys in local SQLite DB.
-    let provider = SqliteProvider::open(&paths.mls_sqlite())?;
+    // Create 32-byte SQLite storage key in OS Keychain and open encrypted MLS store.
+    let (keychain_account, storage_key) = crate::keychain::create_and_store_key()?;
+    let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
     let keys = mls::generate_signing_keys(&provider)?;
     let group = mls::create_group(&provider, &keys, &group_id, &cred)?;
     let epoch = group.epoch().as_u64();
@@ -38,6 +39,8 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
         name: name.to_string(),
         group_id: config.group_id.clone(),
         public_key: B64.encode(keys.public()),
+        keychain_account,
+        require_touchid,
         evicted_at_epoch: None,
         max_verified_epoch: epoch,
     }
@@ -60,6 +63,16 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
     let binary = git::resolve_binary()?;
     git::install_git_config(root, &binary)?;
     git::install_hooks(root, &binary)?;
+
+    // If Touch ID mode was enabled, spawn the RAM unlock agent for this session.
+    if require_touchid {
+        crate::keychain::spawn_unlock_agent(
+            root,
+            &paths,
+            &storage_key,
+            crate::keychain::DEFAULT_UNLOCK_TTL_SECS,
+        )?;
+    }
 
     println!("Initialized mlsgit for '{}'", name);
     println!("  Member ID:   {}", member_id);

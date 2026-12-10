@@ -81,12 +81,20 @@ No `.mlsgit/group/state.b64`, no `.mlsgit/members/*.toml`, and no `.mlsgit/merkl
 
 ```text
 .git/mlsgit/
-  mls.sqlite                # openmls_sqlite_storage DB (group state, leaf keys, signing key, pending KP secrets)
-  identity.toml             # member_id, name, group_id, public_key, evicted_at_epoch
+  mls.sqlite                # openmls_sqlite_storage DB — EVERY row AES-256-GCM-SIV encrypted at rest
+  identity.toml             # member_id, name, group_id, public_key, keychain_account, require_touchid, evicted_at_epoch, max_verified_epoch
   gpg-sign.sh               # repo-local gpg.program wrapper -> `mlsgit filter gpg`
   sync.lock                 # exclusive lock for concurrent filter auto-sync
+  agent.sock                # 0600 RAM-only unlock agent socket (active only while unlocked)
   cache/                    # local (plaintext, ciphertext) cache for delta computation
 ```
+
+### Cross-Platform Keychain & Biometric Unlock (`core/src/keychain.rs`)
+
+- **Encrypted at rest:** `EncryptedJsonCodec` encrypts every SQLite key and value as `MLSE1 || nonce(12B) || AES-256-GCM(storage_key, nonce, json, AAD="mlsgit-sqlite-v1")` using a deterministic HKDF-derived SIV nonce so SQLite primary-key lookups work natively while zero plaintext secrets ever hit disk.
+- **OS Keychain (`keyring` v4):** The 32-byte `storage_key` lives in macOS Keychain (`apple-native`), Linux Secret Service (`zbus`), or Windows Credential Manager (`windows-native`).
+- **Biometrics (unsigned-binary compatible):** macOS uses `LocalAuthentication` (`LAContext` Touch ID / Watch / passcode via `macos_touchid.m`), Linux uses `fprintd-verify` if installed, Windows uses Windows Hello (`UserConsentVerifier`).
+- **Agent-friendly sessions:** `mlsgit unlock [--ttl 28800]` prompts biometrics once and caches `storage_key` in RAM inside a detached `0600` Unix-socket agent (loopback + 256-bit token on Windows) so coding agents run git commands silently until expiry or `mlsgit lock` (which zeroizes RAM immediately). Sensitive ops (`welcome`, `remove`) re-prompt biometrics when `require_touchid = true`.
 
 ---
 

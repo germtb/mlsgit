@@ -4,6 +4,7 @@ pub mod crypto;
 pub mod delta;
 pub mod filter;
 pub mod git;
+pub mod keychain;
 pub mod mls;
 pub mod ops;
 pub mod paths;

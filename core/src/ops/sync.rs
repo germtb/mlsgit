@@ -20,7 +20,8 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
         return Err(mls::EvictedError(ep).into());
     }
 
-    let provider = SqliteProvider::open(&paths.mls_sqlite())?;
+    let storage_key = crate::keychain::resolve_storage_key(&paths, &identity)?;
+    let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
     let mut group = mls::load_group(&provider, &group_id)?;
     let old_epoch = group.epoch().as_u64();
 

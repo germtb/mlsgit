@@ -7,6 +7,7 @@ pub mod remove;
 pub mod review;
 pub mod sign;
 pub mod sync;
+pub mod unlock;
 pub mod update;
 pub mod verify;
 pub mod welcome;

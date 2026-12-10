@@ -6,10 +6,13 @@ use tempfile::TempDir;
 const MLSGIT_BIN: &str = env!("CARGO_BIN_EXE_mlsgit");
 
 fn run_cmd(dir: &Path, bin: &str, args: &[&str]) -> std::process::Output {
+    let mock_kc = dir.parent().unwrap_or(dir).join(".mock-keychain");
     Command::new(bin)
         .args(args)
         .current_dir(dir)
         .env("MLSGIT_BIN", MLSGIT_BIN)
+        .env("MLSGIT_MOCK_KEYCHAIN_DIR", &mock_kc)
+        .env("MLSGIT_SKIP_BIOMETRIC", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .unwrap_or_else(|e| panic!("failed to run {} {:?}: {}", bin, args, e))
@@ -287,6 +290,7 @@ fn agent_plaintext_leak_airlocks() {
 
     // 3. `verify` catches the unsigned/plaintext commit and `smudge` fails closed on plaintext.
     assert!(mlsgit_try(&alice, &["verify"]).is_err());
+    std::env::set_var("MLSGIT_MOCK_KEYCHAIN_DIR", tmp.path().join(".mock-keychain"));
     let paths = mlsgit_core::paths::MlsGitPaths::new(&alice);
     assert!(mlsgit_core::filter::smudge("leaked.txt", b"SECRET_API_KEY", &paths).is_err());
 
@@ -450,4 +454,46 @@ fn concurrent_epoch_cas_rollback() {
     mlsgit(&alice, &["update"]);
     git(&bob, &["pull", "--ff-only"]);
     mlsgit(&bob, &["verify"]);
+}
+
+#[test]
+fn touchid_keychain_lock_unlock_and_encrypted_sqlite() {
+    let tmp = TempDir::new().unwrap();
+    let alice = tmp.path().join("alice");
+    std::fs::create_dir_all(&alice).unwrap();
+    git(&alice, &["init", "-b", "main"]);
+    git(&alice, &["config", "user.name", "Alice"]);
+    git(&alice, &["config", "user.email", "alice@test.local"]);
+
+    // Init with --touchid: encrypts mls.sqlite with OS keychain key and starts RAM unlock agent.
+    mlsgit(&alice, &["init", "--name", "alice", "--touchid"]);
+    let member_id = read_member_id(&alice);
+
+    // Raw mls.sqlite on disk must NOT contain plaintext member_id or display name.
+    let raw_sqlite = std::fs::read(alice.join(".git/mlsgit/mls.sqlite")).unwrap();
+    assert!(!raw_sqlite.windows(member_id.len()).any(|w| w == member_id.as_bytes()));
+
+    // While unlocked, standard git add + commit work silently (no prompt).
+    git(&alice, &["add", "."]);
+    git(&alice, &["commit", "-m", "init touchid"]);
+    std::fs::write(alice.join("secret.txt"), "protected by keychain\n").unwrap();
+    git(&alice, &["add", "secret.txt"]);
+    git(&alice, &["commit", "-m", "add secret"]);
+    mlsgit(&alice, &["verify"]);
+
+    // Lock immediately zeroizes RAM agent -> git operations & verify MUST fail until unlocked.
+    mlsgit(&alice, &["lock"]);
+    let locked_err = mlsgit_try(&alice, &["verify"]).unwrap_err();
+    assert!(locked_err.contains("locked"), "expected locked error, got: {}", locked_err);
+    std::fs::write(alice.join("secret.txt"), "edit while locked\n").unwrap();
+    assert!(git_try(&alice, &["add", "secret.txt"]).is_err());
+
+    // Unlock restores RAM agent -> git add, commit, verify succeed silently again.
+    mlsgit(&alice, &["unlock", "--ttl", "60"]);
+    git(&alice, &["add", "secret.txt"]);
+    git(&alice, &["commit", "-m", "edit after unlock"]);
+    mlsgit(&alice, &["verify"]);
+
+    // Cleanly stop background agent before TempDir cleanup.
+    mlsgit(&alice, &["lock"]);
 }

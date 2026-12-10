@@ -41,6 +41,7 @@ impl MlsGitPaths {
     pub fn identity_toml(&self) -> PathBuf { self.local_dir().join("identity.toml") }
     pub fn gpg_wrapper(&self) -> PathBuf { self.local_dir().join("gpg-sign.sh") }
     pub fn sync_lock(&self) -> PathBuf { self.local_dir().join("sync.lock") }
+    pub fn agent_sock(&self) -> PathBuf { self.local_dir().join("agent.sock") }
     pub fn cache_dir(&self) -> PathBuf { self.local_dir().join("cache") }
 
     pub fn cache_plain(&self, file_path: &str) -> PathBuf {

@@ -14,6 +14,7 @@ pub fn join(
     root: &Path,
     name: Option<&str>,
     expect_member_fp: Option<&str>,
+    require_touchid: bool,
 ) -> anyhow::Result<()> {
     let paths = MlsGitPaths::new(root);
     if !paths.config_toml().exists() {
@@ -22,7 +23,7 @@ pub fn join(
 
     if !paths.identity_toml().exists() {
         let name = name.ok_or_else(|| anyhow::anyhow!("--name is required for initial join"))?;
-        phase1_request(root, &paths, name)
+        phase1_request(root, &paths, name, require_touchid)
     } else {
         let identity = LocalIdentity::read(&paths.identity_toml())?;
         if !identity.group_id.is_empty() {
@@ -32,8 +33,13 @@ pub fn join(
     }
 }
 
-/// Phase 1: generate KeyPackage in local SQLite store and commit it on `welcome/<member_id>`.
-fn phase1_request(root: &Path, paths: &MlsGitPaths, name: &str) -> anyhow::Result<()> {
+/// Phase 1: generate KeyPackage in encrypted local SQLite store and commit it on `welcome/<member_id>`.
+fn phase1_request(
+    root: &Path,
+    paths: &MlsGitPaths,
+    name: &str,
+    require_touchid: bool,
+) -> anyhow::Result<()> {
     std::fs::create_dir_all(paths.local_dir())?;
     std::fs::create_dir_all(paths.pending_dir())?;
 
@@ -43,7 +49,8 @@ fn phase1_request(root: &Path, paths: &MlsGitPaths, name: &str) -> anyhow::Resul
         name: name.to_string(),
     };
 
-    let provider = SqliteProvider::open(&paths.mls_sqlite())?;
+    let (keychain_account, storage_key) = crate::keychain::create_and_store_key()?;
+    let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
     let keys = mls::generate_signing_keys(&provider)?;
     let kp_bytes = mls::generate_key_package(&provider, &keys, &cred)?;
     let fp = key_package_fingerprint(&kp_bytes);
@@ -54,6 +61,8 @@ fn phase1_request(root: &Path, paths: &MlsGitPaths, name: &str) -> anyhow::Resul
         name: name.to_string(),
         group_id: String::new(),
         public_key: B64.encode(keys.public()),
+        keychain_account,
+        require_touchid,
         evicted_at_epoch: None,
         max_verified_epoch: 0,
     }
@@ -123,12 +132,27 @@ fn phase2_complete(
             )
         })?;
 
+    // Resolve storage key (prompting biometric if Touch ID mode was chosen at Phase 1).
+    let storage_key = if identity.require_touchid {
+        crate::keychain::authenticate_user("Complete mlsgit join and unlock repository keys")?;
+        let key = crate::keychain::load_from_keychain(&identity.keychain_account)?;
+        crate::keychain::spawn_unlock_agent(
+            root,
+            paths,
+            &key,
+            crate::keychain::DEFAULT_UNLOCK_TTL_SECS,
+        )?;
+        key
+    } else {
+        crate::keychain::resolve_storage_key(paths, &identity)?
+    };
+
     // Snapshot mls.sqlite so a failed mutual-auth fingerprint check leaves joiner state intact.
     let db_bak = paths.local_dir().join("mls.sqlite.join.bak");
     std::fs::copy(paths.mls_sqlite(), &db_bak)?;
 
     // Join the OpenMLS group using the private KeyPackage stored in mls.sqlite.
-    let provider = SqliteProvider::open(&paths.mls_sqlite())?;
+    let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
     let mut group = match mls::join_from_welcome(&provider, &welcome_bytes) {
         Ok(g) => g,
         Err(e) => {

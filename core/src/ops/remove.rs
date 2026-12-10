@@ -18,7 +18,11 @@ pub fn remove(root: &Path, member_id: &str, reencrypt: bool) -> anyhow::Result<(
         anyhow::bail!("cannot remove yourself from the group");
     }
 
-    let provider = SqliteProvider::open(&paths.mls_sqlite())?;
+    if identity.require_touchid {
+        crate::keychain::authenticate_user(&format!("Remove member {} from mlsgit group", member_id))?;
+    }
+    let storage_key = crate::keychain::resolve_storage_key(&paths, &identity)?;
+    let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
     let mut group = mls::load_group(&provider, &group_id)?;
     let old_epoch = group.epoch().as_u64();
     let main_branch = super::ensure_ready_for_epoch_change(root, &paths, old_epoch)?;

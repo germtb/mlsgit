@@ -14,7 +14,8 @@ pub fn update(root: &Path) -> anyhow::Result<()> {
     let group_id = config.group_id_bytes()?;
     let identity = LocalIdentity::read(&paths.identity_toml())?;
 
-    let provider = SqliteProvider::open(&paths.mls_sqlite())?;
+    let storage_key = crate::keychain::resolve_storage_key(&paths, &identity)?;
+    let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
     let mut group = mls::load_group(&provider, &group_id)?;
     let old_epoch = group.epoch().as_u64();
     let main_branch = super::ensure_ready_for_epoch_change(root, &paths, old_epoch)?;

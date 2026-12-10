@@ -49,6 +49,10 @@ pub struct LocalIdentity {
     pub group_id: String, // standard base64; populated on init or join phase 2
     pub public_key: String, // standard base64 of raw 32-byte Ed25519 public key
     #[serde(default)]
+    pub keychain_account: String, // account ID in OS Keychain holding the 32-byte SQLite key
+    #[serde(default)]
+    pub require_touchid: bool, // if true, require `mlsgit unlock` (biometric) before key access
+    #[serde(default)]
     pub evicted_at_epoch: Option<u64>,
     #[serde(default)]
     pub max_verified_epoch: u64,

@@ -5,7 +5,8 @@ End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://epri
 - **`SGitChar` encrypted deltas:** Text edits are stored as append-only encrypted char-level deltas (binary files whole) with AES-256-GCM + AAD, sealed by a domain-separated SHA-256 Merkle root.
 - **MLS for group key lifecycle:** Dynamic add/remove, forward secrecy after removal, and PCS leaf key rotation (`mlsgit update`).
 - **Git as the MLS Delivery Service:** `KeyPackage`s, HPKE-encrypted `Welcome`s, and `Commit`s travel inside the repo over standard `git push`/`git pull` — no external key server required.
-- **Silent & agent-proof Git workflow:** Once initialized/joined, day-to-day `git add`, `git commit` (even `--no-verify`), `git diff`, `git pull`, `git merge`, `git rebase`, `git cherry-pick`, and `git push` work natively. Every commit is validated against plaintext leaks and sealed in its `gpgsig` header, with a `pre-push` airlock as the final safeguard.
+- **OS Keychain & biometric unlock:** Local `.git/mlsgit/mls.sqlite` is encrypted at rest (AES-256-GCM-SIV) under a key stored in macOS Keychain, Linux Secret Service, or Windows Credential Manager. Pass `--touchid` (or run `mlsgit lock`/`unlock`) for Touch ID / biometric-gated sessions cached in a RAM-only agent so coding agents keep working silently.
+- **Silent & agent-proof Git workflow:** Once initialized/joined (and unlocked if using `--touchid`), day-to-day `git add`, `git commit` (even `--no-verify`), `git diff`, `git pull`, `git merge`, `git rebase`, `git cherry-pick`, and `git push` work natively. Every commit is validated against plaintext leaks and sealed in its `gpgsig` header, with a `pre-push` airlock and stateless `mlsgit audit` for CI/servers.
 
 See [docs/design.md](docs/design.md) for the full specification and threat model.
 
@@ -61,9 +62,11 @@ mlsgit verify [rev]
 
 | Command | Description |
 |---|---|
-| `mlsgit init --name <name>` | Initialize mlsgit (OpenMLS group at epoch 0 + git filters/hooks) |
-| `mlsgit join --name <name>` | Publish KeyPackage on `welcome/<member-id>` (phase 1) |
-| `mlsgit join` | Process Welcome, join group, decrypt history, install git config/hooks (phase 2) |
+| `mlsgit init --name <name> [--touchid]` | Initialize mlsgit (encrypted OpenMLS store + OS Keychain key + git filters/hooks) |
+| `mlsgit join --name <name> [--touchid]` | Publish KeyPackage on `welcome/<member-id>` (phase 1) |
+| `mlsgit join [--expect-member-fp <fp>]` | Process Welcome, verify welcomer fp, join group, decrypt history (phase 2) |
+| `mlsgit unlock [--ttl <secs>]` | Biometric / Touch ID unlock into a RAM-only session agent (default 8h) |
+| `mlsgit lock` | Zeroize RAM agent immediately and require `mlsgit unlock` on next access |
 | `mlsgit review` | List pending and welcomed (awaiting join) requests with KeyPackage fingerprints |
 | `mlsgit welcome <member-id>` | Approve pending KeyPackage and deliver Welcome |
 | `mlsgit remove <member-id> [--reencrypt]` | Remove member and advance epoch for forward secrecy |

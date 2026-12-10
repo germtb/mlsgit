@@ -17,6 +17,9 @@ enum Commands {
         /// Display name for your member credential
         #[arg(long)]
         name: String,
+        /// Require Touch ID / biometric `mlsgit unlock` before key access
+        #[arg(long)]
+        touchid: bool,
     },
     /// Request to join (with --name) or complete join after welcome
     Join {
@@ -26,7 +29,18 @@ enum Commands {
         /// Expected signing-key fingerprint of an existing member (blocks rogue-Welcome injection)
         #[arg(long)]
         expect_member_fp: Option<String>,
+        /// Require Touch ID / biometric `mlsgit unlock` before key access
+        #[arg(long)]
+        touchid: bool,
     },
+    /// Unlock repository keys via Touch ID / biometric into a RAM-only session agent
+    Unlock {
+        /// Session duration in seconds before keys auto-zeroize (default: 28800 = 8h)
+        #[arg(long, default_value_t = mlsgit_core::keychain::DEFAULT_UNLOCK_TTL_SECS)]
+        ttl: u64,
+    },
+    /// Immediately zeroize cached RAM keys and require `mlsgit unlock` on next access
+    Lock,
     /// List pending and welcomed (awaiting join) requests with KeyPackage fingerprints
     Review,
     /// Approve a pending member into the MLS group
@@ -91,6 +105,11 @@ enum FilterCommands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         _args: Vec<String>,
     },
+    /// Internal RAM-only unlock agent (reads hex storage key from stdin)
+    Agent {
+        #[arg(long, default_value_t = mlsgit_core::keychain::DEFAULT_UNLOCK_TTL_SECS)]
+        ttl: u64,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -98,11 +117,14 @@ fn main() -> anyhow::Result<()> {
     let root = mlsgit_core::git::find_git_root(None)?;
 
     match cli.command {
-        Commands::Init { name } => mlsgit_core::ops::init::init(&root, &name),
+        Commands::Init { name, touchid } => mlsgit_core::ops::init::init(&root, &name, touchid),
         Commands::Join {
             name,
             expect_member_fp,
-        } => mlsgit_core::ops::join::join(&root, name.as_deref(), expect_member_fp.as_deref()),
+            touchid,
+        } => mlsgit_core::ops::join::join(&root, name.as_deref(), expect_member_fp.as_deref(), touchid),
+        Commands::Unlock { ttl } => mlsgit_core::ops::unlock::unlock(&root, ttl),
+        Commands::Lock => mlsgit_core::ops::unlock::lock(&root),
         Commands::Review => mlsgit_core::ops::review::review(&root),
         Commands::Welcome { member_id } => mlsgit_core::ops::welcome::welcome(&root, &member_id),
         Commands::Remove {
@@ -176,6 +198,12 @@ fn main() -> anyhow::Result<()> {
                     let mut stdin = String::new();
                     std::io::stdin().read_to_string(&mut stdin)?;
                     mlsgit_core::ops::pre_push::pre_push(&root, &stdin)
+                }
+                FilterCommands::Agent { ttl } => {
+                    let mut hex_line = String::new();
+                    std::io::stdin().read_to_string(&mut hex_line)?;
+                    let key = mlsgit_core::keychain::parse_key_hex(hex_line.trim())?;
+                    mlsgit_core::keychain::agent_serve(&paths, key, ttl)
                 }
             }
         }

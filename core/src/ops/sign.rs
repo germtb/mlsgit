@@ -68,7 +68,8 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
         anyhow::bail!("empty tree: nothing to seal");
     }
 
-    let provider = SqliteProvider::open(&paths.mls_sqlite())?;
+    let storage_key = crate::keychain::resolve_storage_key(&paths, &identity)?;
+    let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
     let keys = mls::load_signing_keys(&provider, &identity.public_key_bytes()?)?;
 
     let payload = seal_payload(

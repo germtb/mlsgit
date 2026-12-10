@@ -83,7 +83,13 @@ fn load_active_member_ids(paths: &MlsGitPaths) -> HashSet<String> {
     let Ok(gid) = config.group_id_bytes() else {
         return HashSet::new();
     };
-    let Ok(provider) = SqliteProvider::open(&paths.mls_sqlite()) else {
+    let Ok(identity) = crate::config::LocalIdentity::read(&paths.identity_toml()) else {
+        return HashSet::new();
+    };
+    let Ok(storage_key) = crate::keychain::resolve_storage_key(paths, &identity) else {
+        return HashSet::new();
+    };
+    let Ok(provider) = SqliteProvider::open(&paths.mls_sqlite(), &storage_key) else {
         return HashSet::new();
     };
     let Ok(group) = mls::load_group(&provider, &gid) else {

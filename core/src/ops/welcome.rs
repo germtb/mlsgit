@@ -18,7 +18,11 @@ pub fn welcome(root: &Path, member_id: &str) -> anyhow::Result<()> {
     let (kp_bytes, remote_branch) = fetch_pending_kp(root, &paths, member_id)?;
     let fp = key_package_fingerprint(&kp_bytes);
 
-    let provider = SqliteProvider::open(&paths.mls_sqlite())?;
+    if identity.require_touchid {
+        crate::keychain::authenticate_user(&format!("Approve member {} into mlsgit group", member_id))?;
+    }
+    let storage_key = crate::keychain::resolve_storage_key(&paths, &identity)?;
+    let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
     let mut group = mls::load_group(&provider, &group_id)?;
     let old_epoch = group.epoch().as_u64();
     let main_branch = super::ensure_ready_for_epoch_change(root, &paths, old_epoch)?;

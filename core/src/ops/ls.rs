@@ -13,7 +13,8 @@ pub fn ls(root: &Path) -> anyhow::Result<()> {
     let group_id = config.group_id_bytes()?;
     let identity = LocalIdentity::read(&paths.identity_toml())?;
 
-    let provider = SqliteProvider::open(&paths.mls_sqlite())?;
+    let storage_key = crate::keychain::resolve_storage_key(&paths, &identity)?;
+    let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
     let group = mls::load_group(&provider, &group_id)?;
     let roster = mls::roster(&group)?;
     let awaiting = awaiting_join_ids(root, &paths);

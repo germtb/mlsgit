@@ -76,7 +76,8 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool) -> anyhow::Result<
     }
 
     // Look up signer strictly in the authenticated OpenMLS roster (zero fallbacks).
-    let provider = SqliteProvider::open(&paths.mls_sqlite())?;
+    let storage_key = crate::keychain::resolve_storage_key(&paths, &identity)?;
+    let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
     let group = mls::load_group(&provider, &local_group_id)?;
     let roster = mls::roster(&group)?;
     let signer = roster
