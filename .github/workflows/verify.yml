@@ -1,0 +1,55 @@
+name: Verify & Security Proofs
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust-tests:
+    name: Rust Unit, Proptest, Stateright, E2E & Adversarial (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --all-targets
+
+  kani:
+    name: AWS Kani Symbolic Rust Verification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install --locked kani-verifier && cargo kani setup
+      - run: cargo kani -p mlsgit-core
+
+  tamarin:
+    name: Tamarin Prover (Unbounded Symbolic Protocol Proofs)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Tamarin Prover
+        run: |
+          sudo apt-get update && sudo apt-get install -y maude graphviz curl
+          curl -sSL https://github.com/tamarin-prover/tamarin-prover/releases/download/1.12.0/tamarin-prover-1.12.0-linux-x86_64.tar.gz \
+            | sudo tar -xz -C /usr/local/bin
+      - run: tamarin-prover -c=2 --prove formal/mlsgit.spthy
+
+  cryptoverif:
+    name: CryptoVerif (Computational Game-Hopping Proofs)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install CryptoVerif
+        run: |
+          sudo apt-get update && sudo apt-get install -y opam libgmp-dev zlib1g-dev
+          opam init -y --disable-sandboxing --bare
+          opam switch create cv ocaml-system -y
+          eval $(opam env --switch=cv)
+          opam install -y cryptoverif
+      - run: |
+          eval $(opam env --switch=cv)
+          cryptoverif formal/mlsgit.ocv | grep -q "All queries proved."

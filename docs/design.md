@@ -35,12 +35,12 @@ End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://epri
 
 Unmodified upstream primitives only:
 
-- **MLS:** `openmls` + `openmls_rust_crypto` + `openmls_basic_credential` + `openmls_sqlite_storage`
+- **MLS:** `openmls` + `openmls_libcrux_crypto` (formally verified HACL*/F* crypto primitives) + `openmls_basic_credential` + `openmls_sqlite_storage`
 - **Ciphersuite:** `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519` (`0x0001`)
 - **Symmetric AEAD:** AES-256-GCM (`aes-gcm`)
 - **KDF / Hashing:** HKDF-SHA-256 (`hkdf`, `sha2`)
 - **Signatures:** Member's MLS Ed25519 signing key (verified strictly against the authenticated MLS roster)
-- **Text diffing:** `diff-match-patch` (character-level patches for UTF-8 files)
+- **Exact text diffing:** `similar` (deterministic coalesced char-level edit scripts with strict bounds + 64 MiB cap)
 
 ---
 
@@ -190,12 +190,14 @@ SHA-256("mlsgit-seal-v1\0" || group_id || 0x00 || epoch_be64 || author_id || 0x0
 
 ---
 
-## 9. Formal Verification
+## 9. Formal Verification & Assurance Stack
 
-A symbolic Dolev-Yao model of the protocol (`formal/mlsgit.spthy`) is verified with **Tamarin Prover** (`tamarin-prover --prove formal/mlsgit.spthy`):
+Verified across all four layers used for TLS 1.3, Signal, WireGuard, and RFC 9420 MLS (automated in `.github/workflows/verify.yml`):
 
-- **Executability (anti-vacuity):** `welcome`/`join`/`commit`/`verify`, `remove` + post-removal commit, and `update` (PCS) + commit all verified reachable.
-- **Confidentiality (`epoch 0`, `epoch 1`):** File plaintexts remain secret against an active malicious Git server (Tamarin directly surfaced the need for mutual welcomer authentication on `join`, now enforced via `--expect-member-fp`).
-- **Post-removal forward secrecy:** Files encrypted after a member is removed remain secret even if the removed member's keys are compromised.
-- **Post-compromise security (PCS):** Files encrypted after `mlsgit update` remain secret even if an earlier epoch secret leaked.
-- **Commit unforgeability:** Every verified file matches an exact `(author, gid, epoch, path, pt)` committed by `author` unless `author` was compromised.
+1. **Formally verified crypto primitives (`openmls_libcrux_crypto`):** Cryspen's HACL*/F*-extracted Curve25519, Ed25519, SHA-256, HKDF, and AES-GCM inside OpenMLS.
+2. **Symbolic protocol proofs — Tamarin Prover (`formal/mlsgit.spthy`, 10/10 verified):** Unbounded inductive epoch chains (`Add`, `Remove`, `Update`), delta chains, locked-laptop disk-theft safety (`Steal_Locked_Disk` without OS Keychain), post-removal forward secrecy, PCS, and commit/delta unforgeability. Directly surfaced the rogue-group Welcome injection attack (fixed via `--expect-member-fp`).
+3. **Computational cryptographic proofs — CryptoVerif (`formal/mlsgit.ocv`, all queries proved):** Concrete game-hopping advantage bounds (`Pprf`, `Penc`, `Pencctxt`) for IND-CPA left-or-right confidentiality (`query secret b [cv_bit]`) and repository unforgeability (`VerifyAccept ==> AuthorCommit`).
+4. **Rust code & concurrency verification:**
+   - **AWS Kani (`core/src/kani_proofs.rs`, 6/6 verified):** Symbolic proof of length-prefixed framing injectivity, panic/overflow-free delta application, Git OID validation, `pkt-line` roundtrip/safety, 256-bit storage key hex roundtrip, and archive header parsing directly on production Rust code.
+   - **Stateright (`core/tests/model_check.rs`):** Exhaustive BFS model checking of concurrent Git-as-DS CAS epoch races/rollbacks/evictions and `filter.mlsgit.process` deadlock-freedom.
+   - **Fuzzing & adversarial E2E (`fuzz/`, `core/tests/proptests.rs`, `cli/tests/adversarial.rs`):** 4 libFuzzer + ASAN targets, `proptest` suites, and 10 real malicious-Git-server attacks.

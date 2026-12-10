@@ -317,8 +317,49 @@ pub fn run_process(
     Ok(())
 }
 
+/// Encode one pkt-line frame into a byte vector (pure helper for Kani + `write_pkt_line`).
+pub(crate) fn encode_pkt_line(payload: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let total = payload.len().checked_add(4).ok_or("pkt-line length overflow")?;
+    if total > 65520 {
+        return Err("pkt-line payload exceeds 65516 bytes");
+    }
+    let hex_digits = b"0123456789abcdef";
+    let mut out = Vec::with_capacity(total);
+    out.push(hex_digits[(total >> 12) & 0xf]);
+    out.push(hex_digits[(total >> 8) & 0xf]);
+    out.push(hex_digits[(total >> 4) & 0xf]);
+    out.push(hex_digits[total & 0xf]);
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+/// Decode one pkt-line frame from a byte slice, returning `(Option<payload>, remaining)`.
+#[cfg(kani)]
+pub(crate) fn decode_pkt_line(input: &[u8]) -> Result<(Option<&[u8]>, &[u8]), &'static str> {
+    if input.len() < 4 {
+        return Err("truncated pkt-line header");
+    }
+    let mut len: usize = 0;
+    for &b in &input[..4] {
+        let nib = match b {
+            b'0'..=b'9' => (b - b'0') as usize,
+            b'a'..=b'f' => (b - b'a' + 10) as usize,
+            b'A'..=b'F' => (b - b'A' + 10) as usize,
+            _ => return Err("invalid hex in pkt-line length"),
+        };
+        len = (len << 4) | nib;
+    }
+    if len == 0 {
+        return Ok((None, &input[4..]));
+    }
+    if len < 4 || len > input.len() {
+        return Err("invalid or truncated pkt-line payload");
+    }
+    Ok((Some(&input[4..len]), &input[len..]))
+}
+
 /// Read one pkt-line; returns Ok(None) on flush (`0000`).
-fn read_pkt_line(reader: &mut impl std::io::Read) -> anyhow::Result<Option<Vec<u8>>> {
+pub(crate) fn read_pkt_line(reader: &mut impl std::io::Read) -> anyhow::Result<Option<Vec<u8>>> {
     let mut len_buf = [0u8; 4];
     reader.read_exact(&mut len_buf)?;
     let len = usize::from_str_radix(std::str::from_utf8(&len_buf)?, 16)?;
@@ -358,10 +399,9 @@ fn read_header_lines(reader: &mut impl std::io::Read) -> anyhow::Result<Option<V
     Ok(Some(lines))
 }
 
-fn write_pkt_line(writer: &mut impl std::io::Write, payload: &[u8]) -> anyhow::Result<()> {
-    let total = payload.len() + 4;
-    write!(writer, "{:04x}", total)?;
-    writer.write_all(payload)?;
+pub(crate) fn write_pkt_line(writer: &mut impl std::io::Write, payload: &[u8]) -> anyhow::Result<()> {
+    let encoded = encode_pkt_line(payload).map_err(|e| anyhow::anyhow!(e))?;
+    writer.write_all(&encoded)?;
     Ok(())
 }
 

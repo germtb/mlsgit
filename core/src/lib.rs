@@ -8,3 +8,6 @@ pub mod keychain;
 pub mod mls;
 pub mod ops;
 pub mod paths;
+
+#[cfg(kani)]
+mod kani_proofs;

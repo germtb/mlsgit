@@ -5,7 +5,7 @@ edition = "2021"
 
 [dependencies]
 openmls = "0.9"
-openmls_rust_crypto = "0.6"
+openmls_libcrux_crypto = "0.4"
 openmls_basic_credential = "0.6"
 openmls_sqlite_storage = "0.3"
 openmls_traits = "0.6"
@@ -31,3 +31,4 @@ cc = "1"
 [dev-dependencies]
 tempfile = "3"
 proptest = "1"
+stateright = "0.31"

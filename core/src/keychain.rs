@@ -329,15 +329,31 @@ fn key_from_test_env() -> anyhow::Result<Option<StorageKey>> {
 }
 
 pub fn parse_key_hex(hex: &str) -> anyhow::Result<StorageKey> {
+    parse_key_hex_checked(hex.as_bytes())
+        .map(Zeroizing::new)
+        .map_err(|e| anyhow::anyhow!(e))
+}
+
+pub(crate) fn parse_key_hex_checked(hex: &[u8]) -> Result<[u8; 32], &'static str> {
     if hex.len() != 64 {
-        anyhow::bail!("expected 64 hex chars for 32-byte storage key, got {}", hex.len());
+        return Err("expected 64 hex chars for 32-byte storage key");
     }
     let mut out = [0u8; 32];
-    for (i, chunk) in hex.as_bytes().chunks_exact(2).enumerate() {
-        let s = std::str::from_utf8(chunk)?;
-        out[i] = u8::from_str_radix(s, 16)?;
+    for i in 0..32 {
+        let hi = hex_nibble(hex[i * 2])?;
+        let lo = hex_nibble(hex[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
     }
-    Ok(Zeroizing::new(out))
+    Ok(out)
+}
+
+fn hex_nibble(b: u8) -> Result<u8, &'static str> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err("invalid hex character in storage key"),
+    }
 }
 
 fn set_owner_only(path: &Path) {

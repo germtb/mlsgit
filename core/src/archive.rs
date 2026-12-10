@@ -34,8 +34,12 @@ impl EpochKeyArchive {
 
     /// Read the epoch number from the 8-byte header without decrypting.
     pub fn header_epoch(data: &[u8]) -> anyhow::Result<u64> {
+        Self::header_epoch_checked(data).map_err(|e| anyhow::anyhow!(e))
+    }
+
+    pub(crate) fn header_epoch_checked(data: &[u8]) -> Result<u64, &'static str> {
         if data.len() < HEADER_SIZE {
-            anyhow::bail!("epoch_keys.enc is too short");
+            return Err("epoch_keys.enc is too short");
         }
         Ok(u64::from_be_bytes(data[..8].try_into().unwrap()))
     }

@@ -7,7 +7,7 @@ use hkdf::Hkdf;
 use openmls::prelude::tls_codec::{Deserialize, Serialize as TlsSerialize};
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
-use openmls_rust_crypto::RustCrypto;
+use openmls_libcrux_crypto::CryptoProvider as LibcruxCrypto;
 use openmls_sqlite_storage::{Codec, Connection, SqliteStorageProvider};
 use openmls_traits::signatures::Signer;
 use openmls_traits::OpenMlsProvider;
@@ -132,9 +132,9 @@ impl std::fmt::Display for EvictedError {
 
 impl std::error::Error for EvictedError {}
 
-/// OpenMLS provider backed by RustCrypto and encrypted local SQLite storage.
+/// OpenMLS provider backed by formally verified libcrux crypto (HACL*/F*) and encrypted local SQLite storage.
 pub struct SqliteProvider {
-    crypto: RustCrypto,
+    crypto: LibcruxCrypto,
     storage: SqliteStorageProvider<EncryptedJsonCodec, Connection>,
     prev_key: Option<StorageKey>,
 }
@@ -148,6 +148,8 @@ impl SqliteProvider {
         let prev_key = ACTIVE_STORAGE_KEY
             .with(|slot| slot.borrow_mut().replace(Zeroizing::new(**storage_key)));
 
+        let crypto = LibcruxCrypto::new()
+            .map_err(|e| anyhow::anyhow!("libcrux crypto init failed: {:?}", e))?;
         let conn = Connection::open(db_path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let mut storage = SqliteStorageProvider::<EncryptedJsonCodec, Connection>::new(conn);
@@ -156,7 +158,7 @@ impl SqliteProvider {
             anyhow::bail!("MLS sqlite migration failed: {}", e);
         }
         Ok(Self {
-            crypto: RustCrypto::default(),
+            crypto,
             storage,
             prev_key,
         })
@@ -171,8 +173,8 @@ impl Drop for SqliteProvider {
 }
 
 impl OpenMlsProvider for SqliteProvider {
-    type CryptoProvider = RustCrypto;
-    type RandProvider = RustCrypto;
+    type CryptoProvider = LibcruxCrypto;
+    type RandProvider = LibcruxCrypto;
     type StorageProvider = SqliteStorageProvider<EncryptedJsonCodec, Connection>;
 
     fn storage(&self) -> &Self::StorageProvider {
@@ -322,7 +324,8 @@ pub fn parse_key_package(
 
 /// Inspect a KeyPackage without requiring a local SQLite provider (for `review`).
 pub fn inspect_key_package(kp_bytes: &[u8]) -> anyhow::Result<MemberCredential> {
-    let crypto = RustCrypto::default();
+    let crypto = LibcruxCrypto::new()
+        .map_err(|e| anyhow::anyhow!("libcrux crypto init failed: {:?}", e))?;
     let kp_in = KeyPackageIn::tls_deserialize_exact(kp_bytes)
         .map_err(|e| anyhow::anyhow!("invalid KeyPackage encoding: {}", e))?;
     let kp = kp_in

@@ -278,11 +278,15 @@ impl CommitSeal {
     }
 }
 
-fn is_valid_git_oid(oid: &str) -> bool {
+pub(crate) fn is_valid_git_oid(oid: &str) -> bool {
+    is_valid_git_oid_bytes(oid.as_bytes())
+}
+
+pub(crate) fn is_valid_git_oid_bytes(oid: &[u8]) -> bool {
     (oid.len() == 40 || oid.len() == 64)
         && oid
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            .iter()
+            .all(|&b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Parsed fields of a raw Git commit object (from `git cat-file commit` or `gpg.program` stdin).
@@ -295,8 +299,11 @@ pub struct ParsedCommit {
 
 /// Parse a raw Git commit object strictly, rejecting duplicate `tree`/`gpgsig` or malformed OIDs.
 pub fn parse_git_commit(raw: &[u8]) -> anyhow::Result<ParsedCommit> {
-    let text = std::str::from_utf8(raw)
-        .map_err(|_| anyhow::anyhow!("git commit object is not valid UTF-8"))?;
+    parse_git_commit_checked(raw).map_err(|e| anyhow::anyhow!(e))
+}
+
+pub(crate) fn parse_git_commit_checked(raw: &[u8]) -> Result<ParsedCommit, &'static str> {
+    let text = std::str::from_utf8(raw).map_err(|_| "git commit object is not valid UTF-8")?;
 
     // Split headers and body at the first blank line (`\n\n`).
     let (headers_str, body_with_sep) = match text.find("\n\n") {
@@ -321,7 +328,7 @@ pub fn parse_git_commit(raw: &[u8]) -> anyhow::Result<ParsedCommit> {
         }
         if let Some(rest) = line.strip_prefix("gpgsig ") {
             if gpgsig_lines.is_some() {
-                anyhow::bail!("commit contains duplicate `gpgsig` headers");
+                return Err("commit contains duplicate `gpgsig` headers");
             }
             in_gpgsig = true;
             gpgsig_lines = Some(vec![rest.to_string()]);
@@ -329,24 +336,24 @@ pub fn parse_git_commit(raw: &[u8]) -> anyhow::Result<ParsedCommit> {
         }
         if let Some(oid) = line.strip_prefix("tree ") {
             if tree.is_some() {
-                anyhow::bail!("commit contains duplicate `tree` headers");
+                return Err("commit contains duplicate `tree` headers");
             }
             let oid = oid.trim();
             if !is_valid_git_oid(oid) {
-                anyhow::bail!("commit has invalid `tree` OID '{}'", oid);
+                return Err("commit has invalid `tree` OID");
             }
             tree = Some(oid.to_string());
         } else if let Some(oid) = line.strip_prefix("parent ") {
             let oid = oid.trim();
             if !is_valid_git_oid(oid) {
-                anyhow::bail!("commit has invalid `parent` OID '{}'", oid);
+                return Err("commit has invalid `parent` OID");
             }
             parents.push(oid.to_string());
         }
         unsigned_headers.push(line);
     }
 
-    let tree = tree.ok_or_else(|| anyhow::anyhow!("git commit missing `tree` header"))?;
+    let tree = tree.ok_or("git commit missing `tree` header")?;
     let mut unsigned_payload = unsigned_headers.join("\n");
     unsigned_payload.push_str(body_with_sep);
 

@@ -98,37 +98,41 @@ pub fn compute_ops(old_text: &str, new_text: &str) -> Vec<EditOp> {
 
 /// Apply an exact edit script with strict bounds, UTF-8, and output-size checks (zero panics).
 pub fn apply_ops(old_bytes: &[u8], ops: &[EditOp]) -> anyhow::Result<Vec<u8>> {
+    apply_ops_checked(old_bytes, ops).map_err(|e| anyhow::anyhow!(e))
+}
+
+pub(crate) fn apply_ops_checked(old_bytes: &[u8], ops: &[EditOp]) -> Result<Vec<u8>, &'static str> {
+    let out = apply_ops_bytes(old_bytes, ops)?;
+    std::str::from_utf8(&out).map_err(|_| "reconstructed delta output is not valid UTF-8")?;
+    Ok(out)
+}
+
+pub(crate) fn apply_ops_bytes(old_bytes: &[u8], ops: &[EditOp]) -> Result<Vec<u8>, &'static str> {
     let mut out = Vec::with_capacity(old_bytes.len().min(MAX_RECONSTRUCTED_BYTES));
     let mut pos: usize = 0;
 
     for op in ops {
         match op {
             EditOp::Equal(n) => {
-                let end = pos
-                    .checked_add(*n)
-                    .ok_or_else(|| anyhow::anyhow!("delta Equal offset overflow"))?;
-                let slice = old_bytes
-                    .get(pos..end)
-                    .ok_or_else(|| anyhow::anyhow!("delta Equal out of bounds"))?;
+                let end = pos.checked_add(*n).ok_or("delta Equal offset overflow")?;
+                let slice = old_bytes.get(pos..end).ok_or("delta Equal out of bounds")?;
                 if out.len().saturating_add(slice.len()) > MAX_RECONSTRUCTED_BYTES {
-                    anyhow::bail!("reconstructed file exceeds maximum allowed size");
+                    return Err("reconstructed file exceeds maximum allowed size");
                 }
                 out.extend_from_slice(slice);
                 pos = end;
             }
             EditOp::Delete(n) => {
-                let end = pos
-                    .checked_add(*n)
-                    .ok_or_else(|| anyhow::anyhow!("delta Delete offset overflow"))?;
+                let end = pos.checked_add(*n).ok_or("delta Delete offset overflow")?;
                 if end > old_bytes.len() {
-                    anyhow::bail!("delta Delete out of bounds");
+                    return Err("delta Delete out of bounds");
                 }
                 pos = end;
             }
             EditOp::Insert(s) => {
                 let bytes = s.as_bytes();
                 if out.len().saturating_add(bytes.len()) > MAX_RECONSTRUCTED_BYTES {
-                    anyhow::bail!("reconstructed file exceeds maximum allowed size");
+                    return Err("reconstructed file exceeds maximum allowed size");
                 }
                 out.extend_from_slice(bytes);
             }
@@ -136,15 +140,8 @@ pub fn apply_ops(old_bytes: &[u8], ops: &[EditOp]) -> anyhow::Result<Vec<u8>> {
     }
 
     if pos != old_bytes.len() {
-        anyhow::bail!(
-            "delta did not cover full source ({} of {} bytes consumed)",
-            pos,
-            old_bytes.len()
-        );
+        return Err("delta did not cover full source");
     }
-    // Verify reconstructed bytes remain valid UTF-8.
-    std::str::from_utf8(&out)
-        .map_err(|_| anyhow::anyhow!("reconstructed delta output is not valid UTF-8"))?;
     Ok(out)
 }
 
