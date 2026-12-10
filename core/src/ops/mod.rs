@@ -1,49 +1,59 @@
-pub mod attach;
-pub mod audit;
-pub mod backup;
-pub mod init;
-pub mod join;
-pub mod ls;
-pub mod pre_commit;
-pub mod pre_push;
-pub mod remove;
-pub mod review;
-pub mod sign;
-pub mod sync;
-pub mod unlock;
-pub mod update;
-pub mod verify;
-pub mod welcome;
+pub mod group;
+pub mod hooks;
+pub mod integrity;
+pub mod session;
 
 use std::path::Path;
 
-use crate::git;
-use crate::paths::MlsGitPaths;
+use openmls::prelude::MlsGroup;
+use openmls_basic_credential::SignatureKeyPair;
 
-/// Stage `.mlsgit/` (plus optional extra paths) and commit (auto-sealed via `gpg.program`).
-pub(crate) fn commit_sealed(root: &Path, extra_paths: &[&str], message: &str) -> anyhow::Result<()> {
-    git::git_run(root, &["add", ".mlsgit/"])?;
-    for p in extra_paths {
-        git::git_run(root, &["add", p])?;
-    }
-    if git::git_run(root, &["diff", "--cached", "--quiet"]).is_ok() {
-        return Ok(());
-    }
-    git::git_run(root, &["commit", "-m", message])?;
-    Ok(())
-}
+use crate::archive::EpochKeyArchive;
+use crate::config::{LocalIdentity, RepoConfig};
+use crate::filter;
+use crate::git;
+use crate::mls::{self, SqliteProvider};
+use crate::paths::MlsGitPaths;
 
 /// True if the repo has a configured `origin` remote.
 pub(crate) fn has_origin(root: &Path) -> bool {
     git::git_run(root, &["remote", "get-url", "origin"]).is_ok()
 }
 
-/// Ensure the caller is on the main branch and has no unprocessed commits on disk.
-pub(crate) fn ensure_ready_for_epoch_change(
+/// Shared atomic CAS epoch-advancement engine for `welcome`, `remove`, and `update`.
+/// Snapshots `mls.sqlite` + `HEAD`, runs `mutate`, updates `commits/` + `epoch_keys.enc`,
+/// seals, commits, and CAS-pushes `main` (rolling back atomically on concurrent push conflict).
+pub(crate) fn advance_epoch<T, F>(
     root: &Path,
-    paths: &MlsGitPaths,
-    local_epoch: u64,
-) -> anyhow::Result<String> {
+    touchid_prompt: Option<&str>,
+    commit_msg: &str,
+    mutate: F,
+) -> anyhow::Result<(u64, Vec<u8>, Vec<u8>, T)>
+where
+    F: FnOnce(
+        &SqliteProvider,
+        &mut MlsGroup,
+        &SignatureKeyPair,
+        &MlsGitPaths,
+        &[u8],
+    ) -> anyhow::Result<(Vec<u8>, u64, T)>,
+{
+    let paths = MlsGitPaths::new(root);
+    let config = RepoConfig::read(&paths.config_toml())?;
+    let group_id = config.group_id_bytes()?;
+    let identity = LocalIdentity::read(&paths.identity_toml())?;
+
+    if identity.require_touchid {
+        if let Some(prompt) = touchid_prompt {
+            crate::keychain::authenticate_user(prompt)?;
+        }
+    }
+    let storage_key = crate::keychain::resolve_storage_key(&paths, &identity)?;
+    let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
+    let mut group = mls::load_group(&provider, &group_id)?;
+    let old_epoch = group.epoch().as_u64();
+
+    // Require main branch and up-to-date local epoch before mutating group state.
     let branch = git::get_current_branch(root)?;
     let main_branch = git::get_main_branch(root)?;
     if branch != main_branch {
@@ -54,19 +64,59 @@ pub(crate) fn ensure_ready_for_epoch_change(
         );
     }
     if let Some(&latest) = paths.list_commit_epochs()?.last() {
-        if latest > local_epoch {
+        if latest > old_epoch {
             anyhow::bail!(
                 "local MLS state is at epoch {} behind repo epoch {}; run `mlsgit sync` first",
-                local_epoch,
+                old_epoch,
                 latest
             );
         }
     }
-    Ok(main_branch)
+
+    let keys = mls::load_signing_keys(&provider, &identity.public_key_bytes()?)?;
+    let old_secret = mls::export_epoch_secret(&provider, &group)?;
+    let mut archive = EpochKeyArchive::decrypt(
+        &std::fs::read(paths.epoch_keys())?,
+        &group_id,
+        old_epoch,
+        &old_secret,
+    )?;
+
+    let guard = EpochRollbackGuard::begin(root, &paths)?;
+    let (commit_bytes, new_epoch, extra) = mutate(&provider, &mut group, &keys, &paths, &group_id)?;
+    let new_secret = mls::export_epoch_secret(&provider, &group)?;
+
+    archive.insert(new_epoch, new_secret.clone());
+    std::fs::create_dir_all(paths.commits_dir())?;
+    std::fs::write(paths.commit_file(new_epoch), &commit_bytes)?;
+    std::fs::write(
+        paths.epoch_keys(),
+        archive.encrypt(&group_id, new_epoch, &new_secret)?,
+    )?;
+
+    filter::cache_invalidate_all(&paths)?;
+
+    // Stage .mlsgit/ (and any re-encrypted files already updated in index) and commit (gpgsig-sealed).
+    git::git_run(root, &["add", ".mlsgit/"])?;
+    if git::git_run(root, &["diff", "--cached", "--quiet"]).is_err() {
+        git::git_run(root, &["commit", "-m", commit_msg])?;
+    }
+
+    if has_origin(root) {
+        if let Err(e) = git::git_run(root, &["push", "origin", &main_branch]) {
+            guard.rollback();
+            anyhow::bail!(
+                "push to origin/{} rejected (concurrent update?): {}\nRolled back local state; run `mlsgit sync` and retry.",
+                main_branch,
+                e
+            );
+        }
+    }
+    guard.commit();
+    Ok((new_epoch, new_secret, keys.to_public_vec(), extra))
 }
 
-/// Snapshot mls.sqlite and HEAD before an epoch change so failed CAS pushes roll back cleanly.
-pub(crate) struct EpochRollbackGuard {
+struct EpochRollbackGuard {
     root: std::path::PathBuf,
     db_path: std::path::PathBuf,
     bak_path: std::path::PathBuf,
@@ -75,26 +125,25 @@ pub(crate) struct EpochRollbackGuard {
 }
 
 impl EpochRollbackGuard {
-    pub fn begin(root: &Path, paths: &MlsGitPaths) -> anyhow::Result<Self> {
+    fn begin(root: &Path, paths: &MlsGitPaths) -> anyhow::Result<Self> {
         let db_path = paths.mls_sqlite();
         let bak_path = paths.state_dir().join("mls.sqlite.bak");
         std::fs::copy(&db_path, &bak_path)?;
-        let old_head = git::head_commit(root);
         Ok(Self {
             root: root.to_path_buf(),
             db_path,
             bak_path,
-            old_head,
+            old_head: git::head_commit(root),
             committed: false,
         })
     }
 
-    pub fn commit(mut self) {
+    fn commit(mut self) {
         self.committed = true;
         let _ = std::fs::remove_file(&self.bak_path);
     }
 
-    pub fn rollback(mut self) {
+    fn rollback(mut self) {
         self.committed = true;
         let _ = std::fs::copy(&self.bak_path, &self.db_path);
         let _ = std::fs::remove_file(&self.bak_path);

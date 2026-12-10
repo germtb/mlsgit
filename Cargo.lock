@@ -2009,26 +2009,40 @@ dependencies = [
  "argon2",
  "base64",
  "cc",
- "ed25519-dalek",
  "hkdf 0.12.4",
  "keyring",
+ "mlsgit-tcb",
  "openmls",
  "openmls_basic_credential",
  "openmls_libcrux_crypto",
  "openmls_sqlite_storage",
  "openmls_traits",
  "proptest",
- "rand 0.8.5",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "similar",
  "stateright",
  "tempfile",
  "tls_codec",
  "toml 0.8.23",
  "zeroize",
+]
+
+[[package]]
+name = "mlsgit-tcb"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "base64",
+ "ed25519-dalek",
+ "hkdf 0.12.4",
+ "rand 0.8.5",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "similar",
 ]
 
 [[package]]

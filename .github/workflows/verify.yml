@@ -11,20 +11,20 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --all-targets
 
   kani:
-    name: AWS Kani Symbolic Rust Verification
+    name: AWS Kani Symbolic Rust Verification (TCB + Core)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo install --locked kani-verifier && cargo kani setup
-      - run: cargo kani -p mlsgit-core
+      - run: cargo kani -p mlsgit-tcb && cargo kani -p mlsgit-core
 
   tamarin:
     name: Tamarin Prover (Unbounded Symbolic Protocol Proofs)

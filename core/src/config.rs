@@ -3,16 +3,15 @@ use std::path::Path;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 1;
-pub const DELTA_SEPARATOR: &str = "\n---MLSGIT-DELTA---\n";
-pub const DEFAULT_COMPACTION_THRESHOLD: usize = 50;
-pub const MLS_CIPHERSUITE_ID: u16 = 0x0001;
+pub use mlsgit_tcb::{
+    DEFAULT_COMPACTION_THRESHOLD, DELTA_SEPARATOR, MLS_CIPHERSUITE_ID, PROTOCOL_VERSION,
+};
 
 /// Tracked repository configuration (.mlsgit/config.toml).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoConfig {
     pub version: u32,
-    pub group_id: String, // standard base64 of 16 random bytes
+    pub group_id: String,
     pub cipher_suite: u16,
     pub compaction_threshold: usize,
 }
@@ -41,17 +40,17 @@ impl RepoConfig {
     }
 }
 
-/// Local untracked member identity (.git/mlsgit/identity.toml).
+/// Local untracked member identity (~/.mlsgit/groups/<gid>/identity.toml).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalIdentity {
     pub member_id: String,
     pub name: String,
-    pub group_id: String, // standard base64; populated on init or join phase 2
-    pub public_key: String, // standard base64 of raw 32-byte Ed25519 public key
+    pub group_id: String,
+    pub public_key: String,
     #[serde(default)]
-    pub keychain_account: String, // account ID in OS Keychain holding the 32-byte SQLite key
+    pub keychain_account: String,
     #[serde(default)]
-    pub require_touchid: bool, // if true, require `mlsgit unlock` (biometric) before key access
+    pub require_touchid: bool,
     #[serde(default)]
     pub evicted_at_epoch: Option<u64>,
     #[serde(default)]
@@ -73,9 +72,5 @@ impl LocalIdentity {
 
     pub fn public_key_bytes(&self) -> anyhow::Result<Vec<u8>> {
         Ok(B64.decode(&self.public_key)?)
-    }
-
-    pub fn group_id_bytes(&self) -> anyhow::Result<Vec<u8>> {
-        Ok(B64.decode(&self.group_id)?)
     }
 }

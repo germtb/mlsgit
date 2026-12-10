@@ -141,34 +141,41 @@ fn main() -> anyhow::Result<()> {
     let root = mlsgit_core::git::find_git_root(None)?;
 
     match cli.command {
-        Commands::Init { name, touchid } => mlsgit_core::ops::init::init(&root, &name, touchid),
+        Commands::Init { name, touchid } => mlsgit_core::ops::group::init(&root, &name, touchid),
         Commands::Join {
             name,
             expect_member_fp,
             touchid,
-        } => mlsgit_core::ops::join::join(&root, name.as_deref(), expect_member_fp.as_deref(), touchid),
-        Commands::Attach => mlsgit_core::ops::attach::attach(&root),
+        } => mlsgit_core::ops::group::join(
+            &root,
+            name.as_deref(),
+            expect_member_fp.as_deref(),
+            touchid,
+        ),
+        Commands::Attach => mlsgit_core::ops::session::attach(&root),
         Commands::Backup { out, passphrase } => {
-            mlsgit_core::ops::backup::backup(&root, &out, passphrase.as_deref())
+            mlsgit_core::ops::session::backup(&root, &out, passphrase.as_deref())
         }
         Commands::Restore {
             backup_file,
             passphrase,
             touchid,
-        } => mlsgit_core::ops::backup::restore(&root, &backup_file, passphrase.as_deref(), touchid),
-        Commands::Unlock { ttl } => mlsgit_core::ops::unlock::unlock(&root, ttl),
-        Commands::Lock => mlsgit_core::ops::unlock::lock(&root),
-        Commands::Review => mlsgit_core::ops::review::review(&root),
-        Commands::Welcome { member_id } => mlsgit_core::ops::welcome::welcome(&root, &member_id),
+        } => mlsgit_core::ops::session::restore(&root, &backup_file, passphrase.as_deref(), touchid),
+        Commands::Unlock { ttl } => mlsgit_core::ops::session::unlock(&root, ttl),
+        Commands::Lock => mlsgit_core::ops::session::lock(&root),
+        Commands::Review => mlsgit_core::ops::group::review(&root),
+        Commands::Welcome { member_id } => mlsgit_core::ops::group::welcome(&root, &member_id),
         Commands::Remove {
             member_id,
             reencrypt,
-        } => mlsgit_core::ops::remove::remove(&root, &member_id, reencrypt),
-        Commands::Update => mlsgit_core::ops::update::update(&root),
-        Commands::Ls => mlsgit_core::ops::ls::ls(&root),
-        Commands::Verify { rev } => mlsgit_core::ops::verify::verify_revision(&root, &rev, true),
-        Commands::Audit { rev_range } => mlsgit_core::ops::audit::audit(&root, &rev_range).map(|_| ()),
-        Commands::Sync => mlsgit_core::ops::sync::sync(&root),
+        } => mlsgit_core::ops::group::remove(&root, &member_id, reencrypt),
+        Commands::Update => mlsgit_core::ops::group::update(&root),
+        Commands::Ls => mlsgit_core::ops::group::ls(&root),
+        Commands::Verify { rev } => mlsgit_core::ops::integrity::verify_revision(&root, &rev, true),
+        Commands::Audit { rev_range } => {
+            mlsgit_core::ops::integrity::audit(&root, &rev_range).map(|_| ())
+        }
+        Commands::Sync => mlsgit_core::ops::session::sync(&root),
         Commands::Filter { command } => {
             let paths = mlsgit_core::paths::MlsGitPaths::new(&root);
             match command {
@@ -222,16 +229,16 @@ fn main() -> anyhow::Result<()> {
                     }
                     let mut payload = Vec::new();
                     std::io::stdin().read_to_end(&mut payload)?;
-                    let armor = mlsgit_core::ops::sign::sign_commit(&root, &payload)?;
+                    let armor = mlsgit_core::ops::integrity::sign_commit(&root, &payload)?;
                     eprintln!("[GNUPG:] SIG_CREATED D 1 8 00 0 0000000000000000");
                     std::io::stdout().write_all(armor.as_bytes())?;
                     Ok(())
                 }
-                FilterCommands::PreCommit => mlsgit_core::ops::pre_commit::pre_commit(&root),
+                FilterCommands::PreCommit => mlsgit_core::ops::hooks::pre_commit(&root),
                 FilterCommands::PrePush { .. } => {
                     let mut stdin = String::new();
                     std::io::stdin().read_to_string(&mut stdin)?;
-                    mlsgit_core::ops::pre_push::pre_push(&root, &stdin)
+                    mlsgit_core::ops::hooks::pre_push(&root, &stdin)
                 }
                 FilterCommands::Agent { ttl } => {
                     let mut hex_line = String::new();

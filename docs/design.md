@@ -8,7 +8,10 @@ End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://epri
 2. **Zero external infrastructure (Git as Delivery Service):** MLS `KeyPackage`s, `Welcome`s, and `Commit`s travel as ordinary files/branches inside the Git repository over standard `git push`/`git pull`. No key server or separate Delivery Service is required.
 3. **Silent & agent-proof Git integration:** Day-to-day operations (`git add`, `git commit`, `git commit --no-verify`, `git diff`, `git pull`, `git merge`, `git rebase`, `git cherry-pick`, `git push`) work natively without wrappers, while `gpg.program` and `pre-push` airlocks prevent accidental plaintext leaks.
 
-**Scope:** Rust `core/` library and `cli/` binary. Web viewer is out of scope for now.
+**Scope & crate split:**
+- **`tcb/` (`mlsgit-tcb`, ~830 lines):** Pure, zero-I/O Trusted Computing Base (HKDF/AEAD framing, `SGitChar` exact delta codec, `EpochKeyArchive`, SHA-256 `MerkleDAG`, strict `CommitSeal` parser). Zero Git, filesystem, SQLite, socket, or OS Keychain dependencies.
+- **`core/` (`mlsgit-core`):** OpenMLS + `libcrux` SQLite adapter, Git filter/merge/hook plumbing, OS Keychain/Touch ID + RAM agent, and deduplicated ops (`group`, `integrity`, `session`, `hooks`).
+- **`cli/` (`mlsgit`):** Thin Clap CLI entrypoint. Web viewer is out of scope for now.
 
 ---
 
