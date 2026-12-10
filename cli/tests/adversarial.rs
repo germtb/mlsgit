@@ -12,12 +12,18 @@ use tempfile::TempDir;
 
 const MLSGIT_BIN: &str = env!("CARGO_BIN_EXE_mlsgit");
 
+fn user_home(dir: &Path) -> PathBuf {
+    let name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("user");
+    dir.parent().unwrap_or(dir).join(format!(".mlsgit-home-{}", name))
+}
+
 fn run_cmd(dir: &Path, bin: &str, args: &[&str]) -> std::process::Output {
     let mock_kc = dir.parent().unwrap_or(dir).join(".mock-keychain");
     Command::new(bin)
         .args(args)
         .current_dir(dir)
         .env("MLSGIT_BIN", MLSGIT_BIN)
+        .env("MLSGIT_HOME", user_home(dir))
         .env("MLSGIT_MOCK_KEYCHAIN_DIR", &mock_kc)
         .env("MLSGIT_SKIP_BIOMETRIC", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -160,6 +166,7 @@ fn attack_blob_path_swap_and_silent_file_deletion() {
 
     // Direct `smudge` of b.txt's blob under path "a.txt" MUST ALSO fail closed.
     let b_blob = git(&alice, &["show", "HEAD:b.txt"]);
+    std::env::set_var("MLSGIT_HOME", user_home(&alice));
     std::env::set_var("MLSGIT_MOCK_KEYCHAIN_DIR", tmp.path().join(".mock-keychain"));
     let paths = mlsgit_core::paths::MlsGitPaths::new(&alice);
     assert!(mlsgit_core::filter::smudge("a.txt", b_blob.as_bytes(), &paths).is_err());
@@ -205,6 +212,7 @@ fn attack_delta_truncation_reordering_and_splicing() {
     assert_eq!(a_blocks.len(), 3);
     assert_eq!(b_blocks.len(), 2);
 
+    std::env::set_var("MLSGIT_HOME", user_home(&alice));
     std::env::set_var("MLSGIT_MOCK_KEYCHAIN_DIR", tmp.path().join(".mock-keychain"));
     let paths = mlsgit_core::paths::MlsGitPaths::new(&alice);
 
@@ -357,7 +365,15 @@ fn attack_symlink_and_welcome_branch_smuggling() {
     git(&bob, &["config", "user.email", "bob@test.local"]);
     mlsgit(&bob, &["join", "--name", "bob"]);
     let bob_id = {
-        let s = std::fs::read_to_string(bob.join(".git/mlsgit/identity.toml")).unwrap();
+        let gid = mlsgit_core::config::RepoConfig::read(&bob.join(".mlsgit/config.toml"))
+            .unwrap()
+            .group_id_bytes()
+            .unwrap();
+        let p = user_home(&bob)
+            .join("groups")
+            .join(mlsgit_core::crypto::hex_encode(&gid))
+            .join("identity.toml");
+        let s = std::fs::read_to_string(p).unwrap();
         toml::from_str::<toml::Value>(&s).unwrap()["member_id"]
             .as_str()
             .unwrap()
@@ -390,7 +406,15 @@ fn attack_removed_member_forged_commit_rejected_by_roster() {
     git(&bob, &["config", "user.email", "bob@test.local"]);
     mlsgit(&bob, &["join", "--name", "bob"]);
     let bob_id = {
-        let s = std::fs::read_to_string(bob.join(".git/mlsgit/identity.toml")).unwrap();
+        let gid = mlsgit_core::config::RepoConfig::read(&bob.join(".mlsgit/config.toml"))
+            .unwrap()
+            .group_id_bytes()
+            .unwrap();
+        let p = user_home(&bob)
+            .join("groups")
+            .join(mlsgit_core::crypto::hex_encode(&gid))
+            .join("identity.toml");
+        let s = std::fs::read_to_string(p).unwrap();
         toml::from_str::<toml::Value>(&s).unwrap()["member_id"]
             .as_str()
             .unwrap()

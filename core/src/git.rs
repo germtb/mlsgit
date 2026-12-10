@@ -92,12 +92,14 @@ pub fn ls_content_files(root: &Path) -> anyhow::Result<Vec<String>> {
 }
 
 pub fn is_content_file(path: &str) -> bool {
-    !path.starts_with(".mlsgit/") && path != ".gitattributes" && path != ".gitignore"
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    !path.starts_with(".mlsgit/") && file_name != ".gitattributes" && file_name != ".gitignore"
 }
 
-/// True for metadata paths covered by the Merkle tree (excludes merkle.toml itself).
+/// True for metadata paths covered by the Merkle tree (includes nested `.gitattributes` to block filter stripping).
 pub fn is_merkle_meta_file(path: &str) -> bool {
-    path == ".gitattributes"
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    file_name == ".gitattributes"
         || path == ".mlsgit/config.toml"
         || path == ".mlsgit/epoch_keys.enc"
         || (path.starts_with(".mlsgit/commits/") && path.ends_with(".mls"))
@@ -186,7 +188,7 @@ pub fn install_git_config(root: &Path, binary: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Install pre-push (plaintext + signature airlock) and post-merge (verify) git hooks.
+/// Install pre-commit (auto re-encrypt git mv renames), pre-push (airlock), and post-merge (verify) hooks.
 pub fn install_hooks(root: &Path, binary: &str) -> anyhow::Result<()> {
     let hooks_dir = root.join(".git").join("hooks");
     if !hooks_dir.exists() {
@@ -194,6 +196,13 @@ pub fn install_hooks(root: &Path, binary: &str) -> anyhow::Result<()> {
     }
     let marker = "# mlsgit-managed hook";
     let quoted = shell_quote(binary);
+
+    let pre_commit = hooks_dir.join("pre-commit");
+    if !hook_has_marker(&pre_commit, marker) {
+        let script = format!("#!/bin/sh\nset -e\n{marker}\nexec {quoted} filter pre-commit\n");
+        std::fs::write(&pre_commit, script)?;
+        set_executable(&pre_commit)?;
+    }
 
     let pre_push = hooks_dir.join("pre-push");
     if !hook_has_marker(&pre_push, marker) {

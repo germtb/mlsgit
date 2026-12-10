@@ -62,9 +62,12 @@ mlsgit verify [rev]
 
 | Command | Description |
 |---|---|
-| `mlsgit init --name <name> [--touchid]` | Initialize mlsgit (encrypted OpenMLS store + OS Keychain key + git filters/hooks) |
+| `mlsgit init --name <name> [--touchid]` | Initialize mlsgit (encrypted OpenMLS store in `~/.mlsgit/` + OS Keychain key + git filters/hooks; migrates existing tracked files) |
 | `mlsgit join --name <name> [--touchid]` | Publish KeyPackage on `welcome/<member-id>` (phase 1) |
-| `mlsgit join [--expect-member-fp <fp>]` | Process Welcome, verify welcomer fp, join group, decrypt history (phase 2) |
+| `mlsgit join [--expect-member-fp <fp>]` | Process Welcome, verify welcomer fp, join group, decrypt history (phase 2; auto-attaches on same-machine re-clones) |
+| `mlsgit attach` | Re-attach a fresh clone on this machine to existing `~/.mlsgit/` group state |
+| `mlsgit backup --out <file> [--passphrase]` | Export Argon2id + AES-256-GCM encrypted recovery backup for another machine / disaster recovery |
+| `mlsgit restore <file> [--passphrase] [--touchid]` | Restore MLS state from an encrypted backup into a fresh clone |
 | `mlsgit unlock [--ttl <secs>]` | Biometric / Touch ID unlock into a RAM-only session agent (default 8h) |
 | `mlsgit lock` | Zeroize RAM agent immediately and require `mlsgit unlock` on next access |
 | `mlsgit review` | List pending and welcomed (awaiting join) requests with KeyPackage fingerprints |

@@ -77,17 +77,26 @@ No `.mlsgit/group/state.b64`, no `.mlsgit/members/*.toml`, and no `.mlsgit/merkl
 - The **OpenMLS ratchet tree** is the sole authenticated member roster.
 - Commit seals live inside Git's native `gpgsig` commit header (matching `sgit` Figure 6's `f_tag`), avoiding merge conflicts and surviving `merge`/`rebase`/`cherry-pick`.
 
-### Local Only (`<git_common_dir>/mlsgit/` — never tracked, shared across worktrees)
+### Local Only (never tracked)
+
+Persistent per-group state lives outside `.git/` so `rm -rf repo && git clone` or multiple checkouts on the same machine never lose MLS keys (`mlsgit attach` re-binds any fresh clone):
 
 ```text
-.git/mlsgit/
+~/.mlsgit/groups/<group_id_hex>/   (override with MLSGIT_HOME)
   mls.sqlite                # openmls_sqlite_storage DB — EVERY row AES-256-GCM-SIV encrypted at rest
   identity.toml             # member_id, name, group_id, public_key, keychain_account, require_touchid, evicted_at_epoch, max_verified_epoch
-  gpg-sign.sh               # repo-local gpg.program wrapper -> `mlsgit filter gpg`
   sync.lock                 # exclusive lock for concurrent filter auto-sync
-  agent.sock                # 0600 RAM-only unlock agent socket (active only while unlocked)
+
+/tmp/mlsgit-<hash>.sock     # 0600 RAM-only unlock agent socket (kept <104B for macOS sun_path limit)
+
+<git_common_dir>/mlsgit/    (per-checkout)
+  gpg-sign.sh               # repo-local gpg.program wrapper -> `mlsgit filter gpg`
   cache/                    # local (plaintext, ciphertext) cache for delta computation
 ```
+
+Disaster recovery & multi-machine access:
+- **Second live device:** Link via standard `mlsgit join --name <device2>` (separate MLS leaf key per laptop).
+- **Offline / disaster recovery (`mlsgit backup` / `mlsgit restore`):** Exports `{identity, storage_key, mls.sqlite}` encrypted with **Argon2id + AES-256-GCM** (AAD bound to `group_id` + random salt) so you can store it in a password manager and restore onto a replacement machine.
 
 ### Cross-Platform Keychain & Biometric Unlock (`core/src/keychain.rs`)
 

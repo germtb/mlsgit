@@ -33,6 +33,28 @@ enum Commands {
         #[arg(long)]
         touchid: bool,
     },
+    /// Re-attach a fresh clone on this machine to your existing local MLS state (~/.mlsgit/)
+    Attach,
+    /// Export an Argon2id + AES-256-GCM encrypted recovery backup of your local MLS state
+    Backup {
+        /// Output path for the encrypted backup file
+        #[arg(long)]
+        out: PathBuf,
+        /// Passphrase to encrypt the backup (or set MLSGIT_BACKUP_PASSPHRASE)
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
+    /// Restore local MLS state from an encrypted recovery backup into a fresh clone
+    Restore {
+        /// Path to the encrypted backup file
+        backup_file: PathBuf,
+        /// Passphrase used to encrypt the backup (or set MLSGIT_BACKUP_PASSPHRASE)
+        #[arg(long)]
+        passphrase: Option<String>,
+        /// Require Touch ID / biometric `mlsgit unlock` on this machine
+        #[arg(long)]
+        touchid: bool,
+    },
     /// Unlock repository keys via Touch ID / biometric into a RAM-only session agent
     Unlock {
         /// Session duration in seconds before keys auto-zeroize (default: 28800 = 8h)
@@ -100,6 +122,8 @@ enum FilterCommands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Invoked by Git `pre-commit` hook to transparently re-encrypt `git mv` renamed files
+    PreCommit,
     /// Invoked by Git `pre-push` hook as final airlock against plaintext or unsealed commits
     PrePush {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -123,6 +147,15 @@ fn main() -> anyhow::Result<()> {
             expect_member_fp,
             touchid,
         } => mlsgit_core::ops::join::join(&root, name.as_deref(), expect_member_fp.as_deref(), touchid),
+        Commands::Attach => mlsgit_core::ops::attach::attach(&root),
+        Commands::Backup { out, passphrase } => {
+            mlsgit_core::ops::backup::backup(&root, &out, passphrase.as_deref())
+        }
+        Commands::Restore {
+            backup_file,
+            passphrase,
+            touchid,
+        } => mlsgit_core::ops::backup::restore(&root, &backup_file, passphrase.as_deref(), touchid),
         Commands::Unlock { ttl } => mlsgit_core::ops::unlock::unlock(&root, ttl),
         Commands::Lock => mlsgit_core::ops::unlock::lock(&root),
         Commands::Review => mlsgit_core::ops::review::review(&root),
@@ -194,6 +227,7 @@ fn main() -> anyhow::Result<()> {
                     std::io::stdout().write_all(armor.as_bytes())?;
                     Ok(())
                 }
+                FilterCommands::PreCommit => mlsgit_core::ops::pre_commit::pre_commit(&root),
                 FilterCommands::PrePush { .. } => {
                     let mut stdin = String::new();
                     std::io::stdin().read_to_string(&mut stdin)?;

@@ -1,7 +1,10 @@
+pub mod attach;
 pub mod audit;
+pub mod backup;
 pub mod init;
 pub mod join;
 pub mod ls;
+pub mod pre_commit;
 pub mod pre_push;
 pub mod remove;
 pub mod review;
@@ -74,7 +77,7 @@ pub(crate) struct EpochRollbackGuard {
 impl EpochRollbackGuard {
     pub fn begin(root: &Path, paths: &MlsGitPaths) -> anyhow::Result<Self> {
         let db_path = paths.mls_sqlite();
-        let bak_path = paths.local_dir().join("mls.sqlite.bak");
+        let bak_path = paths.state_dir().join("mls.sqlite.bak");
         std::fs::copy(&db_path, &bak_path)?;
         let old_head = git::head_commit(root);
         Ok(Self {

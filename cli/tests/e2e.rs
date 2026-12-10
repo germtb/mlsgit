@@ -5,12 +5,18 @@ use tempfile::TempDir;
 
 const MLSGIT_BIN: &str = env!("CARGO_BIN_EXE_mlsgit");
 
+fn user_home(dir: &Path) -> PathBuf {
+    let name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("user");
+    dir.parent().unwrap_or(dir).join(format!(".mlsgit-home-{}", name))
+}
+
 fn run_cmd(dir: &Path, bin: &str, args: &[&str]) -> std::process::Output {
     let mock_kc = dir.parent().unwrap_or(dir).join(".mock-keychain");
     Command::new(bin)
         .args(args)
         .current_dir(dir)
         .env("MLSGIT_BIN", MLSGIT_BIN)
+        .env("MLSGIT_HOME", user_home(dir))
         .env("MLSGIT_MOCK_KEYCHAIN_DIR", &mock_kc)
         .env("MLSGIT_SKIP_BIOMETRIC", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -95,7 +101,19 @@ fn clone_user(bare: &Path, tmp: &Path, dir_name: &str) -> PathBuf {
 }
 
 fn read_member_id(repo: &Path) -> String {
-    let toml_str = std::fs::read_to_string(repo.join(".git/mlsgit/identity.toml")).unwrap();
+    let cfg = std::fs::read_to_string(repo.join(".mlsgit/config.toml")).unwrap();
+    let cfg_v: toml::Value = toml::from_str(&cfg).unwrap();
+    let gid_b64 = cfg_v["group_id"].as_str().unwrap();
+    let gid_bytes = mlsgit_core::config::RepoConfig::read(&repo.join(".mlsgit/config.toml"))
+        .unwrap()
+        .group_id_bytes()
+        .unwrap();
+    let _ = gid_b64;
+    let id_path = user_home(repo)
+        .join("groups")
+        .join(mlsgit_core::crypto::hex_encode(&gid_bytes))
+        .join("identity.toml");
+    let toml_str = std::fs::read_to_string(id_path).unwrap();
     let v: toml::Value = toml::from_str(&toml_str).unwrap();
     v["member_id"].as_str().unwrap().to_string()
 }
@@ -290,6 +308,7 @@ fn agent_plaintext_leak_airlocks() {
 
     // 3. `verify` catches the unsigned/plaintext commit and `smudge` fails closed on plaintext.
     assert!(mlsgit_try(&alice, &["verify"]).is_err());
+    std::env::set_var("MLSGIT_HOME", user_home(&alice));
     std::env::set_var("MLSGIT_MOCK_KEYCHAIN_DIR", tmp.path().join(".mock-keychain"));
     let paths = mlsgit_core::paths::MlsGitPaths::new(&alice);
     assert!(mlsgit_core::filter::smudge("leaked.txt", b"SECRET_API_KEY", &paths).is_err());
@@ -470,7 +489,15 @@ fn touchid_keychain_lock_unlock_and_encrypted_sqlite() {
     let member_id = read_member_id(&alice);
 
     // Raw mls.sqlite on disk must NOT contain plaintext member_id or display name.
-    let raw_sqlite = std::fs::read(alice.join(".git/mlsgit/mls.sqlite")).unwrap();
+    let gid_bytes = mlsgit_core::config::RepoConfig::read(&alice.join(".mlsgit/config.toml"))
+        .unwrap()
+        .group_id_bytes()
+        .unwrap();
+    let sqlite_path = user_home(&alice)
+        .join("groups")
+        .join(mlsgit_core::crypto::hex_encode(&gid_bytes))
+        .join("mls.sqlite");
+    let raw_sqlite = std::fs::read(&sqlite_path).unwrap();
     assert!(!raw_sqlite.windows(member_id.len()).any(|w| w == member_id.as_bytes()));
 
     // While unlocked, standard git add + commit work silently (no prompt).

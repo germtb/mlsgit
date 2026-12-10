@@ -27,6 +27,10 @@ pub fn join(
     } else {
         let identity = LocalIdentity::read(&paths.identity_toml())?;
         if !identity.group_id.is_empty() {
+            // Same-machine re-clone: automatically re-attach checkout to existing local MLS state.
+            if !paths.gpg_wrapper().exists() {
+                return super::attach::attach(root);
+            }
             anyhow::bail!("you are already a member of this group");
         }
         phase2_complete(root, &paths, identity, expect_member_fp)
@@ -148,7 +152,7 @@ fn phase2_complete(
     };
 
     // Snapshot mls.sqlite so a failed mutual-auth fingerprint check leaves joiner state intact.
-    let db_bak = paths.local_dir().join("mls.sqlite.join.bak");
+    let db_bak = paths.state_dir().join("mls.sqlite.join.bak");
     std::fs::copy(paths.mls_sqlite(), &db_bak)?;
 
     // Join the OpenMLS group using the private KeyPackage stored in mls.sqlite.

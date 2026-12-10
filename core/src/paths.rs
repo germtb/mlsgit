@@ -1,17 +1,38 @@
 use std::path::{Path, PathBuf};
 
-/// All tracked (.mlsgit/) and local (.git/mlsgit/) paths for an mlsgit repo.
+use crate::config::RepoConfig;
+use crate::crypto::hex_encode;
+
+/// All tracked (.mlsgit/), per-checkout (.git/mlsgit/), and persistent per-group (~/.mlsgit/groups/<gid>/) paths.
 #[derive(Debug, Clone)]
 pub struct MlsGitPaths {
     pub root: PathBuf,
     git_dir: PathBuf,
+    state_dir: PathBuf,
 }
 
 impl MlsGitPaths {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
         let git_dir = resolve_git_dir(&root);
-        Self { root, git_dir }
+        let state_dir = resolve_state_dir(&root, &git_dir, None);
+        Self {
+            root,
+            git_dir,
+            state_dir,
+        }
+    }
+
+    /// Construct paths with an explicit `group_id` (used during `init` before `config.toml` exists).
+    pub fn with_group_id(root: impl Into<PathBuf>, group_id: &[u8]) -> Self {
+        let root = root.into();
+        let git_dir = resolve_git_dir(&root);
+        let state_dir = resolve_state_dir(&root, &git_dir, Some(group_id));
+        Self {
+            root,
+            git_dir,
+            state_dir,
+        }
     }
 
     // Tracked paths under .mlsgit/
@@ -35,13 +56,29 @@ impl MlsGitPaths {
         self.welcome_dir().join(format!("{}.mls", member_id))
     }
 
-    // Local untracked paths under <git_dir>/mlsgit/
+    // Persistent per-group local state (survives `rm -rf repo && git clone` on the same machine).
+    pub fn state_dir(&self) -> PathBuf { self.state_dir.clone() }
+    pub fn mls_sqlite(&self) -> PathBuf { self.state_dir.join("mls.sqlite") }
+    pub fn identity_toml(&self) -> PathBuf { self.state_dir.join("identity.toml") }
+    pub fn sync_lock(&self) -> PathBuf { self.state_dir.join("sync.lock") }
+    pub fn agent_sock(&self) -> PathBuf {
+        #[cfg(unix)]
+        {
+            // Keep Unix socket path well under macOS's 104-byte `sun_path` limit.
+            use sha2::{Digest, Sha256};
+            let digest = Sha256::digest(self.state_dir.to_string_lossy().as_bytes());
+            let tag = hex_encode(&digest[..8]);
+            PathBuf::from(format!("/tmp/mlsgit-{}.sock", tag))
+        }
+        #[cfg(not(unix))]
+        {
+            self.state_dir.join("agent.port")
+        }
+    }
+
+    // Per-checkout untracked paths under <git_dir>/mlsgit/
     pub fn local_dir(&self) -> PathBuf { self.git_dir.join("mlsgit") }
-    pub fn mls_sqlite(&self) -> PathBuf { self.local_dir().join("mls.sqlite") }
-    pub fn identity_toml(&self) -> PathBuf { self.local_dir().join("identity.toml") }
     pub fn gpg_wrapper(&self) -> PathBuf { self.local_dir().join("gpg-sign.sh") }
-    pub fn sync_lock(&self) -> PathBuf { self.local_dir().join("sync.lock") }
-    pub fn agent_sock(&self) -> PathBuf { self.local_dir().join("agent.sock") }
     pub fn cache_dir(&self) -> PathBuf { self.local_dir().join("cache") }
 
     pub fn cache_plain(&self, file_path: &str) -> PathBuf {
@@ -56,11 +93,12 @@ impl MlsGitPaths {
     pub fn root_gitattributes(&self) -> PathBuf { self.root.join(".gitattributes") }
     pub fn gitignore(&self) -> PathBuf { self.root.join(".gitignore") }
 
-    /// Create tracked and local directories idempotently.
+    /// Create tracked, per-group, and per-checkout directories idempotently.
     pub fn ensure_dirs(&self) -> anyhow::Result<()> {
         for dir in [
             self.mlsgit_dir(),
             self.commits_dir(),
+            self.state_dir(),
             self.local_dir(),
             self.cache_dir(),
         ] {
@@ -89,6 +127,34 @@ impl MlsGitPaths {
     }
 }
 
+/// Resolve base mlsgit home directory (`MLSGIT_HOME` env override, else `~/.mlsgit`).
+pub fn mlsgit_home_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("MLSGIT_HOME") {
+        if !custom.is_empty() {
+            return PathBuf::from(custom);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home).join(".mlsgit");
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        return PathBuf::from(profile).join(".mlsgit");
+    }
+    PathBuf::from(".mlsgit-home")
+}
+
+fn resolve_state_dir(root: &Path, git_dir: &Path, explicit_gid: Option<&[u8]>) -> PathBuf {
+    let gid_bytes = explicit_gid.map(|b| b.to_vec()).or_else(|| {
+        RepoConfig::read(&root.join(".mlsgit").join("config.toml"))
+            .ok()
+            .and_then(|c| c.group_id_bytes().ok())
+    });
+    match gid_bytes {
+        Some(gid) => mlsgit_home_dir().join("groups").join(hex_encode(&gid)),
+        None => git_dir.join("mlsgit"),
+    }
+}
+
 /// Resolve the common `.git` directory (handles both standard repos and git worktrees).
 fn resolve_git_dir(root: &Path) -> PathBuf {
     let dot_git = root.join(".git");
@@ -97,7 +163,6 @@ fn resolve_git_dir(root: &Path) -> PathBuf {
             if let Some(rel) = content.trim().strip_prefix("gitdir:") {
                 let p = PathBuf::from(rel.trim());
                 let git_dir = if p.is_absolute() { p } else { root.join(p) };
-                // Follow `commondir` if this is a linked worktree so local MLS state is shared.
                 let common = git_dir.join("commondir");
                 if let Ok(common_rel) = std::fs::read_to_string(&common) {
                     let cp = PathBuf::from(common_rel.trim());

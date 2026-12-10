@@ -44,16 +44,29 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
             let blob = git::show_rev_blob(root, &parsed.tree, path)?;
             // Plaintext guardrail: every content file MUST be authentic mlsgit ciphertext.
             filter::validate_ciphertext(&ctx, path, &blob).map_err(|e| {
-                anyhow::anyhow!(
-                    "mlsgit blocked plaintext commit: '{}' is not encrypted ({})\n\
-                     Enforced at commit signing (even with --no-verify).\n\
-                     To fix: ensure .gitattributes has `* filter=mlsgit`, then re-stage:\n\
-                       git restore --staged -- '{}' && git add -- '{}'",
-                    path,
-                    e,
-                    path,
-                    path
-                )
+                let err_str = e.to_string();
+                if err_str.contains("ciphertext path mismatch") {
+                    anyhow::anyhow!(
+                        "mlsgit blocked commit: renamed file '{}' is still encrypted under its old path ({})\n\
+                         To re-encrypt under the new path, run:\n\
+                           git rm --cached -- '{}' && git add -- '{}'",
+                        path,
+                        err_str,
+                        path,
+                        path
+                    )
+                } else {
+                    anyhow::anyhow!(
+                        "mlsgit blocked plaintext commit: '{}' is not encrypted ({})\n\
+                         Enforced at commit signing (even with --no-verify).\n\
+                         To fix: ensure .gitattributes has `* filter=mlsgit`, then re-stage:\n\
+                           git restore --staged -- '{}' && git add -- '{}'",
+                        path,
+                        err_str,
+                        path,
+                        path
+                    )
+                }
             })?;
             leaves.push(compute_leaf(LeafKind::File, path, &blob));
             content_count += 1;

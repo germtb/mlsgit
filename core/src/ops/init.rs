@@ -11,13 +11,15 @@ use crate::paths::MlsGitPaths;
 
 /// Initialize mlsgit in a git repository at epoch 0.
 pub fn init(root: &Path, name: &str, require_touchid: bool) -> anyhow::Result<()> {
-    let paths = MlsGitPaths::new(root);
-    if paths.mlsgit_dir().exists() {
+    let initial_paths = MlsGitPaths::new(root);
+    if initial_paths.mlsgit_dir().exists() {
         anyhow::bail!("mlsgit is already initialized in this repository");
     }
-    paths.ensure_dirs()?;
 
     let group_id = random_bytes::<16>();
+    let paths = MlsGitPaths::with_group_id(root, &group_id);
+    paths.ensure_dirs()?;
+
     let member_id = generate_member_id();
     let cred = MemberCredential {
         member_id: member_id.clone(),
@@ -51,10 +53,14 @@ pub fn init(root: &Path, name: &str, require_touchid: bool) -> anyhow::Result<()
     let archive = EpochKeyArchive::with_secret(epoch, epoch_secret.clone());
     archive.write_encrypted(&paths.epoch_keys(), &group_id, epoch, &epoch_secret)?;
 
-    // Write gitattributes and gitignore.
+    // Write gitattributes (including nested .gitattributes/.gitignore) and gitignore.
     std::fs::write(
         paths.root_gitattributes(),
-        "* filter=mlsgit diff=mlsgit merge=mlsgit\n.gitattributes -filter !diff !merge\n.gitignore -filter !diff !merge\n",
+        "* filter=mlsgit diff=mlsgit merge=mlsgit\n\
+         .gitattributes -filter !diff !merge\n\
+         .gitignore -filter !diff !merge\n\
+         **/.gitattributes -filter !diff !merge\n\
+         **/.gitignore -filter !diff !merge\n",
     )?;
     std::fs::write(paths.mlsgit_gitattributes(), "* -filter !diff !merge\n")?;
     ensure_gitignore(&paths.gitignore())?;
@@ -74,11 +80,36 @@ pub fn init(root: &Path, name: &str, require_touchid: bool) -> anyhow::Result<()
         )?;
     }
 
+    // Re-encrypt any pre-existing tracked content files in the index so the initial commit succeeds.
+    let existing = git::ls_content_files(root)?;
+    let mut migrated = 0usize;
+    for f in &existing {
+        let disk_path = root.join(f);
+        if disk_path.is_file() {
+            let plaintext = std::fs::read(&disk_path)?;
+            let ct = crate::delta::encrypt_full(&plaintext, &epoch_secret, &group_id, f, epoch)?;
+            let oid = git::hash_object_write(root, ct.as_bytes())?;
+            let mode = git::index_file_mode(root, f)?;
+            git::git_run(
+                root,
+                &["update-index", "--cacheinfo", &format!("{},{},{}", mode, oid, f)],
+            )?;
+            crate::delta::cache_put(&paths, f, &plaintext, &ct)?;
+            migrated += 1;
+        }
+    }
+
     println!("Initialized mlsgit for '{}'", name);
     println!("  Member ID:   {}", member_id);
     println!("  Fingerprint: {}", crate::crypto::public_key_fingerprint(keys.public()));
     println!("  Group ID:    {}", config.group_id);
     println!("  Epoch:       {}", epoch);
+    if migrated > 0 {
+        println!(
+            "  Migrated:    {} existing tracked file(s) re-encrypted in index (note: pre-init git history remains plaintext)",
+            migrated
+        );
+    }
     println!();
     println!("Next steps:");
     println!("  1. git add .mlsgit .gitattributes .gitignore");

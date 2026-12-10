@@ -200,6 +200,10 @@ pub fn agent_serve(paths: &MlsGitPaths, key: StorageKey, ttl_secs: u64) -> anyho
         }
         match listener.accept() {
             Ok((mut stream, _)) => {
+                // macOS/BSD inherits O_NONBLOCK from the listener; switch accepted stream to blocking.
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                 let mut cmd = [0u8; 4];
                 if stream.read_exact(&mut cmd).is_ok() {
                     if &cmd == b"GET\n" {
