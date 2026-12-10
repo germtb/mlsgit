@@ -82,7 +82,7 @@ No `.mlsgit/group/state.b64`, no `.mlsgit/members/*.toml`, and no `.mlsgit/merkl
 ```text
 .git/mlsgit/
   mls.sqlite                # openmls_sqlite_storage DB (group state, leaf keys, signing key, pending KP secrets)
-  identity.toml             # member_id, name, group_id, public_key
+  identity.toml             # member_id, name, group_id, public_key, evicted_at_epoch
   gpg-sign.sh               # repo-local gpg.program wrapper -> `mlsgit filter gpg`
   sync.lock                 # exclusive lock for concurrent filter auto-sync
   cache/                    # local (plaintext, ciphertext) cache for delta computation

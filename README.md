@@ -61,7 +61,7 @@ mlsgit verify [rev]
 | `mlsgit init --name <name>` | Initialize mlsgit (OpenMLS group at epoch 0 + git filters/hooks) |
 | `mlsgit join --name <name>` | Publish KeyPackage on `welcome/<member-id>` (phase 1) |
 | `mlsgit join` | Process Welcome, join group, decrypt history, install git config/hooks (phase 2) |
-| `mlsgit review` | List pending join requests with KeyPackage fingerprints |
+| `mlsgit review` | List pending and welcomed (awaiting join) requests with KeyPackage fingerprints |
 | `mlsgit welcome <member-id>` | Approve pending KeyPackage and deliver Welcome |
 | `mlsgit remove <member-id> [--reencrypt]` | Remove member and advance epoch for forward secrecy |
 | `mlsgit update` | Rotate own MLS leaf keypair (PCS) |
