@@ -1,65 +1,130 @@
-use crate::crypto::encoding::b64_encode;
-use crate::filter;
+use std::path::Path;
+
+use openmls::prelude::MlsGroup;
+
+use crate::config::{LocalIdentity, RepoConfig};
 use crate::git;
-use crate::mls::epoch_archive::EpochKeyArchive;
-use crate::mls::group::MlsGroup;
+use crate::mls::{self, SqliteProvider};
 use crate::paths::MlsGitPaths;
-use crate::storage;
 
-/// Sync local state: fetch, pull, process MLS commits, update epoch keys, re-decrypt.
-pub fn sync(root: &std::path::Path) -> anyhow::Result<()> {
+/// Fetch remote, process new MLS commits in strict order, fast-forward merge, verify, and decrypt.
+pub fn sync(root: &Path) -> anyhow::Result<()> {
     let paths = MlsGitPaths::new(root);
-
-    if !paths.mls_state().exists() {
-        anyhow::bail!("not a member of this group (no local MLS state)");
+    let config = RepoConfig::read(&paths.config_toml())?;
+    let group_id = config.group_id_bytes()?;
+    let mut identity = LocalIdentity::read(&paths.identity_toml())?;
+    if identity.group_id != config.group_id {
+        anyhow::bail!("local identity group_id does not match .mlsgit/config.toml");
+    }
+    if let Some(ep) = identity.evicted_at_epoch {
+        return Err(mls::EvictedError(ep).into());
     }
 
-    // Fetch and pull
-    let _ = git::git_run(root, &["fetch", "--all"]);
-    let _ = git::git_run(root, &["pull", "--ff-only"]);
+    let provider = SqliteProvider::open(&paths.mls_sqlite())?;
+    let mut group = mls::load_group(&provider, &group_id)?;
+    let old_epoch = group.epoch().as_u64();
 
-    // Load MLS group
-    let mls_state_b64 = storage::state::read_mls_state(&paths.mls_state())?;
-    let signing_key_bytes = std::fs::read(paths.signing_key_bin())?;
-    let signing_key_b64 = b64_encode(&signing_key_bytes, false);
-    let group = MlsGroup::from_state(mls_state_b64, signing_key_b64.clone());
-
-    let old_epoch = group.group_info()?.epoch;
-
-    // Sync from commits (does NOT write mls_state)
-    let group = filter::sync_from_commits(&paths, group)?;
-    let new_epoch = group.group_info()?.epoch;
-
-    // Update epoch archive and local state if epoch advanced
-    if new_epoch > old_epoch {
-        let export = group.export_epoch_secret()?;
-        let mut archive = if paths.epoch_keys().exists() {
-            let encrypted = storage::epoch_keys::read_epoch_keys(&paths.epoch_keys())?;
-            EpochKeyArchive::decrypt(&encrypted, &export.secret)?
-        } else {
-            EpochKeyArchive::new_with_secret(export.epoch, export.secret.clone())
-        };
-        archive.add(export.epoch, export.secret.clone());
-        let encrypted_archive = archive.encrypt(&export.secret)?;
-
-        // Write tracked epoch_keys first, then untracked mls_state (crash-safe order)
-        storage::epoch_keys::write_epoch_keys(&paths.epoch_keys(), &encrypted_archive)?;
-        storage::state::write_mls_state(&paths.mls_state(), &group.state_b64)?;
-
-        // Re-checkout files to re-decrypt with updated keys
-        let files = git::git_ls_files(root)?;
-        for file in &files {
-            let file_path = root.join(file);
-            if file_path.exists() {
-                let _ = std::fs::remove_file(&file_path);
+    if super::has_origin(root) {
+        git::git_run(root, &["fetch", "origin"])?;
+        let branch = git::get_current_branch(root)?;
+        let remote_ref = format!("origin/{}", branch);
+        if git::git_run(root, &["rev-parse", "--verify", &remote_ref]).is_ok() {
+            // Apply MLS commits from remote ref BEFORE merging so smudge has the new epoch key.
+            if let Err(err) = apply_commits_from_ref(root, &provider, &mut group, &remote_ref) {
+                if let Some(ev) = err.downcast_ref::<mls::EvictedError>() {
+                    identity.evicted_at_epoch = Some(ev.0);
+                    let _ = identity.write(&paths.identity_toml());
+                }
+                return Err(err);
             }
+            git::git_run(root, &["merge", "--ff-only", &remote_ref])?;
         }
-        let _ = git::git_run(root, &["checkout", "--", "."]);
+    }
 
-        println!("Synced: epoch {} → {}", old_epoch, new_epoch);
+    // Also process any unprocessed commits already present on disk.
+    apply_commits_from_disk(&paths, &provider, &mut group)?;
+
+    let new_epoch = group.epoch().as_u64();
+    if new_epoch > old_epoch {
+        git::recheckout_content_files(root)?;
+        println!("Synced: epoch {} -> {}", old_epoch, new_epoch);
     } else {
         println!("Already up to date (epoch {})", new_epoch);
     }
 
+    super::verify::verify(root)?;
     Ok(())
+}
+
+/// Apply all `.mlsgit/commits/*.mls` in `rev` with epoch > group.epoch() in strict sequential order.
+pub(crate) fn apply_commits_from_ref(
+    root: &Path,
+    provider: &SqliteProvider,
+    group: &mut MlsGroup,
+    rev: &str,
+) -> anyhow::Result<usize> {
+    let tree_out = git::git_run(
+        root,
+        &["ls-tree", "-r", "-z", "--name-only", rev, "--", ".mlsgit/commits"],
+    )
+    .unwrap_or_default();
+
+    let mut entries: Vec<(u64, String)> = tree_out
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .filter_map(|path| {
+            let file = path.rsplit('/').next()?;
+            let stem = file.strip_suffix(".mls")?;
+            let epoch = stem.parse::<u64>().ok()?;
+            Some((epoch, path.to_string()))
+        })
+        .collect();
+    entries.sort_by_key(|(e, _)| *e);
+
+    let mut applied = 0;
+    for (epoch, path) in entries {
+        let cur = group.epoch().as_u64();
+        if epoch <= cur {
+            continue;
+        }
+        if epoch != cur + 1 {
+            anyhow::bail!(
+                "missing MLS commit for epoch {} (local at {}, next found {})",
+                cur + 1,
+                cur,
+                epoch
+            );
+        }
+        let commit_bytes = git::show_rev_blob(root, rev, &path)?;
+        mls::process_commit(provider, group, &commit_bytes)?;
+        applied += 1;
+    }
+    Ok(applied)
+}
+
+/// Apply all local `.mlsgit/commits/*.mls` on disk with epoch > group.epoch() in strict order.
+pub(crate) fn apply_commits_from_disk(
+    paths: &MlsGitPaths,
+    provider: &SqliteProvider,
+    group: &mut MlsGroup,
+) -> anyhow::Result<usize> {
+    let mut applied = 0;
+    for epoch in paths.list_commit_epochs()? {
+        let cur = group.epoch().as_u64();
+        if epoch <= cur {
+            continue;
+        }
+        if epoch != cur + 1 {
+            anyhow::bail!(
+                "missing MLS commit for epoch {} (local at {}, next found {})",
+                cur + 1,
+                cur,
+                epoch
+            );
+        }
+        let commit_bytes = std::fs::read(paths.commit_file(epoch))?;
+        mls::process_commit(provider, group, &commit_bytes)?;
+        applied += 1;
+    }
+    Ok(applied)
 }

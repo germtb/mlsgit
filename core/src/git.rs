@@ -1,169 +1,264 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Find the git root directory by walking up from `start`.
+/// Walk up from `start` (or cwd) to locate the repository root containing `.git`.
 pub fn find_git_root(start: Option<&Path>) -> anyhow::Result<PathBuf> {
     let start = match start {
         Some(p) => p.to_path_buf(),
         None => std::env::current_dir()?,
     };
-    let mut current = start.as_path();
+    let mut cur = start.as_path();
     loop {
-        if current.join(".git").exists() {
-            return Ok(current.to_path_buf());
+        if cur.join(".git").exists() {
+            return Ok(cur.to_path_buf());
         }
-        current = current
+        cur = cur
             .parent()
             .ok_or_else(|| anyhow::anyhow!("not a git repository (no .git found)"))?;
     }
 }
 
-/// Run a git command in the given directory, returning stdout as a string.
+/// Run a git command and return stdout as UTF-8 string.
 pub fn git_run(root: &Path, args: &[&str]) -> anyhow::Result<String> {
+    let bytes = git_run_bytes(root, args)?;
+    Ok(String::from_utf8_lossy(&bytes).to_string())
+}
+
+/// Run a git command and return raw stdout bytes.
+pub fn git_run_bytes(root: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
     let output = Command::new("git")
         .args(args)
         .current_dir(root)
+        .env("GIT_TERMINAL_PROMPT", "0")
         .output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         anyhow::bail!("git {} failed: {}", args.join(" "), stderr.trim());
     }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
-}
-
-/// List tracked files using `git ls-files -z`, excluding .mlsgit/, .gitattributes, .gitignore.
-pub fn git_ls_files(root: &Path) -> anyhow::Result<Vec<String>> {
-    let output = git_run(root, &["ls-files", "-z"])?;
-    let files: Vec<String> = output
-        .split('\0')
-        .filter(|s| !s.is_empty())
-        .filter(|s| {
-            !s.starts_with(".mlsgit/")
-                && *s != ".gitattributes"
-                && *s != ".gitignore"
-        })
-        .map(|s| s.to_string())
-        .collect();
-    Ok(files)
-}
-
-/// Get the content of a blob from the git index: `git show :<file>`.
-pub fn git_show_blob(root: &Path, file_path: &str) -> anyhow::Result<Vec<u8>> {
-    let spec = format!(":{}", file_path);
-    let output = Command::new("git")
-        .args(["show", &spec])
-        .current_dir(root)
-        .output()?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("git show {} failed: {}", spec, stderr.trim());
-    }
     Ok(output.stdout)
 }
 
-/// Get the current branch name.
+/// List all tracked paths in the git index (`git ls-files -z`).
+pub fn ls_index_all(root: &Path) -> anyhow::Result<Vec<String>> {
+    let out = git_run(root, &["ls-files", "-z"])?;
+    Ok(out
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect())
+}
+
+/// List all tracked paths in a commit tree (`git ls-tree -r -z --name-only <rev>`).
+pub fn ls_tree_all(root: &Path, rev: &str) -> anyhow::Result<Vec<String>> {
+    let out = git_run(root, &["ls-tree", "-r", "-z", "--name-only", rev])?;
+    Ok(out
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect())
+}
+
+/// List tracked content files in the index (excluding .mlsgit/, .gitattributes, .gitignore).
+pub fn ls_content_files(root: &Path) -> anyhow::Result<Vec<String>> {
+    Ok(ls_index_all(root)?
+        .into_iter()
+        .filter(|p| is_content_file(p))
+        .collect())
+}
+
+pub fn is_content_file(path: &str) -> bool {
+    !path.starts_with(".mlsgit/") && path != ".gitattributes" && path != ".gitignore"
+}
+
+/// True for metadata paths covered by the Merkle tree (excludes merkle.toml itself).
+pub fn is_merkle_meta_file(path: &str) -> bool {
+    path == ".gitattributes"
+        || path == ".mlsgit/config.toml"
+        || path == ".mlsgit/epoch_keys.enc"
+        || (path.starts_with(".mlsgit/commits/") && path.ends_with(".mls"))
+}
+
+/// Read raw blob bytes from the git index (`git show :<path>`).
+pub fn show_index_blob(root: &Path, path: &str) -> anyhow::Result<Vec<u8>> {
+    git_run_bytes(root, &["show", &format!(":{}", path)])
+}
+
+/// Read raw blob bytes from a revision or tree OID (`git show <rev>:<path>`).
+pub fn show_rev_blob(root: &Path, rev: &str, path: &str) -> anyhow::Result<Vec<u8>> {
+    git_run_bytes(root, &["show", &format!("{}:{}", rev, path)])
+}
+
+/// Read raw commit object bytes (`git cat-file commit <rev>`).
+pub fn cat_file_commit(root: &Path, rev: &str) -> anyhow::Result<Vec<u8>> {
+    git_run_bytes(root, &["cat-file", "commit", rev])
+}
+
+/// Return current HEAD commit SHA, or empty string if HEAD is unborn.
+pub fn head_commit(root: &Path) -> String {
+    git_run(root, &["rev-parse", "--verify", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Return first parent SHA of HEAD (`HEAD^1`), or empty string if HEAD is a root commit.
+pub fn head_parent_commit(root: &Path) -> String {
+    git_run(root, &["rev-parse", "--verify", "HEAD^1"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
 pub fn get_current_branch(root: &Path) -> anyhow::Result<String> {
-    let output = git_run(root, &["rev-parse", "--abbrev-ref", "HEAD"])?;
-    Ok(output.trim().to_string())
+    Ok(git_run(root, &["rev-parse", "--abbrev-ref", "HEAD"])?
+        .trim()
+        .to_string())
 }
 
-/// Get the main branch name (main or master).
 pub fn get_main_branch(root: &Path) -> anyhow::Result<String> {
-    // Try "main" first, then "master"
-    if git_run(root, &["rev-parse", "--verify", "refs/heads/main"]).is_ok() {
-        return Ok("main".to_string());
+    for name in ["main", "master"] {
+        if git_run(root, &["rev-parse", "--verify", &format!("refs/heads/{}", name)]).is_ok()
+            || git_run(
+                root,
+                &["rev-parse", "--verify", &format!("refs/remotes/origin/{}", name)],
+            )
+            .is_ok()
+        {
+            return Ok(name.to_string());
+        }
     }
-    if git_run(root, &["rev-parse", "--verify", "refs/heads/master"]).is_ok() {
-        return Ok("master".to_string());
-    }
-    // Fallback: ask git for the default
-    let output = git_run(root, &["symbolic-ref", "--short", "HEAD"])?;
-    Ok(output.trim().to_string())
+    Ok(git_run(root, &["symbolic-ref", "--short", "HEAD"])?
+        .trim()
+        .to_string())
 }
 
-/// Install the clean/smudge filter configuration in .git/config.
-pub fn install_filter_config(root: &Path) -> anyhow::Result<()> {
-    let binary = resolve_filter_binary()?;
-    let clean_cmd = format!("{} filter clean %f", binary);
-    let smudge_cmd = format!("{} filter smudge %f", binary);
+/// Install clean/smudge filters, textconv diff, encrypted merge driver, and commit signing in `.git/config`.
+pub fn install_git_config(root: &Path, binary: &str) -> anyhow::Result<()> {
+    let paths = crate::paths::MlsGitPaths::new(root);
+    let quoted = shell_quote(binary);
 
-    git_run(root, &["config", "filter.mlsgit.clean", &clean_cmd])?;
-    git_run(root, &["config", "filter.mlsgit.smudge", &smudge_cmd])?;
+    git_run(root, &["config", "filter.mlsgit.clean", &format!("{} filter clean %f", quoted)])?;
+    git_run(root, &["config", "filter.mlsgit.smudge", &format!("{} filter smudge %f", quoted)])?;
     git_run(root, &["config", "filter.mlsgit.required", "true"])?;
+
+    git_run(root, &["config", "diff.mlsgit.textconv", &format!("{} filter textconv", quoted)])?;
+
+    git_run(root, &["config", "merge.mlsgit.name", "mlsgit encrypted merge driver"])?;
+    git_run(
+        root,
+        &["config", "merge.mlsgit.driver", &format!("{} filter merge %O %A %B %P", quoted)],
+    )?;
+
+    // Install repo-local gpg.program wrapper so every commit/merge/rebase/cherry-pick is sealed & checked.
+    std::fs::create_dir_all(paths.local_dir())?;
+    let gpg_script = paths.gpg_wrapper();
+    std::fs::write(&gpg_script, format!("#!/bin/sh\nexec {} filter gpg \"$@\"\n", quoted))?;
+    set_executable(&gpg_script)?;
+
+    git_run(root, &["config", "commit.gpgsign", "true"])?;
+    git_run(root, &["config", "gpg.format", "openpgp"])?;
+    git_run(root, &["config", "gpg.program", &gpg_script.to_string_lossy()])?;
+    git_run(root, &["config", "user.signingkey", "mlsgit"])?;
     Ok(())
 }
 
-/// Delete a remote branch (best-effort, warns on failure).
-pub fn git_delete_remote_branch(root: &Path, branch: &str) {
+/// Install pre-push (plaintext + signature airlock) and post-merge (verify) git hooks.
+pub fn install_hooks(root: &Path, binary: &str) -> anyhow::Result<()> {
+    let hooks_dir = root.join(".git").join("hooks");
+    if !hooks_dir.exists() {
+        std::fs::create_dir_all(&hooks_dir)?;
+    }
+    let marker = "# mlsgit-managed hook";
+    let quoted = shell_quote(binary);
+
+    let pre_push = hooks_dir.join("pre-push");
+    if !hook_has_marker(&pre_push, marker) {
+        let script = format!("#!/bin/sh\nset -e\n{marker}\nexec {quoted} filter pre-push \"$@\"\n");
+        std::fs::write(&pre_push, script)?;
+        set_executable(&pre_push)?;
+    }
+
+    let post_merge = hooks_dir.join("post-merge");
+    if !hook_has_marker(&post_merge, marker) {
+        let script = format!("#!/bin/sh\nset -e\n{marker}\n{quoted} verify\n");
+        std::fs::write(&post_merge, script)?;
+        set_executable(&post_merge)?;
+    }
+    Ok(())
+}
+
+/// Hash raw bytes into the git object DB (`git hash-object -w --stdin`) and return the OID.
+pub fn hash_object_write(root: &Path, data: &[u8]) -> anyhow::Result<String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new("git")
+        .args(["hash-object", "-w", "--stdin"])
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().unwrap().write_all(data)?;
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "git hash-object failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Get the git file mode (e.g. "100644" or "100755") for a staged path.
+pub fn index_file_mode(root: &Path, path: &str) -> anyhow::Result<String> {
+    let out = git_run(root, &["ls-files", "-s", "--", path])?;
+    let mode = out
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("path '{}' not in git index", path))?;
+    Ok(mode.to_string())
+}
+
+/// Resolve the mlsgit executable path (respects MLSGIT_BIN override for tests).
+pub fn resolve_binary() -> anyhow::Result<String> {
+    if let Ok(override_bin) = std::env::var("MLSGIT_BIN") {
+        if !override_bin.is_empty() {
+            return Ok(override_bin);
+        }
+    }
+    Ok(std::env::current_exe()?.to_string_lossy().to_string())
+}
+
+/// Force git to re-checkout tracked content files through the smudge filter.
+pub fn recheckout_content_files(root: &Path) -> anyhow::Result<()> {
+    let files = ls_content_files(root)?;
+    for f in &files {
+        let p = root.join(f);
+        if p.exists() {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    if !files.is_empty() {
+        let mut args = vec!["checkout", "--"];
+        for f in &files {
+            args.push(f.as_str());
+        }
+        git_run(root, &args)?;
+    }
+    Ok(())
+}
+
+/// Delete a remote branch (best-effort).
+pub fn delete_remote_branch(root: &Path, branch: &str) {
     if let Err(e) = git_run(root, &["push", "origin", "--delete", branch]) {
         eprintln!("warning: could not delete remote branch '{}': {}", branch, e);
     }
 }
 
-/// Stage all changes under .mlsgit/ and commit (best-effort, warns on failure).
-/// Does nothing if there are no changes to commit.
-pub fn git_commit_mlsgit_changes(root: &Path, message: &str) {
-    if let Err(e) = git_run(root, &["add", ".mlsgit/"]) {
-        eprintln!("warning: could not stage .mlsgit/ changes: {}", e);
-        return;
-    }
-    // Check if there are staged changes
-    let diff = git_run(root, &["diff", "--cached", "--quiet"]);
-    if diff.is_ok() {
-        // exit 0 means no staged changes
-        return;
-    }
-    if let Err(e) = git_run(root, &["commit", "-m", message]) {
-        eprintln!("warning: could not commit .mlsgit/ changes: {}", e);
-    }
-}
-
-/// Install pre-commit and post-merge git hooks for automatic seal/verify.
-/// Idempotent — checks for an existing `mlsgit` marker before writing.
-pub fn install_hooks(root: &Path) -> anyhow::Result<()> {
-    let binary = resolve_filter_binary()?;
-    let hooks_dir = root.join(".git").join("hooks");
-    std::fs::create_dir_all(&hooks_dir)?;
-
-    let marker = "# mlsgit-managed hook";
-
-    // pre-commit: run mlsgit seal and stage the manifest
-    let pre_commit_path = hooks_dir.join("pre-commit");
-    if !hook_has_marker(&pre_commit_path, marker) {
-        let script = format!(
-            "#!/bin/sh\n{marker}\n\
-             {binary} seal && git add .mlsgit/merkle.toml\n",
-            marker = marker,
-            binary = binary,
-        );
-        std::fs::write(&pre_commit_path, script)?;
-        set_executable(&pre_commit_path)?;
-    }
-
-    // post-merge: run mlsgit verify
-    let post_merge_path = hooks_dir.join("post-merge");
-    if !hook_has_marker(&post_merge_path, marker) {
-        let script = format!(
-            "#!/bin/sh\n{marker}\n\
-             {binary} verify\n",
-            marker = marker,
-            binary = binary,
-        );
-        std::fs::write(&post_merge_path, script)?;
-        set_executable(&post_merge_path)?;
-    }
-
-    Ok(())
-}
-
-/// Check if a hook file already contains our marker.
 fn hook_has_marker(path: &Path, marker: &str) -> bool {
     std::fs::read_to_string(path)
-        .map(|content| content.contains(marker))
+        .map(|c| c.contains(marker))
         .unwrap_or(false)
 }
 
-/// Set a file as executable (Unix only).
 fn set_executable(path: &Path) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
@@ -172,13 +267,9 @@ fn set_executable(path: &Path) -> anyhow::Result<()> {
         perms.set_mode(0o755);
         std::fs::set_permissions(path, perms)?;
     }
-    let _ = path; // suppress unused warning on non-unix
     Ok(())
 }
 
-/// Resolve the path to the mlsgit binary.
-fn resolve_filter_binary() -> anyhow::Result<String> {
-    // Use the current executable path
-    let exe = std::env::current_exe()?;
-    Ok(exe.to_string_lossy().to_string())
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }

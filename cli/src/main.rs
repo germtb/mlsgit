@@ -1,8 +1,10 @@
+use std::io::{Read, Write};
+use std::path::PathBuf;
+
 use clap::{Parser, Subcommand};
-use std::io::Read;
 
 #[derive(Parser)]
-#[command(name = "mlsgit", about = "End-to-end encrypted git using MLS")]
+#[command(name = "mlsgit", about = "End-to-end encrypted Git using OpenMLS and SGitChar")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -12,37 +14,44 @@ struct Cli {
 enum Commands {
     /// Initialize mlsgit in a git repository
     Init {
-        /// Your display name
+        /// Display name for your member credential
         #[arg(long)]
         name: String,
     },
-    /// Join an mlsgit-enabled repository
+    /// Request to join (with --name) or complete join after welcome
     Join {
-        /// Your display name (required for initial join)
+        /// Display name for your join request (omit when completing a welcomed join)
         #[arg(long)]
         name: Option<String>,
     },
-    /// Welcome a pending member into the group
-    Welcome {
-        /// Member ID to welcome
-        member_id: String,
-    },
-    /// Remove a member from the group
-    Remove {
-        /// Member ID to remove
-        member_id: String,
-    },
-    /// List pending join requests
+    /// List pending and welcomed (awaiting join) requests with KeyPackage fingerprints
     Review,
-    /// List group members
+    /// Approve a pending member into the MLS group
+    Welcome {
+        /// Member ID from `mlsgit review`
+        member_id: String,
+    },
+    /// Remove a member from the MLS group
+    Remove {
+        /// Member ID from `mlsgit ls`
+        member_id: String,
+        /// Immediately compact and re-encrypt all tracked files under the new epoch
+        #[arg(long)]
+        reencrypt: bool,
+    },
+    /// Rotate your own MLS leaf keypair (post-compromise security)
+    Update,
+    /// List active members from the authenticated MLS roster
     Ls,
-    /// Compute and sign Merkle root over encrypted files
-    Seal,
-    /// Verify Merkle root and signature
-    Verify,
-    /// Sync local state (fetch, process MLS commits, re-decrypt)
+    /// Verify a commit's embedded Merkle seal and MLS roster signature (defaults to HEAD)
+    Verify {
+        /// Git revision to verify
+        #[arg(default_value = "HEAD")]
+        rev: String,
+    },
+    /// Fetch remote, process new MLS commits, pull, verify, and decrypt
     Sync,
-    /// Git filter operations (used internally by git)
+    /// Internal git filter, diff, merge, signing, and hook subcommands
     #[command(hide = true)]
     Filter {
         #[command(subcommand)]
@@ -52,78 +61,99 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum FilterCommands {
-    /// Clean filter (plaintext -> ciphertext)
-    Clean {
-        /// File path being filtered
+    Clean { file_path: String },
+    Smudge { file_path: String },
+    Textconv { file_path: PathBuf },
+    Merge {
+        base: PathBuf,
+        ours: PathBuf,
+        theirs: PathBuf,
         file_path: String,
     },
-    /// Smudge filter (ciphertext -> plaintext)
-    Smudge {
-        /// File path being filtered
-        file_path: String,
+    /// Invoked by Git as `gpg.program` to enforce ciphertext-only commits and embed the Merkle seal
+    Gpg {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Invoked by Git `pre-push` hook as final airlock against plaintext or unsealed commits
+    PrePush {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        _args: Vec<String>,
     },
 }
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let root = mlsgit_core::git::find_git_root(None)?;
 
     match cli.command {
-        Commands::Init { name } => {
-            let root = mlsgit_core::git::find_git_root(None)?;
-            mlsgit_core::ops::init::init(&root, &name)
-        }
-        Commands::Join { name } => {
-            let root = mlsgit_core::git::find_git_root(None)?;
-            mlsgit_core::ops::join::join(&root, name.as_deref())
-        }
-        Commands::Welcome { member_id } => {
-            let root = mlsgit_core::git::find_git_root(None)?;
-            mlsgit_core::ops::welcome::welcome(&root, &member_id)
-        }
-        Commands::Remove { member_id } => {
-            let root = mlsgit_core::git::find_git_root(None)?;
-            mlsgit_core::ops::remove::remove(&root, &member_id)
-        }
-        Commands::Review => {
-            let root = mlsgit_core::git::find_git_root(None)?;
-            mlsgit_core::ops::review::review(&root)
-        }
-        Commands::Ls => {
-            let root = mlsgit_core::git::find_git_root(None)?;
-            mlsgit_core::ops::ls::ls(&root)
-        }
-        Commands::Seal => {
-            let root = mlsgit_core::git::find_git_root(None)?;
-            mlsgit_core::ops::seal::seal(&root)
-        }
-        Commands::Verify => {
-            let root = mlsgit_core::git::find_git_root(None)?;
-            mlsgit_core::ops::verify::verify(&root)
-        }
-        Commands::Sync => {
-            let root = mlsgit_core::git::find_git_root(None)?;
-            mlsgit_core::ops::sync::sync(&root)
-        }
+        Commands::Init { name } => mlsgit_core::ops::init::init(&root, &name),
+        Commands::Join { name } => mlsgit_core::ops::join::join(&root, name.as_deref()),
+        Commands::Review => mlsgit_core::ops::review::review(&root),
+        Commands::Welcome { member_id } => mlsgit_core::ops::welcome::welcome(&root, &member_id),
+        Commands::Remove {
+            member_id,
+            reencrypt,
+        } => mlsgit_core::ops::remove::remove(&root, &member_id, reencrypt),
+        Commands::Update => mlsgit_core::ops::update::update(&root),
+        Commands::Ls => mlsgit_core::ops::ls::ls(&root),
+        Commands::Verify { rev } => mlsgit_core::ops::verify::verify_revision(&root, &rev, true),
+        Commands::Sync => mlsgit_core::ops::sync::sync(&root),
         Commands::Filter { command } => {
-            let root = mlsgit_core::git::find_git_root(None)?;
             let paths = mlsgit_core::paths::MlsGitPaths::new(&root);
-
             match command {
                 FilterCommands::Clean { file_path } => {
-                    let mut stdin_data = Vec::new();
-                    std::io::stdin().read_to_end(&mut stdin_data)?;
-                    let output = mlsgit_core::filter::clean(&file_path, &stdin_data, &paths)?;
-                    use std::io::Write;
-                    std::io::stdout().write_all(&output)?;
+                    let mut buf = Vec::new();
+                    std::io::stdin().read_to_end(&mut buf)?;
+                    let out = mlsgit_core::filter::clean(&file_path, &buf, &paths)?;
+                    std::io::stdout().write_all(&out)?;
                     Ok(())
                 }
                 FilterCommands::Smudge { file_path } => {
-                    let mut stdin_data = Vec::new();
-                    std::io::stdin().read_to_end(&mut stdin_data)?;
-                    let output = mlsgit_core::filter::smudge(&file_path, &stdin_data, &paths)?;
-                    use std::io::Write;
-                    std::io::stdout().write_all(&output)?;
+                    let mut buf = Vec::new();
+                    std::io::stdin().read_to_end(&mut buf)?;
+                    let out = mlsgit_core::filter::smudge(&file_path, &buf, &paths)?;
+                    std::io::stdout().write_all(&out)?;
                     Ok(())
+                }
+                FilterCommands::Textconv { file_path } => {
+                    let out = mlsgit_core::filter::textconv(&file_path, &paths)?;
+                    std::io::stdout().write_all(&out)?;
+                    Ok(())
+                }
+                FilterCommands::Merge {
+                    base,
+                    ours,
+                    theirs,
+                    file_path,
+                } => {
+                    let clean = mlsgit_core::filter::merge_driver(
+                        &base,
+                        &ours,
+                        &theirs,
+                        &file_path,
+                        &paths,
+                    )?;
+                    if !clean {
+                        std::process::exit(1);
+                    }
+                    Ok(())
+                }
+                FilterCommands::Gpg { args } => {
+                    if args.iter().any(|a| a == "--verify") {
+                        anyhow::bail!("use `mlsgit verify` to verify mlsgit commit signatures");
+                    }
+                    let mut payload = Vec::new();
+                    std::io::stdin().read_to_end(&mut payload)?;
+                    let armor = mlsgit_core::ops::sign::sign_commit(&root, &payload)?;
+                    eprintln!("[GNUPG:] SIG_CREATED D 1 8 00 0 0000000000000000");
+                    std::io::stdout().write_all(armor.as_bytes())?;
+                    Ok(())
+                }
+                FilterCommands::PrePush { .. } => {
+                    let mut stdin = String::new();
+                    std::io::stdin().read_to_string(&mut stdin)?;
+                    mlsgit_core::ops::pre_push::pre_push(&root, &stdin)
                 }
             }
         }

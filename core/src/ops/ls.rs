@@ -1,49 +1,61 @@
+use std::collections::HashSet;
+use std::path::Path;
+
+use crate::config::{LocalIdentity, RepoConfig};
+use crate::git;
+use crate::mls::{self, SqliteProvider};
 use crate::paths::MlsGitPaths;
-use crate::storage;
 
-/// List members of the group.
-pub fn ls(root: &std::path::Path) -> anyhow::Result<()> {
+/// List active group members directly from the authenticated OpenMLS roster.
+pub fn ls(root: &Path) -> anyhow::Result<()> {
     let paths = MlsGitPaths::new(root);
+    let config = RepoConfig::read(&paths.config_toml())?;
+    let group_id = config.group_id_bytes()?;
+    let identity = LocalIdentity::read(&paths.identity_toml())?;
 
-    if !paths.mlsgit_dir().exists() {
-        anyhow::bail!("this repository is not initialized with mlsgit");
-    }
+    let provider = SqliteProvider::open(&paths.mls_sqlite())?;
+    let group = mls::load_group(&provider, &group_id)?;
+    let roster = mls::roster(&group)?;
+    let awaiting = awaiting_join_ids(root, &paths);
 
-    // Load current identity for "(you)" marker
-    let my_id = if paths.identity_toml().exists() {
-        storage::identity::read_identity(&paths.identity_toml())
-            .ok()
-            .map(|i| i.member_id)
-    } else {
-        None
-    };
-
-    // List members
-    let member_ids = storage::members::list_member_ids(&paths.members_dir())?;
-    if member_ids.is_empty() {
-        println!("No members.");
-        return Ok(());
-    }
-
-    println!("Members:");
-    for id in &member_ids {
-        let info = storage::members::read_member(&paths.member_toml(id))?;
-        let you_marker = if my_id.as_deref() == Some(id) {
-            " (you)"
+    println!("Group {} (epoch {}):", config.group_id, group.epoch().as_u64());
+    for m in &roster {
+        let mut tags = Vec::new();
+        if m.member_id == identity.member_id {
+            tags.push("you");
+        }
+        if awaiting.contains(&m.member_id) {
+            tags.push("awaiting join");
+        }
+        if tags.is_empty() {
+            println!("  {} - {}", m.member_id, m.name);
         } else {
-            ""
-        };
-        println!(
-            "  {} - {} (joined epoch {}, added by {}){}",
-            id, info.name, info.joined_epoch, info.added_by, you_marker
-        );
+            println!("  {} - {} ({})", m.member_id, m.name, tags.join(", "));
+        }
     }
-
-    // Show pending count
-    let pending_ids = storage::pending::list_pending_ids(&paths.pending_dir())?;
-    if !pending_ids.is_empty() {
-        println!("\n{} pending request(s)", pending_ids.len());
-    }
-
     Ok(())
+}
+
+/// Find member IDs whose `welcome/<id>` handshake branch or local welcome file still exists.
+fn awaiting_join_ids(root: &Path, paths: &MlsGitPaths) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    if let Ok(refs) = git::git_run(
+        root,
+        &["for-each-ref", "--format=%(refname:short)", "refs/remotes/origin/welcome/"],
+    ) {
+        for r in refs.lines().map(str::trim) {
+            if let Some(id) = r.strip_prefix("origin/welcome/") {
+                ids.insert(id.to_string());
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(paths.welcome_dir()) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if let Some(id) = name.to_string_lossy().strip_suffix(".mls") {
+                ids.insert(id.to_string());
+            }
+        }
+    }
+    ids
 }
