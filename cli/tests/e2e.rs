@@ -537,7 +537,7 @@ fn mlsgit_stdin(dir: &Path, args: &[&str], stdin_bytes: &[u8]) -> std::process::
 fn box_unbox_authenticated_envelopes_and_json_cli() {
     let tmp = TempDir::new().unwrap();
     let bare = tmp.path().join("bare.git");
-    git(tmp.path(), &["init", "--bare", &bare.to_string_lossy()]);
+    git(tmp.path(), &["init", "--bare", "-b", "main", &bare.to_string_lossy()]);
 
     let alice = tmp.path().join("alice");
     std::fs::create_dir_all(&alice).unwrap();
