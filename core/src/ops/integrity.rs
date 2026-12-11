@@ -181,7 +181,12 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
             ctx.epoch
         );
     }
-    if rev == "HEAD" && seal.epoch < identity.max_verified_epoch {
+    let main_branch = git::get_main_branch(root).ok();
+    let on_main = main_branch
+        .as_deref()
+        .is_some_and(|m| git::get_current_branch(root).ok().as_deref() == Some(m));
+
+    if rev == "HEAD" && on_main && seal.epoch < identity.max_verified_epoch {
         anyhow::bail!(
             "epoch rollback detected: HEAD is signed at epoch {}, local state already verified epoch {}",
             seal.epoch,
@@ -196,15 +201,21 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
     }
 
     // Look up signer strictly in the authenticated OpenMLS roster:
-    // - Tip / unmerged commits (HEAD, FETCH_HEAD, PR branches) MUST be signed by a CURRENT active member.
-    // - Historical ancestors of HEAD from earlier epochs verify against the archived roster at `seal.epoch`
-    //   (preventing a removed member from forging new side-branch commits backdated to an old epoch).
+    // - Tip / unmerged commits (main HEAD, FETCH_HEAD, unmerged PR branches) MUST be signed by a CURRENT active member.
+    // - Historical commits already in the ancestry of HEAD, `<main>`, or `origin/<main>` from earlier epochs
+    //   verify against the archived roster at `seal.epoch` (supports `verify <old-sha>` and detached HEAD checkouts
+    //   while still blocking removed members from forging new backdated side-branch commits).
     let storage_key = crate::keychain::resolve_storage_key(&identity)?;
     let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
     let group = mls::load_group(&provider, &local_group_id)?;
-    let is_historical_ancestor = rev != "HEAD"
-        && seal.epoch < group.epoch().as_u64()
-        && git::git_run(root, &["merge-base", "--is-ancestor", rev, "HEAD"]).is_ok();
+    let is_ancestor_of = |tip: &str| {
+        git::git_run(root, &["merge-base", "--is-ancestor", rev, tip]).is_ok()
+    };
+    let in_trusted_history = (rev != "HEAD" && is_ancestor_of("HEAD"))
+        || main_branch.as_deref().is_some_and(|m| {
+            (!on_main && is_ancestor_of(m)) || is_ancestor_of(&format!("origin/{}", m))
+        });
+    let is_historical_ancestor = seal.epoch < group.epoch().as_u64() && in_trusted_history;
     let (signer_name, signer_sig_key) = if is_historical_ancestor {
         super::lookup_member_at_epoch(&group, &ctx.archive, seal.epoch, &seal.author_id)?
             .map(|(n, k, _)| (n, k))
@@ -248,7 +259,7 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
         anyhow::bail!("Ed25519 signature verification FAILED on {}", rev);
     }
 
-    if rev == "HEAD" && seal.epoch > identity.max_verified_epoch {
+    if rev == "HEAD" && on_main && seal.epoch > identity.max_verified_epoch {
         identity.max_verified_epoch = seal.epoch;
         let _ = identity.write(&paths.identity_toml());
     }

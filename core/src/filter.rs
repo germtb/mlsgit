@@ -84,9 +84,10 @@ pub fn load_context(paths: &MlsGitPaths) -> anyhow::Result<FilterContext> {
             (|| -> anyhow::Result<()> {
                 session::apply_commits_from_disk(paths, &provider, &mut group)?;
                 if let Ok(main_branch) = git::get_main_branch(&paths.root) {
-                    let remote_main = format!("origin/{}", main_branch);
-                    if git::git_run(&paths.root, &["rev-parse", "--verify", &remote_main]).is_ok() {
-                        session::apply_commits_from_ref(&paths.root, &provider, &mut group, &remote_main)?;
+                    for rev in [format!("origin/{}", main_branch), main_branch] {
+                        if git::git_run(&paths.root, &["rev-parse", "--verify", &rev]).is_ok() {
+                            session::apply_commits_from_ref(&paths.root, &provider, &mut group, &rev)?;
+                        }
                     }
                 }
                 if git::git_run(&paths.root, &["rev-parse", "--verify", "FETCH_HEAD"]).is_ok() {
@@ -125,16 +126,28 @@ pub fn load_context(paths: &MlsGitPaths) -> anyhow::Result<FilterContext> {
     })
 }
 
-fn has_newer_commits(paths: &MlsGitPaths, local_epoch: u64) -> bool {
-    if paths.list_commit_epochs().ok().and_then(|v| v.last().copied()).is_some_and(|e| e > local_epoch) {
-        return true;
-    }
+/// Highest MLS commit epoch visible across working tree, `origin/<main>`, `<main>`, and `FETCH_HEAD`.
+pub(crate) fn latest_repo_epoch(paths: &MlsGitPaths) -> u64 {
+    let mut best = paths
+        .list_commit_epochs()
+        .ok()
+        .and_then(|v| v.last().copied())
+        .unwrap_or(0);
     if let Ok(main_branch) = git::get_main_branch(&paths.root) {
-        if max_commit_epoch_in_ref(&paths.root, &format!("origin/{}", main_branch)).is_some_and(|e| e > local_epoch) {
-            return true;
+        for rev in [format!("origin/{}", main_branch), main_branch] {
+            if let Some(e) = max_commit_epoch_in_ref(&paths.root, &rev) {
+                best = best.max(e);
+            }
         }
     }
-    max_commit_epoch_in_ref(&paths.root, "FETCH_HEAD").is_some_and(|e| e > local_epoch)
+    if let Some(e) = max_commit_epoch_in_ref(&paths.root, "FETCH_HEAD") {
+        best = best.max(e);
+    }
+    best
+}
+
+fn has_newer_commits(paths: &MlsGitPaths, local_epoch: u64) -> bool {
+    latest_repo_epoch(paths) > local_epoch
 }
 
 fn max_commit_epoch_in_ref(root: &Path, rev: &str) -> Option<u64> {

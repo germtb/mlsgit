@@ -169,7 +169,7 @@ pub fn status(root: &Path, json: bool) -> anyhow::Result<()> {
         return Ok(());
     }
     let config = RepoConfig::read(&paths.config_toml())?;
-    let repo_latest = paths.list_commit_epochs()?.last().copied().unwrap_or(0);
+    let repo_latest = crate::filter::latest_repo_epoch(&paths);
 
     if !paths.identity_toml().exists() {
         if json {
@@ -561,21 +561,25 @@ pub fn validate_box_envelope(bytes: &[u8], expected_group_id: &str) -> anyhow::R
 }
 
 /// Encrypt and sign arbitrary payload bytes with the current MLS epoch secret + member Ed25519 leaf key.
+/// Auto-syncs newer commits from `origin/<main>` / `<main>` via `filter::load_context` before sealing.
 pub fn box_message(root: &Path, context: &str, plaintext: &[u8]) -> anyhow::Result<String> {
+    let paths = MlsGitPaths::new(root);
+    let ctx = crate::filter::load_context(&paths)?;
+    if let Some(ev_ep) = ctx.evicted_at {
+        return Err(mls::EvictedError(ev_ep).into());
+    }
     let st = super::open_group_state(root)?;
-    let epoch = st.group.epoch().as_u64();
-    let secret = mls::export_epoch_secret(&st.provider, &st.group)?;
     let keys = mls::load_signing_keys(&st.provider, &st.identity.public_key_bytes()?)?;
 
-    let key = derive_box_key(&secret, &st.group_id, context, epoch);
-    let aad = box_aad(&st.group_id, epoch, context, &st.identity.member_id);
+    let key = derive_box_key(&ctx.epoch_secret, &ctx.group_id, context, ctx.epoch);
+    let aad = box_aad(&ctx.group_id, ctx.epoch, context, &st.identity.member_id);
     let (nonce, ct) = aead_encrypt(&key, plaintext, &aad)?;
     let sig = mls::sign_bytes(&keys, &box_sig_payload(&aad, &nonce, &ct))?;
 
     Ok(serde_json::to_string(&BoxEnvelope {
         v: PROTOCOL_VERSION,
         group_id: st.config.group_id,
-        epoch,
+        epoch: ctx.epoch,
         context: context.to_string(),
         sender_id: st.identity.member_id,
         nonce: B64.encode(nonce),
@@ -584,31 +588,38 @@ pub fn box_message(root: &Path, context: &str, plaintext: &[u8]) -> anyhow::Resu
     })?)
 }
 
-/// Verify Ed25519 sender signature against the MLS roster and decrypt a `box` envelope.
+/// Verify Ed25519 sender signature against the MLS roster (live or archived) and decrypt a `box` envelope.
+/// Auto-syncs newer commits and resolves `epoch_keys.enc` across feature branches via `filter::load_context`.
 pub fn unbox_message(
     root: &Path,
     expected_context: Option<&str>,
     envelope_bytes: &[u8],
 ) -> anyhow::Result<UnboxedMessage> {
+    let paths = MlsGitPaths::new(root);
+    let ctx = crate::filter::load_context(&paths)?;
     let st = super::open_group_state(root)?;
     let env: BoxEnvelope = serde_json::from_slice(envelope_bytes)
         .map_err(|e| anyhow::anyhow!("invalid mlsgit box envelope: {}", e))?;
     if env.v != PROTOCOL_VERSION || env.group_id != st.config.group_id {
         anyhow::bail!("envelope version or group_id mismatch");
     }
-    if let Some(ctx) = expected_context {
-        if env.context != ctx {
-            anyhow::bail!("envelope context mismatch: expected '{}', got '{}'", ctx, env.context);
+    if let Some(expected) = expected_context {
+        if env.context != expected {
+            anyhow::bail!(
+                "envelope context mismatch: expected '{}', got '{}'",
+                expected,
+                env.context
+            );
+        }
+    }
+    if let Some(ev_ep) = ctx.evicted_at {
+        if env.epoch >= ev_ep {
+            return Err(mls::EvictedError(ev_ep).into());
         }
     }
 
-    let local_epoch = st.group.epoch().as_u64();
-    let local_secret = mls::export_epoch_secret(&st.provider, &st.group)?;
-    let archive =
-        crate::filter::load_archive_for_epoch(&st.paths, &st.group_id, local_epoch, &local_secret)?;
-
     let (sender_name, sender_sig_key, sender_active) =
-        super::lookup_member_at_epoch(&st.group, &archive, env.epoch, &env.sender_id)?
+        super::lookup_member_at_epoch(&st.group, &ctx.archive, env.epoch, &env.sender_id)?
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "sender '{}' was not an authenticated member in MLS roster at epoch {}",
@@ -620,21 +631,20 @@ pub fn unbox_message(
     let nonce = B64.decode(&env.nonce)?;
     let ct = B64.decode(&env.ct)?;
     let sig = B64.decode(&env.sig)?;
-    let aad = box_aad(&st.group_id, env.epoch, &env.context, &env.sender_id);
+    let aad = box_aad(&ctx.group_id, env.epoch, &env.context, &env.sender_id);
     if !verify_ed25519(&sender_sig_key, &box_sig_payload(&aad, &nonce, &ct), &sig)? {
         anyhow::bail!("envelope Ed25519 signature verification FAILED");
     }
 
-    let epoch_secret = if env.epoch == local_epoch {
-        local_secret
+    let epoch_secret = if env.epoch == ctx.epoch {
+        ctx.epoch_secret.as_slice()
     } else {
-        archive
-            .get(env.epoch)
-            .ok_or_else(|| anyhow::anyhow!("missing epoch {} secret in epoch_keys.enc", env.epoch))?
-            .to_vec()
+        ctx.archive.get(env.epoch).ok_or_else(|| {
+            anyhow::anyhow!("missing epoch {} secret in epoch_keys.enc", env.epoch)
+        })?
     };
 
-    let key = derive_box_key(&epoch_secret, &st.group_id, &env.context, env.epoch);
+    let key = derive_box_key(epoch_secret, &ctx.group_id, &env.context, env.epoch);
     let raw = aead_decrypt(&key, &nonce, &ct, &aad)
         .map_err(|_| anyhow::anyhow!("envelope AEAD decryption failed"))?;
     let plaintext = std::str::from_utf8(&raw).ok().map(ToString::to_string);
