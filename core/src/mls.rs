@@ -427,7 +427,17 @@ pub fn process_commit(
         .map_err(|e| anyhow::anyhow!("MLS message is not a ProtocolMessage: {}", e))?;
     let processed = group
         .process_message(provider, proto_msg)
-        .map_err(|e| anyhow::anyhow!("MLS process_message failed: {}", e))?;
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("OwnPrivateMessage") || msg.contains("own message") {
+                anyhow::anyhow!(
+                    "cannot replay an MLS Commit authored by this same device (stale backup?); \
+                     use a recovery backup created with `mlsgit backup`, or re-join via another member"
+                )
+            } else {
+                anyhow::anyhow!("MLS process_message failed: {}", msg)
+            }
+        })?;
     match processed.into_content() {
         ProcessedMessageContent::StagedCommitMessage(staged) => {
             if staged.self_removed() {
@@ -439,7 +449,10 @@ pub fn process_commit(
                 .map_err(|e| anyhow::anyhow!("MLS merge_staged_commit failed: {}", e))?;
             Ok(group.epoch().as_u64())
         }
-        other => anyhow::bail!("expected MLS Commit message, got {:?}", other),
+        other => anyhow::bail!(
+            "expected MLS Commit message, got {:?} (if restoring an older backup, use a recovery backup created by `mlsgit backup`)",
+            other
+        ),
     }
 }
 

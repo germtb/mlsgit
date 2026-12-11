@@ -51,7 +51,7 @@ fn inspect_tree(
                             anyhow::anyhow!(
                                 "mlsgit blocked commit: renamed file '{}' is still encrypted under its old path ({})\n\
                                  To re-encrypt under the new path, run:\n\
-                                   git rm --cached -- '{}' && git add -- '{}'",
+                                   git rm --cached -f -- '{}' && git add -- '{}'",
                                 path,
                                 err_str,
                                 path,
@@ -247,45 +247,74 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool) -> anyhow::Result<
 }
 
 /// Stateless audit for CI / bare Git servers (no private keys needed).
-pub fn audit(root: &Path, rev_or_range: &str) -> anyhow::Result<usize> {
-    let shas: Vec<String> = if rev_or_range.contains("..") {
-        git::git_run(root, &["rev-list", rev_or_range])?
+pub fn audit(root: &Path, rev_or_range: &str, full_history: bool) -> anyhow::Result<usize> {
+    let shas: Vec<String> = if rev_or_range.contains("..") || full_history {
+        git::git_run(root, &["rev-list", rev_or_range])
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "revision '{}' not found (repository or branch may have no commits yet)",
+                    rev_or_range
+                )
+            })?
             .lines()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from)
             .collect()
     } else {
-        vec![git::git_run(root, &["rev-parse", "--verify", rev_or_range])?
+        let sha = git::git_run(root, &["rev-parse", "--verify", rev_or_range])
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "revision '{}' not found (repository or branch may have no commits yet)",
+                    rev_or_range
+                )
+            })?
             .trim()
-            .to_string()]
+            .to_string();
+        vec![sha]
     };
 
+    if shas.is_empty() {
+        anyhow::bail!("no commits found for '{}'", rev_or_range);
+    }
+
     for sha in &shas {
+        let short = &sha[..8.min(sha.len())];
         let parsed = parse_git_commit(&git::cat_file_commit(root, sha)?)?;
-        let armor = parsed
-            .gpgsig
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("audit failed on {}: missing gpgsig", sha))?;
+        let armor = parsed.gpgsig.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "audit failed on {}: missing mlsgit signature (gpgsig) — unsealed or pre-mlsgit plaintext commit",
+                short
+            )
+        })?;
         let seal = CommitSeal::from_pgp_armor(armor)?;
         if seal.v != PROTOCOL_VERSION {
-            anyhow::bail!("audit failed on {}: unsupported seal version {}", sha, seal.v);
+            anyhow::bail!("audit failed on {}: unsupported seal version {}", short, seal.v);
         }
         let cfg_bytes = git::show_rev_blob(root, &parsed.tree, ".mlsgit/config.toml")
-            .map_err(|_| anyhow::anyhow!("audit failed on {}: missing .mlsgit/config.toml", sha))?;
+            .map_err(|_| anyhow::anyhow!("audit failed on {}: missing .mlsgit/config.toml (pre-mlsgit commit?)", short))?;
         let config: RepoConfig = toml::from_str(std::str::from_utf8(&cfg_bytes)?)?;
         if seal.group_id != config.group_id || seal.parents != parsed.parents {
-            anyhow::bail!("audit failed on {}: seal group_id or parents mismatch", sha);
+            anyhow::bail!("audit failed on {}: seal group_id or parents mismatch", short);
         }
         let (computed_root, count) = inspect_tree(root, &parsed.tree, TreeValidation::Stateless)
-            .map_err(|e| anyhow::anyhow!("audit failed on {}: {}", sha, e))?;
+            .map_err(|e| anyhow::anyhow!("audit failed on {}: {}", short, e))?;
         if computed_root != seal.root_hash || count != seal.file_count {
-            anyhow::bail!("audit failed on {}: Merkle root or file_count mismatch", sha);
+            anyhow::bail!("audit failed on {}: Merkle root or file_count mismatch", short);
         }
     }
-    println!(
-        "Audit OK ({} commit(s) checked — zero plaintext, valid seals & Merkle roots)",
-        shas.len()
-    );
+
+    if full_history || rev_or_range.contains("..") {
+        println!(
+            "Audit OK ({} commit(s) in range checked — all content encrypted, valid seals & Merkle roots; excludes permitted .gitignore/.gitattributes/.mlsgit metadata)",
+            shas.len()
+        );
+    } else {
+        let short = &shas[0][..8.min(shas[0].len())];
+        println!(
+            "Audit OK (1 commit checked: {} — selected commit only; all content encrypted, valid seal & Merkle root; excludes permitted .gitignore/.gitattributes/.mlsgit metadata. Pass --history to scan full ancestry.)",
+            short
+        );
+    }
     Ok(shas.len())
 }

@@ -35,6 +35,8 @@ enum Commands {
     },
     /// Re-attach a fresh clone on this machine to your existing local MLS state (~/.mlsgit/)
     Attach,
+    /// Show local mlsgit status (membership, epoch, keychain/lock state, and next steps)
+    Status,
     /// Export an Argon2id + AES-256-GCM encrypted recovery backup of your local MLS state
     Backup {
         /// Output path for the encrypted backup file
@@ -93,6 +95,9 @@ enum Commands {
         /// Git revision or range to audit (e.g. HEAD or origin/main..HEAD)
         #[arg(default_value = "HEAD")]
         rev_range: String,
+        /// Scan full reachable commit ancestry (catches pre-init plaintext commits)
+        #[arg(long)]
+        history: bool,
     },
     /// Fetch remote, process new MLS commits, pull, verify, and decrypt
     Sync,
@@ -153,6 +158,7 @@ fn main() -> anyhow::Result<()> {
             touchid,
         ),
         Commands::Attach => mlsgit_core::ops::session::attach(&root),
+        Commands::Status => mlsgit_core::ops::session::status(&root),
         Commands::Backup { out, passphrase } => {
             mlsgit_core::ops::session::backup(&root, &out, passphrase.as_deref())
         }
@@ -172,8 +178,8 @@ fn main() -> anyhow::Result<()> {
         Commands::Update => mlsgit_core::ops::group::update(&root),
         Commands::Ls => mlsgit_core::ops::group::ls(&root),
         Commands::Verify { rev } => mlsgit_core::ops::integrity::verify_revision(&root, &rev, true),
-        Commands::Audit { rev_range } => {
-            mlsgit_core::ops::integrity::audit(&root, &rev_range).map(|_| ())
+        Commands::Audit { rev_range, history } => {
+            mlsgit_core::ops::integrity::audit(&root, &rev_range, history).map(|_| ())
         }
         Commands::Sync => mlsgit_core::ops::session::sync(&root),
         Commands::Filter { command } => {

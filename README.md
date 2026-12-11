@@ -66,8 +66,9 @@ mlsgit verify [rev]
 | `mlsgit join --name <name> [--touchid]` | Publish KeyPackage on `welcome/<member-id>` (phase 1) |
 | `mlsgit join [--expect-member-fp <fp>]` | Process Welcome, verify welcomer fp, join group, decrypt history (phase 2; auto-attaches on same-machine re-clones) |
 | `mlsgit attach` | Re-attach a fresh clone on this machine to existing `~/.mlsgit/` group state |
-| `mlsgit backup --out <file> [--passphrase]` | Export Argon2id + AES-256-GCM encrypted recovery backup for another machine / disaster recovery |
-| `mlsgit restore <file> [--passphrase] [--touchid]` | Restore MLS state from an encrypted backup into a fresh clone |
+| `mlsgit status` | Show local membership, epoch, keychain/lock status, and next steps |
+| `mlsgit backup --out <file> [--passphrase]` | Enroll a revocable Cold Recovery MLS device and export Argon2id + AES-256-GCM backup (never goes stale across future commits) |
+| `mlsgit restore <file> [--passphrase] [--touchid]` | Restore Cold Recovery MLS device from backup into a fresh clone |
 | `mlsgit unlock [--ttl <secs>]` | Biometric / Touch ID unlock into a RAM-only session agent (default 8h) |
 | `mlsgit lock` | Zeroize RAM agent immediately and require `mlsgit unlock` on next access |
 | `mlsgit review` | List pending and welcomed (awaiting join) requests with KeyPackage fingerprints |
@@ -77,7 +78,7 @@ mlsgit verify [rev]
 | `mlsgit ls` | List active members from the OpenMLS roster |
 | `mlsgit sync` | Explicitly fetch, apply new MLS commits, pull, verify, decrypt |
 | `mlsgit verify [rev]` | Verify commit `gpgsig` Merkle seal, ciphertext, and MLS roster signature |
-| `mlsgit audit [range]` | Stateless CI/server audit (no keys needed; rejects plaintext, symlinks, missing seals) |
+| `mlsgit audit [--history] [range]` | Stateless CI/server audit (no keys needed; rejects plaintext, symlinks, missing seals; `--history` scans full ancestry) |
 
 ## Testing
 

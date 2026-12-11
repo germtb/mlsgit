@@ -147,7 +147,7 @@ pub fn spawn_unlock_agent(
         .current_dir(root)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()?;
 
     let hex = Zeroizing::new(hex_encode(&key[..]));
@@ -160,9 +160,24 @@ pub fn spawn_unlock_agent(
         if agent_get_key(paths).is_some() {
             return Ok(());
         }
+        if let Ok(Some(status)) = child.try_wait() {
+            let mut err_msg = String::new();
+            if let Some(mut stderr) = child.stderr.take() {
+                let _ = stderr.read_to_string(&mut err_msg);
+            }
+            anyhow::bail!(
+                "mlsgit unlock agent failed to start (exit {}, socket {}): {}",
+                status,
+                paths.agent_sock().display(),
+                err_msg.trim()
+            );
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
-    anyhow::bail!("timed out waiting for mlsgit unlock agent to start")
+    anyhow::bail!(
+        "timed out waiting for mlsgit unlock agent on {}",
+        paths.agent_sock().display()
+    )
 }
 
 fn handle_agent_stream(stream: &mut (impl Read + Write), key: &StorageKey) -> bool {

@@ -122,6 +122,77 @@ pub(crate) fn apply_commits_from_disk(
     Ok(applied)
 }
 
+// --- Status ---
+
+/// Show clear, actionable local mlsgit status (works in uninitialized, unjoined, locked, or active repos).
+pub fn status(root: &Path) -> anyhow::Result<()> {
+    let paths = MlsGitPaths::new(root);
+    if !paths.config_toml().exists() {
+        println!("Status: not initialized with mlsgit");
+        println!("  Next: run `mlsgit init --name <your-name>`");
+        return Ok(());
+    }
+    let config = RepoConfig::read(&paths.config_toml())?;
+    let repo_latest = paths.list_commit_epochs()?.last().copied().unwrap_or(0);
+    println!("Group ID: {}", config.group_id);
+
+    if !paths.identity_toml().exists() || !paths.mls_sqlite().exists() {
+        println!("Status:   not a member on this machine");
+        println!("  Next:   run `mlsgit join --name <your-name>` (or `mlsgit restore <backup>`)");
+        return Ok(());
+    }
+
+    let identity = LocalIdentity::read(&paths.identity_toml())?;
+    println!("Member:   {} ({})", identity.name, identity.member_id);
+    if let Ok(pk) = identity.public_key_bytes() {
+        println!("Key fp:   {}", crate::crypto::short_fingerprint(&pk));
+    }
+
+    if identity.group_id.is_empty() {
+        println!("Status:   join request pending approval (branch welcome/{})", identity.member_id);
+        println!("  Next:   once welcomed, run `mlsgit join`");
+        return Ok(());
+    }
+
+    let attached = paths.gpg_wrapper().exists();
+    if !attached {
+        println!("Status:   existing local identity found, but this checkout is not attached");
+        println!("  Next:   run `mlsgit attach`");
+        return Ok(());
+    }
+
+    if let Some(ev) = identity.evicted_at_epoch {
+        println!("Status:   EVICTED at epoch {} (cannot decrypt newer commits)", ev);
+        return Ok(());
+    }
+
+    match keychain::resolve_storage_key(&paths, &identity) {
+        Err(_) => {
+            println!("Status:   LOCKED (Touch ID / biometric required)");
+            println!("  Next:   run `mlsgit unlock`");
+        }
+        Ok(sk) => {
+            let mode = if identity.require_touchid {
+                "unlocked (RAM session agent active)"
+            } else {
+                "active (OS Keychain)"
+            };
+            let gid = config.group_id_bytes()?;
+            let provider = SqliteProvider::open(&paths.mls_sqlite(), &sk)?;
+            let group = mls::load_group(&provider, &gid)?;
+            let local_ep = group.epoch().as_u64();
+            let roster_len = mls::roster(&group)?.len();
+            println!("Status:   {}", mode);
+            println!("Epoch:    {} (repo on disk: {})", local_ep, repo_latest);
+            println!("Members:  {}", roster_len);
+            if repo_latest > local_ep {
+                println!("  Next:   run `mlsgit sync` (or `git pull`) to apply newer epochs");
+            }
+        }
+    }
+    Ok(())
+}
+
 // --- Attach ---
 
 /// Re-attach a fresh clone on this machine to existing local MLS state (~/.mlsgit/groups/<gid>/).
@@ -220,6 +291,10 @@ fn resolve_passphrase(flag: Option<&str>) -> anyhow::Result<Zeroizing<String>> {
     anyhow::bail!("passphrase required: pass --passphrase <PASS> or set MLSGIT_BACKUP_PASSPHRASE")
 }
 
+/// Export a durable Argon2id + AES-256-GCM recovery backup by enrolling a passive Cold Recovery MLS
+/// device (`<name>-recovery`) in the group. Because it holds its own MLS leaf, it receives every
+/// future TreeKEM UpdatePath and NEVER goes stale across self-authored commits (and can be revoked
+/// via `mlsgit remove <recovery-id>` if ever compromised).
 pub fn backup(root: &Path, out_path: &Path, passphrase: Option<&str>) -> anyhow::Result<()> {
     let paths = MlsGitPaths::new(root);
     let config = RepoConfig::read(&paths.config_toml())?;
@@ -228,18 +303,74 @@ pub fn backup(root: &Path, out_path: &Path, passphrase: Option<&str>) -> anyhow:
     if identity.group_id != config.group_id {
         anyhow::bail!("local identity group_id does not match .mlsgit/config.toml");
     }
-    if identity.require_touchid {
-        keychain::authenticate_user("Export encrypted mlsgit recovery backup")?;
-    }
-    let storage_key = keychain::resolve_storage_key(&paths, &identity)?;
     let pass = resolve_passphrase(passphrase)?;
+
+    // 1. Provision a passive Cold Recovery MLS device in a temporary encrypted SQLite DB.
+    let rec_id = crate::crypto::generate_member_id();
+    let rec_name = format!("{}-recovery", identity.name);
+    let rec_cred = mls::MemberCredential {
+        member_id: rec_id.clone(),
+        name: rec_name.clone(),
+    };
+    let rec_storage_key = Zeroizing::new(random_bytes::<32>());
+    let tmp_db = paths.state_dir().join(format!("tmp-recovery-{}.sqlite", &rec_id[..8]));
+    let _ = std::fs::remove_file(&tmp_db);
+
+    let (rec_kp_bytes, rec_pub_key) = {
+        let rec_provider = SqliteProvider::open(&tmp_db, &rec_storage_key)?;
+        let rec_keys = mls::generate_signing_keys(&rec_provider)?;
+        let kp = mls::generate_key_package(&rec_provider, &rec_keys, &rec_cred)?;
+        (kp, rec_keys.to_public_vec())
+    };
+
+    // 2. Add the Cold Recovery device to the MLS group via shared CAS advance_epoch (so every
+    //    subsequent Commit from any member — including ourselves — encrypts UpdatePath to it!).
+    let msg = format!("mlsgit: add recovery key {} ({})", rec_name, rec_id);
+    let add_res = super::advance_epoch(
+        root,
+        Some("Create encrypted mlsgit recovery backup"),
+        &msg,
+        false,
+        |provider, group, keys, _, _| {
+            let (kp, _) = mls::parse_key_package(provider, &rec_kp_bytes)?;
+            let (commit_bytes, welcome_bytes, new_epoch) = mls::add_member(provider, group, keys, kp)?;
+            Ok((commit_bytes, new_epoch, welcome_bytes))
+        },
+    );
+    let (new_epoch, _secret, _pk, _reenc, welcome_bytes) = match add_res {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_db);
+            return Err(e);
+        }
+    };
+
+    // 3. Complete Welcome join inside the temporary recovery SQLite DB so the backup holds a
+    //    ready-to-sync MLS group at `new_epoch`, then read & delete the temp DB.
+    {
+        let rec_provider = SqliteProvider::open(&tmp_db, &rec_storage_key)?;
+        let _rec_group = mls::join_from_welcome(&rec_provider, &welcome_bytes)?;
+    }
+    let sqlite_bytes = std::fs::read(&tmp_db)?;
+    let _ = std::fs::remove_file(&tmp_db);
+
+    let rec_identity = LocalIdentity {
+        member_id: rec_id.clone(),
+        name: rec_name.clone(),
+        group_id: config.group_id.clone(),
+        public_key: B64.encode(&rec_pub_key),
+        keychain_account: String::new(),
+        require_touchid: false,
+        evicted_at_epoch: None,
+        max_verified_epoch: new_epoch,
+    };
 
     let bundle = BackupBundle {
         version: PROTOCOL_VERSION,
         group_id: config.group_id,
-        identity: identity.clone(),
-        storage_key_hex: hex_encode(&storage_key[..]),
-        sqlite_b64: B64.encode(std::fs::read(paths.mls_sqlite())?),
+        identity: rec_identity,
+        storage_key_hex: hex_encode(&rec_storage_key[..]),
+        sqlite_b64: B64.encode(&sqlite_bytes),
     };
     let json = Zeroizing::new(serde_json::to_vec(&bundle)?);
     let salt = random_bytes::<SALT_SIZE>();
@@ -257,7 +388,10 @@ pub fn backup(root: &Path, out_path: &Path, passphrase: Option<&str>) -> anyhow:
     }
     std::fs::write(out_path, &out)?;
     keychain::set_owner_only(out_path);
+
     println!("Encrypted recovery backup written to {}", out_path.display());
+    println!("  Recovery ID: {} ({})", rec_id, rec_name);
+    println!("  Epoch:       {} (durable across all future commits; revoke anytime with `mlsgit remove {}`)", new_epoch, rec_id);
     Ok(())
 }
 

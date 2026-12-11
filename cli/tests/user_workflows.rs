@@ -212,7 +212,7 @@ fn multi_machine_device_link_and_disaster_recovery_backup_restore() {
         "top secret from mac1\n"
     );
 
-    // --- Path B: Disaster recovery via `backup` + `restore` onto Machine 3 after Mac #1 dies ---
+    // --- Path B: Durable Cold Recovery backup taken EARLY, followed by self-authored commits ---
     let backup_file = tmp.path().join("alice-recovery.mlsgit");
     mlsgit_as(
         &mac1,
@@ -220,6 +220,14 @@ fn multi_machine_device_link_and_disaster_recovery_backup_restore() {
         &mac1_kc,
         &["backup", "--out", &backup_file.to_string_lossy(), "--passphrase", "correct-horse-battery-staple"],
     );
+
+    // Alice authors MORE epoch-advancing commits AFTER taking the backup (update + new secret)!
+    // Cold Recovery MLS device must still replay ALL of Alice's self-authored commits without OwnPrivateMessage!
+    mlsgit_as(&mac1, &mac1_home, &mac1_kc, &["update"]);
+    std::fs::write(mac1.join("post_backup.txt"), "created AFTER backup & self-authored update\n").unwrap();
+    git_as(&mac1, &mac1_home, &mac1_kc, &["add", "post_backup.txt"]);
+    git_as(&mac1, &mac1_home, &mac1_kc, &["commit", "-m", "post-backup secret"]);
+    git_as(&mac1, &mac1_home, &mac1_kc, &["push", "origin", "main"]);
 
     // Destroy Mac #1 completely (checkout + home + keychain + agent)!
     mlsgit_as(&mac1, &mac1_home, &mac1_kc, &["lock"]);
@@ -235,6 +243,12 @@ fn multi_machine_device_link_and_disaster_recovery_backup_restore() {
     git_as(&mac3, &mac3_home, &mac3_kc, &["config", "user.name", "Alice Mac3"]);
     git_as(&mac3, &mac3_home, &mac3_kc, &["config", "user.email", "alice@test"]);
 
+    // Unjoined clone has readable plaintext .mlsgit/README.md, friendly `ls` error, and `status`.
+    assert!(std::fs::read_to_string(mac3.join(".mlsgit/README.md")).unwrap().contains("mlsgit join"));
+    let unjoined_ls = mlsgit_try_as(&mac3, &mac3_home, &mac3_kc, &["ls"]).unwrap_err();
+    assert!(unjoined_ls.contains("not a member"), "got: {}", unjoined_ls);
+    assert!(mlsgit_as(&mac3, &mac3_home, &mac3_kc, &["status"]).contains("not a member"));
+
     // Wrong passphrase MUST fail closed.
     assert!(mlsgit_try_as(
         &mac3,
@@ -244,7 +258,7 @@ fn multi_machine_device_link_and_disaster_recovery_backup_restore() {
     )
     .is_err());
 
-    // Correct passphrase restores full access with --touchid!
+    // Correct passphrase restores Cold Recovery device & catches up across Alice's self-authored update!
     mlsgit_as(
         &mac3,
         &mac3_home,
@@ -254,6 +268,10 @@ fn multi_machine_device_link_and_disaster_recovery_backup_restore() {
     assert_eq!(
         std::fs::read_to_string(mac3.join("vault.txt")).unwrap(),
         "top secret from mac1\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(mac3.join("post_backup.txt")).unwrap(),
+        "created AFTER backup & self-authored update\n"
     );
 
     // Mac #3 edits & pushes -> Mac #2 pulls seamlessly!
@@ -299,6 +317,8 @@ fn init_on_existing_repo_with_preexisting_files() {
     git_as(&repo, &home, &kc, &["commit", "-m", "enable mlsgit"]);
     mlsgit_as(&repo, &home, &kc, &["verify"]);
     mlsgit_as(&repo, &home, &kc, &["audit", "HEAD"]);
+    // `--history` MUST catch the pre-mlsgit plaintext commit in ancestry!
+    assert!(mlsgit_try_as(&repo, &home, &kc, &["audit", "--history", "HEAD"]).is_err());
 
     // Verify HEAD blobs in git are now encrypted.
     let raw = git_as(&repo, &home, &kc, &["show", "HEAD:legacy.py"]);
@@ -324,9 +344,15 @@ fn git_mv_silent_rename_and_no_verify_guidance() {
     git_as(&repo, &home, &kc, &["add", "old.txt"]);
     git_as(&repo, &home, &kc, &["commit", "-m", "add old.txt"]);
 
-    // 1. Standard `git mv` into a nested directory + `git commit` works 100% silently!
+    // 1. Standard `git mv` -> edit -> `git diff` -> `git stash` -> `git stash pop` -> `git commit`!
     std::fs::create_dir_all(repo.join("nested")).unwrap();
     git_as(&repo, &home, &kc, &["mv", "old.txt", "nested/renamed.txt"]);
+    std::fs::write(repo.join("nested/renamed.txt"), "file to rename\nadded line\n").unwrap();
+    let diff_out = git_as(&repo, &home, &kc, &["diff"]);
+    assert!(diff_out.contains("+added line"));
+    git_as(&repo, &home, &kc, &["stash", "push", "-m", "wip rename"]);
+    git_as(&repo, &home, &kc, &["stash", "pop"]);
+    git_as(&repo, &home, &kc, &["add", "-A"]);
     git_as(&repo, &home, &kc, &["commit", "-m", "rename file"]);
     mlsgit_as(&repo, &home, &kc, &["verify"]);
     mlsgit_as(&repo, &home, &kc, &["audit", "HEAD"]);
@@ -336,14 +362,14 @@ fn git_mv_silent_rename_and_no_verify_guidance() {
     git_as(&repo, &home, &kc, &["checkout", "--", "nested/renamed.txt"]);
     assert_eq!(
         std::fs::read_to_string(repo.join("nested/renamed.txt")).unwrap(),
-        "file to rename\n"
+        "file to rename\nadded line\n"
     );
 
-    // 2. `git mv` with `--no-verify` bypasses pre-commit -> gpg.program blocks with clear rename fix!
+    // 2. `git mv` with `--no-verify` bypasses pre-commit -> gpg.program blocks with working `-f` fix!
     git_as(&repo, &home, &kc, &["mv", "nested/renamed.txt", "moved2.txt"]);
     let err = git_try_as(&repo, &home, &kc, &["commit", "--no-verify", "-m", "skip hook"]).unwrap_err();
     assert!(err.contains("renamed file 'moved2.txt'"), "got: {}", err);
-    assert!(err.contains("git rm --cached"), "got: {}", err);
+    assert!(err.contains("git rm --cached -f"), "got: {}", err);
 }
 
 #[test]

@@ -64,10 +64,21 @@ impl MlsGitPaths {
     pub fn agent_sock(&self) -> PathBuf {
         #[cfg(unix)]
         {
-            // Keep Unix socket path well under macOS's 104-byte `sun_path` limit.
             use sha2::{Digest, Sha256};
             let digest = Sha256::digest(self.state_dir.to_string_lossy().as_bytes());
             let tag = hex_encode(&digest[..8]);
+            // 1. Respect explicit runtime dir (useful in sandboxes/containers).
+            if let Ok(dir) = std::env::var("MLSGIT_RUNTIME_DIR") {
+                if !dir.is_empty() {
+                    return PathBuf::from(dir).join(format!("mlsgit-{}.sock", tag));
+                }
+            }
+            // 2. Prefer state_dir/a.sock when it fits macOS's 104-byte `sun_path` limit (sandbox-friendly).
+            let local_sock = self.state_dir.join("a.sock");
+            if local_sock.to_string_lossy().len() <= 100 {
+                return local_sock;
+            }
+            // 3. Fallback to short /tmp path when state_dir is deeply nested.
             PathBuf::from(format!("/tmp/mlsgit-{}.sock", tag))
         }
         #[cfg(not(unix))]

@@ -212,9 +212,43 @@ fn smudge_with_ctx(
     ciphertext: &[u8],
     paths: &MlsGitPaths,
 ) -> anyhow::Result<Vec<u8>> {
-    let plaintext = decrypt_with_ctx(ctx, file_path, ciphertext)?;
+    let plaintext = match decrypt_with_ctx(ctx, file_path, ciphertext) {
+        Ok(pt) => pt,
+        Err(err) if err.to_string().contains("ciphertext path mismatch") => {
+            // Allow `git mv old new` followed by `git diff`/`git stash` before commit ONLY if
+            // the local staged index explicitly records a pending rename `old -> file_path`.
+            if let Some(old_path) = delta::peek_path(ciphertext) {
+                if has_staged_rename(&paths.root, &old_path, file_path) {
+                    return decrypt_with_ctx(ctx, &old_path, ciphertext);
+                }
+            }
+            return Err(err);
+        }
+        Err(err) => return Err(err),
+    };
     cache_put(paths, file_path, &plaintext, std::str::from_utf8(ciphertext)?)?;
     Ok(plaintext)
+}
+
+/// True iff the local staged index currently contains a pending rename `old_path -> new_path`.
+fn has_staged_rename(root: &Path, old_path: &str, new_path: &str) -> bool {
+    let Ok(out) = git::git_run(
+        root,
+        &["diff", "--cached", "--diff-filter=R", "--name-status", "-z"],
+    ) else {
+        return false;
+    };
+    let mut parts = out.split('\0').filter(|s| !s.is_empty());
+    while let Some(status) = parts.next() {
+        if status.starts_with('R') {
+            if let (Some(src), Some(dst)) = (parts.next(), parts.next()) {
+                if src == old_path && dst == new_path {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Read-only `git diff` / `git show` textconv driver.

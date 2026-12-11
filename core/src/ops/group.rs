@@ -64,6 +64,20 @@ pub fn init(root: &Path, name: &str, require_touchid: bool) -> anyhow::Result<()
          **/.gitignore -filter !diff !merge\n",
     )?;
     std::fs::write(paths.mlsgit_gitattributes(), "* -filter !diff !merge\n")?;
+    std::fs::write(
+        paths.mlsgit_dir().join("README.md"),
+        "# Encrypted Repository (mlsgit)\n\n\
+         This repository's content files are end-to-end encrypted with `mlsgit` (OpenMLS + SGitChar).\n\
+         To join this repository:\n\n\
+         ```sh\n\
+         mlsgit join --name <your-name>\n\
+         git push -u origin welcome/<your-member-id>\n\
+         # Ask an existing member to approve with: mlsgit welcome <your-member-id>\n\
+         mlsgit join\n\
+         ```\n\n\
+         Already joined on this machine? Run `mlsgit attach`.\n\
+         Check current state anytime with `mlsgit status`.\n",
+    )?;
     ensure_gitignore(&paths.gitignore())?;
 
     let binary = git::resolve_binary()?;
@@ -71,20 +85,36 @@ pub fn init(root: &Path, name: &str, require_touchid: bool) -> anyhow::Result<()
     git::install_hooks(root, &binary)?;
 
     if require_touchid {
-        keychain::spawn_unlock_agent(root, &paths, &storage_key, keychain::DEFAULT_UNLOCK_TTL_SECS)?;
+        if let Err(e) = keychain::spawn_unlock_agent(
+            root,
+            &paths,
+            &storage_key,
+            keychain::DEFAULT_UNLOCK_TTL_SECS,
+        ) {
+            // Roll back partial init state so failed --touchid setup never leaves a locked broken repo.
+            let _ = std::fs::remove_dir_all(paths.mlsgit_dir());
+            let _ = std::fs::remove_dir_all(paths.state_dir());
+            return Err(e);
+        }
     }
 
+    let all_tracked = git::ls_index_all(root)?;
     let mut migrated = 0usize;
-    for f in git::ls_content_files(root)? {
-        let disk = root.join(&f);
-        if disk.is_file() {
-            let plaintext = std::fs::read(&disk)?;
-            let ct = delta::encrypt_full(&plaintext, &epoch_secret, &group_id, &f, epoch)?;
-            let oid = git::hash_object_write(root, ct.as_bytes())?;
-            let mode = git::index_file_mode(root, &f)?;
-            git::git_run(root, &["update-index", "--cacheinfo", &format!("{},{},{}", mode, oid, f)])?;
-            filter::cache_put(&paths, &f, &plaintext, &ct)?;
-            migrated += 1;
+    let mut plaintext_meta = Vec::new();
+    for f in &all_tracked {
+        if git::is_content_file(f) {
+            let disk = root.join(f);
+            if disk.is_file() {
+                let plaintext = std::fs::read(&disk)?;
+                let ct = delta::encrypt_full(&plaintext, &epoch_secret, &group_id, f, epoch)?;
+                let oid = git::hash_object_write(root, ct.as_bytes())?;
+                let mode = git::index_file_mode(root, f)?;
+                git::git_run(root, &["update-index", "--cacheinfo", &format!("{},{},{}", mode, oid, f)])?;
+                filter::cache_put(&paths, f, &plaintext, &ct)?;
+                migrated += 1;
+            }
+        } else if !f.starts_with(".mlsgit/") {
+            plaintext_meta.push(f.as_str());
         }
     }
 
@@ -95,9 +125,17 @@ pub fn init(root: &Path, name: &str, require_touchid: bool) -> anyhow::Result<()
     println!("  Epoch:       {}", epoch);
     if migrated > 0 {
         println!(
-            "  Migrated:    {} existing tracked file(s) re-encrypted in index (note: pre-init git history remains plaintext)",
+            "  Migrated:    {} existing tracked file(s) re-encrypted in index",
             migrated
         );
+        if !plaintext_meta.is_empty() {
+            println!(
+                "  Plaintext:   {} kept unencrypted for Git ({})",
+                plaintext_meta.len(),
+                plaintext_meta.join(", ")
+            );
+        }
+        println!("  Warning:     pre-init commits in git history remain plaintext; rotate any previously committed secrets (or rewrite history).");
     }
     println!();
     println!("Next steps:");
@@ -299,8 +337,8 @@ pub fn welcome(root: &Path, member_id: &str) -> anyhow::Result<()> {
 
     let prompt = format!("Approve member {} into mlsgit group", member_id);
     let msg = format!("mlsgit: welcome {} ({})", preview.name, member_id);
-    let (new_epoch, _secret, own_pk, welcome_bytes) =
-        super::advance_epoch(root, Some(&prompt), &msg, |provider, group, keys, paths, _| {
+    let (new_epoch, _secret, own_pk, _reenc, welcome_bytes) =
+        super::advance_epoch(root, Some(&prompt), &msg, false, |provider, group, keys, paths, _| {
             let (kp, _) = mls::parse_key_package(provider, &kp_bytes)?;
             let (commit_bytes, welcome_bytes, ep) = mls::add_member(provider, group, keys, kp)?;
             let local_kp = paths.pending_kp(member_id);
@@ -334,27 +372,14 @@ pub fn remove(root: &Path, member_id: &str, reencrypt: bool) -> anyhow::Result<(
 
     let prompt = format!("Remove member {} from mlsgit group", member_id);
     let msg = format!("mlsgit: remove member {}", member_id);
-    let (new_epoch, _secret, _pk, (target_name, reencrypted)) =
-        super::advance_epoch(root, Some(&prompt), &msg, |provider, group, keys, paths, group_id| {
+    let (new_epoch, _secret, _pk, reencrypted, target_name) =
+        super::advance_epoch(root, Some(&prompt), &msg, reencrypt, |provider, group, keys, _, _| {
             let target = mls::roster(group)?
                 .into_iter()
                 .find(|m| m.member_id == member_id)
                 .ok_or_else(|| anyhow::anyhow!("member '{}' not found in MLS roster", member_id))?;
             let (commit_bytes, new_epoch) = mls::remove_member(provider, group, keys, target.index)?;
-            let mut count = 0usize;
-            if reencrypt {
-                let new_secret = mls::export_epoch_secret(provider, group)?;
-                for f in git::ls_content_files(root)? {
-                    let plaintext = std::fs::read(root.join(&f))?;
-                    let ct = delta::encrypt_full(&plaintext, &new_secret, group_id, &f, new_epoch)?;
-                    let oid = git::hash_object_write(root, ct.as_bytes())?;
-                    let mode = git::index_file_mode(root, &f)?;
-                    git::git_run(root, &["update-index", "--cacheinfo", &format!("{},{},{}", mode, oid, f)])?;
-                    filter::cache_put(paths, &f, &plaintext, &ct)?;
-                    count += 1;
-                }
-            }
-            Ok((commit_bytes, new_epoch, (target.name, count)))
+            Ok((commit_bytes, new_epoch, target.name))
         })?;
 
     println!("Removed '{}' ({})", target_name, member_id);
@@ -370,8 +395,8 @@ pub fn update(root: &Path) -> anyhow::Result<()> {
     let paths = MlsGitPaths::new(root);
     let identity = LocalIdentity::read(&paths.identity_toml())?;
     let msg = format!("mlsgit: key update by {} ({})", identity.name, identity.member_id);
-    let (new_epoch, _, _, _) =
-        super::advance_epoch(root, None, &msg, |provider, group, keys, _, _| {
+    let (new_epoch, _, _, _, _) =
+        super::advance_epoch(root, None, &msg, false, |provider, group, keys, _, _| {
             let (commit_bytes, ep) = mls::self_update(provider, group, keys)?;
             Ok((commit_bytes, ep, ()))
         })?;

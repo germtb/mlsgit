@@ -59,6 +59,12 @@ pub struct LocalIdentity {
 
 impl LocalIdentity {
     pub fn read(path: &Path) -> anyhow::Result<Self> {
+        if !path.exists() {
+            anyhow::bail!(
+                "not a member of this mlsgit repository yet (no local identity found).\n\
+                 Run `mlsgit join --name <your-name>` to request access, `mlsgit attach` if you already joined on this machine, or `mlsgit status` for details."
+            );
+        }
         Ok(toml::from_str(&std::fs::read_to_string(path)?)?)
     }
 

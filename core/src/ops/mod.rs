@@ -20,15 +20,17 @@ pub(crate) fn has_origin(root: &Path) -> bool {
     git::git_run(root, &["remote", "get-url", "origin"]).is_ok()
 }
 
-/// Shared atomic CAS epoch-advancement engine for `welcome`, `remove`, and `update`.
-/// Snapshots `mls.sqlite` + `HEAD`, runs `mutate`, updates `commits/` + `epoch_keys.enc`,
-/// seals, commits, and CAS-pushes `main` (rolling back atomically on concurrent push conflict).
+/// Shared atomic CAS epoch-advancement engine for `welcome`, `remove`, `update`, and `backup`.
+/// Snapshots `mls.sqlite` + `HEAD`, runs `mutate`, writes `commits/` + `epoch_keys.enc` FIRST,
+/// optionally re-encrypts all tracked content files under `new_epoch`, seals, commits, and
+/// CAS-pushes `main` (rolling back atomically on concurrent push conflict).
 pub(crate) fn advance_epoch<T, F>(
     root: &Path,
     touchid_prompt: Option<&str>,
     commit_msg: &str,
+    reencrypt_all: bool,
     mutate: F,
-) -> anyhow::Result<(u64, Vec<u8>, Vec<u8>, T)>
+) -> anyhow::Result<(u64, Vec<u8>, Vec<u8>, usize, T)>
 where
     F: FnOnce(
         &SqliteProvider,
@@ -86,6 +88,7 @@ where
     let (commit_bytes, new_epoch, extra) = mutate(&provider, &mut group, &keys, &paths, &group_id)?;
     let new_secret = mls::export_epoch_secret(&provider, &group)?;
 
+    // Write Commit + EpochKeyArchive BEFORE touching index/files so git filters see the new epoch.
     archive.insert(new_epoch, new_secret.clone());
     std::fs::create_dir_all(paths.commits_dir())?;
     std::fs::write(paths.commit_file(new_epoch), &commit_bytes)?;
@@ -95,6 +98,25 @@ where
     )?;
 
     filter::cache_invalidate_all(&paths)?;
+
+    let mut reencrypted_count = 0usize;
+    if reencrypt_all {
+        for f in git::ls_content_files(root)? {
+            let disk = root.join(&f);
+            if disk.is_file() {
+                let plaintext = std::fs::read(&disk)?;
+                let ct = crate::delta::encrypt_full(&plaintext, &new_secret, &group_id, &f, new_epoch)?;
+                let oid = git::hash_object_write(root, ct.as_bytes())?;
+                let mode = git::index_file_mode(root, &f)?;
+                git::git_run(
+                    root,
+                    &["update-index", "--cacheinfo", &format!("{},{},{}", mode, oid, f)],
+                )?;
+                filter::cache_put(&paths, &f, &plaintext, &ct)?;
+                reencrypted_count += 1;
+            }
+        }
+    }
 
     // Stage .mlsgit/ (and any re-encrypted files already updated in index) and commit (gpgsig-sealed).
     git::git_run(root, &["add", ".mlsgit/"])?;
@@ -113,7 +135,7 @@ where
         }
     }
     guard.commit();
-    Ok((new_epoch, new_secret, keys.to_public_vec(), extra))
+    Ok((new_epoch, new_secret, keys.to_public_vec(), reencrypted_count, extra))
 }
 
 struct EpochRollbackGuard {
