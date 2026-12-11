@@ -166,10 +166,25 @@ fn attack_blob_path_swap_and_silent_file_deletion() {
 
     // Direct `smudge` of b.txt's blob under path "a.txt" MUST ALSO fail closed.
     let b_blob = git(&alice, &["show", "HEAD:b.txt"]);
-    std::env::set_var("MLSGIT_HOME", user_home(&alice));
-    std::env::set_var("MLSGIT_MOCK_KEYCHAIN_DIR", tmp.path().join(".mock-keychain"));
-    let paths = mlsgit_core::paths::MlsGitPaths::new(&alice);
-    assert!(mlsgit_core::filter::smudge("a.txt", b_blob.as_bytes(), &paths).is_err());
+    let mut smudge_child = Command::new(MLSGIT_BIN)
+        .args(["filter", "smudge", "a.txt"])
+        .current_dir(&alice)
+        .env("MLSGIT_BIN", MLSGIT_BIN)
+        .env("MLSGIT_HOME", user_home(&alice))
+        .env("MLSGIT_MOCK_KEYCHAIN_DIR", tmp.path().join(".mock-keychain"))
+        .env("MLSGIT_SKIP_BIOMETRIC", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    smudge_child.stdin.take().unwrap().write_all(b_blob.as_bytes()).unwrap();
+    let smudge_out = smudge_child.wait_with_output().unwrap();
+    assert!(
+        !smudge_out.status.success(),
+        "smudge of b.txt under path a.txt must fail closed, got stdout: {}",
+        String::from_utf8_lossy(&smudge_out.stdout)
+    );
 
     // 2. Malicious server silently deletes b.txt from tree while keeping Alice's gpgsig.
     let deleted_tree_spec: String = tree_listing

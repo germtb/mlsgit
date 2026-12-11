@@ -81,6 +81,9 @@ fn inspect_tree(
             content_count += 1;
         } else if git::is_merkle_meta_file(path) {
             let blob = git::show_rev_blob(root, tree_oid, path)?;
+            if path.starts_with(".mlsgit/recovery/") && (blob.len() < 5 + 12 + 16 || &blob[..5] != b"MLSGK") {
+                anyhow::bail!("invalid or unencrypted recovery file '{}'", path);
+            }
             leaves.push(compute_leaf(LeafKind::Meta, path, &blob));
         }
     }

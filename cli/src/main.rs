@@ -37,22 +37,28 @@ enum Commands {
     Attach,
     /// Show local mlsgit status (membership, epoch, keychain/lock state, and next steps)
     Status,
-    /// Export an Argon2id + AES-256-GCM encrypted recovery backup of your local MLS state
+    /// Create a durable encrypted recovery backup (default: `.mlsgit/recovery/<id>.enc` + 32-byte Keychain key; or `--out <file>` with passphrase)
     Backup {
-        /// Output path for the encrypted backup file
+        /// Optional external output file (uses Argon2id + passphrase instead of in-repo `.mlsgit/recovery/` + OS Keychain)
         #[arg(long)]
-        out: PathBuf,
-        /// Passphrase to encrypt the backup (or set MLSGIT_BACKUP_PASSPHRASE)
+        out: Option<PathBuf>,
+        /// Passphrase for `--out` offline backup (or set MLSGIT_BACKUP_PASSPHRASE)
         #[arg(long)]
         passphrase: Option<String>,
+        /// Print the 32-byte hex recovery key (for 1Password / Apple Passwords)
+        #[arg(long)]
+        show_key: bool,
     },
-    /// Restore local MLS state from an encrypted recovery backup into a fresh clone
+    /// Restore local MLS state into a fresh clone (default: from `.mlsgit/recovery/` using OS Keychain or `--recovery-key`)
     Restore {
-        /// Path to the encrypted backup file
-        backup_file: PathBuf,
-        /// Passphrase used to encrypt the backup (or set MLSGIT_BACKUP_PASSPHRASE)
+        /// Optional path to an offline `--out` backup file (omit to restore from `.mlsgit/recovery/`)
+        backup_file: Option<PathBuf>,
+        /// Passphrase for an offline backup file (or set MLSGIT_BACKUP_PASSPHRASE)
         #[arg(long)]
         passphrase: Option<String>,
+        /// 32-byte hex recovery key for `.mlsgit/recovery/` (or set MLSGIT_RECOVERY_KEY; defaults to OS Keychain)
+        #[arg(long)]
+        recovery_key: Option<String>,
         /// Require Touch ID / biometric `mlsgit unlock` on this machine
         #[arg(long)]
         touchid: bool,
@@ -159,14 +165,23 @@ fn main() -> anyhow::Result<()> {
         ),
         Commands::Attach => mlsgit_core::ops::session::attach(&root),
         Commands::Status => mlsgit_core::ops::session::status(&root),
-        Commands::Backup { out, passphrase } => {
-            mlsgit_core::ops::session::backup(&root, &out, passphrase.as_deref())
-        }
+        Commands::Backup {
+            out,
+            passphrase,
+            show_key,
+        } => mlsgit_core::ops::session::backup(&root, out.as_deref(), passphrase.as_deref(), show_key),
         Commands::Restore {
             backup_file,
             passphrase,
+            recovery_key,
             touchid,
-        } => mlsgit_core::ops::session::restore(&root, &backup_file, passphrase.as_deref(), touchid),
+        } => mlsgit_core::ops::session::restore(
+            &root,
+            backup_file.as_deref(),
+            passphrase.as_deref(),
+            recovery_key.as_deref(),
+            touchid,
+        ),
         Commands::Unlock { ttl } => mlsgit_core::ops::session::unlock(&root, ttl),
         Commands::Lock => mlsgit_core::ops::session::lock(&root),
         Commands::Review => mlsgit_core::ops::group::review(&root),

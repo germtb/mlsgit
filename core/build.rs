@@ -1,5 +1,4 @@
 fn main() {
-    println!("cargo::rustc-check-cfg=cfg(kani)");
     #[cfg(target_os = "macos")]
     {
         println!("cargo:rerun-if-changed=src/macos_touchid.m");

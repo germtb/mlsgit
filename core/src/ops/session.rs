@@ -16,6 +16,7 @@ use crate::mls::{self, SqliteProvider};
 use crate::paths::MlsGitPaths;
 
 const BACKUP_MAGIC: &[u8; 5] = b"MLSB1";
+const KEY_BACKUP_MAGIC: &[u8; 5] = b"MLSGK";
 const SALT_SIZE: usize = 16;
 
 // --- Sync ---
@@ -279,6 +280,17 @@ fn backup_aad(group_id: &[u8], salt: &[u8; SALT_SIZE]) -> Vec<u8> {
     aad
 }
 
+fn recovery_aad(group_id: &[u8]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(24 + group_id.len());
+    aad.extend_from_slice(b"mlsgit-recovery-v2");
+    write_len_prefixed(&mut aad, group_id);
+    aad
+}
+
+pub fn recovery_keychain_account(group_id: &[u8]) -> String {
+    format!("recovery-{}", hex_encode(group_id))
+}
+
 fn resolve_passphrase(flag: Option<&str>) -> anyhow::Result<Zeroizing<String>> {
     if let Some(p) = flag.filter(|s| !s.is_empty()) {
         return Ok(Zeroizing::new(p.to_string()));
@@ -291,11 +303,72 @@ fn resolve_passphrase(flag: Option<&str>) -> anyhow::Result<Zeroizing<String>> {
     anyhow::bail!("passphrase required: pass --passphrase <PASS> or set MLSGIT_BACKUP_PASSPHRASE")
 }
 
-/// Export a durable Argon2id + AES-256-GCM recovery backup by enrolling a passive Cold Recovery MLS
-/// device (`<name>-recovery`) in the group. Because it holds its own MLS leaf, it receives every
-/// future TreeKEM UpdatePath and NEVER goes stale across self-authored commits (and can be revoked
-/// via `mlsgit remove <recovery-id>` if ever compromised).
-pub fn backup(root: &Path, out_path: &Path, passphrase: Option<&str>) -> anyhow::Result<()> {
+fn resolve_recovery_key(flag: Option<&str>, group_id: &[u8]) -> anyhow::Result<keychain::StorageKey> {
+    if let Some(hex) = flag.filter(|s| !s.is_empty()) {
+        return keychain::parse_key_hex(hex.trim());
+    }
+    if let Ok(hex) = std::env::var("MLSGIT_RECOVERY_KEY") {
+        if !hex.is_empty() {
+            return keychain::parse_key_hex(hex.trim());
+        }
+    }
+    let account = recovery_keychain_account(group_id);
+    keychain::load_from_keychain(&account).map_err(|_| {
+        anyhow::anyhow!(
+            "no recovery key found in OS Keychain ('{}').\n\
+             Pass `--recovery-key <hex>` (e.g. from 1Password / Apple Passwords), or restore an offline file with `mlsgit restore <file> --passphrase ...`.",
+            account
+        )
+    })
+}
+
+fn build_recovery_bundle(
+    tmp_db: &Path,
+    rec_storage_key: &keychain::StorageKey,
+    welcome_bytes: &[u8],
+    config_group_id: &str,
+    rec_id: &str,
+    rec_name: &str,
+    rec_pub_key: &[u8],
+    new_epoch: u64,
+) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    {
+        let rec_provider = SqliteProvider::open(tmp_db, rec_storage_key)?;
+        let _rec_group = mls::join_from_welcome(&rec_provider, welcome_bytes)?;
+    }
+    let sqlite_bytes = std::fs::read(tmp_db)?;
+    let _ = std::fs::remove_file(tmp_db);
+
+    let rec_identity = LocalIdentity {
+        member_id: rec_id.to_string(),
+        name: rec_name.to_string(),
+        group_id: config_group_id.to_string(),
+        public_key: B64.encode(rec_pub_key),
+        keychain_account: String::new(),
+        require_touchid: false,
+        evicted_at_epoch: None,
+        max_verified_epoch: new_epoch,
+    };
+    let bundle = BackupBundle {
+        version: PROTOCOL_VERSION,
+        group_id: config_group_id.to_string(),
+        identity: rec_identity,
+        storage_key_hex: hex_encode(&rec_storage_key[..]),
+        sqlite_b64: B64.encode(&sqlite_bytes),
+    };
+    Ok(Zeroizing::new(serde_json::to_vec(&bundle)?))
+}
+
+/// Create a durable Cold Recovery MLS device (`<name>-recovery`).
+/// - Default (`out_path == None`): commits AES-256-GCM ciphertext to `.mlsgit/recovery/<id>.enc`
+///   and stores only the 32-byte recovery key in the OS Keychain (syncable via iCloud Keychain / 1Password).
+/// - Offline file (`out_path == Some(path)`): writes an Argon2id + AES-256-GCM `.bak` file.
+pub fn backup(
+    root: &Path,
+    out_path: Option<&Path>,
+    passphrase: Option<&str>,
+    show_key: bool,
+) -> anyhow::Result<()> {
     let paths = MlsGitPaths::new(root);
     let config = RepoConfig::read(&paths.config_toml())?;
     let group_id = config.group_id_bytes()?;
@@ -303,7 +376,11 @@ pub fn backup(root: &Path, out_path: &Path, passphrase: Option<&str>) -> anyhow:
     if identity.group_id != config.group_id {
         anyhow::bail!("local identity group_id does not match .mlsgit/config.toml");
     }
-    let pass = resolve_passphrase(passphrase)?;
+    let pass = if out_path.is_some() {
+        Some(resolve_passphrase(passphrase)?)
+    } else {
+        None
+    };
 
     // 1. Provision a passive Cold Recovery MLS device in a temporary encrypted SQLite DB.
     let rec_id = crate::crypto::generate_member_id();
@@ -323,17 +400,44 @@ pub fn backup(root: &Path, out_path: &Path, passphrase: Option<&str>) -> anyhow:
         (kp, rec_keys.to_public_vec())
     };
 
-    // 2. Add the Cold Recovery device to the MLS group via shared CAS advance_epoch (so every
-    //    subsequent Commit from any member — including ourselves — encrypts UpdatePath to it!).
+    // Keychain mode generates the 32-byte recovery key up front so `.mlsgit/recovery/<id>.enc`
+    // is written and Merkle-sealed atomically inside the `advance_epoch` commit.
+    let in_repo_key = if out_path.is_none() {
+        Some(Zeroizing::new(random_bytes::<32>()))
+    } else {
+        None
+    };
+    let rec_file = paths.recovery_file(&rec_id);
+
+    // 2. Add the Cold Recovery device to the MLS group via shared CAS advance_epoch.
     let msg = format!("mlsgit: add recovery key {} ({})", rec_name, rec_id);
     let add_res = super::advance_epoch(
         root,
         Some("Create encrypted mlsgit recovery backup"),
         &msg,
         false,
-        |provider, group, keys, _, _| {
+        |provider, group, keys, paths, gid| {
             let (kp, _) = mls::parse_key_package(provider, &rec_kp_bytes)?;
             let (commit_bytes, welcome_bytes, new_epoch) = mls::add_member(provider, group, keys, kp)?;
+            if let Some(ref rk) = in_repo_key {
+                let json = build_recovery_bundle(
+                    &tmp_db,
+                    &rec_storage_key,
+                    &welcome_bytes,
+                    &config.group_id,
+                    &rec_id,
+                    &rec_name,
+                    &rec_pub_key,
+                    new_epoch,
+                )?;
+                let (nonce, ct) = aead_encrypt(rk, &json, &recovery_aad(gid))?;
+                let mut blob = Vec::with_capacity(KEY_BACKUP_MAGIC.len() + NONCE_SIZE + ct.len());
+                blob.extend_from_slice(KEY_BACKUP_MAGIC);
+                blob.extend_from_slice(&nonce);
+                blob.extend_from_slice(&ct);
+                std::fs::create_dir_all(paths.recovery_dir())?;
+                std::fs::write(paths.recovery_file(&rec_id), &blob)?;
+            }
             Ok((commit_bytes, new_epoch, welcome_bytes))
         },
     );
@@ -341,64 +445,63 @@ pub fn backup(root: &Path, out_path: &Path, passphrase: Option<&str>) -> anyhow:
         Ok(v) => v,
         Err(e) => {
             let _ = std::fs::remove_file(&tmp_db);
+            let _ = std::fs::remove_file(&rec_file);
             return Err(e);
         }
     };
 
-    // 3. Complete Welcome join inside the temporary recovery SQLite DB so the backup holds a
-    //    ready-to-sync MLS group at `new_epoch`, then read & delete the temp DB.
-    {
-        let rec_provider = SqliteProvider::open(&tmp_db, &rec_storage_key)?;
-        let _rec_group = mls::join_from_welcome(&rec_provider, &welcome_bytes)?;
+    if let (Some(path), Some(pass)) = (out_path, pass) {
+        let json = build_recovery_bundle(
+            &tmp_db,
+            &rec_storage_key,
+            &welcome_bytes,
+            &config.group_id,
+            &rec_id,
+            &rec_name,
+            &rec_pub_key,
+            new_epoch,
+        )?;
+        let salt = random_bytes::<SALT_SIZE>();
+        let backup_key = derive_backup_key(&pass, &salt)?;
+        let (nonce, ct) = aead_encrypt(&backup_key, &json, &backup_aad(&group_id, &salt))?;
+
+        let mut out = Vec::with_capacity(BACKUP_MAGIC.len() + SALT_SIZE + NONCE_SIZE + ct.len());
+        out.extend_from_slice(BACKUP_MAGIC);
+        out.extend_from_slice(&salt);
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&ct);
+
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, &out)?;
+        keychain::set_owner_only(path);
+
+        println!("Encrypted recovery backup written to {}", path.display());
+    } else if let Some(rk) = in_repo_key {
+        let account = recovery_keychain_account(&group_id);
+        keychain::store_in_keychain(&account, &rk)?;
+        println!("Encrypted recovery blob committed to .mlsgit/recovery/{}.enc", rec_id);
+        println!("  Keychain:    saved 32-byte recovery key under '{}'", account);
+        if show_key {
+            println!("  Recovery key: {}", hex_encode(&rk[..]));
+        } else {
+            println!("  Restore:     `git clone <url> && mlsgit restore` (use `--show-key` to copy key for 1Password/Apple Passwords)");
+        }
     }
-    let sqlite_bytes = std::fs::read(&tmp_db)?;
-    let _ = std::fs::remove_file(&tmp_db);
-
-    let rec_identity = LocalIdentity {
-        member_id: rec_id.clone(),
-        name: rec_name.clone(),
-        group_id: config.group_id.clone(),
-        public_key: B64.encode(&rec_pub_key),
-        keychain_account: String::new(),
-        require_touchid: false,
-        evicted_at_epoch: None,
-        max_verified_epoch: new_epoch,
-    };
-
-    let bundle = BackupBundle {
-        version: PROTOCOL_VERSION,
-        group_id: config.group_id,
-        identity: rec_identity,
-        storage_key_hex: hex_encode(&rec_storage_key[..]),
-        sqlite_b64: B64.encode(&sqlite_bytes),
-    };
-    let json = Zeroizing::new(serde_json::to_vec(&bundle)?);
-    let salt = random_bytes::<SALT_SIZE>();
-    let backup_key = derive_backup_key(&pass, &salt)?;
-    let (nonce, ct) = aead_encrypt(&backup_key, &json, &backup_aad(&group_id, &salt))?;
-
-    let mut out = Vec::with_capacity(BACKUP_MAGIC.len() + SALT_SIZE + NONCE_SIZE + ct.len());
-    out.extend_from_slice(BACKUP_MAGIC);
-    out.extend_from_slice(&salt);
-    out.extend_from_slice(&nonce);
-    out.extend_from_slice(&ct);
-
-    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(out_path, &out)?;
-    keychain::set_owner_only(out_path);
-
-    println!("Encrypted recovery backup written to {}", out_path.display());
     println!("  Recovery ID: {} ({})", rec_id, rec_name);
-    println!("  Epoch:       {} (durable across all future commits; revoke anytime with `mlsgit remove {}`)", new_epoch, rec_id);
+    println!(
+        "  Epoch:       {} (durable across all future commits; revoke anytime with `mlsgit remove {}`)",
+        new_epoch, rec_id
+    );
     Ok(())
 }
 
 pub fn restore(
     root: &Path,
-    backup_path: &Path,
+    backup_path: Option<&Path>,
     passphrase: Option<&str>,
+    recovery_key: Option<&str>,
     require_touchid: bool,
 ) -> anyhow::Result<()> {
     let paths = MlsGitPaths::new(root);
@@ -407,19 +510,53 @@ pub fn restore(
     }
     let config = RepoConfig::read(&paths.config_toml())?;
     let group_id = config.group_id_bytes()?;
-    let pass = resolve_passphrase(passphrase)?;
 
-    let raw = std::fs::read(backup_path)?;
-    let hdr = BACKUP_MAGIC.len() + SALT_SIZE + NONCE_SIZE;
-    if raw.len() < hdr + 16 || &raw[..5] != BACKUP_MAGIC {
-        anyhow::bail!("invalid mlsgit backup file");
-    }
-    let salt: [u8; SALT_SIZE] = raw[5..5 + SALT_SIZE].try_into().unwrap();
-    let backup_key = derive_backup_key(&pass, &salt)?;
-    let plain = Zeroizing::new(
-        aead_decrypt(&backup_key, &raw[5 + SALT_SIZE..hdr], &raw[hdr..], &backup_aad(&group_id, &salt))
+    let plain = if let Some(path) = backup_path {
+        let pass = resolve_passphrase(passphrase)?;
+        let raw = std::fs::read(path)?;
+        let hdr = BACKUP_MAGIC.len() + SALT_SIZE + NONCE_SIZE;
+        if raw.len() < hdr + 16 || &raw[..5] != BACKUP_MAGIC {
+            anyhow::bail!("invalid mlsgit backup file");
+        }
+        let salt: [u8; SALT_SIZE] = raw[5..5 + SALT_SIZE].try_into().unwrap();
+        let backup_key = derive_backup_key(&pass, &salt)?;
+        Zeroizing::new(
+            aead_decrypt(
+                &backup_key,
+                &raw[5 + SALT_SIZE..hdr],
+                &raw[hdr..],
+                &backup_aad(&group_id, &salt),
+            )
             .map_err(|_| anyhow::anyhow!("backup decryption failed (wrong passphrase or wrong repo)"))?,
-    );
+        )
+    } else {
+        let rk = resolve_recovery_key(recovery_key, &group_id)?;
+        let rec_dir = paths.recovery_dir();
+        if !rec_dir.exists() {
+            anyhow::bail!("no in-repo recovery blobs found under .mlsgit/recovery/");
+        }
+        let aad = recovery_aad(&group_id);
+        let hdr = KEY_BACKUP_MAGIC.len() + NONCE_SIZE;
+        let mut found = None;
+        for entry in std::fs::read_dir(&rec_dir)? {
+            let p = entry?.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("enc") {
+                continue;
+            }
+            let raw = std::fs::read(&p)?;
+            if raw.len() < hdr + 16 || &raw[..5] != KEY_BACKUP_MAGIC {
+                continue;
+            }
+            if let Ok(pt) = aead_decrypt(&rk, &raw[5..hdr], &raw[hdr..], &aad) {
+                found = Some(Zeroizing::new(pt));
+                break;
+            }
+        }
+        found.ok_or_else(|| {
+            anyhow::anyhow!("recovery key did not match any encrypted blob in .mlsgit/recovery/")
+        })?
+    };
+
     let bundle: BackupBundle = serde_json::from_slice(&plain)?;
     if bundle.version != PROTOCOL_VERSION || bundle.group_id != config.group_id {
         anyhow::bail!("backup version or group_id mismatch");

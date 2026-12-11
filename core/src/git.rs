@@ -103,6 +103,7 @@ pub fn is_merkle_meta_file(path: &str) -> bool {
         || path == ".mlsgit/config.toml"
         || path == ".mlsgit/epoch_keys.enc"
         || (path.starts_with(".mlsgit/commits/") && path.ends_with(".mls"))
+        || (path.starts_with(".mlsgit/recovery/") && path.ends_with(".enc"))
 }
 
 /// Read raw blob bytes from the git index (`git show :<path>`).
@@ -303,6 +304,7 @@ fn hook_has_marker(path: &Path, marker: &str) -> bool {
         .unwrap_or(false)
 }
 
+#[allow(unused_variables)]
 fn set_executable(path: &Path) -> anyhow::Result<()> {
     #[cfg(unix)]
     {

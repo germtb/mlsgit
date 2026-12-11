@@ -443,3 +443,63 @@ fn everyday_git_edge_cases_stash_spaces_unicode_empty_exec_revert_delimiter() {
     mlsgit_as(&repo, &home, &kc, &["verify"]);
     mlsgit_as(&repo, &home, &kc, &["audit", "HEAD"]);
 }
+
+#[test]
+fn in_repo_keychain_recovery_backup_and_restore() {
+    let tmp = TempDir::new().unwrap();
+    let bare = init_bare(tmp.path());
+    let mac1_home = tmp.path().join("mac1-home");
+    let shared_kc = tmp.path().join("synced-keychain");
+    let mac1 = tmp.path().join("mac1");
+    std::fs::create_dir_all(&mac1).unwrap();
+
+    git_as(&mac1, &mac1_home, &shared_kc, &["init", "-b", "main"]);
+    git_as(&mac1, &mac1_home, &shared_kc, &["config", "user.name", "Alice"]);
+    git_as(&mac1, &mac1_home, &shared_kc, &["config", "user.email", "alice@test"]);
+    git_as(&mac1, &mac1_home, &shared_kc, &["remote", "add", "origin", &bare.to_string_lossy()]);
+
+    mlsgit_as(&mac1, &mac1_home, &shared_kc, &["init", "--name", "alice"]);
+    git_as(&mac1, &mac1_home, &shared_kc, &["add", "."]);
+    git_as(&mac1, &mac1_home, &shared_kc, &["commit", "-m", "init"]);
+    std::fs::write(mac1.join("secret.md"), "before recovery backup\n").unwrap();
+    git_as(&mac1, &mac1_home, &shared_kc, &["add", "secret.md"]);
+    git_as(&mac1, &mac1_home, &shared_kc, &["commit", "-m", "add secret"]);
+    git_as(&mac1, &mac1_home, &shared_kc, &["push", "-u", "origin", "main"]);
+
+    // Default `mlsgit backup --show-key` commits `.mlsgit/recovery/<id>.enc` and stores 32-byte key in Keychain.
+    let backup_out = mlsgit_as(&mac1, &mac1_home, &shared_kc, &["backup", "--show-key"]);
+    let rec_key = backup_out
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Recovery key:"))
+        .expect("expected Recovery key line")
+        .trim()
+        .to_string();
+    assert_eq!(rec_key.len(), 64);
+
+    // Self-authored PCS update + new secret AFTER backup (recovery leaf must stay durable).
+    mlsgit_as(&mac1, &mac1_home, &shared_kc, &["update"]);
+    std::fs::write(mac1.join("after.md"), "written after backup & update\n").unwrap();
+    git_as(&mac1, &mac1_home, &shared_kc, &["add", "after.md"]);
+    git_as(&mac1, &mac1_home, &shared_kc, &["commit", "-m", "post-backup edit"]);
+    git_as(&mac1, &mac1_home, &shared_kc, &["push", "origin", "main"]);
+
+    // Stateless audit MUST accept `.mlsgit/recovery/*.enc` ciphertext across full history.
+    mlsgit_as(&mac1, &mac1_home, &shared_kc, &["audit", "--history", "main"]);
+
+    // Machine 2 (new empty ~/.mlsgit, synced Keychain): zero-arg `mlsgit restore` works!
+    let mac2_home = tmp.path().join("mac2-home");
+    let mac2 = tmp.path().join("mac2");
+    git_as(tmp.path(), &mac2_home, &shared_kc, &["clone", &bare.to_string_lossy(), "mac2"]);
+    mlsgit_as(&mac2, &mac2_home, &shared_kc, &["restore"]);
+    assert_eq!(std::fs::read_to_string(mac2.join("secret.md")).unwrap(), "before recovery backup\n");
+    assert_eq!(std::fs::read_to_string(mac2.join("after.md")).unwrap(), "written after backup & update\n");
+
+    // Machine 3 (empty ~/.mlsgit AND empty Keychain): `--recovery-key <hex>` (e.g. from 1Password) works!
+    let mac3_home = tmp.path().join("mac3-home");
+    let mac3_kc = tmp.path().join("mac3-empty-kc");
+    let mac3 = tmp.path().join("mac3");
+    git_as(tmp.path(), &mac3_home, &mac3_kc, &["clone", &bare.to_string_lossy(), "mac3"]);
+    assert!(mlsgit_try_as(&mac3, &mac3_home, &mac3_kc, &["restore"]).is_err());
+    mlsgit_as(&mac3, &mac3_home, &mac3_kc, &["restore", "--recovery-key", &rec_key]);
+    assert_eq!(std::fs::read_to_string(mac3.join("after.md")).unwrap(), "written after backup & update\n");
+}

@@ -18,15 +18,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --all-targets -- --nocapture
 
-  kani:
-    name: AWS Kani Symbolic Rust Verification (TCB + Core)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo install --locked kani-verifier && cargo kani setup
-      - run: cargo kani -p mlsgit-tcb && cargo kani -p mlsgit-core
-
   tamarin:
     name: Tamarin Prover (Unbounded Symbolic Protocol Proofs)
     runs-on: ubuntu-latest

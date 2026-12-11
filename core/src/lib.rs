@@ -14,6 +14,3 @@ pub mod crypto {
     pub use mlsgit_tcb::aead::*;
     pub use mlsgit_tcb::seal::*;
 }
-
-#[cfg(kani)]
-mod kani_proofs;

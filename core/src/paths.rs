@@ -43,9 +43,14 @@ impl MlsGitPaths {
     pub fn commits_dir(&self) -> PathBuf { self.mlsgit_dir().join("commits") }
     pub fn pending_dir(&self) -> PathBuf { self.mlsgit_dir().join("pending") }
     pub fn welcome_dir(&self) -> PathBuf { self.mlsgit_dir().join("welcome") }
+    pub fn recovery_dir(&self) -> PathBuf { self.mlsgit_dir().join("recovery") }
 
     pub fn commit_file(&self, epoch: u64) -> PathBuf {
         self.commits_dir().join(format!("{:08}.mls", epoch))
+    }
+
+    pub fn recovery_file(&self, id: &str) -> PathBuf {
+        self.recovery_dir().join(format!("{}.enc", id))
     }
 
     pub fn pending_kp(&self, member_id: &str) -> PathBuf {
