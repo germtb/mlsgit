@@ -1,49 +1,58 @@
 use std::collections::BTreeMap;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::aead::{aead_decrypt, aead_encrypt, derive_archive_key, write_len_prefixed, NONCE_SIZE};
 
 const HEADER_SIZE: usize = 8 + NONCE_SIZE;
 
-/// Authenticated MLS roster member snapshot recorded for historical epoch verification.
-#[derive(Debug, Clone, PartialEq, Eq)]
+mod b64url {
+    use super::*;
+    pub fn serialize<S: Serializer>(v: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&B64URL.encode(v))
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        B64URL.decode(String::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArchivedMember {
     pub member_id: String,
     pub name: String,
+    #[serde(with = "b64url")]
     pub signature_key: Vec<u8>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct ArchivedMemberWire {
-    member_id: String,
-    name: String,
-    signature_key: String,
-}
-
-#[derive(Serialize, Deserialize)]
-struct ArchiveWire {
-    secrets: BTreeMap<String, String>,
-    #[serde(default)]
-    rosters: BTreeMap<String, Vec<ArchivedMemberWire>>,
-}
-
 /// Archive of MLS epoch secrets and per-epoch authenticated rosters, encrypted under the current epoch secret.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EpochKeyArchive {
+    #[serde(with = "b64_map")]
     secrets: BTreeMap<u64, Vec<u8>>,
+    #[serde(default)]
     rosters: BTreeMap<u64, Vec<ArchivedMember>>,
+}
+
+mod b64_map {
+    use super::*;
+    pub fn serialize<S: Serializer>(m: &BTreeMap<u64, Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
+        let encoded: BTreeMap<u64, String> = m.iter().map(|(&k, v)| (k, B64URL.encode(v))).collect();
+        encoded.serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<u64, Vec<u8>>, D::Error> {
+        BTreeMap::<u64, String>::deserialize(d)?
+            .into_iter()
+            .map(|(k, v)| Ok((k, B64URL.decode(v).map_err(serde::de::Error::custom)?)))
+            .collect()
+    }
 }
 
 impl EpochKeyArchive {
     pub fn with_secret(epoch: u64, secret: Vec<u8>) -> Self {
-        let mut secrets = BTreeMap::new();
-        secrets.insert(epoch, secret);
-        Self {
-            secrets,
-            rosters: BTreeMap::new(),
-        }
+        let mut a = Self::default();
+        a.secrets.insert(epoch, secret);
+        a
     }
 
     pub fn insert(&mut self, epoch: u64, secret: Vec<u8>) {
@@ -55,7 +64,7 @@ impl EpochKeyArchive {
     }
 
     pub fn get(&self, epoch: u64) -> Option<&[u8]> {
-        self.secrets.get(&epoch).map(|v| v.as_slice())
+        self.secrets.get(&epoch).map(Vec::as_slice)
     }
 
     pub fn has_roster(&self, epoch: u64) -> bool {
@@ -63,10 +72,7 @@ impl EpochKeyArchive {
     }
 
     pub fn roster_member(&self, epoch: u64, member_id: &str) -> Option<&ArchivedMember> {
-        self.rosters
-            .get(&epoch)?
-            .iter()
-            .find(|m| m.member_id == member_id)
+        self.rosters.get(&epoch)?.iter().find(|m| m.member_id == member_id)
     }
 
     pub fn epochs(&self) -> Vec<u64> {
@@ -101,32 +107,7 @@ impl EpochKeyArchive {
         current_secret: &[u8],
     ) -> anyhow::Result<Vec<u8>> {
         let key = derive_archive_key(current_secret, group_id, current_epoch);
-        let wire = ArchiveWire {
-            secrets: self
-                .secrets
-                .iter()
-                .map(|(e, s)| (e.to_string(), B64URL.encode(s)))
-                .collect(),
-            rosters: self
-                .rosters
-                .iter()
-                .map(|(e, ms)| {
-                    (
-                        e.to_string(),
-                        ms.iter()
-                            .map(|m| ArchivedMemberWire {
-                                member_id: m.member_id.clone(),
-                                name: m.name.clone(),
-                                signature_key: B64URL.encode(&m.signature_key),
-                            })
-                            .collect(),
-                    )
-                })
-                .collect(),
-        };
-        let plaintext = serde_json::to_vec(&wire)?;
-        let (nonce, ct) = aead_encrypt(&key, &plaintext, &Self::aad(group_id, current_epoch))?;
-
+        let (nonce, ct) = aead_encrypt(&key, &serde_json::to_vec(self)?, &Self::aad(group_id, current_epoch))?;
         let mut out = Vec::with_capacity(HEADER_SIZE + ct.len());
         out.extend_from_slice(&current_epoch.to_be_bytes());
         out.extend_from_slice(&nonce);
@@ -150,39 +131,16 @@ impl EpochKeyArchive {
             );
         }
         let key = derive_archive_key(epoch_secret, group_id, header_epoch);
-        let plaintext = aead_decrypt(
-            &key,
-            &data[8..HEADER_SIZE],
-            &data[HEADER_SIZE..],
-            &Self::aad(group_id, header_epoch),
-        )?;
-
-        if let Ok(wire) = serde_json::from_slice::<ArchiveWire>(&plaintext) {
-            let mut secrets = BTreeMap::new();
-            for (epoch_str, secret_b64) in wire.secrets {
-                secrets.insert(epoch_str.parse::<u64>()?, B64URL.decode(&secret_b64)?);
-            }
-            let mut rosters = BTreeMap::new();
-            for (epoch_str, ms) in wire.rosters {
-                let mut members = Vec::with_capacity(ms.len());
-                for m in ms {
-                    members.push(ArchivedMember {
-                        member_id: m.member_id,
-                        name: m.name,
-                        signature_key: B64URL.decode(&m.signature_key)?,
-                    });
-                }
-                rosters.insert(epoch_str.parse::<u64>()?, members);
-            }
-            return Ok(Self { secrets, rosters });
+        let pt = aead_decrypt(&key, &data[8..HEADER_SIZE], &data[HEADER_SIZE..], &Self::aad(group_id, header_epoch))?;
+        if let Ok(archive) = serde_json::from_slice::<Self>(&pt) {
+            return Ok(archive);
         }
-
         // Backwards-compatible decode for legacy `{ "<epoch>": "<b64>" }` archives.
-        let json_map: BTreeMap<String, String> = serde_json::from_slice(&plaintext)?;
-        let mut secrets = BTreeMap::new();
-        for (epoch_str, secret_b64) in json_map {
-            secrets.insert(epoch_str.parse::<u64>()?, B64URL.decode(&secret_b64)?);
-        }
+        let legacy: BTreeMap<u64, String> = serde_json::from_slice(&pt)?;
+        let secrets = legacy
+            .into_iter()
+            .map(|(e, s)| Ok((e, B64URL.decode(s)?)))
+            .collect::<anyhow::Result<_>>()?;
         Ok(Self {
             secrets,
             rosters: BTreeMap::new(),
