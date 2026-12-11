@@ -14,7 +14,7 @@ use crate::mls::{self, MemberCredential, SqliteProvider};
 use crate::paths::MlsGitPaths;
 
 /// Initialize mlsgit at epoch 0, migrating any pre-existing tracked files in the index.
-pub fn init(root: &Path, name: &str, require_touchid: bool) -> anyhow::Result<()> {
+pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
     if MlsGitPaths::new(root).mlsgit_dir().exists() {
         anyhow::bail!("mlsgit is already initialized in this repository");
     }
@@ -42,7 +42,6 @@ pub fn init(root: &Path, name: &str, require_touchid: bool) -> anyhow::Result<()
         group_id: config.group_id.clone(),
         public_key: B64.encode(keys.public()),
         keychain_account,
-        require_touchid,
         evicted_at_epoch: None,
         max_verified_epoch: epoch,
     }
@@ -83,20 +82,6 @@ pub fn init(root: &Path, name: &str, require_touchid: bool) -> anyhow::Result<()
     let binary = git::resolve_binary()?;
     git::install_git_config(root, &binary)?;
     git::install_hooks(root, &binary)?;
-
-    if require_touchid {
-        if let Err(e) = keychain::spawn_unlock_agent(
-            root,
-            &paths,
-            &storage_key,
-            keychain::DEFAULT_UNLOCK_TTL_SECS,
-        ) {
-            // Roll back partial init state so failed --touchid setup never leaves a locked broken repo.
-            let _ = std::fs::remove_dir_all(paths.mlsgit_dir());
-            let _ = std::fs::remove_dir_all(paths.state_dir());
-            return Err(e);
-        }
-    }
 
     let all_tracked = git::ls_index_all(root)?;
     let mut migrated = 0usize;
@@ -146,19 +131,14 @@ pub fn init(root: &Path, name: &str, require_touchid: bool) -> anyhow::Result<()
 }
 
 /// Join an mlsgit repository (Phase 1: publish KeyPackage; Phase 2: process Welcome; auto-attaches same-machine re-clones).
-pub fn join(
-    root: &Path,
-    name: Option<&str>,
-    expect_member_fp: Option<&str>,
-    require_touchid: bool,
-) -> anyhow::Result<()> {
+pub fn join(root: &Path, name: Option<&str>, expect_member_fp: Option<&str>) -> anyhow::Result<()> {
     let paths = MlsGitPaths::new(root);
     if !paths.config_toml().exists() {
         anyhow::bail!("this repository is not initialized with mlsgit");
     }
     if !paths.identity_toml().exists() {
         let name = name.ok_or_else(|| anyhow::anyhow!("--name is required for initial join"))?;
-        join_phase1(root, &paths, name, require_touchid)
+        join_phase1(root, &paths, name)
     } else {
         let identity = LocalIdentity::read(&paths.identity_toml())?;
         if !identity.group_id.is_empty() {
@@ -171,12 +151,7 @@ pub fn join(
     }
 }
 
-fn join_phase1(
-    root: &Path,
-    paths: &MlsGitPaths,
-    name: &str,
-    require_touchid: bool,
-) -> anyhow::Result<()> {
+fn join_phase1(root: &Path, paths: &MlsGitPaths, name: &str) -> anyhow::Result<()> {
     std::fs::create_dir_all(paths.state_dir())?;
     std::fs::create_dir_all(paths.pending_dir())?;
 
@@ -196,7 +171,6 @@ fn join_phase1(
         group_id: String::new(),
         public_key: B64.encode(keys.public()),
         keychain_account,
-        require_touchid,
         evicted_at_epoch: None,
         max_verified_epoch: 0,
     }
@@ -245,14 +219,7 @@ fn join_phase2(
         .or_else(|_| std::fs::read(paths.welcome_file(&member_id)).map_err(anyhow::Error::from))
         .map_err(|_| anyhow::anyhow!("no Welcome found for '{}' (has a member run `mlsgit welcome {}`?)", member_id, member_id))?;
 
-    let storage_key = if identity.require_touchid {
-        keychain::authenticate_user("Complete mlsgit join and unlock repository keys")?;
-        let key = keychain::load_from_keychain(&identity.keychain_account)?;
-        keychain::spawn_unlock_agent(root, paths, &key, keychain::DEFAULT_UNLOCK_TTL_SECS)?;
-        key
-    } else {
-        keychain::resolve_storage_key(paths, &identity)?
-    };
+    let storage_key = keychain::resolve_storage_key(&identity)?;
 
     let db_bak = paths.state_dir().join("mls.sqlite.join.bak");
     std::fs::copy(paths.mls_sqlite(), &db_bak)?;
@@ -335,10 +302,9 @@ pub fn welcome(root: &Path, member_id: &str) -> anyhow::Result<()> {
         anyhow::bail!("KeyPackage member_id '{}' does not match '{}'", preview.member_id, member_id);
     }
 
-    let prompt = format!("Approve member {} into mlsgit group", member_id);
     let msg = format!("mlsgit: welcome {} ({})", preview.name, member_id);
     let (new_epoch, _secret, own_pk, _reenc, welcome_bytes) =
-        super::advance_epoch(root, Some(&prompt), &msg, false, |provider, group, keys, paths, _| {
+        super::advance_epoch(root, &msg, false, |provider, group, keys, paths, _| {
             let (kp, _) = mls::parse_key_package(provider, &kp_bytes)?;
             let (commit_bytes, welcome_bytes, ep) = mls::add_member(provider, group, keys, kp)?;
             let local_kp = paths.pending_kp(member_id);
@@ -370,10 +336,9 @@ pub fn remove(root: &Path, member_id: &str, reencrypt: bool) -> anyhow::Result<(
         anyhow::bail!("cannot remove yourself from the group");
     }
 
-    let prompt = format!("Remove member {} from mlsgit group", member_id);
     let msg = format!("mlsgit: remove member {}", member_id);
     let (new_epoch, _secret, _pk, reencrypted, target_name) =
-        super::advance_epoch(root, Some(&prompt), &msg, reencrypt, |provider, group, keys, _, _| {
+        super::advance_epoch(root, &msg, reencrypt, |provider, group, keys, _, _| {
             let target = mls::roster(group)?
                 .into_iter()
                 .find(|m| m.member_id == member_id)
@@ -396,7 +361,7 @@ pub fn update(root: &Path) -> anyhow::Result<()> {
     let identity = LocalIdentity::read(&paths.identity_toml())?;
     let msg = format!("mlsgit: key update by {} ({})", identity.name, identity.member_id);
     let (new_epoch, _, _, _, _) =
-        super::advance_epoch(root, None, &msg, false, |provider, group, keys, _, _| {
+        super::advance_epoch(root, &msg, false, |provider, group, keys, _, _| {
             let (commit_bytes, ep) = mls::self_update(provider, group, keys)?;
             Ok((commit_bytes, ep, ()))
         })?;
@@ -452,19 +417,13 @@ pub fn review(root: &Path) -> anyhow::Result<()> {
 
 /// List active members directly from the authenticated OpenMLS roster.
 pub fn ls(root: &Path) -> anyhow::Result<()> {
-    let paths = MlsGitPaths::new(root);
-    let config = RepoConfig::read(&paths.config_toml())?;
-    let group_id = config.group_id_bytes()?;
-    let identity = LocalIdentity::read(&paths.identity_toml())?;
-    let storage_key = keychain::resolve_storage_key(&paths, &identity)?;
-    let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
-    let group = mls::load_group(&provider, &group_id)?;
-    let awaiting = awaiting_join_ids(root, &paths);
+    let st = super::open_group_state(root)?;
+    let awaiting = awaiting_join_ids(root, &st.paths);
 
-    println!("Group {} (epoch {}):", config.group_id, group.epoch().as_u64());
-    for m in mls::roster(&group)? {
+    println!("Group {} (epoch {}):", st.config.group_id, st.group.epoch().as_u64());
+    for m in mls::roster(&st.group)? {
         let mut tags = Vec::new();
-        if m.member_id == identity.member_id {
+        if m.member_id == st.identity.member_id {
             tags.push("you");
         }
         if awaiting.contains(&m.member_id) {
@@ -554,7 +513,7 @@ fn load_active_member_ids(paths: &MlsGitPaths) -> HashSet<String> {
     (|| -> Option<HashSet<String>> {
         let gid = RepoConfig::read(&paths.config_toml()).ok()?.group_id_bytes().ok()?;
         let id = LocalIdentity::read(&paths.identity_toml()).ok()?;
-        let sk = keychain::resolve_storage_key(paths, &id).ok()?;
+        let sk = keychain::resolve_storage_key(&id).ok()?;
         let p = SqliteProvider::open(&paths.mls_sqlite(), &sk).ok()?;
         let g = mls::load_group(&p, &gid).ok()?;
         Some(mls::roster(&g).ok()?.into_iter().map(|m| m.member_id).collect())

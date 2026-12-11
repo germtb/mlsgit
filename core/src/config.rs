@@ -50,8 +50,6 @@ pub struct LocalIdentity {
     #[serde(default)]
     pub keychain_account: String,
     #[serde(default)]
-    pub require_touchid: bool,
-    #[serde(default)]
     pub evicted_at_epoch: Option<u64>,
     #[serde(default)]
     pub max_verified_epoch: u64,

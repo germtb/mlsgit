@@ -1,4 +1,3 @@
 [workspace]
 members = ["tcb", "core", "cli"]
-exclude = ["fuzz"]
 resolver = "2"

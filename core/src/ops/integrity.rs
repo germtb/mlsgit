@@ -115,7 +115,7 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
     let ctx = filter::load_context(&paths)?;
     let (root_hash, content_count) = inspect_tree(root, &parsed.tree, TreeValidation::Full(&ctx))?;
 
-    let storage_key = crate::keychain::resolve_storage_key(&paths, &identity)?;
+    let storage_key = crate::keychain::resolve_storage_key(&identity)?;
     let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
     let keys = mls::load_signing_keys(&provider, &identity.public_key_bytes()?)?;
 
@@ -196,7 +196,7 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool) -> anyhow::Result<
     }
 
     // Look up signer strictly in the authenticated OpenMLS roster.
-    let storage_key = crate::keychain::resolve_storage_key(&paths, &identity)?;
+    let storage_key = crate::keychain::resolve_storage_key(&identity)?;
     let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
     let group = mls::load_group(&provider, &local_group_id)?;
     let signer = mls::roster(&group)?

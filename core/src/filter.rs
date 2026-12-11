@@ -64,7 +64,7 @@ pub fn load_context(paths: &MlsGitPaths) -> anyhow::Result<FilterContext> {
         anyhow::bail!("local identity group_id does not match .mlsgit/config.toml");
     }
 
-    let storage_key = crate::keychain::resolve_storage_key(paths, &identity)?;
+    let storage_key = crate::keychain::resolve_storage_key(&identity)?;
     let provider = mls::SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
     let mut group = mls::load_group(&provider, &group_id)?;
     let mut evicted_at = identity.evicted_at_epoch;

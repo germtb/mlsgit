@@ -66,31 +66,6 @@ impl MlsGitPaths {
     pub fn mls_sqlite(&self) -> PathBuf { self.state_dir.join("mls.sqlite") }
     pub fn identity_toml(&self) -> PathBuf { self.state_dir.join("identity.toml") }
     pub fn sync_lock(&self) -> PathBuf { self.state_dir.join("sync.lock") }
-    pub fn agent_sock(&self) -> PathBuf {
-        #[cfg(unix)]
-        {
-            use sha2::{Digest, Sha256};
-            let digest = Sha256::digest(self.state_dir.to_string_lossy().as_bytes());
-            let tag = hex_encode(&digest[..8]);
-            // 1. Respect explicit runtime dir (useful in sandboxes/containers).
-            if let Ok(dir) = std::env::var("MLSGIT_RUNTIME_DIR") {
-                if !dir.is_empty() {
-                    return PathBuf::from(dir).join(format!("mlsgit-{}.sock", tag));
-                }
-            }
-            // 2. Prefer state_dir/a.sock when it fits macOS's 104-byte `sun_path` limit (sandbox-friendly).
-            let local_sock = self.state_dir.join("a.sock");
-            if local_sock.to_string_lossy().len() <= 100 {
-                return local_sock;
-            }
-            // 3. Fallback to short /tmp path when state_dir is deeply nested.
-            PathBuf::from(format!("/tmp/mlsgit-{}.sock", tag))
-        }
-        #[cfg(not(unix))]
-        {
-            self.state_dir.join("agent.port")
-        }
-    }
 
     // Per-checkout untracked paths under <git_dir>/mlsgit/
     pub fn local_dir(&self) -> PathBuf { self.git_dir.join("mlsgit") }

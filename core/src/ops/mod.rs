@@ -20,13 +20,40 @@ pub(crate) fn has_origin(root: &Path) -> bool {
     git::git_run(root, &["remote", "get-url", "origin"]).is_ok()
 }
 
+pub(crate) struct GroupState {
+    pub paths: MlsGitPaths,
+    pub config: RepoConfig,
+    pub group_id: Vec<u8>,
+    pub identity: LocalIdentity,
+    pub provider: SqliteProvider,
+    pub group: MlsGroup,
+}
+
+/// Open repo config, local identity, OS Keychain storage key, SQLite provider, and OpenMLS group.
+pub(crate) fn open_group_state(root: &Path) -> anyhow::Result<GroupState> {
+    let paths = MlsGitPaths::new(root);
+    let config = RepoConfig::read(&paths.config_toml())?;
+    let group_id = config.group_id_bytes()?;
+    let identity = LocalIdentity::read(&paths.identity_toml())?;
+    if identity.group_id != config.group_id {
+        anyhow::bail!("local identity group_id does not match .mlsgit/config.toml");
+    }
+    let storage_key = crate::keychain::resolve_storage_key(&identity)?;
+    let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
+    let group = mls::load_group(&provider, &group_id)?;
+    Ok(GroupState {
+        paths,
+        config,
+        group_id,
+        identity,
+        provider,
+        group,
+    })
+}
+
 /// Shared atomic CAS epoch-advancement engine for `welcome`, `remove`, `update`, and `backup`.
-/// Snapshots `mls.sqlite` + `HEAD`, runs `mutate`, writes `commits/` + `epoch_keys.enc` FIRST,
-/// optionally re-encrypts all tracked content files under `new_epoch`, seals, commits, and
-/// CAS-pushes `main` (rolling back atomically on concurrent push conflict).
 pub(crate) fn advance_epoch<T, F>(
     root: &Path,
-    touchid_prompt: Option<&str>,
     commit_msg: &str,
     reencrypt_all: bool,
     mutate: F,
@@ -40,19 +67,14 @@ where
         &[u8],
     ) -> anyhow::Result<(Vec<u8>, u64, T)>,
 {
-    let paths = MlsGitPaths::new(root);
-    let config = RepoConfig::read(&paths.config_toml())?;
-    let group_id = config.group_id_bytes()?;
-    let identity = LocalIdentity::read(&paths.identity_toml())?;
-
-    if identity.require_touchid {
-        if let Some(prompt) = touchid_prompt {
-            crate::keychain::authenticate_user(prompt)?;
-        }
-    }
-    let storage_key = crate::keychain::resolve_storage_key(&paths, &identity)?;
-    let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
-    let mut group = mls::load_group(&provider, &group_id)?;
+    let GroupState {
+        paths,
+        group_id,
+        identity,
+        provider,
+        mut group,
+        ..
+    } = open_group_state(root)?;
     let old_epoch = group.epoch().as_u64();
 
     // Require main branch and up-to-date local epoch before mutating group state.

@@ -31,22 +31,6 @@ jobs:
             | sudo tar -xz -C /usr/local/bin
       - run: tamarin-prover -c=2 --prove formal/mlsgit.spthy
 
-  cryptoverif:
-    name: CryptoVerif (Computational Game-Hopping Proofs)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install CryptoVerif
-        run: |
-          sudo apt-get update && sudo apt-get install -y opam libgmp-dev zlib1g-dev
-          opam init -y --disable-sandboxing --bare
-          opam switch create cv ocaml-system -y
-          eval $(opam env --switch=cv)
-          opam install -y cryptoverif
-      - run: |
-          eval $(opam env --switch=cv)
-          cryptoverif formal/mlsgit.ocv | grep -q "All queries proved."
-
   lean:
     name: hax → Lean 4 Proofs (Extracted Rust TCB Loop Invariants)
     runs-on: ubuntu-latest

@@ -103,13 +103,12 @@ fn read_member_id(repo: &Path, home: &Path) -> String {
 }
 
 #[test]
-fn same_machine_rm_rf_reclone_and_second_checkout_with_touchid() {
+fn same_machine_rm_rf_reclone_and_second_checkout() {
     let tmp = TempDir::new().unwrap();
     let bare = init_bare(tmp.path());
     let mac1_home = tmp.path().join("mac1-home");
     let mac1_kc = tmp.path().join("mac1-kc");
 
-    // Alice creates repo with --touchid on Mac #1 and pushes a secret file.
     let checkout1 = tmp.path().join("checkout1");
     std::fs::create_dir_all(&checkout1).unwrap();
     git_as(&checkout1, &mac1_home, &mac1_kc, &["init", "-b", "main"]);
@@ -117,7 +116,7 @@ fn same_machine_rm_rf_reclone_and_second_checkout_with_touchid() {
     git_as(&checkout1, &mac1_home, &mac1_kc, &["config", "user.email", "alice@test"]);
     git_as(&checkout1, &mac1_home, &mac1_kc, &["remote", "add", "origin", &bare.to_string_lossy()]);
 
-    mlsgit_as(&checkout1, &mac1_home, &mac1_kc, &["init", "--name", "alice", "--touchid"]);
+    mlsgit_as(&checkout1, &mac1_home, &mac1_kc, &["init", "--name", "alice"]);
     git_as(&checkout1, &mac1_home, &mac1_kc, &["add", "."]);
     git_as(&checkout1, &mac1_home, &mac1_kc, &["commit", "-m", "init"]);
     std::fs::write(checkout1.join("app.py"), "print('hello from mac1')\n").unwrap();
@@ -132,7 +131,6 @@ fn same_machine_rm_rf_reclone_and_second_checkout_with_touchid() {
     git_as(&reclone, &mac1_home, &mac1_kc, &["config", "user.name", "Alice"]);
     git_as(&reclone, &mac1_home, &mac1_kc, &["config", "user.email", "alice@test"]);
 
-    // Raw clone shows ciphertext; `mlsgit attach` immediately restores plaintext (zero re-join!).
     assert!(!std::fs::read_to_string(reclone.join("app.py")).unwrap().contains("hello from mac1"));
     mlsgit_as(&reclone, &mac1_home, &mac1_kc, &["attach"]);
     assert_eq!(
@@ -149,7 +147,6 @@ fn same_machine_rm_rf_reclone_and_second_checkout_with_touchid() {
         "print('hello from mac1')\n"
     );
 
-    // Commit from reclone -> pull in second checkout seamlessly (both share Mac #1's unlocked agent).
     std::fs::write(reclone.join("app.py"), "print('updated after reclone')\n").unwrap();
     git_as(&reclone, &mac1_home, &mac1_kc, &["add", "app.py"]);
     git_as(&reclone, &mac1_home, &mac1_kc, &["commit", "-m", "post-reclone edit"]);
@@ -160,9 +157,6 @@ fn same_machine_rm_rf_reclone_and_second_checkout_with_touchid() {
         std::fs::read_to_string(second.join("app.py")).unwrap(),
         "print('updated after reclone')\n"
     );
-
-    // Cleanly stop Mac #1's RAM agent.
-    mlsgit_as(&reclone, &mac1_home, &mac1_kc, &["lock"]);
 }
 
 #[test]
@@ -170,7 +164,6 @@ fn multi_machine_device_link_and_disaster_recovery_backup_restore() {
     let tmp = TempDir::new().unwrap();
     let bare = init_bare(tmp.path());
 
-    // Machine 1 (Mac #1 with Touch ID)
     let mac1_home = tmp.path().join("mac1-home");
     let mac1_kc = tmp.path().join("mac1-kc");
     let mac1 = tmp.path().join("mac1");
@@ -179,7 +172,7 @@ fn multi_machine_device_link_and_disaster_recovery_backup_restore() {
     git_as(&mac1, &mac1_home, &mac1_kc, &["config", "user.name", "Alice"]);
     git_as(&mac1, &mac1_home, &mac1_kc, &["config", "user.email", "alice@test"]);
     git_as(&mac1, &mac1_home, &mac1_kc, &["remote", "add", "origin", &bare.to_string_lossy()]);
-    let init_out = mlsgit_as(&mac1, &mac1_home, &mac1_kc, &["init", "--name", "alice-mac1", "--touchid"]);
+    let init_out = mlsgit_as(&mac1, &mac1_home, &mac1_kc, &["init", "--name", "alice-mac1"]);
     let mac1_fp = init_out
         .lines()
         .find_map(|l| l.trim().strip_prefix("Fingerprint:"))
@@ -193,7 +186,7 @@ fn multi_machine_device_link_and_disaster_recovery_backup_restore() {
     git_as(&mac1, &mac1_home, &mac1_kc, &["commit", "-m", "add vault"]);
     git_as(&mac1, &mac1_home, &mac1_kc, &["push", "-u", "origin", "main"]);
 
-    // --- Path A: Machine 2 links as a second MLS device (separate home + separate keychain!) ---
+    // --- Path A: Machine 2 links as a second MLS device (separate home + separate keychain) ---
     let mac2_home = tmp.path().join("mac2-home");
     let mac2_kc = tmp.path().join("mac2-kc");
     let mac2 = tmp.path().join("mac2");
@@ -201,7 +194,7 @@ fn multi_machine_device_link_and_disaster_recovery_backup_restore() {
     git_as(&mac2, &mac2_home, &mac2_kc, &["config", "user.name", "Alice Mac2"]);
     git_as(&mac2, &mac2_home, &mac2_kc, &["config", "user.email", "alice@test"]);
 
-    mlsgit_as(&mac2, &mac2_home, &mac2_kc, &["join", "--name", "alice-mac2", "--touchid"]);
+    mlsgit_as(&mac2, &mac2_home, &mac2_kc, &["join", "--name", "alice-mac2"]);
     let mac2_id = read_member_id(&mac2, &mac2_home);
     git_as(&mac2, &mac2_home, &mac2_kc, &["push", "-u", "origin", &format!("welcome/{mac2_id}")]);
 
@@ -212,30 +205,27 @@ fn multi_machine_device_link_and_disaster_recovery_backup_restore() {
         "top secret from mac1\n"
     );
 
-    // --- Path B: Durable Cold Recovery backup taken EARLY, followed by self-authored commits ---
-    let backup_file = tmp.path().join("alice-recovery.mlsgit");
-    mlsgit_as(
-        &mac1,
-        &mac1_home,
-        &mac1_kc,
-        &["backup", "--out", &backup_file.to_string_lossy(), "--passphrase", "correct-horse-battery-staple"],
-    );
+    // --- Path B: Durable in-repo Cold Recovery backup taken EARLY, followed by self-authored commits ---
+    let backup_out = mlsgit_as(&mac1, &mac1_home, &mac1_kc, &["backup", "--show-key"]);
+    let rec_key = backup_out
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Recovery key:"))
+        .expect("expected Recovery key line")
+        .trim()
+        .to_string();
 
-    // Alice authors MORE epoch-advancing commits AFTER taking the backup (update + new secret)!
-    // Cold Recovery MLS device must still replay ALL of Alice's self-authored commits without OwnPrivateMessage!
     mlsgit_as(&mac1, &mac1_home, &mac1_kc, &["update"]);
     std::fs::write(mac1.join("post_backup.txt"), "created AFTER backup & self-authored update\n").unwrap();
     git_as(&mac1, &mac1_home, &mac1_kc, &["add", "post_backup.txt"]);
     git_as(&mac1, &mac1_home, &mac1_kc, &["commit", "-m", "post-backup secret"]);
     git_as(&mac1, &mac1_home, &mac1_kc, &["push", "origin", "main"]);
 
-    // Destroy Mac #1 completely (checkout + home + keychain + agent)!
-    mlsgit_as(&mac1, &mac1_home, &mac1_kc, &["lock"]);
+    // Destroy Mac #1 completely (checkout + home + keychain)!
     std::fs::remove_dir_all(&mac1).unwrap();
     std::fs::remove_dir_all(&mac1_home).unwrap();
     std::fs::remove_dir_all(&mac1_kc).unwrap();
 
-    // Machine 3 (brand new home + brand new keychain) clones bare.git and restores from backup.
+    // Machine 3 (brand new home + brand new keychain) clones bare.git and restores via --recovery-key.
     let mac3_home = tmp.path().join("mac3-home");
     let mac3_kc = tmp.path().join("mac3-kc");
     let mac3 = tmp.path().join("mac3");
@@ -243,28 +233,22 @@ fn multi_machine_device_link_and_disaster_recovery_backup_restore() {
     git_as(&mac3, &mac3_home, &mac3_kc, &["config", "user.name", "Alice Mac3"]);
     git_as(&mac3, &mac3_home, &mac3_kc, &["config", "user.email", "alice@test"]);
 
-    // Unjoined clone has readable plaintext .mlsgit/README.md, friendly `ls` error, and `status`.
     assert!(std::fs::read_to_string(mac3.join(".mlsgit/README.md")).unwrap().contains("mlsgit join"));
     let unjoined_ls = mlsgit_try_as(&mac3, &mac3_home, &mac3_kc, &["ls"]).unwrap_err();
     assert!(unjoined_ls.contains("not a member"), "got: {}", unjoined_ls);
     assert!(mlsgit_as(&mac3, &mac3_home, &mac3_kc, &["status"]).contains("not a member"));
 
-    // Wrong passphrase MUST fail closed.
+    // Wrong recovery key MUST fail closed.
     assert!(mlsgit_try_as(
         &mac3,
         &mac3_home,
         &mac3_kc,
-        &["restore", &backup_file.to_string_lossy(), "--passphrase", "wrong-pass"],
+        &["restore", "--recovery-key", &"00".repeat(32)],
     )
     .is_err());
 
-    // Correct passphrase restores Cold Recovery device & catches up across Alice's self-authored update!
-    mlsgit_as(
-        &mac3,
-        &mac3_home,
-        &mac3_kc,
-        &["restore", &backup_file.to_string_lossy(), "--passphrase", "correct-horse-battery-staple", "--touchid"],
-    );
+    // Correct recovery key restores Cold Recovery device & catches up across Alice's self-authored update!
+    mlsgit_as(&mac3, &mac3_home, &mac3_kc, &["restore", "--recovery-key", &rec_key]);
     assert_eq!(
         std::fs::read_to_string(mac3.join("vault.txt")).unwrap(),
         "top secret from mac1\n"
@@ -285,9 +269,6 @@ fn multi_machine_device_link_and_disaster_recovery_backup_restore() {
         std::fs::read_to_string(mac2.join("vault.txt")).unwrap(),
         "recovered on mac3!\n"
     );
-
-    mlsgit_as(&mac2, &mac2_home, &mac2_kc, &["lock"]);
-    mlsgit_as(&mac3, &mac3_home, &mac3_kc, &["lock"]);
 }
 
 #[test]
