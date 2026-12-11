@@ -49,7 +49,8 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
     .write(&paths.identity_toml())?;
 
     config.write(&paths.config_toml())?;
-    let archive = EpochKeyArchive::with_secret(epoch, epoch_secret.clone());
+    let mut archive = EpochKeyArchive::with_secret(epoch, epoch_secret.clone());
+    archive.insert_roster(epoch, super::snapshot_roster(&group)?);
     std::fs::write(
         paths.epoch_keys(),
         archive.encrypt(&group_id, epoch, &epoch_secret)?,

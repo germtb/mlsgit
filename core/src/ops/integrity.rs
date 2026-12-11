@@ -195,20 +195,33 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
         anyhow::bail!("seal parents mismatch on {}", rev);
     }
 
-    // Look up signer strictly in the authenticated OpenMLS roster.
+    // Look up signer strictly in the authenticated OpenMLS roster:
+    // - Tip / unmerged commits (HEAD, FETCH_HEAD, PR branches) MUST be signed by a CURRENT active member.
+    // - Historical ancestors of HEAD from earlier epochs verify against the archived roster at `seal.epoch`
+    //   (preventing a removed member from forging new side-branch commits backdated to an old epoch).
     let storage_key = crate::keychain::resolve_storage_key(&identity)?;
     let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
     let group = mls::load_group(&provider, &local_group_id)?;
-    let signer = mls::roster(&group)?
-        .into_iter()
-        .find(|m| m.member_id == seal.author_id)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "commit {} author '{}' is not an active member in the MLS roster",
-                rev,
-                seal.author_id
-            )
-        })?;
+    let is_historical_ancestor = rev != "HEAD"
+        && seal.epoch < group.epoch().as_u64()
+        && git::git_run(root, &["merge-base", "--is-ancestor", rev, "HEAD"]).is_ok();
+    let (signer_name, signer_sig_key) = if is_historical_ancestor {
+        super::lookup_member_at_epoch(&group, &ctx.archive, seal.epoch, &seal.author_id)?
+            .map(|(n, k, _)| (n, k))
+    } else {
+        mls::roster(&group)?
+            .into_iter()
+            .find(|m| m.member_id == seal.author_id)
+            .map(|m| (m.name, m.signature_key))
+    }
+    .ok_or_else(|| {
+        anyhow::anyhow!(
+            "commit {} author '{}' is not an active member in the MLS roster (epoch {})",
+            rev,
+            seal.author_id,
+            seal.epoch
+        )
+    })?;
 
     let (computed_root, content_count) =
         inspect_tree(root, &parsed.tree, TreeValidation::Full(&ctx))?;
@@ -231,7 +244,7 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
         &seal.root_hash,
         &parsed.unsigned_payload,
     );
-    if !verify_ed25519(&signer.signature_key, &payload, &seal.signature_bytes()?)? {
+    if !verify_ed25519(&signer_sig_key, &payload, &seal.signature_bytes()?)? {
         anyhow::bail!("Ed25519 signature verification FAILED on {}", rev);
     }
 
@@ -245,8 +258,8 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
             serde_json::json!({
                 "ok": true,
                 "rev": rev,
-                "author_id": signer.member_id,
-                "author_name": signer.name,
+                "author_id": seal.author_id,
+                "author_name": signer_name,
                 "epoch": seal.epoch,
                 "files": seal.file_count,
                 "merkle_root": seal.root_hash,
@@ -254,7 +267,7 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
         );
     } else if verbose {
         println!("Verification OK ({})", rev);
-        println!("  Author:      {} ({})", signer.name, signer.member_id);
+        println!("  Author:      {} ({})", signer_name, seal.author_id);
         println!("  Epoch:       {}", seal.epoch);
         println!("  Files:       {}", seal.file_count);
         println!("  Merkle root: {}", seal.root_hash);

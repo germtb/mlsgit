@@ -602,6 +602,7 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
 
     // Older-epoch envelope stays decryptable after Bob rotates keys (via EpochKeyArchive).
     mlsgit(&bob, &["update"]);
+    git(&alice, &["pull", "--ff-only"]);
     let post_update = mlsgit_stdin(&bob, &["unbox", "--context", "pr-comment-v1"], &envelope);
     assert!(post_update.status.success());
     assert_eq!(post_update.stdout, b"LGTM ship it!");
@@ -650,4 +651,70 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
     // Re-write identical plaintext (simulating racy-git mtime/size stat re-clean with stale cache).
     std::fs::write(alice.join("app.txt"), "v1 on main\n").unwrap();
     assert_eq!(git(&alice, &["status", "--porcelain"]), "");
+
+    // Historical unbox & verify after removal (5-epoch test):
+    // Bob authors a PR envelope + commit while active, then Carol joins and Alice removes Bob.
+    // Carol MUST still unbox Bob's historical PR (with sender_active=false) and verify Bob's
+    // historical commit, while Bob CANNOT forge an envelope at the post-removal epoch.
+    git(&alice, &["push", "origin", "main"]);
+    git(&bob, &["pull", "--ff-only"]);
+    let bob_pr_env = mlsgit_stdin(&bob, &["box", "--context", "mlsgit-collab-v1"], b"Bob's PR #2");
+    assert!(bob_pr_env.status.success());
+    std::fs::write(bob.join("bob.txt"), "authored by bob before removal\n").unwrap();
+    git(&bob, &["add", "bob.txt"]);
+    git(&bob, &["commit", "-m", "bob commit"]);
+    let bob_commit_sha = git(&bob, &["rev-parse", "HEAD"]);
+    git(&bob, &["push", "origin", "main"]);
+    git(&alice, &["pull", "--ff-only"]);
+
+    // Carol joins, Alice removes Bob (advancing epochs further).
+    let carol = tmp.path().join("carol");
+    git(tmp.path(), &["clone", &bare.to_string_lossy(), "carol"]);
+    git(&carol, &["config", "user.name", "Carol"]);
+    git(&carol, &["config", "user.email", "carol@test"]);
+    mlsgit(&carol, &["join", "--name", "carol"]);
+    let carol_id = read_member_id(&carol);
+    git(&carol, &["push", "-u", "origin", &format!("welcome/{carol_id}")]);
+    mlsgit(&alice, &["welcome", &carol_id]);
+    mlsgit(&carol, &["join"]);
+
+    mlsgit(&alice, &["remove", &bob_id]);
+    git(&carol, &["pull", "--ff-only"]);
+
+    // Carol unboxes Bob's historical PR envelope -> succeeds with sender_active == false!
+    let carol_unbox = mlsgit_stdin(
+        &carol,
+        &["unbox", "--context", "mlsgit-collab-v1", "--json"],
+        &bob_pr_env.stdout,
+    );
+    assert!(
+        carol_unbox.status.success(),
+        "Carol must unbox removed member Bob's historical PR: {}",
+        String::from_utf8_lossy(&carol_unbox.stderr)
+    );
+    let cu: serde_json::Value = serde_json::from_slice(&carol_unbox.stdout).unwrap();
+    assert_eq!(cu["sender_id"], bob_id);
+    assert_eq!(cu["sender_name"], "bob");
+    assert_eq!(cu["sender_active"], false);
+    assert_eq!(cu["plaintext"], "Bob's PR #2");
+
+    // Carol verifies Bob's historical commit -> succeeds!
+    mlsgit(&carol, &["verify", &bob_commit_sha]);
+
+    // Bob forging an envelope claiming Carol's post-removal epoch MUST be rejected!
+    let mut forged_post_rem: serde_json::Value = serde_json::from_slice(&bob_pr_env.stdout).unwrap();
+    let cur_ep = serde_json::from_str::<serde_json::Value>(&mlsgit(&carol, &["status", "--json"]))
+        .unwrap()["epoch"]
+        .as_u64()
+        .unwrap();
+    forged_post_rem["epoch"] = serde_json::json!(cur_ep);
+    assert!(
+        !mlsgit_stdin(
+            &carol,
+            &["unbox", "--context", "mlsgit-collab-v1"],
+            &serde_json::to_vec(&forged_post_rem).unwrap(),
+        )
+        .status
+        .success()
+    );
 }

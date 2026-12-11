@@ -516,6 +516,7 @@ struct BoxEnvelope {
 pub struct UnboxedMessage {
     pub sender_id: String,
     pub sender_name: String,
+    pub sender_active: bool,
     pub epoch: u64,
     pub context: String,
     pub plaintext_b64: String,
@@ -602,30 +603,36 @@ pub fn unbox_message(
         }
     }
 
-    let sender = mls::roster(&st.group)?
-        .into_iter()
-        .find(|m| m.member_id == env.sender_id)
-        .ok_or_else(|| anyhow::anyhow!("sender '{}' is not an active member in the MLS roster", env.sender_id))?;
+    let local_epoch = st.group.epoch().as_u64();
+    let local_secret = mls::export_epoch_secret(&st.provider, &st.group)?;
+    let archive = EpochKeyArchive::decrypt(
+        &std::fs::read(st.paths.epoch_keys())?,
+        &st.group_id,
+        local_epoch,
+        &local_secret,
+    )?;
+
+    let (sender_name, sender_sig_key, sender_active) =
+        super::lookup_member_at_epoch(&st.group, &archive, env.epoch, &env.sender_id)?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "sender '{}' was not an authenticated member in MLS roster at epoch {}",
+                    env.sender_id,
+                    env.epoch
+                )
+            })?;
 
     let nonce = B64.decode(&env.nonce)?;
     let ct = B64.decode(&env.ct)?;
     let sig = B64.decode(&env.sig)?;
     let aad = box_aad(&st.group_id, env.epoch, &env.context, &env.sender_id);
-    if !verify_ed25519(&sender.signature_key, &box_sig_payload(&aad, &nonce, &ct), &sig)? {
+    if !verify_ed25519(&sender_sig_key, &box_sig_payload(&aad, &nonce, &ct), &sig)? {
         anyhow::bail!("envelope Ed25519 signature verification FAILED");
     }
 
-    let local_epoch = st.group.epoch().as_u64();
-    let local_secret = mls::export_epoch_secret(&st.provider, &st.group)?;
     let epoch_secret = if env.epoch == local_epoch {
         local_secret
     } else {
-        let archive = EpochKeyArchive::decrypt(
-            &std::fs::read(st.paths.epoch_keys())?,
-            &st.group_id,
-            local_epoch,
-            &local_secret,
-        )?;
         archive
             .get(env.epoch)
             .ok_or_else(|| anyhow::anyhow!("missing epoch {} secret in epoch_keys.enc", env.epoch))?
@@ -637,8 +644,9 @@ pub fn unbox_message(
         .map_err(|_| anyhow::anyhow!("envelope AEAD decryption failed"))?;
     let plaintext = std::str::from_utf8(&raw).ok().map(ToString::to_string);
     Ok(UnboxedMessage {
-        sender_id: sender.member_id,
-        sender_name: sender.name,
+        sender_id: env.sender_id,
+        sender_name,
+        sender_active,
         epoch: env.epoch,
         context: env.context,
         plaintext_b64: B64.encode(&raw),

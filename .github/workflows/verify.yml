@@ -29,7 +29,7 @@ jobs:
           sudo apt-get update && sudo apt-get install -y maude graphviz curl
           curl -sSL https://github.com/tamarin-prover/tamarin-prover/releases/download/1.12.0/tamarin-prover-1.12.0-linux64-ubuntu.tar.gz \
             | sudo tar -xz -C /usr/local/bin
-      - run: tamarin-prover -c=2 --prove formal/mlsgit.spthy
+      - run: tamarin-prover -c=2 --prove formal/mlsgit.spthy && tamarin-prover --prove formal/mlsgit_box.spthy
 
   lean:
     name: hax → Lean 4 Proofs (Extracted Rust TCB Loop Invariants)

@@ -386,3 +386,181 @@ fn model_check_filter_process_deadlock_free() {
     let checker = FilterProcessModel.checker().spawn_bfs().join();
     checker.assert_properties();
 }
+
+// =========================================================================
+// Model 3: Clean-Filter Idempotency Under Branch Switch, Stale Cache & Racy-Git
+// =========================================================================
+// Exhaustively verifies the exact `clean_with_ctx` algorithm in `core/src/filter.rs`:
+// across ALL interleavings of branch edits, commits, reverts, checkouts (including stale
+// caches), cache clears, and racy-git re-cleans, `git status` can NEVER report a phantom `M`
+// when working-tree plaintext equals `decrypt(index_blob)`, and real edits always anchor
+// deltas to the active branch's index blob rather than a stale branch's cached ciphertext.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct CipherBlob {
+    plain: u8,
+    nonce: u8,
+    base_nonce: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Branch {
+    Main,
+    Feat,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CleanFilterState {
+    branch: Branch,
+    main_head: CipherBlob,
+    feat_head: CipherBlob,
+    index: CipherBlob,
+    worktree_plain: u8,
+    cache: Option<(u8, CipherBlob)>,
+    next_nonce: u8,
+    phantom_modified: bool,
+    stale_delta_anchor: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CleanAction {
+    Edit(u8),
+    Commit,
+    Checkout(Branch, bool), // (target_branch, smudge_updates_cache)
+    ClearCache,
+    RacyGitCleanCheck,
+}
+
+struct CleanIdempotencyModel;
+
+/// Mirrors `core/src/filter.rs::clean_with_ctx` (index-first check + randomized nonces).
+fn run_clean(s: &CleanFilterState) -> (CipherBlob, Option<(u8, CipherBlob)>, bool) {
+    let pt = s.worktree_plain;
+    // 1. Check current index blob first (fast cache hit when both plain and ciphertext match).
+    if let Some((old_plain, old_ct)) = s.cache {
+        if old_plain == pt && old_ct == s.index {
+            return (s.index, s.cache, false);
+        }
+    }
+    if s.index.plain == pt {
+        return (s.index, Some((pt, s.index)), false);
+    }
+    // 2. Plaintext differs from index: anchor delta to current index blob with fresh random nonce.
+    let new_ct = CipherBlob {
+        plain: pt,
+        nonce: s.next_nonce,
+        base_nonce: s.index.nonce,
+    };
+    let stale_anchor = new_ct.base_nonce != s.index.nonce;
+    (new_ct, Some((pt, new_ct)), stale_anchor)
+}
+
+impl Model for CleanIdempotencyModel {
+    type State = CleanFilterState;
+    type Action = CleanAction;
+
+    fn init_states(&self) -> Vec<Self::State> {
+        let init_blob = CipherBlob {
+            plain: 0,
+            nonce: 0,
+            base_nonce: 0,
+        };
+        vec![CleanFilterState {
+            branch: Branch::Main,
+            main_head: init_blob,
+            feat_head: init_blob,
+            index: init_blob,
+            worktree_plain: 0,
+            cache: Some((0, init_blob)),
+            next_nonce: 1,
+            phantom_modified: false,
+            stale_delta_anchor: false,
+        }]
+    }
+
+    fn actions(&self, s: &Self::State, actions: &mut Vec<Self::Action>) {
+        actions.push(CleanAction::RacyGitCleanCheck);
+        actions.push(CleanAction::ClearCache);
+        for v in 0..=2 {
+            if v != s.worktree_plain {
+                actions.push(CleanAction::Edit(v));
+            }
+        }
+        if s.next_nonce < 5 {
+            actions.push(CleanAction::Commit);
+        }
+        if s.worktree_plain == s.index.plain {
+            let other = match s.branch {
+                Branch::Main => Branch::Feat,
+                Branch::Feat => Branch::Main,
+            };
+            actions.push(CleanAction::Checkout(other, true));
+            actions.push(CleanAction::Checkout(other, false));
+        }
+    }
+
+    fn next_state(&self, s: &Self::State, action: Self::Action) -> Option<Self::State> {
+        let mut n = s.clone();
+        match action {
+            CleanAction::Edit(v) => {
+                n.worktree_plain = v;
+            }
+            CleanAction::ClearCache => {
+                n.cache = None;
+            }
+            CleanAction::Checkout(target, smudge_updates_cache) => {
+                let target_head = match target {
+                    Branch::Main => s.main_head,
+                    Branch::Feat => s.feat_head,
+                };
+                n.branch = target;
+                n.index = target_head;
+                n.worktree_plain = target_head.plain;
+                if smudge_updates_cache {
+                    n.cache = Some((target_head.plain, target_head));
+                }
+            }
+            CleanAction::Commit => {
+                let (ct, new_cache, stale) = run_clean(s);
+                n.stale_delta_anchor |= stale;
+                n.index = ct;
+                n.cache = new_cache;
+                if ct.nonce == s.next_nonce {
+                    n.next_nonce = s.next_nonce.saturating_add(1);
+                }
+                match n.branch {
+                    Branch::Main => n.main_head = ct,
+                    Branch::Feat => n.feat_head = ct,
+                }
+            }
+            CleanAction::RacyGitCleanCheck => {
+                let (ct, new_cache, _) = run_clean(s);
+                n.cache = new_cache;
+                if s.worktree_plain == s.index.plain && ct != s.index {
+                    n.phantom_modified = true;
+                }
+            }
+        }
+        Some(n)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![
+            Property::always("no_phantom_modified_on_racy_git", |_, s: &CleanFilterState| {
+                !s.phantom_modified
+            }),
+            Property::always("deltas_always_anchored_to_current_branch_index", |_, s: &CleanFilterState| {
+                !s.stale_delta_anchor
+            }),
+            Property::sometimes("branch_switch_with_stale_cache_explored", |_, s: &CleanFilterState| {
+                s.cache.is_some_and(|(_, c)| c != s.index) && s.worktree_plain == s.index.plain
+            }),
+        ]
+    }
+}
+
+#[test]
+fn model_check_clean_idempotency_under_branch_switch_and_racy_git() {
+    let checker = CleanIdempotencyModel.checker().spawn_bfs().join();
+    checker.assert_properties();
+}

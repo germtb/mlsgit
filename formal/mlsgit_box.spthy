@@ -1,0 +1,187 @@
+/*
+ * Symbolic Security Model of MLSGit Box/Unbox Envelopes, Historical Rosters, & Cold Recovery
+ *
+ * Verified with Tamarin Prover 1.12.0:
+ *   tamarin-prover --prove formal/mlsgit_box.spthy
+ *
+ * Models:
+ *   1. Domain-separated `mlsgit box` / `unbox` envelopes (HKDF + AES-GCM + Ed25519 leaf sig),
+ *      binding `(group_id, epoch, context, sender_id, ciphertext)`.
+ *   2. Historical roster verification (`EpochKeyArchive.rosters`): envelopes authored at an
+ *      earlier epoch before a member was removed stay verifiable, while removed members
+ *      cannot forge or decrypt envelopes at post-removal epochs.
+ *   3. In-repo Cold Recovery blobs (`.mlsgit/recovery/<id>.enc`) encrypted under a 32-byte
+ *      OS Keychain recovery key.
+ */
+
+theory MLSGitBoxAndRecovery
+begin
+
+builtins: hashing, signing, symmetric-encryption
+
+functions:
+    kdf_box/4,
+    box_seal/5
+
+// =========================================================================
+// 1. Member Registration & Epoch/Roster Lifecycle
+// =========================================================================
+
+rule Register_Member:
+    [ Fr(~sk) ]
+  --[ Registered($M, pk(~sk)) ]->
+    [ !Ltk($M, ~sk), !Pk($M, pk(~sk)), Out(pk(~sk)) ]
+
+rule Reveal_Ltk:
+    [ !Ltk($M, ~sk) ]
+  --[ CompromisedMember($M) ]->
+    [ Out(~sk) ]
+
+// Epoch e1: both $A and $B are active members in roster(e1).
+rule Init_Epoch1:
+    [ !Pk($A, pkA), !Pk($B, pkB), Fr(~gid), Fr(~e1), Fr(~s1) ]
+  --[ EpochInit(~gid, ~e1, $A, $B) ]->
+    [ !GroupEpoch(~gid, ~e1, ~s1)
+    , !Roster(~gid, ~e1, $A, pkA)
+    , !Roster(~gid, ~e1, $B, pkB)
+    , !ArchiveSecret(~gid, ~e1, ~s1)
+    , !CanRemove(~gid, ~e1, $A, $B)
+    ]
+
+// Epoch e2: $A removes $B and adds $C; $C receives archived secret s1 and roster(e1),
+// while $B is excluded from !Roster(~gid, ~e2, ...) and does NOT learn ~s2.
+rule Remove_B_Add_C:
+    [ !CanRemove(~gid, ~e1, $A, $B)
+    , !Pk($A, pkA)
+    , !Pk($C, pkC)
+    , !ArchiveSecret(~gid, ~e1, ~s1)
+    , Fr(~e2)
+    , Fr(~s2)
+    ]
+  --[ RemovedMember(~gid, ~e2, $B)
+    , Epoch2Created(~gid, ~e2, $A, $C)
+    , Neq($B, $A)
+    , Neq($B, $C)
+    ]->
+    [ !GroupEpoch(~gid, ~e2, ~s2)
+    , !Roster(~gid, ~e2, $A, pkA)
+    , !Roster(~gid, ~e2, $C, pkC)
+    , !MemberHasEpoch(~gid, $A, ~e2, ~s2)
+    , !MemberHasEpoch(~gid, $C, ~e2, ~s2)
+    , !MemberHasEpoch(~gid, $C, ~e1, ~s1)
+    ]
+
+// Removed member $B leaks their old epoch-1 secret ~s1 (models full compromise of removed member).
+rule Removed_B_Compromised:
+    [ !CanRemove(~gid, ~e1, $A, $B), !ArchiveSecret(~gid, ~e1, ~s1) ]
+  --[ LeakedOldEpoch(~gid, ~e1, $B) ]->
+    [ Out(~s1) ]
+
+// =========================================================================
+// 2. Standalone Signed + Encrypted Envelopes (`mlsgit box` / `unbox`)
+// =========================================================================
+
+rule Box_Send:
+    let
+        bkey = kdf_box(s, gid, $ctx, e)
+        ct   = senc(<'box', gid, e, $ctx, $sender, ~msg>, bkey)
+        sig  = sign(box_seal(gid, e, $ctx, $sender, h(ct)), ~sk)
+    in
+    [ !GroupEpoch(gid, e, s)
+    , !Roster(gid, e, $sender, pk(~sk))
+    , !Ltk($sender, ~sk)
+    , Fr(~msg)
+    ]
+  --[ Boxed($sender, gid, e, $ctx, ~msg)
+    , SecretBox(gid, e, $ctx, ~msg)
+    ]->
+    [ Out(<gid, e, $ctx, $sender, ct, sig>) ]
+
+rule Unbox_Verify:
+    let
+        bkey = kdf_box(s, gid, $ctx, e)
+        ct   = senc(<'box', gid, e, $ctx, $sender, msg>, bkey)
+    in
+    [ !MemberHasEpoch(gid, $V, e, s)
+    , !Roster(gid, e, $sender, pk_sender)
+    , In(<gid, e, $ctx, $sender, ct, sig>)
+    ]
+  --[ Eq(verify(sig, box_seal(gid, e, $ctx, $sender, h(ct)), pk_sender), true)
+    , Unboxed($V, gid, e, $ctx, $sender, msg)
+    ]->
+    [ ]
+
+// =========================================================================
+// 3. In-Repo Cold Recovery Blob (`.mlsgit/recovery/<id>.enc` + Keychain Key)
+// =========================================================================
+
+rule Backup_Create_Recovery:
+    let
+        rec_ct = senc(<'recovery', gid, e, ~skR>, ~rk)
+    in
+    [ !GroupEpoch(gid, e, s), Fr(~skR), Fr(~rk) ]
+  --[ RecoveryCreated(gid, e, ~skR) ]->
+    [ !RecoveryKey(gid, ~rk), Out(<gid, e, rec_ct>) ]
+
+rule Compromise_Recovery_Key:
+    [ !RecoveryKey(gid, ~rk) ]
+  --[ CompromisedRecoveryKey(gid) ]->
+    [ Out(~rk) ]
+
+restriction Equality:
+    "All x y #i. Eq(x, y) @ i ==> x = y"
+
+restriction Inequality:
+    "All x #i. Neq(x, x) @ i ==> F"
+
+// =========================================================================
+// 4. Verified Theorems
+// =========================================================================
+
+// Executability: $B boxes a PR at epoch 1, gets removed at epoch 2, and $C still unboxes
+// $B's historical epoch-1 PR cleanly while recovery blob is also created.
+lemma exec_historical_unbox_after_removal_and_recovery:
+    exists-trace
+    "Ex A B C gid e1 e2 ctx msg skR #i #b #r #u #rec.
+        EpochInit(gid, e1, A, B) @ i
+      & Boxed(B, gid, e1, ctx, msg) @ b
+      & RemovedMember(gid, e2, B) @ r
+      & Epoch2Created(gid, e2, A, C) @ r
+      & Unboxed(C, gid, e1, ctx, B, msg) @ u
+      & RecoveryCreated(gid, e2, skR) @ rec
+      & not (Ex X #k. CompromisedMember(X) @ k)
+      & not (Ex g #rk. CompromisedRecoveryKey(g) @ rk)"
+
+// Theorem 1: In-repo `.mlsgit/recovery/<id>.enc` keeps the Cold Recovery MLS private key
+// secret on a public Git repo unless the 32-byte Keychain recovery key is compromised.
+lemma recovery_blob_key_secrecy:
+    "All gid e skR #r #k.
+        RecoveryCreated(gid, e, skR) @ r
+      & K(skR) @ k
+      ==> (Ex #c. CompromisedRecoveryKey(gid) @ c)"
+
+// Theorem 2: Post-removal forward secrecy for `box` envelopes at epoch 2 — even if removed
+// member $B compromises their own signing key AND leaks their old epoch-1 secret!
+lemma box_post_removal_forward_secrecy:
+    "All gid e2 B ctx msg #r #s #k.
+        RemovedMember(gid, e2, B) @ r
+      & SecretBox(gid, e2, ctx, msg) @ s
+      & K(msg) @ k
+      ==> F"
+
+// Theorem 3: Sender unforgeability AND exact `(gid, epoch, context)` binding on `unbox`
+// (blocks cross-context replay and forgery by removed members at post-removal epochs).
+lemma box_unforgeability_and_context_binding:
+    "All V gid e ctx sender msg #u.
+        Unboxed(V, gid, e, ctx, sender, msg) @ u
+      ==> (Ex #s. Boxed(sender, gid, e, ctx, msg) @ s)
+        | (Ex #c. CompromisedMember(sender) @ c)"
+
+// Theorem 4: A removed member $B can NEVER be accepted as the sender of a post-removal epoch-2 box.
+lemma removed_member_cannot_forge_post_removal_box:
+    "All V gid e2 B ctx msg #r #u.
+        RemovedMember(gid, e2, B) @ r
+      & Unboxed(V, gid, e2, ctx, B, msg) @ u
+      ==> F"
+
+end

@@ -183,12 +183,12 @@ def aead.write_len_prefixed
   alloc.vec.Vec.extend_from_slice core.U8.Insts.CoreCloneClone buf1 data
 
 /-- [mlsgit_tcb::archive::HEADER_SIZE]
-    Source: 'tcb/src/archive.rs', lines 7:0-7:42 -/
+    Source: 'tcb/src/archive.rs', lines 8:0-8:42 -/
 @[global_simps, irreducible]
 def archive.HEADER_SIZE : RustM Std.Usize := 8#usize + aead.NONCE_SIZE
 
 /-- [mlsgit_tcb::archive::{mlsgit_tcb::archive::EpochKeyArchive}::header_epoch_checked]:
-    Source: 'tcb/src/archive.rs', lines 35:4-40:5
+    Source: 'tcb/src/archive.rs', lines 77:4-82:5
     Visibility: public -/
 def archive.EpochKeyArchive.header_epoch_checked
   (data : Slice Std.U8) : RustM (core.result.Result Std.U64 Str) := do

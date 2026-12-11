@@ -8,7 +8,7 @@ use std::path::Path;
 use openmls::prelude::MlsGroup;
 use openmls_basic_credential::SignatureKeyPair;
 
-use crate::archive::EpochKeyArchive;
+use crate::archive::{ArchivedMember, EpochKeyArchive};
 use crate::config::{LocalIdentity, RepoConfig};
 use crate::filter;
 use crate::git;
@@ -49,6 +49,47 @@ pub(crate) fn open_group_state(root: &Path) -> anyhow::Result<GroupState> {
         provider,
         group,
     })
+}
+
+/// Snapshot the authenticated OpenMLS roster into `EpochKeyArchive` format.
+pub(crate) fn snapshot_roster(group: &MlsGroup) -> anyhow::Result<Vec<ArchivedMember>> {
+    Ok(mls::roster(group)?
+        .into_iter()
+        .map(|m| ArchivedMember {
+            member_id: m.member_id,
+            name: m.name,
+            signature_key: m.signature_key,
+        })
+        .collect())
+}
+
+/// Resolve `(name, signature_key, is_currently_active)` for `member_id` at `target_epoch`.
+/// Uses the live MLS roster for `current_epoch`, and the authenticated historical roster in
+/// `EpochKeyArchive` for earlier epochs (so commits/envelopes authored before a member was
+/// removed remain verifiable while removed members cannot forge anything at post-removal epochs).
+pub(crate) fn lookup_member_at_epoch(
+    group: &MlsGroup,
+    archive: &EpochKeyArchive,
+    target_epoch: u64,
+    member_id: &str,
+) -> anyhow::Result<Option<(String, Vec<u8>, bool)>> {
+    let live_roster = mls::roster(group)?;
+    let live_match = live_roster.iter().find(|m| m.member_id == member_id);
+    let current_epoch = group.epoch().as_u64();
+
+    if target_epoch == current_epoch {
+        return Ok(live_match.map(|m| (m.name.clone(), m.signature_key.clone(), true)));
+    }
+    if target_epoch > current_epoch {
+        return Ok(None);
+    }
+    if archive.has_roster(target_epoch) {
+        return Ok(archive
+            .roster_member(target_epoch, member_id)
+            .map(|m| (m.name.clone(), m.signature_key.clone(), live_match.is_some())));
+    }
+    // Legacy pre-roster archive fallback: only accept currently active members.
+    Ok(live_match.map(|m| (m.name.clone(), m.signature_key.clone(), true)))
 }
 
 /// Shared atomic CAS epoch-advancement engine for `welcome`, `remove`, `update`, and `backup`.
@@ -105,6 +146,9 @@ where
         old_epoch,
         &old_secret,
     )?;
+    if !archive.has_roster(old_epoch) {
+        archive.insert_roster(old_epoch, snapshot_roster(&group)?);
+    }
 
     let guard = EpochRollbackGuard::begin(root, &paths)?;
     let (commit_bytes, new_epoch, extra) = mutate(&provider, &mut group, &keys, &paths, &group_id)?;
@@ -112,6 +156,7 @@ where
 
     // Write Commit + EpochKeyArchive BEFORE touching index/files so git filters see the new epoch.
     archive.insert(new_epoch, new_secret.clone());
+    archive.insert_roster(new_epoch, snapshot_roster(&group)?);
     std::fs::create_dir_all(paths.commits_dir())?;
     std::fs::write(paths.commit_file(new_epoch), &commit_bytes)?;
     std::fs::write(
