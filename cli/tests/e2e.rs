@@ -605,4 +605,49 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
     let post_update = mlsgit_stdin(&bob, &["unbox", "--context", "pr-comment-v1"], &envelope);
     assert!(post_update.status.success());
     assert_eq!(post_update.stdout, b"LGTM ship it!");
+
+    // Pushing valid `box` envelopes on `refs/mlsgit/collab/<id>` passes pre-push WITHOUT `--no-verify`,
+    // while smuggling plaintext onto `refs/mlsgit/collab/*` is blocked fail-closed.
+    let write_collab_ref = |repo: &Path, ref_name: &str, content: &[u8]| {
+        use std::io::Write;
+        use std::process::Stdio;
+        let run_git_in = |args: &[&str], input: &[u8]| -> String {
+            let mut c = Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            c.stdin.take().unwrap().write_all(input).unwrap();
+            let o = c.wait_with_output().unwrap();
+            assert!(o.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        let blob = run_git_in(&["hash-object", "-w", "--stdin"], content);
+        let tree = run_git_in(&["mktree"], format!("100644 blob {blob}\tevents.jsonl\n").as_bytes());
+        let commit = run_git_in(&["-c", "commit.gpgsign=false", "commit-tree", &tree, "-m", "collab"], b"");
+        git(repo, &["update-ref", ref_name, &commit]);
+    };
+    let collab_ref = format!("refs/mlsgit/collab/{alice_id}");
+    write_collab_ref(&alice, &collab_ref, &envelope);
+    git(&alice, &["push", "origin", &collab_ref]);
+
+    let leak_ref = format!("refs/mlsgit/collab/leak-{alice_id}");
+    write_collab_ref(&alice, &leak_ref, b"{\"plaintext\":\"secret\"}\n");
+    assert!(git_try(&alice, &["push", "origin", &leak_ref]).is_err());
+
+    // Branch switch + forced re-clean (racy-git stat invalidation) must NEVER produce phantom `M`.
+    std::fs::write(alice.join("app.txt"), "v1 on main\n").unwrap();
+    git(&alice, &["add", "app.txt"]);
+    git(&alice, &["commit", "-m", "add app on main"]);
+    git(&alice, &["checkout", "-b", "feat"]);
+    std::fs::write(alice.join("app.txt"), "v2 on feat\n").unwrap();
+    git(&alice, &["add", "app.txt"]);
+    git(&alice, &["commit", "-m", "edit on feat"]);
+    git(&alice, &["checkout", "main"]);
+    // Re-write identical plaintext (simulating racy-git mtime/size stat re-clean with stale cache).
+    std::fs::write(alice.join("app.txt"), "v1 on main\n").unwrap();
+    assert_eq!(git(&alice, &["status", "--porcelain"]), "");
 }

@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use crate::config::RepoConfig;
 use crate::delta;
 use crate::filter;
 use crate::git;
@@ -83,6 +84,50 @@ pub fn pre_push(root: &Path, stdin_lines: &str) -> anyhow::Result<()> {
         } else {
             format!("{}..{}", remote_sha, local_sha)
         };
+
+        // Allow `refs/mlsgit/*` metadata/collab refs (e.g. `refs/mlsgit/collab/<id>`) ONLY if every
+        // file in every pushed commit is a regular blob containing valid `mlsgit box` ciphertext envelopes.
+        if remote_ref.starts_with("refs/mlsgit/") {
+            let config = RepoConfig::read(&MlsGitPaths::new(root).config_toml())?;
+            for sha in git::git_run(root, &["rev-list", &range])?
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let listing = git::git_run(root, &["ls-tree", "-r", "-z", sha])?;
+                for entry in listing.split('\0').filter(|s| !s.is_empty()) {
+                    let (meta, path) = entry
+                        .split_once('\t')
+                        .ok_or_else(|| anyhow::anyhow!("malformed ls-tree entry on {}", sha))?;
+                    let mode = meta.split_whitespace().next().unwrap_or("");
+                    if mode != "100644" && mode != "100755" {
+                        anyhow::bail!("pre-push blocked non-regular file '{}' (mode {}) on {}", path, mode, remote_ref);
+                    }
+                    let blob = git::show_rev_blob(root, sha, path)?;
+                    let text = std::str::from_utf8(&blob).map_err(|_| {
+                        anyhow::anyhow!("pre-push blocked non-UTF8 blob '{}' on {}", path, remote_ref)
+                    })?;
+                    let mut count = 0usize;
+                    for env_line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                        super::session::validate_box_envelope(env_line.as_bytes(), &config.group_id)
+                            .map_err(|e| {
+                                anyhow::anyhow!(
+                                    "pre-push blocked '{}' on {}: {}",
+                                    path,
+                                    remote_ref,
+                                    e
+                                )
+                            })?;
+                        count += 1;
+                    }
+                    if count == 0 {
+                        anyhow::bail!("pre-push blocked empty file '{}' on {}", path, remote_ref);
+                    }
+                }
+            }
+            continue;
+        }
+
         for sha in git::git_run(root, &["rev-list", &range])?
             .lines()
             .map(str::trim)

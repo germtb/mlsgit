@@ -544,6 +544,22 @@ fn box_sig_payload(aad: &[u8], nonce: &[u8], ct: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Validate that `bytes` is a structurally valid `mlsgit box` ciphertext envelope for `expected_group_id`.
+pub fn validate_box_envelope(bytes: &[u8], expected_group_id: &str) -> anyhow::Result<()> {
+    let env: BoxEnvelope = serde_json::from_slice(bytes)
+        .map_err(|e| anyhow::anyhow!("not a valid mlsgit box envelope: {}", e))?;
+    if env.v != PROTOCOL_VERSION || env.group_id != expected_group_id {
+        anyhow::bail!("box envelope version or group_id mismatch");
+    }
+    let nonce = B64.decode(&env.nonce)?;
+    let ct = B64.decode(&env.ct)?;
+    let sig = B64.decode(&env.sig)?;
+    if nonce.len() != NONCE_SIZE || ct.len() < 16 || sig.len() != 64 || env.sender_id.is_empty() {
+        anyhow::bail!("malformed mlsgit box envelope fields");
+    }
+    Ok(())
+}
+
 /// Encrypt and sign arbitrary payload bytes with the current MLS epoch secret + member Ed25519 leaf key.
 pub fn box_message(root: &Path, context: &str, plaintext: &[u8]) -> anyhow::Result<String> {
     let st = super::open_group_state(root)?;

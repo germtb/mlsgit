@@ -148,45 +148,67 @@ pub fn clean(file_path: &str, plaintext: &[u8], paths: &MlsGitPaths) -> anyhow::
     clean_with_ctx(&load_context(paths)?, file_path, plaintext, paths)
 }
 
+fn encrypt_next(
+    ctx: &FilterContext,
+    file_path: &str,
+    old_plain: &[u8],
+    old_ct: &str,
+    plaintext: &[u8],
+) -> anyhow::Result<String> {
+    let delta_count = delta::count_deltas(old_ct);
+    match (std::str::from_utf8(old_plain), std::str::from_utf8(plaintext)) {
+        (Ok(old_text), Ok(new_text)) if delta_count < ctx.compaction_threshold => {
+            delta::encrypt_delta(
+                old_text,
+                new_text,
+                old_ct,
+                &ctx.epoch_secret,
+                &ctx.group_id,
+                file_path,
+                ctx.epoch,
+                (delta_count + 1) as u64,
+            )
+        }
+        _ => delta::encrypt_full(plaintext, &ctx.epoch_secret, &ctx.group_id, file_path, ctx.epoch),
+    }
+}
+
 fn clean_with_ctx(
     ctx: &FilterContext,
     file_path: &str,
     plaintext: &[u8],
     paths: &MlsGitPaths,
 ) -> anyhow::Result<Vec<u8>> {
-    let ciphertext = match cache_get(paths, file_path) {
+    let cached = cache_get(paths, file_path);
+
+    // Check the current index blob first so racy-git stat ties and branch switches return
+    // the exact existing ciphertext verbatim (avoiding phantom `M <file>` in `git status`)
+    // while keeping randomized-nonce IND-CPA encryption.
+    if let Ok(index_ct) = git::show_index_blob(&paths.root, file_path) {
+        if let Some((ref old_plain, ref old_ct)) = cached {
+            if old_plain == plaintext && old_ct.as_bytes() == index_ct.as_slice() {
+                return Ok(index_ct);
+            }
+        }
+        if let Ok(index_plain) = decrypt_with_ctx(ctx, file_path, &index_ct) {
+            if index_plain == plaintext {
+                if let Ok(ct_str) = std::str::from_utf8(&index_ct) {
+                    let _ = cache_put(paths, file_path, plaintext, ct_str);
+                }
+                return Ok(index_ct);
+            }
+            if let Ok(old_ct_str) = std::str::from_utf8(&index_ct) {
+                let ciphertext = encrypt_next(ctx, file_path, &index_plain, old_ct_str, plaintext)?;
+                cache_put(paths, file_path, plaintext, &ciphertext)?;
+                return Ok(ciphertext.into_bytes());
+            }
+        }
+    }
+
+    let ciphertext = match cached {
         Some((old_plain, old_ct)) if old_plain == plaintext => old_ct,
-        Some((old_plain, old_ct)) => {
-            let delta_count = delta::count_deltas(&old_ct);
-            match (std::str::from_utf8(&old_plain), std::str::from_utf8(plaintext)) {
-                (Ok(old_text), Ok(new_text)) if delta_count < ctx.compaction_threshold => {
-                    delta::encrypt_delta(
-                        old_text,
-                        new_text,
-                        &old_ct,
-                        &ctx.epoch_secret,
-                        &ctx.group_id,
-                        file_path,
-                        ctx.epoch,
-                        (delta_count + 1) as u64,
-                    )?
-                }
-                _ => delta::encrypt_full(plaintext, &ctx.epoch_secret, &ctx.group_id, file_path, ctx.epoch)?,
-            }
-        }
-        None => {
-            if let Ok(index_ct) = git::show_index_blob(&paths.root, file_path) {
-                if let Ok(index_plain) = decrypt_with_ctx(ctx, file_path, &index_ct) {
-                    if index_plain == plaintext {
-                        if let Ok(ct_str) = std::str::from_utf8(&index_ct) {
-                            let _ = cache_put(paths, file_path, plaintext, ct_str);
-                        }
-                        return Ok(index_ct);
-                    }
-                }
-            }
-            delta::encrypt_full(plaintext, &ctx.epoch_secret, &ctx.group_id, file_path, ctx.epoch)?
-        }
+        Some((old_plain, old_ct)) => encrypt_next(ctx, file_path, &old_plain, &old_ct, plaintext)?,
+        None => delta::encrypt_full(plaintext, &ctx.epoch_secret, &ctx.group_id, file_path, ctx.epoch)?,
     };
     cache_put(paths, file_path, plaintext, &ciphertext)?;
     Ok(ciphertext.into_bytes())
