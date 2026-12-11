@@ -5,7 +5,6 @@ use openmls::prelude::MlsGroup;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::archive::EpochKeyArchive;
 use crate::config::{LocalIdentity, RepoConfig, PROTOCOL_VERSION};
 use crate::crypto::{
     aead_decrypt, aead_encrypt, derive_box_key, hex_encode, random_bytes, verify_ed25519,
@@ -605,12 +604,8 @@ pub fn unbox_message(
 
     let local_epoch = st.group.epoch().as_u64();
     let local_secret = mls::export_epoch_secret(&st.provider, &st.group)?;
-    let archive = EpochKeyArchive::decrypt(
-        &std::fs::read(st.paths.epoch_keys())?,
-        &st.group_id,
-        local_epoch,
-        &local_secret,
-    )?;
+    let archive =
+        crate::filter::load_archive_for_epoch(&st.paths, &st.group_id, local_epoch, &local_secret)?;
 
     let (sender_name, sender_sig_key, sender_active) =
         super::lookup_member_at_epoch(&st.group, &archive, env.epoch, &env.sender_id)?

@@ -488,7 +488,7 @@ fn write_pkt_line(writer: &mut impl std::io::Write, payload: &[u8]) -> anyhow::R
     Ok(())
 }
 
-fn load_archive_for_epoch(
+pub(crate) fn load_archive_for_epoch(
     paths: &MlsGitPaths,
     group_id: &[u8],
     local_epoch: u64,

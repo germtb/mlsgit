@@ -717,4 +717,22 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
         .status
         .success()
     );
+
+    // Feature-branch `mlsgit sync` must keep past-epoch `unbox` working when working-tree
+    // `.mlsgit/epoch_keys.enc` is behind `origin/main`.
+    git(&carol, &["checkout", "-b", "feat/c"]);
+    mlsgit(&alice, &["update"]);
+    mlsgit(&carol, &["sync"]);
+    let feat_unbox = mlsgit_stdin(
+        &carol,
+        &["unbox", "--context", "mlsgit-collab-v1", "--json"],
+        &bob_pr_env.stdout,
+    );
+    assert!(
+        feat_unbox.status.success(),
+        "unbox on feature branch after sync must load archive from origin/main: {}",
+        String::from_utf8_lossy(&feat_unbox.stderr)
+    );
+    let fu: serde_json::Value = serde_json::from_slice(&feat_unbox.stdout).unwrap();
+    assert_eq!(fu["plaintext"], "Bob's PR #2");
 }
