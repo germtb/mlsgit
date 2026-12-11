@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use serde::Serialize;
 
 use crate::archive::EpochKeyArchive;
 use crate::config::{LocalIdentity, RepoConfig};
@@ -370,11 +371,21 @@ pub fn update(root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[derive(Serialize)]
+struct ReviewEntry {
+    member_id: String,
+    name: String,
+    fingerprint: String,
+    status: &'static str,
+    source: &'static str,
+    branch: Option<String>,
+}
+
 /// List pending and welcomed-awaiting-join requests with KeyPackage fingerprints.
-pub fn review(root: &Path) -> anyhow::Result<()> {
+pub fn review(root: &Path, json: bool) -> anyhow::Result<()> {
     let paths = MlsGitPaths::new(root);
     let active_ids = load_active_member_ids(&paths);
-    let mut found = false;
+    let mut entries = Vec::new();
 
     if paths.pending_dir().exists() {
         for entry in std::fs::read_dir(paths.pending_dir())? {
@@ -382,13 +393,15 @@ pub fn review(root: &Path) -> anyhow::Result<()> {
             if p.extension().and_then(|s| s.to_str()) == Some("kp") {
                 let kp = std::fs::read(&p)?;
                 let cred = mls::inspect_key_package(&kp)?;
-                let status = if paths.welcome_file(&cred.member_id).exists() || active_ids.contains(&cred.member_id) {
-                    "welcomed — awaiting join, local"
-                } else {
-                    "pending, local"
-                };
-                println!("  {} - {} ({})\n    fingerprint: {}", cred.member_id, cred.name, status, short_fingerprint(&kp));
-                found = true;
+                let is_welcomed = paths.welcome_file(&cred.member_id).exists() || active_ids.contains(&cred.member_id);
+                entries.push(ReviewEntry {
+                    member_id: cred.member_id,
+                    name: cred.name,
+                    fingerprint: short_fingerprint(&kp),
+                    status: if is_welcomed { "welcomed" } else { "pending" },
+                    source: "local",
+                    branch: None,
+                });
             }
         }
     }
@@ -402,38 +415,93 @@ pub fn review(root: &Path) -> anyhow::Result<()> {
                     let cred = mls::inspect_key_package(&kp)?;
                     let is_welcomed = git::show_rev_blob(root, r, &format!(".mlsgit/welcome/{}.mls", id)).is_ok()
                         || active_ids.contains(&cred.member_id);
-                    let status = if is_welcomed { "welcomed — awaiting join" } else { "pending" };
-                    println!("  {} - {} ({}, branch welcome/{})\n    fingerprint: {}", cred.member_id, cred.name, status, id, short_fingerprint(&kp));
-                    found = true;
+                    entries.push(ReviewEntry {
+                        member_id: cred.member_id,
+                        name: cred.name,
+                        fingerprint: short_fingerprint(&kp),
+                        status: if is_welcomed { "welcomed" } else { "pending" },
+                        source: "remote",
+                        branch: Some(format!("welcome/{}", id)),
+                    });
                 }
             }
         }
     }
-    if !found {
+    if json {
+        println!("{}", serde_json::to_string(&entries)?);
+        return Ok(());
+    }
+    if entries.is_empty() {
         println!("No pending join requests.");
+        return Ok(());
+    }
+    for e in entries {
+        let status_label = if e.status == "welcomed" { "welcomed — awaiting join" } else { "pending" };
+        match e.branch {
+            Some(b) => println!("  {} - {} ({}, branch {})\n    fingerprint: {}", e.member_id, e.name, status_label, b, e.fingerprint),
+            None => println!("  {} - {} ({}, local)\n    fingerprint: {}", e.member_id, e.name, status_label, e.fingerprint),
+        }
     }
     Ok(())
 }
 
+#[derive(Serialize)]
+struct LsMemberJson {
+    member_id: String,
+    name: String,
+    fingerprint: String,
+    is_self: bool,
+    awaiting_join: bool,
+}
+
+#[derive(Serialize)]
+struct LsJson {
+    group_id: String,
+    epoch: u64,
+    members: Vec<LsMemberJson>,
+}
+
 /// List active members directly from the authenticated OpenMLS roster.
-pub fn ls(root: &Path) -> anyhow::Result<()> {
+pub fn ls(root: &Path, json: bool) -> anyhow::Result<()> {
     let st = super::open_group_state(root)?;
     let awaiting = awaiting_join_ids(root, &st.paths);
+    let epoch = st.group.epoch().as_u64();
+    let members: Vec<LsMemberJson> = mls::roster(&st.group)?
+        .into_iter()
+        .map(|m| LsMemberJson {
+            is_self: m.member_id == st.identity.member_id,
+            awaiting_join: awaiting.contains(&m.member_id),
+            fingerprint: short_fingerprint(&m.signature_key),
+            member_id: m.member_id,
+            name: m.name,
+        })
+        .collect();
 
-    println!("Group {} (epoch {}):", st.config.group_id, st.group.epoch().as_u64());
-    for m in mls::roster(&st.group)? {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&LsJson {
+                group_id: st.config.group_id,
+                epoch,
+                members,
+            })?
+        );
+        return Ok(());
+    }
+
+    println!("Group {} (epoch {}):", st.config.group_id, epoch);
+    for m in members {
         let mut tags = Vec::new();
-        if m.member_id == st.identity.member_id {
+        if m.is_self {
             tags.push("you");
         }
-        if awaiting.contains(&m.member_id) {
+        if m.awaiting_join {
             tags.push("awaiting join");
         }
-        let fp = short_fingerprint(&m.signature_key);
         if tags.is_empty() {
-            println!("  {} - {} [{}]", m.member_id, m.name, fp);
+            println!("  {} - {} [{}]", m.member_id, m.name, m.fingerprint);
         } else {
-            println!("  {} - {} ({}) [{}]", m.member_id, m.name, tags.join(", "), fp);
+            println!("  {} - {} ({}) [{}]", m.member_id, m.name, tags.join(", "), m.fingerprint);
         }
     }
     Ok(())

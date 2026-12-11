@@ -144,11 +144,11 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
 
 /// Verify HEAD's embedded `gpgsig` CommitSeal fail-closed against the authenticated OpenMLS roster.
 pub fn verify(root: &Path) -> anyhow::Result<()> {
-    verify_revision(root, "HEAD", true)
+    verify_revision(root, "HEAD", true, false)
 }
 
 /// Verify a specific commit's `gpgsig` seal, MerkleDAG, ciphertext blobs, parents, rollback, and signer.
-pub fn verify_revision(root: &Path, rev: &str, verbose: bool) -> anyhow::Result<()> {
+pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> anyhow::Result<()> {
     let paths = MlsGitPaths::new(root);
     let config = RepoConfig::read(&paths.config_toml())?;
     let local_group_id = config.group_id_bytes()?;
@@ -239,7 +239,20 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool) -> anyhow::Result<
         identity.max_verified_epoch = seal.epoch;
         let _ = identity.write(&paths.identity_toml());
     }
-    if verbose {
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "rev": rev,
+                "author_id": signer.member_id,
+                "author_name": signer.name,
+                "epoch": seal.epoch,
+                "files": seal.file_count,
+                "merkle_root": seal.root_hash,
+            })
+        );
+    } else if verbose {
         println!("Verification OK ({})", rev);
         println!("  Author:      {} ({})", signer.name, signer.member_id);
         println!("  Epoch:       {}", seal.epoch);

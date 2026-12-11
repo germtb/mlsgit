@@ -30,7 +30,11 @@ enum Commands {
     /// Re-attach a fresh clone on this machine to your existing local MLS state (~/.mlsgit/)
     Attach,
     /// Show local mlsgit status (membership, epoch, keychain state, and next steps)
-    Status,
+    Status {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Commit an encrypted Cold Recovery blob to `.mlsgit/recovery/<id>.enc` and save its 32-byte key in OS Keychain
     Backup {
         /// Print the 32-byte hex recovery key (for 1Password / Apple Passwords)
@@ -43,8 +47,27 @@ enum Commands {
         #[arg(long)]
         recovery_key: Option<String>,
     },
+    /// Encrypt and sign arbitrary stdin bytes into a self-contained authenticated envelope
+    Box {
+        /// Domain separation context (e.g. `pr-comment-v1`)
+        #[arg(long, default_value = "default")]
+        context: String,
+    },
+    /// Verify sender signature against the MLS roster and decrypt a `box` envelope from stdin
+    Unbox {
+        /// Require the envelope's context to match this exact domain
+        #[arg(long)]
+        context: Option<String>,
+        /// Output verified metadata and plaintext as JSON instead of raw plaintext bytes
+        #[arg(long)]
+        json: bool,
+    },
     /// List pending and welcomed (awaiting join) requests with KeyPackage fingerprints
-    Review,
+    Review {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Approve a pending member into the MLS group
     Welcome {
         /// Member ID from `mlsgit review`
@@ -61,11 +84,18 @@ enum Commands {
     /// Rotate your own MLS leaf keypair (post-compromise security)
     Update,
     /// List active members from the authenticated MLS roster
-    Ls,
+    Ls {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Verify a commit's embedded Merkle seal and MLS roster signature (defaults to HEAD)
     Verify {
         #[arg(default_value = "HEAD")]
         rev: String,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Stateless audit of commits for CI / servers (no decryption keys needed)
     Audit {
@@ -119,20 +149,39 @@ fn main() -> anyhow::Result<()> {
             expect_member_fp,
         } => mlsgit_core::ops::group::join(&root, name.as_deref(), expect_member_fp.as_deref()),
         Commands::Attach => mlsgit_core::ops::session::attach(&root),
-        Commands::Status => mlsgit_core::ops::session::status(&root),
+        Commands::Status { json } => mlsgit_core::ops::session::status(&root, json),
         Commands::Backup { show_key } => mlsgit_core::ops::session::backup(&root, show_key),
         Commands::Restore { recovery_key } => {
             mlsgit_core::ops::session::restore(&root, recovery_key.as_deref())
         }
-        Commands::Review => mlsgit_core::ops::group::review(&root),
+        Commands::Box { context } => {
+            let mut buf = Vec::new();
+            std::io::stdin().read_to_end(&mut buf)?;
+            println!("{}", mlsgit_core::ops::session::box_message(&root, &context, &buf)?);
+            Ok(())
+        }
+        Commands::Unbox { context, json } => {
+            let mut buf = Vec::new();
+            std::io::stdin().read_to_end(&mut buf)?;
+            let msg = mlsgit_core::ops::session::unbox_message(&root, context.as_deref(), &buf)?;
+            if json {
+                println!("{}", serde_json::to_string(&msg)?);
+            } else {
+                std::io::stdout().write_all(&msg.raw_plaintext)?;
+            }
+            Ok(())
+        }
+        Commands::Review { json } => mlsgit_core::ops::group::review(&root, json),
         Commands::Welcome { member_id } => mlsgit_core::ops::group::welcome(&root, &member_id),
         Commands::Remove {
             member_id,
             reencrypt,
         } => mlsgit_core::ops::group::remove(&root, &member_id, reencrypt),
         Commands::Update => mlsgit_core::ops::group::update(&root),
-        Commands::Ls => mlsgit_core::ops::group::ls(&root),
-        Commands::Verify { rev } => mlsgit_core::ops::integrity::verify_revision(&root, &rev, true),
+        Commands::Ls { json } => mlsgit_core::ops::group::ls(&root, json),
+        Commands::Verify { rev, json } => {
+            mlsgit_core::ops::integrity::verify_revision(&root, &rev, true, json)
+        }
         Commands::Audit { rev_range, history } => {
             mlsgit_core::ops::integrity::audit(&root, &rev_range, history).map(|_| ())
         }

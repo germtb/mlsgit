@@ -88,7 +88,7 @@ pub fn pre_push(root: &Path, stdin_lines: &str) -> anyhow::Result<()> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            super::integrity::verify_revision(root, sha, false).map_err(|e| {
+            super::integrity::verify_revision(root, sha, false, false).map_err(|e| {
                 anyhow::anyhow!(
                     "pre-push blocked commit {}: {}\n\
                      (if committed with --no-gpg-sign, re-sign via `git commit --amend --no-edit`)",

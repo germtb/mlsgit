@@ -5,9 +5,11 @@ use openmls::prelude::MlsGroup;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::archive::EpochKeyArchive;
 use crate::config::{LocalIdentity, RepoConfig, PROTOCOL_VERSION};
 use crate::crypto::{
-    aead_decrypt, aead_encrypt, hex_encode, random_bytes, write_len_prefixed, NONCE_SIZE,
+    aead_decrypt, aead_encrypt, derive_box_key, hex_encode, random_bytes, verify_ed25519,
+    write_len_prefixed, NONCE_SIZE,
 };
 use crate::git;
 use crate::keychain;
@@ -130,20 +132,67 @@ pub fn apply_commits_from_disk(
 
 // --- Status ---
 
+#[derive(Serialize)]
+struct StatusJson {
+    initialized: bool,
+    group_id: Option<String>,
+    status: &'static str,
+    member_id: Option<String>,
+    name: Option<String>,
+    fingerprint: Option<String>,
+    epoch: Option<u64>,
+    repo_epoch: Option<u64>,
+    members: Option<usize>,
+}
+
 /// Show local mlsgit membership, epoch, keychain state, and next steps.
-pub fn status(root: &Path) -> anyhow::Result<()> {
+pub fn status(root: &Path, json: bool) -> anyhow::Result<()> {
     let paths = MlsGitPaths::new(root);
     if !paths.config_toml().exists() {
-        println!("Not an mlsgit repository (run `mlsgit init --name <name>` to initialize).");
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string(&StatusJson {
+                    initialized: false,
+                    group_id: None,
+                    status: "uninitialized",
+                    member_id: None,
+                    name: None,
+                    fingerprint: None,
+                    epoch: None,
+                    repo_epoch: None,
+                    members: None,
+                })?
+            );
+        } else {
+            println!("Not an mlsgit repository (run `mlsgit init --name <name>` to initialize).");
+        }
         return Ok(());
     }
     let config = RepoConfig::read(&paths.config_toml())?;
     let repo_latest = paths.list_commit_epochs()?.last().copied().unwrap_or(0);
-    println!("Group ID: {}", config.group_id);
 
     if !paths.identity_toml().exists() {
-        println!("Status:   not a member on this machine");
-        println!("  Next:   run `mlsgit join --name <your-name>` (or `mlsgit restore` to recover from backup)");
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string(&StatusJson {
+                    initialized: true,
+                    group_id: Some(config.group_id),
+                    status: "not_member",
+                    member_id: None,
+                    name: None,
+                    fingerprint: None,
+                    epoch: None,
+                    repo_epoch: Some(repo_latest),
+                    members: None,
+                })?
+            );
+        } else {
+            println!("Group ID: {}", config.group_id);
+            println!("Status:   not a member on this machine");
+            println!("  Next:   run `mlsgit join --name <your-name>` (or `mlsgit restore` to recover from backup)");
+        }
         return Ok(());
     }
     let identity = LocalIdentity::read(&paths.identity_toml())?;
@@ -151,21 +200,49 @@ pub fn status(root: &Path) -> anyhow::Result<()> {
         .public_key_bytes()
         .map(|b| crate::crypto::short_fingerprint(&b))
         .unwrap_or_else(|_| "unknown".to_string());
-    println!("Member:   {} ({})", identity.name, identity.member_id);
-    println!("Key fp:   {}", pk_fp);
 
-    if identity.group_id.is_empty() {
-        println!("Status:   pending join (KeyPackage published on welcome/{})", identity.member_id);
-        println!("  Next:   push welcome/{} and ask a member to run `mlsgit welcome {}`, then run `mlsgit join`", identity.member_id, identity.member_id);
-        return Ok(());
-    }
-    if let Some(ep) = identity.evicted_at_epoch {
-        println!("Status:   REMOVED from group at epoch {}", ep);
-        return Ok(());
-    }
-    if !paths.gpg_wrapper().exists() {
-        println!("Status:   detached clone (local MLS keys exist on this machine)");
-        println!("  Next:   run `mlsgit attach` to enable encryption and decrypt files");
+    let early_status = if identity.group_id.is_empty() {
+        Some("pending")
+    } else if identity.evicted_at_epoch.is_some() {
+        Some("removed")
+    } else if !paths.gpg_wrapper().exists() {
+        Some("detached")
+    } else {
+        None
+    };
+
+    if let Some(st) = early_status {
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string(&StatusJson {
+                    initialized: true,
+                    group_id: Some(config.group_id),
+                    status: st,
+                    member_id: Some(identity.member_id),
+                    name: Some(identity.name),
+                    fingerprint: Some(pk_fp),
+                    epoch: identity.evicted_at_epoch,
+                    repo_epoch: Some(repo_latest),
+                    members: None,
+                })?
+            );
+        } else {
+            println!("Group ID: {}", config.group_id);
+            println!("Member:   {} ({})", identity.name, identity.member_id);
+            println!("Key fp:   {}", pk_fp);
+            match st {
+                "pending" => {
+                    println!("Status:   pending join (KeyPackage published on welcome/{})", identity.member_id);
+                    println!("  Next:   push welcome/{} and ask a member to run `mlsgit welcome {}`, then run `mlsgit join`", identity.member_id, identity.member_id);
+                }
+                "removed" => println!("Status:   REMOVED from group at epoch {}", identity.evicted_at_epoch.unwrap_or(0)),
+                _ => {
+                    println!("Status:   detached clone (local MLS keys exist on this machine)");
+                    println!("  Next:   run `mlsgit attach` to enable encryption and decrypt files");
+                }
+            }
+        }
         return Ok(());
     }
 
@@ -174,11 +251,32 @@ pub fn status(root: &Path) -> anyhow::Result<()> {
     let provider = SqliteProvider::open(&paths.mls_sqlite(), &sk)?;
     let group = mls::load_group(&provider, &gid)?;
     let local_ep = group.epoch().as_u64();
-    println!("Status:   active (OS Keychain)");
-    println!("Epoch:    {} (repo on disk: {})", local_ep, repo_latest);
-    println!("Members:  {}", mls::roster(&group)?.len());
-    if repo_latest > local_ep {
-        println!("  Next:   run `mlsgit sync` (or `git pull`) to apply newer epochs");
+    let members = mls::roster(&group)?.len();
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&StatusJson {
+                initialized: true,
+                group_id: Some(config.group_id),
+                status: "active",
+                member_id: Some(identity.member_id),
+                name: Some(identity.name),
+                fingerprint: Some(pk_fp),
+                epoch: Some(local_ep),
+                repo_epoch: Some(repo_latest),
+                members: Some(members),
+            })?
+        );
+    } else {
+        println!("Group ID: {}", config.group_id);
+        println!("Member:   {} ({})", identity.name, identity.member_id);
+        println!("Key fp:   {}", pk_fp);
+        println!("Status:   active (OS Keychain)");
+        println!("Epoch:    {} (repo on disk: {})", local_ep, repo_latest);
+        println!("Members:  {}", members);
+        if repo_latest > local_ep {
+            println!("  Next:   run `mlsgit sync` (or `git pull`) to apply newer epochs");
+        }
     }
     Ok(())
 }
@@ -398,4 +496,137 @@ pub fn restore(root: &Path, recovery_key: Option<&str>) -> anyhow::Result<()> {
     attach(root)?;
     println!("Restored mlsgit identity '{}' ({}) from backup.", identity.name, identity.member_id);
     Ok(())
+}
+
+// --- Standalone Signed + Encrypted Envelopes (`box` / `unbox`) ---
+
+#[derive(Serialize, Deserialize)]
+struct BoxEnvelope {
+    v: u32,
+    group_id: String,
+    epoch: u64,
+    context: String,
+    sender_id: String,
+    nonce: String,
+    ct: String,
+    sig: String,
+}
+
+#[derive(Serialize)]
+pub struct UnboxedMessage {
+    pub sender_id: String,
+    pub sender_name: String,
+    pub epoch: u64,
+    pub context: String,
+    pub plaintext_b64: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plaintext: Option<String>,
+    #[serde(skip)]
+    pub raw_plaintext: Vec<u8>,
+}
+
+fn box_aad(group_id: &[u8], epoch: u64, context: &str, sender_id: &str) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(32 + group_id.len() + context.len() + sender_id.len());
+    aad.extend_from_slice(b"mlsgit-box-v1");
+    write_len_prefixed(&mut aad, group_id);
+    aad.extend_from_slice(&epoch.to_be_bytes());
+    write_len_prefixed(&mut aad, context.as_bytes());
+    write_len_prefixed(&mut aad, sender_id.as_bytes());
+    aad
+}
+
+fn box_sig_payload(aad: &[u8], nonce: &[u8], ct: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(25 + aad.len() + nonce.len() + ct.len());
+    out.extend_from_slice(b"mlsgit-box-sig-v1");
+    write_len_prefixed(&mut out, aad);
+    write_len_prefixed(&mut out, nonce);
+    write_len_prefixed(&mut out, ct);
+    out
+}
+
+/// Encrypt and sign arbitrary payload bytes with the current MLS epoch secret + member Ed25519 leaf key.
+pub fn box_message(root: &Path, context: &str, plaintext: &[u8]) -> anyhow::Result<String> {
+    let st = super::open_group_state(root)?;
+    let epoch = st.group.epoch().as_u64();
+    let secret = mls::export_epoch_secret(&st.provider, &st.group)?;
+    let keys = mls::load_signing_keys(&st.provider, &st.identity.public_key_bytes()?)?;
+
+    let key = derive_box_key(&secret, &st.group_id, context, epoch);
+    let aad = box_aad(&st.group_id, epoch, context, &st.identity.member_id);
+    let (nonce, ct) = aead_encrypt(&key, plaintext, &aad)?;
+    let sig = mls::sign_bytes(&keys, &box_sig_payload(&aad, &nonce, &ct))?;
+
+    Ok(serde_json::to_string(&BoxEnvelope {
+        v: PROTOCOL_VERSION,
+        group_id: st.config.group_id,
+        epoch,
+        context: context.to_string(),
+        sender_id: st.identity.member_id,
+        nonce: B64.encode(nonce),
+        ct: B64.encode(&ct),
+        sig: B64.encode(&sig),
+    })?)
+}
+
+/// Verify Ed25519 sender signature against the MLS roster and decrypt a `box` envelope.
+pub fn unbox_message(
+    root: &Path,
+    expected_context: Option<&str>,
+    envelope_bytes: &[u8],
+) -> anyhow::Result<UnboxedMessage> {
+    let st = super::open_group_state(root)?;
+    let env: BoxEnvelope = serde_json::from_slice(envelope_bytes)
+        .map_err(|e| anyhow::anyhow!("invalid mlsgit box envelope: {}", e))?;
+    if env.v != PROTOCOL_VERSION || env.group_id != st.config.group_id {
+        anyhow::bail!("envelope version or group_id mismatch");
+    }
+    if let Some(ctx) = expected_context {
+        if env.context != ctx {
+            anyhow::bail!("envelope context mismatch: expected '{}', got '{}'", ctx, env.context);
+        }
+    }
+
+    let sender = mls::roster(&st.group)?
+        .into_iter()
+        .find(|m| m.member_id == env.sender_id)
+        .ok_or_else(|| anyhow::anyhow!("sender '{}' is not an active member in the MLS roster", env.sender_id))?;
+
+    let nonce = B64.decode(&env.nonce)?;
+    let ct = B64.decode(&env.ct)?;
+    let sig = B64.decode(&env.sig)?;
+    let aad = box_aad(&st.group_id, env.epoch, &env.context, &env.sender_id);
+    if !verify_ed25519(&sender.signature_key, &box_sig_payload(&aad, &nonce, &ct), &sig)? {
+        anyhow::bail!("envelope Ed25519 signature verification FAILED");
+    }
+
+    let local_epoch = st.group.epoch().as_u64();
+    let local_secret = mls::export_epoch_secret(&st.provider, &st.group)?;
+    let epoch_secret = if env.epoch == local_epoch {
+        local_secret
+    } else {
+        let archive = EpochKeyArchive::decrypt(
+            &std::fs::read(st.paths.epoch_keys())?,
+            &st.group_id,
+            local_epoch,
+            &local_secret,
+        )?;
+        archive
+            .get(env.epoch)
+            .ok_or_else(|| anyhow::anyhow!("missing epoch {} secret in epoch_keys.enc", env.epoch))?
+            .to_vec()
+    };
+
+    let key = derive_box_key(&epoch_secret, &st.group_id, &env.context, env.epoch);
+    let raw = aead_decrypt(&key, &nonce, &ct, &aad)
+        .map_err(|_| anyhow::anyhow!("envelope AEAD decryption failed"))?;
+    let plaintext = std::str::from_utf8(&raw).ok().map(ToString::to_string);
+    Ok(UnboxedMessage {
+        sender_id: sender.member_id,
+        sender_name: sender.name,
+        epoch: env.epoch,
+        context: env.context,
+        plaintext_b64: B64.encode(&raw),
+        plaintext,
+        raw_plaintext: raw,
+    })
 }

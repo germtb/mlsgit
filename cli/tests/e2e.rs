@@ -513,3 +513,96 @@ fn keychain_encrypted_sqlite_fails_closed_without_key() {
     std::fs::write(alice.join("secret.txt"), "edit without key\n").unwrap();
     assert!(git_try(&alice, &["add", "secret.txt"]).is_err());
 }
+
+fn mlsgit_stdin(dir: &Path, args: &[&str], stdin_bytes: &[u8]) -> std::process::Output {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mock_kc = dir.parent().unwrap_or(dir).join(".mock-keychain");
+    let mut child = Command::new(MLSGIT_BIN)
+        .args(args)
+        .current_dir(dir)
+        .env("MLSGIT_BIN", MLSGIT_BIN)
+        .env("MLSGIT_HOME", user_home(dir))
+        .env("MLSGIT_MOCK_KEYCHAIN_DIR", &mock_kc)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(stdin_bytes).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn box_unbox_authenticated_envelopes_and_json_cli() {
+    let tmp = TempDir::new().unwrap();
+    let bare = tmp.path().join("bare.git");
+    git(tmp.path(), &["init", "--bare", &bare.to_string_lossy()]);
+
+    let alice = tmp.path().join("alice");
+    std::fs::create_dir_all(&alice).unwrap();
+    git(&alice, &["init", "-b", "main"]);
+    git(&alice, &["config", "user.name", "Alice"]);
+    git(&alice, &["config", "user.email", "alice@test"]);
+    git(&alice, &["remote", "add", "origin", &bare.to_string_lossy()]);
+    mlsgit(&alice, &["init", "--name", "alice"]);
+    let alice_id = read_member_id(&alice);
+    git(&alice, &["add", "."]);
+    git(&alice, &["commit", "-m", "init"]);
+    git(&alice, &["push", "-u", "origin", "main"]);
+
+    // Bob requests join -> Alice verifies `review --json`, welcomes Bob -> Bob joins.
+    let bob = tmp.path().join("bob");
+    git(tmp.path(), &["clone", &bare.to_string_lossy(), "bob"]);
+    git(&bob, &["config", "user.name", "Bob"]);
+    git(&bob, &["config", "user.email", "bob@test"]);
+    mlsgit(&bob, &["join", "--name", "bob"]);
+    let bob_id = read_member_id(&bob);
+    git(&bob, &["push", "-u", "origin", &format!("welcome/{bob_id}")]);
+
+    let review_json: serde_json::Value = serde_json::from_str(&mlsgit(&alice, &["review", "--json"])).unwrap();
+    assert_eq!(review_json.as_array().unwrap()[0]["member_id"], bob_id);
+    assert_eq!(review_json.as_array().unwrap()[0]["status"], "pending");
+
+    mlsgit(&alice, &["welcome", &bob_id]);
+    mlsgit(&bob, &["join"]);
+
+    // Verify `--json` on status, ls, verify.
+    let st: serde_json::Value = serde_json::from_str(&mlsgit(&bob, &["status", "--json"])).unwrap();
+    assert_eq!(st["status"], "active");
+    assert_eq!(st["members"], 2);
+    let ls: serde_json::Value = serde_json::from_str(&mlsgit(&bob, &["ls", "--json"])).unwrap();
+    assert_eq!(ls["members"].as_array().unwrap().len(), 2);
+    let vr: serde_json::Value = serde_json::from_str(&mlsgit(&bob, &["verify", "--json"])).unwrap();
+    assert_eq!(vr["ok"], true);
+
+    // Alice boxes a PR comment; Bob unboxes raw and --json.
+    let env_out = mlsgit_stdin(&alice, &["box", "--context", "pr-comment-v1"], b"LGTM ship it!");
+    assert!(env_out.status.success());
+    let envelope = env_out.stdout;
+
+    let raw_out = mlsgit_stdin(&bob, &["unbox", "--context", "pr-comment-v1"], &envelope);
+    assert!(raw_out.status.success());
+    assert_eq!(raw_out.stdout, b"LGTM ship it!");
+
+    let json_out = mlsgit_stdin(&bob, &["unbox", "--context", "pr-comment-v1", "--json"], &envelope);
+    assert!(json_out.status.success());
+    let unboxed: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(unboxed["sender_id"], alice_id);
+    assert_eq!(unboxed["sender_name"], "alice");
+    assert_eq!(unboxed["plaintext"], "LGTM ship it!");
+
+    // Cross-context replay MUST fail closed.
+    assert!(!mlsgit_stdin(&bob, &["unbox", "--context", "pr-approval-v1"], &envelope).status.success());
+
+    // Tampered sender_id or ciphertext MUST fail closed.
+    let mut forged: serde_json::Value = serde_json::from_slice(&envelope).unwrap();
+    forged["sender_id"] = serde_json::json!(bob_id);
+    assert!(!mlsgit_stdin(&bob, &["unbox"], &serde_json::to_vec(&forged).unwrap()).status.success());
+
+    // Older-epoch envelope stays decryptable after Bob rotates keys (via EpochKeyArchive).
+    mlsgit(&bob, &["update"]);
+    let post_update = mlsgit_stdin(&bob, &["unbox", "--context", "pr-comment-v1"], &envelope);
+    assert!(post_update.status.success());
+    assert_eq!(post_update.stdout, b"LGTM ship it!");
+}
