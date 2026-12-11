@@ -178,12 +178,21 @@ pub fn install_git_config(root: &Path, binary: &str) -> anyhow::Result<()> {
     // Install repo-local gpg.program wrapper so every commit/merge/rebase/cherry-pick is sealed & checked.
     std::fs::create_dir_all(paths.local_dir())?;
     let gpg_script = paths.gpg_wrapper();
-    std::fs::write(&gpg_script, format!("#!/bin/sh\nexec {} filter gpg \"$@\"\n", quoted))?;
-    set_executable(&gpg_script)?;
+    #[cfg(windows)]
+    {
+        let win_bin = binary.replace('"', "\"\"");
+        std::fs::write(&gpg_script, format!("@echo off\r\n\"{}\" filter gpg %*\r\n", win_bin))?;
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::write(&gpg_script, format!("#!/bin/sh\nexec {} filter gpg \"$@\"\n", quoted))?;
+        set_executable(&gpg_script)?;
+    }
 
+    let gpg_cfg_path = gpg_script.to_string_lossy().replace('\\', "/");
     git_run(root, &["config", "commit.gpgsign", "true"])?;
     git_run(root, &["config", "gpg.format", "openpgp"])?;
-    git_run(root, &["config", "gpg.program", &gpg_script.to_string_lossy()])?;
+    git_run(root, &["config", "gpg.program", &gpg_cfg_path])?;
     git_run(root, &["config", "user.signingkey", "mlsgit"])?;
     Ok(())
 }
@@ -306,5 +315,7 @@ fn set_executable(path: &Path) -> anyhow::Result<()> {
 }
 
 fn shell_quote(s: &str) -> String {
+    #[cfg(windows)]
+    let s = s.replace('\\', "/");
     format!("'{}'", s.replace('\'', "'\\''"))
 }

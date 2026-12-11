@@ -142,13 +142,19 @@ pub fn spawn_unlock_agent(
 ) -> anyhow::Result<()> {
     let _ = agent_lock(paths);
     let binary = crate::git::resolve_binary()?;
-    let mut child = Command::new(&binary)
-        .args(["filter", "agent", "--ttl", &ttl_secs.to_string()])
+    let mut cmd = Command::new(&binary);
+    cmd.args(["filter", "agent", "--ttl", &ttl_secs.to_string()])
         .current_dir(root)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+        cmd.creation_flags(0x0800_0000 | 0x0000_0200);
+    }
+    let mut child = cmd.spawn()?;
 
     let hex = Zeroizing::new(hex_encode(&key[..]));
     if let Some(mut stdin) = child.stdin.take() {
@@ -259,9 +265,14 @@ pub fn agent_lock(paths: &MlsGitPaths) -> bool {
 #[cfg(not(unix))]
 pub fn agent_serve(paths: &MlsGitPaths, key: StorageKey, ttl_secs: u64) -> anyhow::Result<()> {
     use std::net::TcpListener;
+    let info = paths.agent_sock();
+    if let Some(p) = info.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    // Release checkout directory handle on Windows so TempDir/repo deletion never blocks.
+    let _ = std::env::set_current_dir(std::env::temp_dir());
     let token = random_bytes::<32>();
     let listener = TcpListener::bind("127.0.0.1:0")?;
-    let info = paths.agent_sock();
     std::fs::write(&info, format!("{} {}", listener.local_addr()?.port(), hex_encode(&token)))?;
     listener.set_nonblocking(true)?;
 
@@ -270,6 +281,8 @@ pub fn agent_serve(paths: &MlsGitPaths, key: StorageKey, ttl_secs: u64) -> anyho
         match listener.accept() {
             Ok((mut stream, _)) => {
                 let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                 let mut tok = [0u8; 32];
                 if stream.read_exact(&mut tok).is_ok() && tok == token {
                     if handle_agent_stream(&mut stream, &key) {
@@ -295,6 +308,8 @@ fn win_connect(paths: &MlsGitPaths) -> Option<std::net::TcpStream> {
     let (p, tok) = text.trim().split_once(' ')?;
     let token = parse_key_hex(tok).ok()?;
     let mut s = TcpStream::connect(("127.0.0.1", p.parse::<u16>().ok()?)).ok()?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
     s.write_all(&token[..]).ok()?;
     Some(s)
 }
@@ -311,7 +326,11 @@ pub fn agent_get_key(paths: &MlsGitPaths) -> Option<StorageKey> {
 #[cfg(not(unix))]
 pub fn agent_lock(paths: &MlsGitPaths) -> bool {
     let stopped = win_connect(paths)
-        .and_then(|mut s| s.write_all(b"LCK\n").ok().map(|_| true))
+        .and_then(|mut s| {
+            s.write_all(b"LCK\n").ok()?;
+            let mut r = [0u8; 3];
+            s.read_exact(&mut r).ok().map(|_| true)
+        })
         .unwrap_or(false);
     let _ = std::fs::remove_file(paths.agent_sock());
     stopped

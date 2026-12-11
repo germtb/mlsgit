@@ -89,7 +89,16 @@ impl MlsGitPaths {
 
     // Per-checkout untracked paths under <git_dir>/mlsgit/
     pub fn local_dir(&self) -> PathBuf { self.git_dir.join("mlsgit") }
-    pub fn gpg_wrapper(&self) -> PathBuf { self.local_dir().join("gpg-sign.sh") }
+    pub fn gpg_wrapper(&self) -> PathBuf {
+        #[cfg(windows)]
+        {
+            self.local_dir().join("gpg-sign.cmd")
+        }
+        #[cfg(not(windows))]
+        {
+            self.local_dir().join("gpg-sign.sh")
+        }
+    }
     pub fn cache_dir(&self) -> PathBuf { self.local_dir().join("cache") }
 
     pub fn cache_plain(&self, file_path: &str) -> PathBuf {
