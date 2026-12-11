@@ -27,6 +27,10 @@ fn inspect_tree(
     mode: TreeValidation<'_>,
 ) -> anyhow::Result<(String, usize)> {
     let entries = git::ls_tree_entries(root, tree_oid)?;
+    let tree_config = match git::show_rev_blob(root, tree_oid, ".mlsgit/config.toml") {
+        Ok(bytes) => Some(RepoConfig::parse_bytes(&bytes)?),
+        Err(_) => None,
+    };
     let mut leaves = Vec::new();
     let mut content_count = 0usize;
 
@@ -41,7 +45,7 @@ fn inspect_tree(
         if is_forbidden_private_path(path) {
             anyhow::bail!("forbidden private mlsgit file '{}'", path);
         }
-        if git::is_content_file(path) {
+        if git::is_content_file(path) && !tree_config.as_ref().is_some_and(|c| c.is_plaintext_allowed(path)) {
             let blob = git::show_rev_blob(root, tree_oid, path)?;
             match mode {
                 TreeValidation::Full(ctx) => {
@@ -79,7 +83,9 @@ fn inspect_tree(
             }
             leaves.push(compute_leaf(LeafKind::File, path, &blob));
             content_count += 1;
-        } else if git::is_merkle_meta_file(path) {
+        } else if git::is_merkle_meta_file(path)
+            || tree_config.as_ref().is_some_and(|c| c.is_plaintext_allowed(path))
+        {
             let blob = git::show_rev_blob(root, tree_oid, path)?;
             if path.starts_with(".mlsgit/recovery/") && (blob.len() < 5 + 12 + 16 || &blob[..5] != b"MLSGK") {
                 anyhow::bail!("invalid or unencrypted recovery file '{}'", path);

@@ -110,11 +110,11 @@ where
 {
     let GroupState {
         paths,
+        config,
         group_id,
         identity,
         provider,
         mut group,
-        ..
     } = open_group_state(root)?;
     let old_epoch = group.epoch().as_u64();
 
@@ -169,6 +169,9 @@ where
     let mut reencrypted_count = 0usize;
     if reencrypt_all {
         for f in git::ls_content_files(root)? {
+            if config.is_plaintext_allowed(&f) {
+                continue;
+            }
             let disk = root.join(&f);
             if disk.is_file() {
                 let plaintext = std::fs::read(&disk)?;

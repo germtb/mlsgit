@@ -14,6 +14,9 @@ pub struct RepoConfig {
     pub group_id: String,
     pub cipher_suite: u16,
     pub compaction_threshold: usize,
+    /// Explicit opt-in plaintext path patterns (e.g. `[".github/workflows/*.yml"]`), Merkle-sealed in commits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plaintext: Vec<String>,
 }
 
 impl RepoConfig {
@@ -23,6 +26,7 @@ impl RepoConfig {
             group_id: B64.encode(group_id_bytes),
             cipher_suite: MLS_CIPHERSUITE_ID,
             compaction_threshold: DEFAULT_COMPACTION_THRESHOLD,
+            plaintext: Vec::new(),
         }
     }
 
@@ -31,13 +35,82 @@ impl RepoConfig {
     }
 
     pub fn read(path: &Path) -> anyhow::Result<Self> {
-        Ok(toml::from_str(&std::fs::read_to_string(path)?)?)
+        let cfg: Self = toml::from_str(&std::fs::read_to_string(path)?)?;
+        cfg.validate_plaintext_patterns()?;
+        Ok(cfg)
+    }
+
+    pub fn parse_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
+        let cfg: Self = toml::from_str(std::str::from_utf8(bytes)?)?;
+        cfg.validate_plaintext_patterns()?;
+        Ok(cfg)
     }
 
     pub fn write(&self, path: &Path) -> anyhow::Result<()> {
+        self.validate_plaintext_patterns()?;
         std::fs::write(path, toml::to_string_pretty(self)?)?;
         Ok(())
     }
+
+    /// Reject unsafe catch-all or traversal patterns in `plaintext = [...]`.
+    pub fn validate_plaintext_patterns(&self) -> anyhow::Result<()> {
+        for pat in &self.plaintext {
+            if pat.is_empty() || pat.starts_with('/') || pat.contains('\\') || pat.contains("..") {
+                anyhow::bail!("invalid plaintext pattern '{}' in .mlsgit/config.toml", pat);
+            }
+            if pat.contains("**") {
+                anyhow::bail!(
+                    "recursive wildcard '{}' is not allowed in .mlsgit/config.toml `plaintext` (use explicit directory globs like `.github/workflows/*.yml`)",
+                    pat
+                );
+            }
+            // Reject repo-root catch-alls like `*` or `*.*` (patterns without `/` must not contain `*`).
+            if !pat.contains('/') && pat.contains('*') {
+                anyhow::bail!(
+                    "root-level wildcard '{}' is not allowed in .mlsgit/config.toml `plaintext` (specify an exact root filename or scoped directory path)",
+                    pat
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// True if `path` matches an explicit entry in `.mlsgit/config.toml`'s `plaintext = [...]`.
+    pub fn is_plaintext_allowed(&self, path: &str) -> bool {
+        self.plaintext.iter().any(|pat| match_path_pattern(pat, path))
+    }
+}
+
+fn match_path_pattern(pat: &str, path: &str) -> bool {
+    let p_segs: Vec<&str> = pat.split('/').collect();
+    let s_segs: Vec<&str> = path.split('/').collect();
+    if p_segs.len() != s_segs.len() {
+        return false;
+    }
+    p_segs
+        .iter()
+        .zip(s_segs.iter())
+        .all(|(p, s)| match_segment_glob(p, s))
+}
+
+fn match_segment_glob(pat: &str, text: &str) -> bool {
+    let mut parts = pat.split('*');
+    let first = parts.next().unwrap_or("");
+    let Some(mut rest) = text.strip_prefix(first) else {
+        return false;
+    };
+    let remaining: Vec<&str> = parts.collect();
+    if remaining.is_empty() {
+        return rest.is_empty();
+    }
+    let last = remaining[remaining.len() - 1];
+    for mid in &remaining[..remaining.len() - 1] {
+        let Some(pos) = rest.find(mid) else {
+            return false;
+        };
+        rest = &rest[pos + mid.len()..];
+    }
+    rest.ends_with(last)
 }
 
 /// Local untracked member identity (~/.mlsgit/groups/<gid>/identity.toml).

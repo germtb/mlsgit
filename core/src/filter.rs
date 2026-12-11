@@ -18,6 +18,7 @@ pub struct FilterContext {
     pub archive: EpochKeyArchive,
     pub compaction_threshold: usize,
     pub evicted_at: Option<u64>,
+    pub config: RepoConfig,
 }
 
 // --- Local per-checkout diff cache (<git_dir>/mlsgit/cache/) ---
@@ -123,6 +124,7 @@ pub fn load_context(paths: &MlsGitPaths) -> anyhow::Result<FilterContext> {
         archive,
         compaction_threshold: config.compaction_threshold,
         evicted_at,
+        config,
     })
 }
 
@@ -192,6 +194,9 @@ fn clean_with_ctx(
     plaintext: &[u8],
     paths: &MlsGitPaths,
 ) -> anyhow::Result<Vec<u8>> {
+    if ctx.config.is_plaintext_allowed(file_path) {
+        return Ok(plaintext.to_vec());
+    }
     let cached = cache_get(paths, file_path);
 
     // Check the current index blob first so racy-git stat ties and branch switches return
@@ -247,6 +252,9 @@ fn smudge_with_ctx(
     ciphertext: &[u8],
     paths: &MlsGitPaths,
 ) -> anyhow::Result<Vec<u8>> {
+    if ctx.config.is_plaintext_allowed(file_path) {
+        return Ok(ciphertext.to_vec());
+    }
     let plaintext = match decrypt_with_ctx(ctx, file_path, ciphertext) {
         Ok(pt) => pt,
         Err(err) if err.to_string().contains("ciphertext path mismatch") => {
@@ -310,6 +318,17 @@ pub fn merge_driver(
     paths: &MlsGitPaths,
 ) -> anyhow::Result<bool> {
     let ctx = load_context(paths)?;
+    if ctx.config.is_plaintext_allowed(repo_file_path) {
+        let status = Command::new("git")
+            .args([
+                "merge-file",
+                &ours_path.to_string_lossy(),
+                &base_path.to_string_lossy(),
+                &theirs_path.to_string_lossy(),
+            ])
+            .status()?;
+        return Ok(status.success());
+    }
     let base_pt = decrypt_or_empty(&ctx, repo_file_path, &std::fs::read(base_path)?)?;
     let ours_pt = decrypt_or_empty(&ctx, repo_file_path, &std::fs::read(ours_path)?)?;
     let theirs_pt = decrypt_or_empty(&ctx, repo_file_path, &std::fs::read(theirs_path)?)?;

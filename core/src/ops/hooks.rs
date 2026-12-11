@@ -14,13 +14,17 @@ pub fn pre_commit(root: &Path) -> anyhow::Result<()> {
     if !paths.config_toml().exists() || !paths.identity_toml().exists() {
         return Ok(());
     }
+    let config = RepoConfig::read(&paths.config_toml())?;
     let out = git::git_run(
         root,
         &["diff", "--cached", "--diff-filter=ACR", "--name-only", "-z"],
     )
     .unwrap_or_default();
     let mut needs_reencrypt = Vec::new();
-    for path in out.split('\0').filter(|s| !s.is_empty() && git::is_content_file(s)) {
+    for path in out
+        .split('\0')
+        .filter(|s| !s.is_empty() && git::is_content_file(s) && !config.is_plaintext_allowed(s))
+    {
         if let Ok(blob) = git::show_index_blob(root, path) {
             if delta::peek_path(&blob).is_some_and(|embedded| embedded != path) {
                 needs_reencrypt.push(path);
