@@ -57,7 +57,7 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
 
     std::fs::write(
         paths.root_gitattributes(),
-        "* filter=mlsgit diff=mlsgit merge=mlsgit\n\
+        "* -text filter=mlsgit diff=mlsgit merge=mlsgit\n\
          .gitattributes -filter !diff !merge\n\
          .gitignore -filter !diff !merge\n\
          **/.gitattributes -filter !diff !merge\n\

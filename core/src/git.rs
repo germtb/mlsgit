@@ -163,6 +163,9 @@ pub fn install_git_config(root: &Path, binary: &str) -> anyhow::Result<()> {
     let paths = crate::paths::MlsGitPaths::new(root);
     let quoted = shell_quote(binary);
 
+    // Disable CRLF mangling so multi-record SGitChar delta separators stay byte-exact on Windows.
+    git_run(root, &["config", "core.autocrlf", "false"])?;
+
     git_run(root, &["config", "filter.mlsgit.clean", &format!("{} filter clean %f", quoted)])?;
     git_run(root, &["config", "filter.mlsgit.smudge", &format!("{} filter smudge %f", quoted)])?;
     git_run(root, &["config", "filter.mlsgit.process", &format!("{} filter process", quoted)])?;
