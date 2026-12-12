@@ -40,6 +40,14 @@ pub fn load_from_keychain(account: &str) -> anyhow::Result<StorageKey> {
             .map_err(|e| anyhow::anyhow!("key '{}' not found in mock keychain: {}", account, e))?;
         return parse_key_hex(hex.trim());
     }
+    #[cfg(unix)]
+    match query_external_agent(&crate::paths::mlsgit_home_dir().join("agent.sock"), account) {
+        AgentReply::Key(key) => return Ok(key),
+        AgentReply::Locked => {
+            anyhow::bail!("mlsgit key agent is locked — unlock in mlsgit-client with Touch ID");
+        }
+        AgentReply::Fallback => {}
+    }
     let entry = keyring::Entry::new(SERVICE_NAME, account)
         .map_err(|e| anyhow::anyhow!("OS keychain unavailable: {}", e))?;
     let hex = entry
@@ -68,6 +76,50 @@ pub fn store_in_keychain(account: &str, key: &StorageKey) -> anyhow::Result<()> 
     Ok(())
 }
 
+#[cfg(unix)]
+enum AgentReply {
+    Key(StorageKey),
+    Locked,
+    Fallback,
+}
+
+/// Query an external desktop key agent (`~/.mlsgit/agent.sock`) before falling back to OS Keychain.
+#[cfg(unix)]
+fn query_external_agent(sock: &Path, account: &str) -> AgentReply {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let Ok(meta) = std::fs::metadata(sock) else {
+        return AgentReply::Fallback;
+    };
+    if meta.permissions().mode() & 0o077 != 0 {
+        return AgentReply::Fallback;
+    }
+    let Ok(mut stream) = UnixStream::connect(sock) else {
+        return AgentReply::Fallback;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    if stream.write_all(format!("GET {}\n", account).as_bytes()).is_err() {
+        return AgentReply::Fallback;
+    }
+    let mut line = String::new();
+    if BufReader::new(stream).read_line(&mut line).is_err() {
+        return AgentReply::Fallback;
+    }
+    let resp = line.trim();
+    if let Some(hex) = resp.strip_prefix("OK ") {
+        if let Ok(key) = parse_key_hex(hex.trim()) {
+            return AgentReply::Key(key);
+        }
+    } else if resp == "LOCKED" {
+        return AgentReply::Locked;
+    }
+    AgentReply::Fallback
+}
+
 #[allow(unused_variables)]
 pub(crate) fn set_owner_only(path: &Path) {
     #[cfg(unix)]
@@ -78,5 +130,50 @@ pub(crate) fn set_owner_only(path: &Path) {
             perms.set_mode(0o600);
             let _ = std::fs::set_permissions(path, perms);
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    fn serve_once(sock: &Path, reply: &'static str) -> std::thread::JoinHandle<()> {
+        let listener = UnixListener::bind(sock).unwrap();
+        set_owner_only(sock);
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = String::new();
+            BufReader::new(&s).read_line(&mut req).unwrap();
+            assert!(req.starts_with("GET "));
+            s.write_all(reply.as_bytes()).unwrap();
+        })
+    }
+
+    #[test]
+    fn external_agent_socket_ok_locked_notfound_and_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("agent.sock");
+        assert!(matches!(query_external_agent(&sock, "repo-1"), AgentReply::Fallback));
+
+        let key_hex = "ab".repeat(32);
+        let ok_reply: &'static str = Box::leak(format!("OK {key_hex}\n").into_boxed_str());
+        let h = serve_once(&sock, ok_reply);
+        match query_external_agent(&sock, "repo-1") {
+            AgentReply::Key(k) => assert_eq!(hex_encode(&k[..]), key_hex),
+            _ => panic!("expected AgentReply::Key"),
+        }
+        h.join().unwrap();
+        std::fs::remove_file(&sock).unwrap();
+
+        let h = serve_once(&sock, "LOCKED\n");
+        assert!(matches!(query_external_agent(&sock, "repo-1"), AgentReply::Locked));
+        h.join().unwrap();
+        std::fs::remove_file(&sock).unwrap();
+
+        let h = serve_once(&sock, "NOTFOUND\n");
+        assert!(matches!(query_external_agent(&sock, "repo-1"), AgentReply::Fallback));
+        h.join().unwrap();
     }
 }
