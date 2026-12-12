@@ -433,7 +433,6 @@ pub fn box_message_chained(
 }
 
 /// Verify Ed25519 sender signature against the MLS roster (live or archived) and decrypt a `box` envelope.
-/// Rejects envelopes from removed members unless `allow_removed` is explicitly true.
 pub fn unbox_message(
     root: &Path,
     expected_context: Option<&str>,
@@ -443,6 +442,17 @@ pub fn unbox_message(
     let paths = MlsGitPaths::new(root);
     let ctx = crate::filter::load_context(&paths)?;
     let st = super::open_group_state(root)?;
+    unbox_with_loaded_state(root, &ctx, &st, expected_context, allow_removed, envelope_bytes)
+}
+
+fn unbox_with_loaded_state(
+    root: &Path,
+    ctx: &crate::filter::FilterContext,
+    st: &super::GroupState,
+    expected_context: Option<&str>,
+    allow_removed: bool,
+    envelope_bytes: &[u8],
+) -> anyhow::Result<UnboxedMessage> {
     let env: BoxEnvelope = serde_json::from_slice(envelope_bytes)
         .map_err(|e| anyhow::anyhow!("invalid mlsgit box envelope: {}", e))?;
     if env.v != PROTOCOL_VERSION || env.group_id != st.config.group_id {
@@ -559,6 +569,8 @@ pub fn unbox_message(
 }
 
 /// Print commit history with `mlsgit:box:...` commit messages transparently decrypted.
+/// Loads `FilterContext` + verified `refs/mlsgit/epoch` chain ONCE (O(1) per commit, no O(N) tree decryption)
+/// while verifying every commit's real Ed25519 `CommitSeal` signature + checkpoints!
 pub fn log(root: &Path, args: &[String]) -> anyhow::Result<()> {
     let oneline = args.iter().any(|a| a == "--oneline");
     let mut git_args: Vec<&str> = vec!["log", "--format=%H%x1f%an%x1f%ad%x1f%B%x1e"];
@@ -568,6 +580,21 @@ pub fn log(root: &Path, args: &[String]) -> anyhow::Result<()> {
         }
     }
     let out = git::git_run(root, &git_args)?;
+
+    // Load MLS state and verified control-plane chain ONCE for the entire log output!
+    let paths = MlsGitPaths::new(root);
+    let loaded = (|| -> anyhow::Result<_> {
+        let ctx = crate::filter::load_context(&paths)?;
+        let st = super::open_group_state(root)?;
+        let genesis = st.identity.verify_against_config(&st.config)?;
+        let chain = epoch_log::latest_epoch_ref(root)
+            .and_then(|tip| epoch_log::verify_epoch_chain(root, &tip, &ctx.group_id, genesis).ok())
+            .unwrap_or_default();
+        let live_roster = super::snapshot_roster(&st.group)?;
+        Ok((ctx, st, chain, live_roster))
+    })()
+    .ok();
+
     for rec in out.split('\x1e').filter(|s| !s.trim().is_empty()) {
         let mut fields = rec.trim_start_matches('\n').splitn(4, '\x1f');
         let sha = fields.next().unwrap_or("");
@@ -577,27 +604,54 @@ pub fn log(root: &Path, args: &[String]) -> anyhow::Result<()> {
 
         let (display_author, display_msg) =
             if let Some(env) = raw_msg.strip_prefix(super::hooks::COMMIT_MSG_PREFIX) {
-                // Cross-check commit's CommitSeal author & epoch so the server cannot swap messages across commits!
-                let seal_meta = git::cat_file_commit(root, sha)
-                    .ok()
-                    .and_then(|b| mlsgit_tcb::seal::parse_git_commit(&b).ok())
-                    .and_then(|p| p.gpgsig)
-                    .and_then(|a| mlsgit_tcb::seal::CommitSeal::from_pgp_armor(&a).ok());
-                match unbox_message(root, Some(super::hooks::COMMIT_MSG_CONTEXT), true, env.trim().as_bytes()) {
-                    Ok(m) => {
-                        let seal_verified =
-                            super::integrity::verify_revision(root, sha, false, false).is_ok();
-                        let author_matches = seal_verified
-                            && seal_meta
-                                .as_ref()
-                                .is_some_and(|s| s.author_id == m.sender_id && s.epoch == m.epoch);
-                        let badge = if author_matches { "" } else { " [UNVERIFIED SEAL]" };
-                        (
-                            format!("{} ({}){}", m.sender_name, &m.sender_id[..8.min(m.sender_id.len())], badge),
-                            m.plaintext.unwrap_or_else(|| "<binary commit message>".to_string()),
-                        )
+                match &loaded {
+                    Some((ctx, st, chain, live_roster)) => {
+                        match unbox_with_loaded_state(
+                            root,
+                            ctx,
+                            st,
+                            Some(super::hooks::COMMIT_MSG_CONTEXT),
+                            true,
+                            env.trim().as_bytes(),
+                        ) {
+                            Ok(m) => {
+                                let seal_ok = git::cat_file_commit(root, sha)
+                                    .ok()
+                                    .and_then(|b| mlsgit_tcb::seal::parse_git_commit(&b).ok())
+                                    .and_then(|p| {
+                                        let a = p.gpgsig.as_deref()?;
+                                        let s = mlsgit_tcb::seal::CommitSeal::from_pgp_armor(a).ok()?;
+                                        if s.author_id != m.sender_id || s.epoch != m.epoch {
+                                            return None;
+                                        }
+                                        super::integrity::verify_commit_seal_sig(
+                                            root,
+                                            sha,
+                                            &ctx.group_id,
+                                            &s,
+                                            &p.unsigned_payload,
+                                            chain,
+                                            ctx.epoch,
+                                            live_roster,
+                                        )
+                                        .ok()
+                                    })
+                                    .is_some();
+                                let badge = if seal_ok { "" } else { " [UNVERIFIED SEAL]" };
+                                (
+                                    format!(
+                                        "{} ({}){}",
+                                        m.sender_name,
+                                        &m.sender_id[..8.min(m.sender_id.len())],
+                                        badge
+                                    ),
+                                    m.plaintext.unwrap_or_else(|| "<binary commit message>".to_string()),
+                                )
+                            }
+                            Err(e) => (git_author.to_string(), format!("<unable to decrypt: {}>", e)),
+                        }
                     }
-                    Err(e) => (git_author.to_string(), format!("<unable to decrypt: {}>", e)),
+                    None => (git_author.to_string(), "<unable to decrypt: no local MLS state>".to_string()),
                 }
             } else {
                 (git_author.to_string(), raw_msg.to_string())

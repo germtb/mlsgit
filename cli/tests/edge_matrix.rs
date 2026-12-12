@@ -179,15 +179,43 @@ fn feature_branch_behind_main_autosync_box_unbox_status_and_no_false_rollback() 
 fn detached_head_and_late_joiner_full_history_verification_across_removal() {
     let tmp = TempDir::new().unwrap();
     let (bare, alice, bob, bob_id) = setup_alice_and_bob(tmp.path());
+    let alice_id = read_member_id(&alice);
 
-    // Epoch 0 box by Alice (before update), Epoch 1 commit + box by Bob.
+    let push_collab = |repo: &Path, mid: &str, content: &[u8]| {
+        let blob = String::from_utf8(
+            run(repo, "git", &["hash-object", "-w", "--stdin"], Some(content)).stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        let tree = String::from_utf8(
+            run(
+                repo,
+                "git",
+                &["mktree"],
+                Some(format!("100644 blob {blob}\tevents.jsonl\n").as_bytes()),
+            )
+            .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        let commit = git(repo, &["-c", "commit.gpgsign=false", "commit-tree", &tree, "-m", "collab"]);
+        let r = format!("refs/mlsgit/collab/{mid}");
+        git(repo, &["update-ref", &r, &commit]);
+        git(repo, &["push", "origin", &format!("{r}:{r}")]);
+    };
+
+    // Epoch 1 box by Alice (anchored in collab ref before update), Epoch 1 commit + box by Bob (anchored before remove).
     let alice_ep1_env = mlsgit_stdin(&alice, &["box", "--context", "pr-v1"], b"alice ep1").stdout;
+    push_collab(&alice, &alice_id, &alice_ep1_env);
     std::fs::write(bob.join("bob_work.txt"), "bob's epoch 1 file\n").unwrap();
     git(&bob, &["add", "bob_work.txt"]);
     git(&bob, &["commit", "-m", "bob ep1 commit"]);
     let bob_sha = git(&bob, &["rev-parse", "HEAD"]);
     git(&bob, &["push", "origin", "main"]);
     let bob_ep1_env = mlsgit_stdin(&bob, &["box", "--context", "pr-v1"], b"bob ep1 PR").stdout;
+    push_collab(&bob, &bob_id, &bob_ep1_env);
 
     // Alice pulls, rotates keys (epoch 2), boxes, then removes Bob (epoch 3).
     git(&alice, &["pull", "--ff-only"]);

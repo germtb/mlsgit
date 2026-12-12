@@ -150,6 +150,7 @@ pub fn build_and_write_epoch_commit(
     let secret_commitment = compute_secret_commitment(epoch_secret, group_id, epoch);
     let collab_checkpoints = snapshot_collab_checkpoints(root);
     let main_checkpoint = snapshot_main_checkpoint(root);
+    let branch_checkpoints = snapshot_branch_checkpoints(root);
     let welcomed_member_id = welcome_mls.map(|(m, _)| m.to_string());
     let welcome_bytes = welcome_mls.map(|(_, b)| b);
     let sig_payload = EpochMeta::signing_payload(
@@ -164,6 +165,7 @@ pub fn build_and_write_epoch_commit(
         welcomed_member_id.as_deref(),
         &collab_checkpoints,
         main_checkpoint.as_deref(),
+        &branch_checkpoints,
         commit_mls.unwrap_or(&[]),
         welcome_bytes.unwrap_or(&[]),
         prev_key_enc.unwrap_or(&[]),
@@ -182,6 +184,7 @@ pub fn build_and_write_epoch_commit(
         welcomed_member_id,
         collab_checkpoints,
         main_checkpoint,
+        branch_checkpoints,
         sig,
     };
     write_epoch_commit(root, parent_oid, &meta, commit_mls, welcome_bytes, prev_key_enc)
@@ -262,6 +265,7 @@ pub fn verify_epoch_chain(
             meta.welcomed_member_id.as_deref(),
             &meta.collab_checkpoints,
             meta.main_checkpoint.as_deref(),
+            &meta.branch_checkpoints,
             &commit_mls,
             &welcome_mls,
             &prev_key_enc,
@@ -336,6 +340,7 @@ pub fn verify_epoch_signed_by_key(
         meta.welcomed_member_id.as_deref(),
         &meta.collab_checkpoints,
         meta.main_checkpoint.as_deref(),
+        &meta.branch_checkpoints,
         &commit_mls,
         &welcome_mls,
         &prev_key_enc,
@@ -712,14 +717,61 @@ pub fn snapshot_collab_checkpoints(root: &Path) -> BTreeMap<String, String> {
     map
 }
 
-/// Return the signed `main_checkpoint` OID recorded when `(author_id, sig_key)` was removed OR rotated
-/// (bounding historical commits signed with any retired/removed key!).
-pub fn main_checkpoint_for_retired_key(
+/// Snapshot all active branch tips (`refs/heads/*` and `refs/remotes/origin/*`, excluding `welcome/*`)
+/// so open PR / feature branches remain mergeable after `mlsgit update` or `mlsgit remove` (Break 5!).
+pub fn snapshot_branch_checkpoints(root: &Path) -> BTreeMap<String, String> {
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    if let Ok(out) = git::git_run(
+        root,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/heads/",
+            "refs/remotes/origin/",
+        ],
+    ) {
+        for line in out.lines().map(str::trim).filter(|s| !s.is_empty()) {
+            let Some((refname, oid)) = line.split_once(' ') else { continue };
+            let name = refname
+                .strip_prefix("refs/remotes/origin/")
+                .or_else(|| refname.strip_prefix("refs/heads/"))
+                .unwrap_or(refname);
+            if name == "HEAD" || name.starts_with("welcome/") {
+                continue;
+            }
+            // Prefer the fast-forward descendant if both local and origin/<branch> exist.
+            if let Some(existing) = map.get(name).cloned() {
+                if git::git_run(root, &["merge-base", "--is-ancestor", &existing, oid]).is_ok() {
+                    map.insert(name.to_string(), oid.to_string());
+                }
+            } else {
+                map.insert(name.to_string(), oid.to_string());
+            }
+        }
+    }
+    map
+}
+
+/// Return ALL signed checkpoint OIDs (`main_checkpoint` + `branch_checkpoints`) recorded when
+/// `(author_id, retired_sig_key)` was removed or rotated.
+pub fn checkpoints_for_retired_key(
     chain: &[(String, EpochMeta)],
     target_epoch: u64,
     author_id: &str,
     retired_sig_key: Option<&[u8]>,
-) -> Option<String> {
+) -> Vec<String> {
+    let collect = |m: &EpochMeta| -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(ref cp) = m.main_checkpoint {
+            out.push(cp.clone());
+        }
+        for oid in m.branch_checkpoints.values() {
+            if !out.contains(oid) {
+                out.push(oid.clone());
+            }
+        }
+        out
+    };
     for (_, meta) in chain {
         if meta.epoch <= target_epoch {
             continue;
@@ -729,18 +781,28 @@ pub fn main_checkpoint_for_retired_key(
                 && retired_sig_key.is_none_or(|k| r.signature_key.as_slice() == k)
         });
         if !still_same_key {
-            if let Some(ref cp) = meta.main_checkpoint {
-                return Some(cp.clone());
+            let cps = collect(meta);
+            if !cps.is_empty() {
+                return cps;
             }
         }
     }
     chain
         .iter()
-        .find_map(|(_, m)| (m.epoch > target_epoch).then_some(m.main_checkpoint.as_ref()).flatten().cloned())
+        .find_map(|(_, m)| {
+            if m.epoch > target_epoch {
+                let cps = collect(m);
+                (!cps.is_empty()).then_some(cps)
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default()
 }
 
-/// Verify removed or key-rotated member's `box` envelope existed in `collab_checkpoints` at the
-/// retirement/removal epoch (handles BOTH removed members AND rotated Ed25519 keys — Break 4!).
+/// Fail-closed verification that a removed or key-rotated member's `box` envelope existed in
+/// `collab_checkpoints` at the retirement/removal epoch (rejects backdating even if the member had
+/// no collab ref or the server withheld `refs/mlsgit/collab/<id>` — Break 4!).
 pub fn verify_removed_box_checkpoint(
     root: &Path,
     group_id: &[u8],
@@ -750,12 +812,9 @@ pub fn verify_removed_box_checkpoint(
     env_epoch: u64,
     raw_envelope: &[u8],
 ) -> anyhow::Result<()> {
-    let Some(tip) = latest_epoch_ref(root) else {
-        return Ok(());
-    };
+    let tip = latest_epoch_ref(root)
+        .ok_or_else(|| anyhow::anyhow!("missing refs/mlsgit/epoch for collab_checkpoint verification"))?;
     let chain = verify_epoch_chain(root, &tip, group_id, expected_genesis_oid)?;
-    // Match the first epoch > env_epoch where `(sender_id, retired_sig_key)` left the live roster
-    // (either removed OR rotated via `mlsgit update`!).
     let Some(ret_meta) = chain.iter().find_map(|(_, m)| {
         let key_still_live = m
             .roster
@@ -763,11 +822,15 @@ pub fn verify_removed_box_checkpoint(
             .any(|r| r.member_id == sender_id && r.signature_key.as_slice() == retired_sig_key);
         (m.epoch > env_epoch && !key_still_live).then_some(m)
     }) else {
-        return Ok(());
+        anyhow::bail!("no retirement/removal epoch found for sender '{}'", sender_id);
     };
     let collab_ref = format!("refs/mlsgit/collab/{}", sender_id);
     let Some(checkpoint_oid) = ret_meta.collab_checkpoints.get(&collab_ref) else {
-        return Ok(());
+        anyhow::bail!(
+            "no collab checkpoint recorded for '{}' at epoch {} (fail-closed anti-backdating)",
+            collab_ref,
+            ret_meta.epoch
+        );
     };
     let needle = std::str::from_utf8(raw_envelope).unwrap_or("").trim();
     if let Ok(blob) = git::show_rev_blob(root, checkpoint_oid, "events.jsonl") {

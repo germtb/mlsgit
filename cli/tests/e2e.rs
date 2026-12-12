@@ -698,6 +698,13 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
     git(&bob, &["pull", "--ff-only"]);
     let bob_pr_env = mlsgit_stdin(&bob, &["box", "--context", "mlsgit-collab-v1"], b"Bob's PR #2");
     assert!(bob_pr_env.status.success());
+    let bob_uncheckpointed_env =
+        mlsgit_stdin(&bob, &["box", "--context", "mlsgit-collab-v1"], b"Bob backdated after removal");
+    assert!(bob_uncheckpointed_env.status.success());
+    // Anchor Bob's legitimate pre-removal envelope on `refs/mlsgit/collab/<bob_id>` BEFORE removal!
+    let bob_collab_ref = format!("refs/mlsgit/collab/{bob_id}");
+    write_collab_ref(&bob, &bob_collab_ref, &bob_pr_env.stdout);
+    git(&bob, &["push", "origin", &format!("{bob_collab_ref}:{bob_collab_ref}")]);
     std::fs::write(bob.join("bob.txt"), "authored by bob before removal\n").unwrap();
     git(&bob, &["add", "bob.txt"]);
     git(&bob, &["commit", "-m", "bob commit"]);
@@ -720,11 +727,21 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
     git(&carol, &["pull", "--ff-only"]);
 
     // Removed member Bob's historical envelope is REJECTED by default (Break 1.5),
-    // and succeeds with sender_active == false only when `--allow-removed` is passed.
+    // succeeds with sender_active == false ONLY if anchored in `collab_checkpoints` + `--allow-removed`,
+    // and any un-checkpointed/backdated envelope is REJECTED fail-closed even with `--allow-removed`!
     assert!(
         !mlsgit_stdin(&carol, &["unbox", "--context", "mlsgit-collab-v1"], &bob_pr_env.stdout)
             .status
             .success()
+    );
+    assert!(
+        !mlsgit_stdin(
+            &carol,
+            &["unbox", "--context", "mlsgit-collab-v1", "--allow-removed"],
+            &bob_uncheckpointed_env.stdout,
+        )
+        .status
+        .success()
     );
     let carol_unbox = mlsgit_stdin(
         &carol,

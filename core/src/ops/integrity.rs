@@ -94,9 +94,10 @@ fn inspect_tree(
     Ok((root_hash, content_count))
 }
 
-/// Shared Ed25519 CommitSeal signature & `main_checkpoint` verifier used by BOTH `verify_revision` and `audit`.
+/// Shared Ed25519 CommitSeal signature & checkpoint verifier used by `verify_revision`, `audit`, and `mlsgit log`.
 /// Delegates the authorization decision to the Lean-verified `mlsgit_tcb::protocol::verify_commit_decision`.
-fn verify_commit_seal_sig(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_commit_seal_sig(
     root: &Path,
     rev: &str,
     group_id: &[u8],
@@ -132,9 +133,14 @@ fn verify_commit_seal_sig(
         None => false,
     };
     let retired_key = hist_member.map(|hm| hm.signature_key.as_slice());
-    let is_ancestor_of_checkpoint =
-        epoch_log::main_checkpoint_for_retired_key(epoch_chain, seal.epoch, &seal.author_id, retired_key)
-            .is_some_and(|cp| git::git_run(root, &["merge-base", "--is-ancestor", rev, &cp]).is_ok());
+    let is_ancestor_of_checkpoint = epoch_log::checkpoints_for_retired_key(
+        epoch_chain,
+        seal.epoch,
+        &seal.author_id,
+        retired_key,
+    )
+    .iter()
+    .any(|cp| git::git_run(root, &["merge-base", "--is-ancestor", rev, cp]).is_ok());
 
     match crate::protocol::verify_commit_decision(
         seal.epoch,
@@ -185,7 +191,54 @@ fn is_allowed_mlsgit_path(path: &str) -> bool {
     )
 }
 
-/// Sign a Git commit payload (invoked via `gpg.program`), blocking plaintext/symlinks/private files
+/// True iff `rev` or any of its ancestors ever contained `.mlsgit/config.toml` (detects single-parent
+/// `C_1 -> C_bridge (stripped config) -> C_2` attacks — Break 2b!).
+fn ever_had_mlsgit_config(root: &Path, rev: &str) -> bool {
+    git::show_rev_blob(root, rev, ".mlsgit/config.toml").is_ok()
+        || git::git_run(root, &["log", "-1", "--format=%H", rev, "--", ".mlsgit/config.toml"])
+            .is_ok_and(|s| !s.trim().is_empty())
+}
+
+/// Shared parent-epoch monotonicity & anti-`C_bridge` check (used by BOTH `verify_revision` and `audit`).
+fn verify_parents_monotonic(
+    root: &Path,
+    rev: &str,
+    seal_epoch: u64,
+    parents: &[String],
+) -> anyhow::Result<()> {
+    for parent_sha in parents {
+        let p_raw = git::cat_file_commit(root, parent_sha)?;
+        let p_parsed = parse_git_commit(&p_raw)?;
+        match p_parsed.gpgsig.as_deref() {
+            Some(p_armor) => {
+                let p_seal = CommitSeal::from_pgp_armor(p_armor).map_err(|e| {
+                    anyhow::anyhow!(
+                        "parent commit {} has invalid mlsgit seal: {}",
+                        &parent_sha[..8.min(parent_sha.len())],
+                        e
+                    )
+                })?;
+                if seal_epoch < p_seal.epoch {
+                    anyhow::bail!(
+                        "commit {} claims stale epoch {} behind parent {} epoch {} (backdated forgery)",
+                        rev,
+                        seal_epoch,
+                        &parent_sha[..8.min(parent_sha.len())],
+                        p_seal.epoch
+                    );
+                }
+            }
+            None if parents.len() > 1 || ever_had_mlsgit_config(root, parent_sha) => {
+                anyhow::bail!(
+                    "parent commit {} is an unsigned commit after mlsgit init (possible C_bridge ancestry/merge bypass)",
+                    &parent_sha[..8.min(parent_sha.len())]
+                );
+            }
+            None => {} // Legitimate pre-mlsgit migrated ancestor before `mlsgit init`.
+        }
+    }
+    Ok(())
+}
 /// and verifying sealed parent commits so forged server branches cannot be laundered.
 pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String> {
     let paths = MlsGitPaths::new(root);
@@ -199,9 +252,9 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
     let parsed = parse_git_commit(commit_payload)?;
     for parent in &parsed.parents {
         let parent_has_config = git::show_rev_blob(root, parent, ".mlsgit/config.toml").is_ok();
-        if parsed.parents.len() > 1 && !parent_has_config {
+        if !parent_has_config && (parsed.parents.len() > 1 || ever_had_mlsgit_config(root, parent)) {
             anyhow::bail!(
-                "refusing to sign merge with unsigned parent {} lacking .mlsgit/config.toml (C_bridge ciphertext laundering rejected)",
+                "refusing to sign commit with unsigned parent {} lacking .mlsgit/config.toml (C_bridge ciphertext laundering rejected)",
                 &parent[..8.min(parent.len())]
             );
         }
@@ -334,39 +387,7 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
         anyhow::bail!("seal parents mismatch on {}", rev);
     }
 
-    // Enforce monotonic non-decreasing epochs AND reject unsigned mlsgit parent commits (`C_bridge` bypass).
-    for parent_sha in &parsed.parents {
-        let p_raw = git::cat_file_commit(root, parent_sha)?;
-        let p_parsed = parse_git_commit(&p_raw)?;
-        let parent_has_mlsgit = git::show_rev_blob(root, parent_sha, ".mlsgit/config.toml").is_ok();
-        match p_parsed.gpgsig.as_deref() {
-            Some(p_armor) => {
-                let p_seal = CommitSeal::from_pgp_armor(p_armor).map_err(|e| {
-                    anyhow::anyhow!(
-                        "parent commit {} has invalid mlsgit seal: {}",
-                        &parent_sha[..8.min(parent_sha.len())],
-                        e
-                    )
-                })?;
-                if seal.epoch < p_seal.epoch {
-                    anyhow::bail!(
-                        "commit {} claims stale epoch {} behind parent {} epoch {} (backdated forgery)",
-                        rev,
-                        seal.epoch,
-                        &parent_sha[..8.min(parent_sha.len())],
-                        p_seal.epoch
-                    );
-                }
-            }
-            None if parent_has_mlsgit || parsed.parents.len() > 1 => {
-                anyhow::bail!(
-                    "parent commit {} is an unsigned commit (possible C_bridge ancestry/merge bypass)",
-                    &parent_sha[..8.min(parent_sha.len())]
-                );
-            }
-            None => {} // Legitimate pre-mlsgit migrated ancestor before `mlsgit init`.
-        }
-    }
+    verify_parents_monotonic(root, rev, seal.epoch, &parsed.parents)?;
 
     // Verify CommitSeal Ed25519 signature against live OpenMLS roster (or signed `main_checkpoint`
     // historical roster) via shared `verify_commit_seal_sig`.
@@ -506,6 +527,8 @@ pub fn audit(root: &Path, rev_or_range: &str, full_history: bool) -> anyhow::Res
         if seal.signature_bytes()?.len() != 64 {
             anyhow::bail!("audit failed on {}: invalid Ed25519 signature length", short);
         }
+        verify_parents_monotonic(root, sha, seal.epoch, &parsed.parents)
+            .map_err(|e| anyhow::anyhow!("audit failed on {}: {}", short, e))?;
         if !epoch_chain.is_empty() {
             verify_commit_seal_sig(
                 root,

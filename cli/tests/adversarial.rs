@@ -573,7 +573,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
         let sig0 = mlsgit_core::mls::sign_bytes(
             &mal_keys,
             &mlsgit_core::archive::EpochMeta::signing_payload(
-                &gid, 0, &[], &[], &auth0, &sc0, &mal_id, &r0, None, &empty_cp, None, &[], &[], &[],
+                &gid, 0, &[], &[], &auth0, &sc0, &mal_id, &r0, None, &empty_cp, None, &empty_cp, &[], &[], &[],
             ),
         )
         .unwrap();
@@ -590,6 +590,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
             welcomed_member_id: None,
             collab_checkpoints: empty_cp.clone(),
             main_checkpoint: None,
+            branch_checkpoints: empty_cp.clone(),
             sig: sig0,
         };
         let m0_hash = mlsgit_core::archive::hash_meta_bytes(&serde_json::to_vec(&m0).unwrap());
@@ -613,7 +614,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
         let sig1 = mlsgit_core::mls::sign_bytes(
             &mal_keys,
             &mlsgit_core::archive::EpochMeta::signing_payload(
-                &gid, 1, &m0_hash, &auth0, &auth1, &sc1, &mal_id, &r1, None, &empty_cp, None, &cm1, &[], &pk1,
+                &gid, 1, &m0_hash, &auth0, &auth1, &sc1, &mal_id, &r1, None, &empty_cp, None, &empty_cp, &cm1, &[], &pk1,
             ),
         )
         .unwrap();
@@ -630,6 +631,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
             welcomed_member_id: None,
             collab_checkpoints: empty_cp.clone(),
             main_checkpoint: None,
+            branch_checkpoints: empty_cp.clone(),
             sig: sig1,
         };
         let m1_hash = mlsgit_core::archive::hash_meta_bytes(&serde_json::to_vec(&m1).unwrap());
@@ -653,7 +655,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
         let sig2 = mlsgit_core::mls::sign_bytes(
             &mal_keys,
             &mlsgit_core::archive::EpochMeta::signing_payload(
-                &gid, 2, &m1_hash, &auth1, &auth2, &sc2, &mal_id, &r2, Some(&carol_id), &empty_cp, None, &cm2, &rogue_welcome, &pk2,
+                &gid, 2, &m1_hash, &auth1, &auth2, &sc2, &mal_id, &r2, Some(&carol_id), &empty_cp, None, &empty_cp, &cm2, &rogue_welcome, &pk2,
             ),
         )
         .unwrap();
@@ -668,8 +670,9 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
             author_id: mal_id,
             roster: r2,
             welcomed_member_id: Some(carol_id.clone()),
-            collab_checkpoints: empty_cp,
+            collab_checkpoints: empty_cp.clone(),
             main_checkpoint: None,
+            branch_checkpoints: empty_cp,
             sig: sig2,
         };
         let _c2 = mlsgit_core::epoch_log::write_epoch_commit(&carol, Some(&c1), &m2, Some(&cm2), Some(&rogue_welcome), Some(&pk2)).unwrap();
