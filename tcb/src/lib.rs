@@ -6,6 +6,7 @@
 pub mod aead;
 pub mod archive;
 pub mod delta;
+pub mod protocol;
 pub mod seal;
 
 pub const PROTOCOL_VERSION: u32 = 1;

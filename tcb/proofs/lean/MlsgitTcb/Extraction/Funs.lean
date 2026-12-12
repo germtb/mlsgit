@@ -410,6 +410,242 @@ def delta.apply_ops_bytes
                 "delta did not cover full source"))
             else ok (core.result.Result.Ok out1)
 
+/-- [mlsgit_tcb::protocol::verify_commit_decision]:
+    Source: 'tcb/src/protocol.rs', lines 25:0-42:1
+    Visibility: public -/
+def protocol.verify_commit_decision
+  (seal_epoch : Std.U64) (live_epoch : Std.U64) (live_sig_ok : Bool)
+  (hist_sig_ok : Bool) (is_ancestor_of_checkpoint : Bool) :
+  RustM (core.result.Result protocol.CommitAuth Std.U8)
+  := do
+  if seal_epoch > live_epoch
+  then ok (core.result.Result.Err 1#u8)
+  else
+    if live_sig_ok
+    then ok (core.result.Result.Ok protocol.CommitAuth.ActiveLiveKey)
+    else
+      if seal_epoch < live_epoch
+      then
+        if hist_sig_ok
+        then
+          if is_ancestor_of_checkpoint
+          then
+            ok (core.result.Result.Ok
+              protocol.CommitAuth.CheckpointedHistoricalKey)
+          else ok (core.result.Result.Err 2#u8)
+        else ok (core.result.Result.Err 2#u8)
+      else ok (core.result.Result.Err 2#u8)
+
+/-- [mlsgit_tcb::protocol::verify_epoch_chain_decision]: loop body 0:
+    Source: 'tcb/src/protocol.rs', lines 73:4-108:1
+    Visibility: public -/
+@[rust_loop_body]
+def protocol.verify_epoch_chain_decision_loop.body
+  (steps : Slice protocol.EpochStepInput) (require_genesis_pin : Bool)
+  (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize (core.result.Result Std.U64 Std.U8))
+  := do
+  let i1 ← core.slice.Slice.len steps
+  if i < i1
+  then
+    let s ← Slice.index_usize steps i
+    if s.tree_whitelist_ok
+    then
+      let i2 ← lift (UScalar.cast .U64 i)
+      if s.epoch != i2
+      then ok (done (core.result.Result.Err 3#u8))
+      else
+        if i = 0#usize
+        then
+          if require_genesis_pin
+          then
+            if s.oid_matches_pinned_genesis
+            then
+              if s.prev_meta_hash_empty
+              then
+                if s.prev_auth_empty
+                then
+                  if s.author_in_expected_roster
+                  then
+                    if s.sig_valid
+                    then let i3 ← i + 1#usize
+                         ok (cont i3)
+                    else ok (done (core.result.Result.Err 10#u8))
+                  else ok (done (core.result.Result.Err 9#u8))
+                else ok (done (core.result.Result.Err 5#u8))
+              else ok (done (core.result.Result.Err 5#u8))
+            else ok (done (core.result.Result.Err 4#u8))
+          else
+            if s.prev_meta_hash_empty
+            then
+              if s.prev_auth_empty
+              then
+                if s.author_in_expected_roster
+                then
+                  if s.sig_valid
+                  then let i3 ← i + 1#usize
+                       ok (cont i3)
+                  else ok (done (core.result.Result.Err 10#u8))
+                else ok (done (core.result.Result.Err 9#u8))
+              else ok (done (core.result.Result.Err 5#u8))
+            else ok (done (core.result.Result.Err 5#u8))
+        else
+          if s.parent_matches_prev_oid
+          then
+            if s.prev_meta_hash_matches
+            then
+              if s.prev_auth_matches
+              then
+                if s.author_in_expected_roster
+                then
+                  if s.sig_valid
+                  then let i3 ← i + 1#usize
+                       ok (cont i3)
+                  else ok (done (core.result.Result.Err 10#u8))
+                else ok (done (core.result.Result.Err 9#u8))
+              else ok (done (core.result.Result.Err 8#u8))
+            else ok (done (core.result.Result.Err 7#u8))
+          else ok (done (core.result.Result.Err 6#u8))
+    else ok (done (core.result.Result.Err 2#u8))
+  else
+    let i2 ← i1 - 1#usize
+    let i3 ← lift (UScalar.cast .U64 i2)
+    ok (done (core.result.Result.Ok i3))
+
+/-- [mlsgit_tcb::protocol::verify_epoch_chain_decision]: loop 0:
+    Source: 'tcb/src/protocol.rs', lines 73:4-108:1
+    Visibility: public -/
+@[rust_loop]
+def protocol.verify_epoch_chain_decision_loop
+  (steps : Slice protocol.EpochStepInput) (require_genesis_pin : Bool)
+  (i : Std.Usize) :
+  RustM (core.result.Result Std.U64 Std.U8)
+  := do
+  loop
+    (fun i1 => protocol.verify_epoch_chain_decision_loop.body steps
+      require_genesis_pin i1)
+    i
+
+/-- [mlsgit_tcb::protocol::verify_epoch_chain_decision]:
+    Source: 'tcb/src/protocol.rs', lines 65:0-108:1
+    Visibility: public -/
+def protocol.verify_epoch_chain_decision
+  (steps : Slice protocol.EpochStepInput) (require_genesis_pin : Bool) :
+  RustM (core.result.Result Std.U64 Std.U8)
+  := do
+  let b ← core.slice.Slice.is_empty steps
+  if b
+  then ok (core.result.Result.Err 1#u8)
+  else
+    protocol.verify_epoch_chain_decision_loop steps require_genesis_pin 0#usize
+
+/-- [mlsgit_tcb::protocol::verify_unbox_decision]:
+    Source: 'tcb/src/protocol.rs', lines 121:0-151:1
+    Visibility: public -/
+def protocol.verify_unbox_decision
+  (env_epoch : Std.U64) (live_epoch : Std.U64) (has_evicted_at : Bool)
+  (evicted_at : Std.U64) (key_is_live : Bool) (sig_valid : Bool)
+  (allow_removed : Bool) (is_commit_msg_context : Bool)
+  (checkpoint_required_and_missing : Bool) :
+  RustM (core.result.Result protocol.UnboxAuth Std.U8)
+  := do
+  if has_evicted_at
+  then
+    if env_epoch >= evicted_at
+    then ok (core.result.Result.Err 1#u8)
+    else
+      if env_epoch > live_epoch
+      then ok (core.result.Result.Err 2#u8)
+      else
+        if sig_valid
+        then
+          if key_is_live
+          then ok (core.result.Result.Ok protocol.UnboxAuth.ActiveLiveKey)
+          else
+            if allow_removed
+            then
+              if is_commit_msg_context
+              then
+                ok (core.result.Result.Ok
+                  protocol.UnboxAuth.HistoricalRetiredKey)
+              else
+                if checkpoint_required_and_missing
+                then ok (core.result.Result.Err 5#u8)
+                else
+                  ok (core.result.Result.Ok
+                    protocol.UnboxAuth.HistoricalRetiredKey)
+            else ok (core.result.Result.Err 4#u8)
+        else ok (core.result.Result.Err 3#u8)
+  else
+    if env_epoch > live_epoch
+    then ok (core.result.Result.Err 2#u8)
+    else
+      if sig_valid
+      then
+        if key_is_live
+        then ok (core.result.Result.Ok protocol.UnboxAuth.ActiveLiveKey)
+        else
+          if allow_removed
+          then
+            if is_commit_msg_context
+            then
+              ok (core.result.Result.Ok
+                protocol.UnboxAuth.HistoricalRetiredKey)
+            else
+              if checkpoint_required_and_missing
+              then ok (core.result.Result.Err 5#u8)
+              else
+                ok (core.result.Result.Ok
+                  protocol.UnboxAuth.HistoricalRetiredKey)
+          else ok (core.result.Result.Err 4#u8)
+      else ok (core.result.Result.Err 3#u8)
+
+/-- [mlsgit_tcb::protocol::unwrap_ladder_decision]: loop body 0:
+    Source: 'tcb/src/protocol.rs', lines 167:4-176:5
+    Visibility: public -/
+@[rust_loop_body]
+def protocol.unwrap_ladder_decision_loop.body
+  (rungs : Slice protocol.LadderRungInput) (accepted : Std.Usize) :
+  RustM (ControlFlow Std.Usize Std.Usize)
+  := do
+  let i ← core.slice.Slice.len rungs
+  if accepted < i
+  then
+    let r ← Slice.index_usize rungs accepted
+    if r.decrypt_ok
+    then
+      if r.has_commitment
+      then
+        if r.commitment_matches
+        then let accepted1 ← accepted + 1#usize
+             ok (cont accepted1)
+        else ok (done accepted)
+      else let accepted1 ← accepted + 1#usize
+           ok (cont accepted1)
+    else ok (done accepted)
+  else ok (done accepted)
+
+/-- [mlsgit_tcb::protocol::unwrap_ladder_decision]: loop 0:
+    Source: 'tcb/src/protocol.rs', lines 167:4-176:5
+    Visibility: public -/
+@[rust_loop]
+def protocol.unwrap_ladder_decision_loop
+  (rungs : Slice protocol.LadderRungInput) (accepted : Std.Usize) :
+  RustM Std.Usize
+  := do
+  loop
+    (fun accepted1 => protocol.unwrap_ladder_decision_loop.body rungs
+      accepted1)
+    accepted
+
+/-- [mlsgit_tcb::protocol::unwrap_ladder_decision]:
+    Source: 'tcb/src/protocol.rs', lines 165:0-178:1
+    Visibility: public -/
+@[reducible]
+def protocol.unwrap_ladder_decision
+  (rungs : Slice protocol.LadderRungInput) : RustM Std.Usize := do
+  protocol.unwrap_ladder_decision_loop rungs 0#usize
+
 /-- [mlsgit_tcb::seal::{mlsgit_tcb::seal::LeafKind}::tag]:
     Source: 'tcb/src/seal.rs', lines 29:4-34:5 -/
 def seal.LeafKind.tag (self : seal.LeafKind) : RustM Std.U8 := do

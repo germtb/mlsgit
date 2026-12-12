@@ -444,7 +444,7 @@ fn attack_removed_member_forged_commit_rejected_by_roster() {
     git(&alice, &["fetch", "origin", "rogue-bob"]);
     let err = mlsgit_try(&alice, &["verify", "FETCH_HEAD"]).unwrap_err();
     assert!(
-        err.contains("was removed and commit is NOT an ancestor") || err.contains("not an active member in the MLS roster"),
+        err.contains("main_checkpoint") || err.contains("not an active member in the MLS roster"),
         "expected roster/checkpoint rejection for evicted Bob, got: {}",
         err
     );

@@ -188,6 +188,7 @@ pub fn build_and_write_epoch_commit(
 }
 
 /// Walk and cryptographically verify the entire linear control-plane chain `C_0 .. C_E` at `tip_rev`.
+/// Delegates chain-integrity & genesis-pinning enforcement to Lean-verified `verify_epoch_chain_decision`.
 pub fn verify_epoch_chain(
     root: &Path,
     tip_rev: &str,
@@ -201,76 +202,53 @@ pub fn verify_epoch_chain(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .collect();
-    if oids.is_empty() {
-        anyhow::bail!("refs/mlsgit/epoch is empty");
-    }
-    if let Some(gen_oid) = expected_genesis_oid.filter(|s| !s.is_empty()) {
-        if oids[0] != gen_oid {
-            anyhow::bail!(
-                "refs/mlsgit/epoch genesis mismatch: chain starts at {}, pinned genesis_oid is {} (possible control-plane history rewrite!)",
-                &oids[0][..8.min(oids[0].len())],
-                &gen_oid[..8.min(gen_oid.len())]
-            );
-        }
-    }
+    let pinned_gen = expected_genesis_oid.filter(|s| !s.is_empty());
 
     let mut chain: Vec<(String, EpochMeta)> = Vec::with_capacity(oids.len());
+    let mut steps: Vec<crate::protocol::EpochStepInput> = Vec::with_capacity(oids.len());
+
     for (idx, oid) in oids.iter().enumerate() {
-        // Strict tree whitelist: ONLY these 4 files are ever permitted on `refs/mlsgit/epoch`.
-        for (mode, path) in git::ls_tree_entries(root, oid)? {
-            if !git::is_regular_file_mode(&mode)
-                || !matches!(
+        let tree_whitelist_ok = git::ls_tree_entries(root, oid)?.into_iter().all(|(mode, path)| {
+            git::is_regular_file_mode(&mode)
+                && matches!(
                     path.as_str(),
                     "epoch_meta.json" | "commit.mls" | "welcome.mls" | "prev_key.enc"
                 )
-            {
-                anyhow::bail!("unexpected entry '{}' inside refs/mlsgit/epoch commit {}", path, &oid[..8]);
-            }
-        }
-
+        });
         let meta_raw = git::show_rev_blob(root, oid, "epoch_meta.json")?;
         let meta: EpochMeta = serde_json::from_slice(&meta_raw)?;
         if meta.v != PROTOCOL_VERSION || meta.group_id != expected_gid_b64 {
             anyhow::bail!("epoch_meta.json version or group_id mismatch on {}", &oid[..8]);
-        }
-        if meta.epoch != idx as u64 {
-            anyhow::bail!("non-sequential epoch {} at chain index {}", meta.epoch, idx);
         }
 
         let commit_mls = if idx == 0 { Vec::new() } else { git::show_rev_blob(root, oid, "commit.mls")? };
         let prev_key_enc = if idx == 0 { Vec::new() } else { git::show_rev_blob(root, oid, "prev_key.enc")? };
         let welcome_mls = git::show_rev_blob(root, oid, "welcome.mls").unwrap_or_default();
 
-        let signer_key = if idx == 0 {
-            if !meta.prev_epoch_authenticator.is_empty() || !meta.prev_meta_hash.is_empty() {
-                anyhow::bail!("genesis epoch 0 must have empty prev_epoch_authenticator and prev_meta_hash");
-            }
-            meta.roster
-                .iter()
-                .find(|m| m.member_id == meta.author_id)
-                .map(|m| m.signature_key.clone())
-                .ok_or_else(|| anyhow::anyhow!("genesis epoch 0 author '{}' missing from roster", meta.author_id))?
-        } else {
-            let (prev_oid, prev_meta) = &chain[idx - 1];
-            if git::commit_parents(root, oid)?.as_slice() != [prev_oid.as_str()] {
-                anyhow::bail!("non-linear parent on refs/mlsgit/epoch at epoch {}", idx);
-            }
-            let expected_prev_hash = hash_meta_bytes(&git::show_rev_blob(root, prev_oid, "epoch_meta.json")?);
-            if meta.prev_meta_hash != expected_prev_hash {
-                anyhow::bail!("prev_meta_hash chain break at epoch {}", idx);
-            }
-            if meta.prev_epoch_authenticator != prev_meta.epoch_authenticator {
-                anyhow::bail!("prev_epoch_authenticator chain break at epoch {}", idx);
-            }
-            prev_meta
-                .roster
-                .iter()
-                .find(|m| m.member_id == meta.author_id)
-                .map(|m| m.signature_key.clone())
-                .ok_or_else(|| {
-                    anyhow::anyhow!("epoch {} author '{}' was not in epoch {} roster", idx, meta.author_id, idx - 1)
-                })?
-        };
+        let (parent_matches_prev_oid, prev_meta_hash_matches, prev_auth_matches, signer_key) =
+            if idx == 0 {
+                let sk = meta
+                    .roster
+                    .iter()
+                    .find(|m| m.member_id == meta.author_id)
+                    .map(|m| m.signature_key.clone());
+                (true, true, true, sk)
+            } else {
+                let (prev_oid, prev_meta) = &chain[idx - 1];
+                let parent_ok = git::commit_parents(root, oid)?.as_slice() == [prev_oid.as_str()];
+                let prev_hash = hash_meta_bytes(&git::show_rev_blob(root, prev_oid, "epoch_meta.json")?);
+                let sk = prev_meta
+                    .roster
+                    .iter()
+                    .find(|m| m.member_id == meta.author_id)
+                    .map(|m| m.signature_key.clone());
+                (
+                    parent_ok,
+                    meta.prev_meta_hash == prev_hash,
+                    meta.prev_epoch_authenticator == prev_meta.epoch_authenticator,
+                    sk,
+                )
+            };
 
         let payload = EpochMeta::signing_payload(
             expected_group_id,
@@ -288,16 +266,46 @@ pub fn verify_epoch_chain(
             &welcome_mls,
             &prev_key_enc,
         );
-        if !verify_ed25519(&signer_key, &payload, &meta.sig)? {
-            anyhow::bail!("epoch {} signature verification FAILED on refs/mlsgit/epoch", idx);
-        }
+        let sig_valid = match &signer_key {
+            Some(sk) => verify_ed25519(sk, &payload, &meta.sig)?,
+            None => false,
+        };
+
+        steps.push(crate::protocol::EpochStepInput {
+            epoch: meta.epoch,
+            oid_matches_pinned_genesis: pinned_gen.is_some_and(|g| oid == g),
+            parent_matches_prev_oid,
+            prev_meta_hash_empty: meta.prev_meta_hash.is_empty(),
+            prev_auth_empty: meta.prev_epoch_authenticator.is_empty(),
+            prev_meta_hash_matches,
+            prev_auth_matches,
+            author_in_expected_roster: signer_key.is_some(),
+            sig_valid,
+            tree_whitelist_ok,
+        });
         chain.push((oid.clone(), meta));
+    }
+
+    if let Err(code) = crate::protocol::verify_epoch_chain_decision(&steps, pinned_gen.is_some()) {
+        let msg = match code {
+            1 => "refs/mlsgit/epoch is empty",
+            2 => "unexpected entry inside refs/mlsgit/epoch commit",
+            3 => "non-sequential epoch on refs/mlsgit/epoch",
+            4 => "refs/mlsgit/epoch genesis mismatch against pinned genesis_oid (possible control-plane history rewrite!)",
+            5 => "genesis epoch 0 must have empty prev_epoch_authenticator and prev_meta_hash",
+            6 => "non-linear parent on refs/mlsgit/epoch",
+            7 => "prev_meta_hash chain break on refs/mlsgit/epoch",
+            8 => "prev_epoch_authenticator chain break on refs/mlsgit/epoch",
+            9 => "epoch author not in predecessor roster",
+            _ => "epoch signature verification FAILED on refs/mlsgit/epoch",
+        };
+        anyhow::bail!("{}", msg);
     }
     Ok(chain)
 }
 
-/// Unwrap the immutable `prev_key.enc` backward key ladder `local_epoch -> 0` (verifying `secret_commitment`
-/// and stopping gracefully without bricking live epoch `local_epoch` if a historical rung was poisoned).
+/// Unwrap the immutable `prev_key.enc` backward key ladder `local_epoch -> 0` using Lean-verified
+/// `unwrap_ladder_decision` (verifying `secret_commitment` and stopping gracefully without bricking live epoch).
 pub fn unwrap_key_ladder(
     root: &Path,
     chain: &[(String, EpochMeta)],
@@ -305,42 +313,59 @@ pub fn unwrap_key_ladder(
     live_secret: Vec<u8>,
     group_id: &[u8],
 ) -> anyhow::Result<EpochKeyArchive> {
-    let mut cur_secret = live_secret;
-    let mut archive = EpochKeyArchive::with_secret(local_epoch, cur_secret.clone());
+    let mut archive = EpochKeyArchive::with_secret(local_epoch, live_secret.clone());
     for (_, m) in chain.iter().take((local_epoch as usize) + 1) {
         archive.insert_roster(m.epoch, m.roster.clone());
     }
+    let mut cur_secret = live_secret;
+    let mut rungs = Vec::with_capacity(local_epoch as usize);
+    let mut candidates: Vec<(u64, Option<Vec<u8>>)> = Vec::with_capacity(local_epoch as usize);
+
     for e in (1..=local_epoch as usize).rev() {
         let (oid_e, meta_e) = &chain[e];
         let (_, meta_prev) = &chain[e - 1];
-        let Ok(prev_key_enc) = git::show_rev_blob(root, oid_e, "prev_key.enc") else {
-            eprintln!("mlsgit warning: missing prev_key.enc at epoch {}; stopping historical unwrap", meta_e.epoch);
-            break;
+        let unwrapped = git::show_rev_blob(root, oid_e, "prev_key.enc").ok().and_then(|blob| {
+            unwrap_prev_epoch_secret(
+                &blob,
+                group_id,
+                meta_e.epoch,
+                &meta_prev.epoch_authenticator,
+                &cur_secret,
+            )
+            .ok()
+        });
+        let (decrypt_ok, commitment_matches) = match &unwrapped {
+            Some(s) => {
+                let cm = meta_prev.secret_commitment.is_empty()
+                    || compute_secret_commitment(s, group_id, meta_prev.epoch)
+                        == meta_prev.secret_commitment;
+                if cm {
+                    cur_secret = s.clone();
+                }
+                (true, cm)
+            }
+            None => (false, false),
         };
-        let Ok(unwrapped) = unwrap_prev_epoch_secret(
-            &prev_key_enc,
-            group_id,
-            meta_e.epoch,
-            &meta_prev.epoch_authenticator,
-            &cur_secret,
-        ) else {
-            eprintln!(
-                "mlsgit warning: poisoned prev_key.enc at epoch {} by '{}'; stopping historical unwrap (live epoch {} remains operational)",
-                meta_e.epoch, meta_e.author_id, local_epoch
-            );
-            break;
-        };
-        if !meta_prev.secret_commitment.is_empty()
-            && compute_secret_commitment(&unwrapped, group_id, meta_prev.epoch) != meta_prev.secret_commitment
-        {
-            eprintln!(
-                "mlsgit warning: prev_key.enc at epoch {} failed secret_commitment; stopping historical unwrap",
-                meta_e.epoch
-            );
-            break;
+        rungs.push(crate::protocol::LadderRungInput {
+            decrypt_ok,
+            has_commitment: !meta_prev.secret_commitment.is_empty(),
+            commitment_matches,
+        });
+        candidates.push((meta_prev.epoch, unwrapped));
+    }
+
+    let accepted = crate::protocol::unwrap_ladder_decision(&rungs);
+    for (ep, sec) in candidates.iter().take(accepted) {
+        if let Some(s) = sec {
+            archive.insert(*ep, s.clone());
         }
-        cur_secret = unwrapped;
-        archive.insert(meta_prev.epoch, cur_secret.clone());
+    }
+    if accepted < rungs.len() {
+        let bad_epoch = local_epoch - (accepted as u64);
+        eprintln!(
+            "mlsgit warning: poisoned or invalid prev_key.enc at epoch {}; stopping historical unwrap (live epoch {} remains operational)",
+            bad_epoch, local_epoch
+        );
     }
     Ok(archive)
 }

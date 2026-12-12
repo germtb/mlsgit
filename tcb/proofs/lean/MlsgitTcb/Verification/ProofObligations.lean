@@ -492,11 +492,13 @@ theorem apply_ops_bytes_loop_spec
       apply (WP.spec_ok _).mpr
       refine ⟨hcur_err, hcur_out, hcur_pos, fun he0 h0 => ?_, fun he0 hne => ?_⟩
       · have heval := hcur_eval he0
-        rw [if_pos h0, hnil, evalOps] at heval
-        exact heval
+        split_ifs at heval with hif
+        · rw [hnil, evalOps] at heval; exact heval
+        · exact absurd h0 hif
       · have heval := hcur_eval he0
-        rw [if_neg hne] at heval
-        exact heval
+        split_ifs at heval with hif
+        · exact absurd hif hne
+        · exact heval
   · exact ⟨herr_le, hidx, hpos, hout, fun he0 => by simp [he0]⟩
 
 private theorem u8_eq_of_val_eq_early {x y : Std.U8} (h : x.val = y.val) : x = y := by
@@ -1132,5 +1134,377 @@ theorem find_commit_body_split_immune_to_body_spoofing
       omega
     exact hno_nn res.val hlt (hfound hlt_raw)
   · exact hno_before headers.length hgt hat
+
+-- =========================================================================
+-- 8. ACTUAL Extracted Rust `protocol::*` — End-to-End Protocol Security Theorems
+-- =========================================================================
+
+/-- BIG PROTOCOL THEOREM 1 (Post-Removal & Post-PCS Commit Unforgeability on ACTUAL extracted
+    `protocol::verify_commit_decision`, called by BOTH `verify` and stateless `audit`):
+    For ANY epochs and signature/checkpoint inputs:
+    1. `verify_commit_decision` NEVER panics.
+    2. If it returns `Ok auth`, then `seal_epoch ≤ live_epoch`, AND either:
+       - `auth = ActiveLiveKey` and `live_sig_ok = true` (signed by a CURRENT live key), OR
+       - `auth = CheckpointedHistoricalKey` and `seal_epoch < live_epoch ∧ hist_sig_ok = true ∧ is_ancestor_of_checkpoint = true`.
+    3. Conversely (No Retired/Removed Key Forgery): whenever `live_sig_ok = false` (removed member OR
+       retired Ed25519 key after `mlsgit update`) and `is_ancestor_of_checkpoint = false`,
+       `verify_commit_decision` ALWAYS rejects (`Err`). -/
+theorem verify_commit_decision_post_removal_and_pcs_unforgeability
+    (seal_epoch live_epoch : Std.U64)
+    (live_sig_ok hist_sig_ok is_ancestor_of_checkpoint : Bool) :
+    protocol.verify_commit_decision
+      seal_epoch live_epoch live_sig_ok hist_sig_ok is_ancestor_of_checkpoint ⦃ r =>
+      (∀ auth, r = core.result.Result.Ok auth →
+        seal_epoch.val ≤ live_epoch.val ∧
+        ((auth = protocol.CommitAuth.ActiveLiveKey ∧ live_sig_ok = true) ∨
+         (auth = protocol.CommitAuth.CheckpointedHistoricalKey ∧
+          seal_epoch.val < live_epoch.val ∧
+          hist_sig_ok = true ∧
+          is_ancestor_of_checkpoint = true))) ∧
+      (live_sig_ok = false → is_ancestor_of_checkpoint = false →
+        ∀ auth, r ≠ core.result.Result.Ok auth) ⦄ := by
+  unfold protocol.verify_commit_decision
+  by_cases hgt : seal_epoch > live_epoch
+  · simp only [hgt, ↓reduceIte]; apply (WP.spec_ok _).mpr; simp
+  · simp only [hgt, ↓reduceIte]
+    have hle : seal_epoch.val ≤ live_epoch.val := by scalar_tac
+    cases live_sig_ok
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      by_cases hlt : seal_epoch < live_epoch
+      · simp only [hlt, ↓reduceIte]
+        have hltv : seal_epoch.val < live_epoch.val := by scalar_tac
+        cases hist_sig_ok
+        · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; simp
+        · simp only [↓reduceIte]
+          cases is_ancestor_of_checkpoint
+          · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; simp
+          · simp only [↓reduceIte]; apply (WP.spec_ok _).mpr; simp [hle, hltv]
+      · simp only [hlt, ↓reduceIte]; apply (WP.spec_ok _).mpr; simp
+    · simp only [↓reduceIte]; apply (WP.spec_ok _).mpr; simp [hle]
+
+/-- Predicate: step `j` of a `refs/mlsgit/epoch` chain satisfies every control-plane invariant. -/
+def ValidEpochStep (s : protocol.EpochStepInput) (j : Nat) (require_genesis_pin : Bool) : Prop :=
+  s.tree_whitelist_ok = true ∧
+  s.epoch.val = j ∧
+  s.author_in_expected_roster = true ∧
+  s.sig_valid = true ∧
+  (j = 0 →
+    (require_genesis_pin = true → s.oid_matches_pinned_genesis = true) ∧
+    s.prev_meta_hash_empty = true ∧
+    s.prev_auth_empty = true) ∧
+  (j > 0 →
+    s.parent_matches_prev_oid = true ∧
+    s.prev_meta_hash_matches = true ∧
+    s.prev_auth_matches = true)
+
+private theorem usize_cast_u64_val (x : Std.Usize) :
+    (UScalar.cast .U64 x).val = x.val := by
+  have hlt : x.val < 2 ^ 64 := by
+    have h1 := x.hBounds
+    have hbits : UScalarTy.Usize.numBits ≤ 64 := by
+      cases System.Platform.numBits_eq <;> simp [UScalarTy.numBits, *]
+    exact Nat.lt_of_lt_of_le h1 (Nat.pow_le_pow_right (by omega) hbits)
+  change (BitVec.setWidth 64 x.bv).toNat = x.bv.toNat
+  rw [BitVec.toNat_setWidth]
+  exact Nat.mod_eq_of_lt hlt
+
+private theorem verify_epoch_chain_decision_loop_spec
+    (steps : Slice protocol.EpochStepInput) (require_genesis_pin : Bool) (i : Std.Usize)
+    (hnonempty : 0 < steps.length)
+    (hi_le : i.val ≤ steps.length)
+    (hprev : ∀ (j : Nat), j < i.val → ∀ (hj_len : j < steps.length),
+      ValidEpochStep (steps.val[j]'(by simpa [Slice.length] using hj_len)) j require_genesis_pin) :
+    protocol.verify_epoch_chain_decision_loop steps require_genesis_pin i ⦃ r =>
+      ∀ tip, r = core.result.Result.Ok tip →
+        tip.val = steps.length - 1 ∧
+        ∀ (j : Nat) (hj : j < steps.length),
+          ValidEpochStep (steps.val[j]'(by simpa [Slice.length] using hj)) j require_genesis_pin ⦄ := by
+  unfold protocol.verify_epoch_chain_decision_loop
+  apply loop.spec_decr_nat
+    (measure := fun cur => steps.length - cur.val)
+    (inv := fun cur =>
+      cur.val ≤ steps.length ∧
+      ∀ (j : Nat), j < cur.val → ∀ (hj_len : j < steps.length),
+        ValidEpochStep (steps.val[j]'(by simpa [Slice.length] using hj_len)) j require_genesis_pin)
+  · intro cur ⟨hcur_le, hcur_prev⟩
+    unfold protocol.verify_epoch_chain_decision_loop.body
+    step as ⟨n, hn⟩
+    by_cases hlt : cur < n
+    · simp only [hlt, ↓reduceIte]
+      have hcur_lt : cur.val < steps.length := by scalar_tac
+      step as ⟨s, _, hs_eq⟩
+      cases hwl : s.tree_whitelist_ok
+      · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; intro _ h; cases h
+      · simp only [↓reduceIte]
+        step as ⟨cur64, hcur64⟩
+        by_cases hep : (s.epoch != cur64) = true
+        · simp only [hep, ↓reduceIte]; apply (WP.spec_ok _).mpr; intro _ h; cases h
+        · simp only [hep, Bool.false_eq_true, ↓reduceIte]
+          have hcur64_val : cur64.val = cur.val := by
+            rw [hcur64]; exact usize_cast_u64_val cur
+          have hsep : s.epoch.val = cur.val := by
+            have heqv : s.epoch.val = cur64.val := by simpa [bne_iff_ne] using hep
+            omega
+          have hstep_ok :
+              (cur.val = 0 →
+                (require_genesis_pin = true → s.oid_matches_pinned_genesis = true) ∧
+                s.prev_meta_hash_empty = true ∧
+                s.prev_auth_empty = true) →
+              (cur.val > 0 →
+                s.parent_matches_prev_oid = true ∧
+                s.prev_meta_hash_matches = true ∧
+                s.prev_auth_matches = true) →
+              s.author_in_expected_roster = true →
+              s.sig_valid = true →
+              ∀ (cur1 : Std.Usize), cur1.val = cur.val + 1 →
+                cur1.val ≤ steps.length ∧
+                (∀ (j : Nat), j < cur1.val → ∀ (hj_len : j < steps.length),
+                  ValidEpochStep (steps.val[j]'(by simpa [Slice.length] using hj_len)) j require_genesis_pin) ∧
+                steps.length - cur1.val < steps.length - cur.val := by
+            intro hzero hpos haut hsig cur1 hcur1
+            refine ⟨by scalar_tac, ?_, by scalar_tac⟩
+            intro j hj hj_len
+            by_cases hjeq : j = cur.val
+            · subst hjeq; rw [← hs_eq]; exact ⟨hwl, hsep, haut, hsig, hzero, hpos⟩
+            · exact hcur_prev j (by scalar_tac) hj_len
+          by_cases h0 : cur = 0#usize
+          · have hcur0 : cur.val = 0 := by rw [h0]; rfl
+            simp only [h0, ↓reduceIte]
+            by_cases hreq : require_genesis_pin = true
+            · simp only [hreq, ↓reduceIte]
+              cases hgen : s.oid_matches_pinned_genesis
+              · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; intro _ h; cases h
+              · simp only [↓reduceIte]
+                cases hpm : s.prev_meta_hash_empty
+                · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; intro _ h; cases h
+                · simp only [↓reduceIte]
+                  cases hpa : s.prev_auth_empty
+                  · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; intro _ h; cases h
+                  · simp only [↓reduceIte]
+                    cases haut : s.author_in_expected_roster
+                    · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; intro _ h; cases h
+                    · simp only [↓reduceIte]
+                      cases hsig : s.sig_valid
+                      · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; intro _ h; cases h
+                      · simp only [↓reduceIte]
+                        step as ⟨cur1, hcur1⟩
+                        have hres := hstep_ok (fun _ => ⟨fun _ => hgen, hpm, hpa⟩) (fun hp => by omega) haut hsig cur1 (by scalar_tac)
+                        simpa [h0, hreq] using hres
+            · simp only [hreq, Bool.false_eq_true, ↓reduceIte]
+              cases hpm : s.prev_meta_hash_empty
+              · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; intro _ h; cases h
+              · simp only [↓reduceIte]
+                cases hpa : s.prev_auth_empty
+                · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; intro _ h; cases h
+                · simp only [↓reduceIte]
+                  cases haut : s.author_in_expected_roster
+                  · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; intro _ h; cases h
+                  · simp only [↓reduceIte]
+                    cases hsig : s.sig_valid
+                    · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; intro _ h; cases h
+                    · simp only [↓reduceIte]
+                      step as ⟨cur1, hcur1⟩
+                      have hreqf : require_genesis_pin = false := Bool.eq_false_iff.mpr hreq
+                      have hres := hstep_ok (fun _ => ⟨fun ht => absurd ht hreq, hpm, hpa⟩) (fun hp => by omega) haut hsig cur1 (by scalar_tac)
+                      simpa [h0, hreqf] using hres
+          · simp only [h0, ↓reduceIte]
+            have hcur_pos : cur.val > 0 := by
+              have hne0 : cur.val ≠ 0 := by
+                intro hz; apply h0
+                cases cur; congr; apply BitVec.eq_of_toNat_eq; exact hz
+              omega
+            cases hpar : s.parent_matches_prev_oid
+            · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; intro _ h; cases h
+            · simp only [↓reduceIte]
+              cases hpmh : s.prev_meta_hash_matches
+              · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; intro _ h; cases h
+              · simp only [↓reduceIte]
+                cases hpam : s.prev_auth_matches
+                · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; intro _ h; cases h
+                · simp only [↓reduceIte]
+                  cases haut : s.author_in_expected_roster
+                  · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; intro _ h; cases h
+                  · simp only [↓reduceIte]
+                    cases hsig : s.sig_valid
+                    · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; intro _ h; cases h
+                    · simp only [↓reduceIte]
+                      step as ⟨cur1, hcur1⟩
+                      exact hstep_ok (fun hz => by omega) (fun _ => ⟨hpar, hpmh, hpam⟩) haut hsig cur1 (by scalar_tac)
+    · simp only [hlt, ↓reduceIte]
+      have hcur_eq : cur.val = steps.length := by scalar_tac
+      step as ⟨last_idx, hlast_idx⟩
+      step as ⟨last64, hlast64⟩
+      intro tip hok
+      have hteq : last64 = tip := core.result.Result.Ok.inj hok
+      subst hteq
+      have hlast64_val : last64.val = last_idx.val := by
+        rw [hlast64]; exact usize_cast_u64_val last_idx
+      refine ⟨by omega, fun j hj => ?_⟩
+      exact hcur_prev j (by omega) hj
+  · exact ⟨hi_le, hprev⟩
+
+/-- BIG PROTOCOL THEOREM 2 (Control-Plane Chain Integrity & Anti-Rewrite on ACTUAL extracted
+    `protocol::verify_epoch_chain_decision`, called by `epoch_log::verify_epoch_chain`):
+    For ANY `refs/mlsgit/epoch` chain `steps` of ANY unbounded length `N`:
+    1. `verify_epoch_chain_decision` NEVER panics and NEVER indexes out of bounds.
+    2. Every `Ok tip` guarantees:
+       - `N > 0` and `tip = N - 1`,
+       - If `require_genesis_pin = true`, `steps[0].oid_matches_pinned_genesis = true` (genesis rewrite IMPOSSIBLE),
+       - For EVERY epoch `j < N`: tree whitelist holds, `epoch = j`, `author ∈ predecessor_roster`,
+         Ed25519 signature valid, genesis `j = 0` has empty predecessor hashes, and every `j > 0`
+         chains parent OID, `prev_meta_hash`, and `prev_epoch_authenticator`. -/
+theorem verify_epoch_chain_decision_soundness
+    (steps : Slice protocol.EpochStepInput) (require_genesis_pin : Bool) :
+    protocol.verify_epoch_chain_decision steps require_genesis_pin ⦃ r =>
+      ∀ tip, r = core.result.Result.Ok tip →
+        0 < steps.length ∧
+        tip.val = steps.length - 1 ∧
+        (∀ (j : Nat) (hj : j < steps.length),
+          ValidEpochStep (steps.val[j]'(by simpa [Slice.length] using hj)) j require_genesis_pin) ⦄ := by
+  unfold protocol.verify_epoch_chain_decision core.slice.Slice.is_empty
+  step as ⟨n, hn⟩
+  by_cases he : n = 0#usize
+  · simp only [he, decide_true, ↓reduceIte]
+    apply (WP.spec_ok _).mpr
+    intro _ h; cases h
+  · simp only [he, decide_false, Bool.false_eq_true, ↓reduceIte]
+    have hnonempty : 0 < steps.length := by
+      have hne0 : n.val ≠ 0 := by
+        intro hz; apply he
+        cases n; congr; apply BitVec.eq_of_toNat_eq; exact hz
+      scalar_tac
+    have hloop := verify_epoch_chain_decision_loop_spec steps require_genesis_pin 0#usize
+      hnonempty (by scalar_tac) (fun _ hj _ => by have : (0#usize : Std.Usize).val = 0 := rfl; omega)
+    step with hloop as ⟨r, hr⟩
+    exact ⟨hnonempty, (hr _ ‹_›).1, (hr _ ‹_›).2⟩
+
+/-- BIG PROTOCOL THEOREM 3 (Post-Removal & Post-PCS Box Unforgeability + Checkpoint Soundness
+    on ACTUAL extracted `protocol::verify_unbox_decision`, called by `session::unbox_message`):
+    For ALL inputs:
+    1. `verify_unbox_decision` NEVER panics.
+    2. Every `Ok auth` guarantees:
+       - `sig_valid = true`, `env_epoch ≤ live_epoch`, and if `has_evicted_at = true` then `env_epoch < evicted_at`,
+       - If `allow_removed = false`, then `auth = ActiveLiveKey ∧ key_is_live = true` (retired/rotated/removed keys IMPOSSIBLE!),
+       - If `key_is_live = false`, then `auth = HistoricalRetiredKey ∧ allow_removed = true ∧ (is_commit_msg_context = false → checkpoint_required_and_missing = false)`. -/
+theorem verify_unbox_decision_pcs_and_checkpoint_soundness
+    (env_epoch live_epoch : Std.U64)
+    (has_evicted_at : Bool) (evicted_at : Std.U64)
+    (key_is_live sig_valid allow_removed is_commit_msg_context checkpoint_required_and_missing : Bool) :
+    protocol.verify_unbox_decision
+      env_epoch live_epoch has_evicted_at evicted_at
+      key_is_live sig_valid allow_removed is_commit_msg_context checkpoint_required_and_missing ⦃ r =>
+      ∀ auth, r = core.result.Result.Ok auth →
+        sig_valid = true ∧
+        env_epoch.val ≤ live_epoch.val ∧
+        (has_evicted_at = true → env_epoch.val < evicted_at.val) ∧
+        (allow_removed = false → auth = protocol.UnboxAuth.ActiveLiveKey ∧ key_is_live = true) ∧
+        (key_is_live = false →
+          auth = protocol.UnboxAuth.HistoricalRetiredKey ∧
+          allow_removed = true ∧
+          (is_commit_msg_context = false → checkpoint_required_and_missing = false)) ⦄ := by
+  unfold protocol.verify_unbox_decision
+  cases has_evicted_at
+  · simp only [Bool.false_eq_true, ↓reduceIte]
+    by_cases hgt : env_epoch > live_epoch
+    · simp only [hgt, ↓reduceIte]; apply (WP.spec_ok _).mpr; simp
+    · simp only [hgt, ↓reduceIte]
+      have hle : env_epoch.val ≤ live_epoch.val := by scalar_tac
+      cases sig_valid <;> cases key_is_live <;> cases allow_removed <;>
+        cases is_commit_msg_context <;> cases checkpoint_required_and_missing <;>
+        (simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; simp [hle])
+  · simp only [↓reduceIte]
+    by_cases hge : env_epoch >= evicted_at
+    · simp only [hge, ↓reduceIte]; apply (WP.spec_ok _).mpr; simp
+    · simp only [hge, ↓reduceIte]
+      have hev : env_epoch.val < evicted_at.val := by scalar_tac
+      by_cases hgt : env_epoch > live_epoch
+      · simp only [hgt, ↓reduceIte]; apply (WP.spec_ok _).mpr; simp
+      · simp only [hgt, ↓reduceIte]
+        have hle : env_epoch.val ≤ live_epoch.val := by scalar_tac
+        cases sig_valid <;> cases key_is_live <;> cases allow_removed <;>
+          cases is_commit_msg_context <;> cases checkpoint_required_and_missing <;>
+          (simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; simp [hle, hev])
+
+/-- Predicate: backward key-ladder rung `r` decrypted cleanly and satisfied its `secret_commitment`. -/
+def ValidLadderRung (r : protocol.LadderRungInput) : Prop :=
+  r.decrypt_ok = true ∧ (r.has_commitment = true → r.commitment_matches = true)
+
+private theorem unwrap_ladder_decision_loop_spec
+    (rungs : Slice protocol.LadderRungInput) (accepted : Std.Usize)
+    (hle : accepted.val ≤ rungs.length)
+    (hprev : ∀ (j : Nat), j < accepted.val → ∀ (hj_len : j < rungs.length),
+      ValidLadderRung (rungs.val[j]'(by simpa [Slice.length] using hj_len))) :
+    protocol.unwrap_ladder_decision_loop rungs accepted ⦃ k =>
+      k.val ≤ rungs.length ∧
+      (∀ (j : Nat), j < k.val → ∀ (hj_len : j < rungs.length),
+        ValidLadderRung (rungs.val[j]'(by simpa [Slice.length] using hj_len))) ∧
+      (∀ (hlt : k.val < rungs.length),
+        ¬ ValidLadderRung (rungs.val[k.val]'(by simpa [Slice.length] using hlt))) ⦄ := by
+  unfold protocol.unwrap_ladder_decision_loop
+  apply loop.spec_decr_nat
+    (measure := fun cur => rungs.length - cur.val)
+    (inv := fun cur =>
+      cur.val ≤ rungs.length ∧
+      ∀ (j : Nat), j < cur.val → ∀ (hj_len : j < rungs.length),
+        ValidLadderRung (rungs.val[j]'(by simpa [Slice.length] using hj_len)))
+  · intro cur ⟨hcur_le, hcur_prev⟩
+    unfold protocol.unwrap_ladder_decision_loop.body
+    step as ⟨n, hn⟩
+    by_cases hlt : cur < n
+    · simp only [hlt, ↓reduceIte]
+      have hcur_lt : cur.val < rungs.length := by scalar_tac
+      step as ⟨r, _, hr_eq⟩
+      cases hdec : r.decrypt_ok
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        apply (WP.spec_ok _).mpr
+        refine ⟨hcur_le, hcur_prev, fun _ hv => ?_⟩
+        rw [← hr_eq] at hv; exact Bool.false_ne_true (hdec ▸ hv.1)
+      · simp only [↓reduceIte]
+        cases hhc : r.has_commitment
+        · simp only [Bool.false_eq_true, ↓reduceIte]
+          step as ⟨cur1, hcur1⟩
+          have hnext_le : cur1.val ≤ rungs.length := by scalar_tac
+          refine ⟨hnext_le, ?_, by scalar_tac⟩
+          intro j hj hj_len
+          by_cases hjeq : j = cur.val
+          · subst hjeq; rw [← hr_eq]; exact ⟨hdec, fun hf => by rw [hhc] at hf; cases hf⟩
+          · exact hcur_prev j (by scalar_tac) hj_len
+        · simp only [↓reduceIte]
+          cases hcm : r.commitment_matches
+          · simp only [Bool.false_eq_true, ↓reduceIte]
+            apply (WP.spec_ok _).mpr
+            refine ⟨hcur_le, hcur_prev, fun _ hv => ?_⟩
+            rw [← hr_eq] at hv; have := hv.2 hhc; exact Bool.false_ne_true (hcm ▸ this)
+          · simp only [↓reduceIte]
+            step as ⟨cur1, hcur1⟩
+            have hnext_le : cur1.val ≤ rungs.length := by scalar_tac
+            refine ⟨hnext_le, ?_, by scalar_tac⟩
+            intro j hj hj_len
+            by_cases hjeq : j = cur.val
+            · subst hjeq; rw [← hr_eq]; exact ⟨hdec, fun _ => hcm⟩
+            · exact hcur_prev j (by scalar_tac) hj_len
+    · simp only [hlt, ↓reduceIte]
+      have hcur_eq : cur.val = rungs.length := by scalar_tac
+      apply (WP.spec_ok _).mpr
+      exact ⟨hcur_le, hcur_prev, fun hlt2 => by omega⟩
+  · exact ⟨hle, hprev⟩
+
+/-- BIG PROTOCOL THEOREM 4 (Verifiable, Non-Bricking Backward Key Ladder on ACTUAL extracted
+    `protocol::unwrap_ladder_decision`, called by `epoch_log::unwrap_key_ladder`):
+    For ANY slice `rungs` of ANY unbounded length `N`:
+    1. `unwrap_ladder_decision` ALWAYS succeeds with `k ≤ N` (NEVER panics, NEVER bricks live epoch `E`!).
+    2. Every accepted historical rung `j < k` decrypted cleanly AND matched its signed `secret_commitment`.
+    3. If `k < N`, rung `k` is the EXACT first missing/poisoned/mismatched rung (no poisoned secret ever enters the archive). -/
+theorem unwrap_ladder_decision_verifiable_and_non_bricking
+    (rungs : Slice protocol.LadderRungInput) :
+    protocol.unwrap_ladder_decision rungs ⦃ k =>
+      k.val ≤ rungs.length ∧
+      (∀ (j : Nat), j < k.val → ∀ (hj_len : j < rungs.length),
+        ValidLadderRung (rungs.val[j]'(by simpa [Slice.length] using hj_len))) ∧
+      (∀ (hlt : k.val < rungs.length),
+        ¬ ValidLadderRung (rungs.val[k.val]'(by simpa [Slice.length] using hlt))) ⦄ := by
+  unfold protocol.unwrap_ladder_decision
+  exact unwrap_ladder_decision_loop_spec rungs 0#usize (by scalar_tac)
+    (fun _ hj _ => by have : (0#usize : Std.Usize).val = 0 := rfl; omega)
 
 end MlsgitTcb.Verification

@@ -456,12 +456,6 @@ pub fn unbox_message(
             );
         }
     }
-    if let Some(ev_ep) = ctx.evicted_at {
-        if env.epoch >= ev_ep {
-            return Err(mls::EvictedError(ev_ep).into());
-        }
-    }
-
     let (sender_name, sender_sig_key, member_still_in_group) =
         super::lookup_member_at_epoch(&st.group, &ctx.archive, env.epoch, &env.sender_id)?
             .ok_or_else(|| {
@@ -471,36 +465,10 @@ pub fn unbox_message(
                     env.epoch
                 )
             })?;
-    // True signing-key PCS: a key is "active" ONLY if the member is still in the group AND their
-    // CURRENT live Ed25519 signing key still equals `sender_sig_key` (retired keys from before
-    // `mlsgit update` require `--allow-removed` just like removed members!).
     let key_is_live = member_still_in_group
         && mls::roster(&st.group)?
             .iter()
             .any(|m| m.member_id == env.sender_id && m.signature_key == sender_sig_key);
-    if !key_is_live {
-        if !allow_removed {
-            anyhow::bail!(
-                "envelope key for '{}' ({}) was removed or rotated via `mlsgit update`; pass --allow-removed to accept historical pre-rotation/pre-removal envelopes",
-                sender_name,
-                env.sender_id
-            );
-        }
-        // Only check `refs/mlsgit/collab/<sender_id>` checkpoints for non-commit-message contexts
-        // (commit messages live in Git commit objects verified via CommitSeal + main_checkpoint, not events.jsonl!).
-        if env.context != super::hooks::COMMIT_MSG_CONTEXT {
-            let genesis = st.identity.verify_against_config(&st.config)?;
-            epoch_log::verify_removed_box_checkpoint(
-                root,
-                &ctx.group_id,
-                genesis,
-                &env.sender_id,
-                env.epoch,
-                envelope_bytes,
-            )?;
-        }
-    }
-    let sender_active = key_is_live;
 
     let nonce = B64.decode(&env.nonce)?;
     let ct = B64.decode(&env.ct)?;
@@ -513,9 +481,50 @@ pub fn unbox_message(
         env.pad,
         env.prev.as_deref(),
     );
-    if !verify_ed25519(&sender_sig_key, &box_sig_payload(&aad, &nonce, &ct), &sig)? {
-        anyhow::bail!("envelope Ed25519 signature verification FAILED");
-    }
+    let sig_valid = verify_ed25519(&sender_sig_key, &box_sig_payload(&aad, &nonce, &ct), &sig)?;
+    let is_commit_msg = env.context == super::hooks::COMMIT_MSG_CONTEXT;
+    let checkpoint_missing = if !key_is_live && allow_removed && !is_commit_msg {
+        let genesis = st.identity.verify_against_config(&st.config)?;
+        epoch_log::verify_removed_box_checkpoint(
+            root,
+            &ctx.group_id,
+            genesis,
+            &env.sender_id,
+            env.epoch,
+            envelope_bytes,
+        )
+        .is_err()
+    } else {
+        false
+    };
+
+    let auth = crate::protocol::verify_unbox_decision(
+        env.epoch,
+        ctx.epoch,
+        ctx.evicted_at.is_some(),
+        ctx.evicted_at.unwrap_or(0),
+        key_is_live,
+        sig_valid,
+        allow_removed,
+        is_commit_msg,
+        checkpoint_missing,
+    )
+    .map_err(|code| match code {
+        1 => anyhow::Error::from(mls::EvictedError(ctx.evicted_at.unwrap_or(0))),
+        2 => anyhow::anyhow!("envelope claims future epoch {}", env.epoch),
+        3 => anyhow::anyhow!("envelope Ed25519 signature verification FAILED"),
+        4 => anyhow::anyhow!(
+            "envelope key for '{}' ({}) was removed or rotated via `mlsgit update`; pass --allow-removed to accept historical pre-rotation/pre-removal envelopes",
+            sender_name,
+            env.sender_id
+        ),
+        _ => anyhow::anyhow!(
+            "envelope from removed/rotated member '{}' was NOT present in checkpointed refs/mlsgit/collab/{} (post-removal backdating rejected)",
+            env.sender_id,
+            env.sender_id
+        ),
+    })?;
+    let sender_active = auth == crate::protocol::UnboxAuth::ActiveLiveKey;
 
     let epoch_secret = if env.epoch == ctx.epoch {
         ctx.epoch_secret.as_slice()

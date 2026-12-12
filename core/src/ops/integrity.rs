@@ -95,7 +95,7 @@ fn inspect_tree(
 }
 
 /// Shared Ed25519 CommitSeal signature & `main_checkpoint` verifier used by BOTH `verify_revision` and `audit`.
-/// Returns the verified signer display name on success.
+/// Delegates the authorization decision to the Lean-verified `mlsgit_tcb::protocol::verify_commit_decision`.
 fn verify_commit_seal_sig(
     root: &Path,
     rev: &str,
@@ -117,64 +117,58 @@ fn verify_commit_seal_sig(
         unsigned_payload,
     );
     let sig_bytes = seal.signature_bytes()?;
+    let live_member = live_roster.iter().find(|m| m.member_id == seal.author_id);
     let hist_member = epoch_chain
         .iter()
         .find(|(_, m)| m.epoch == seal.epoch)
         .and_then(|(_, m)| m.roster.iter().find(|r| r.member_id == seal.author_id));
 
-    let is_checkpointed_for = |retired_key: Option<&[u8]>| {
-        epoch_log::main_checkpoint_for_retired_key(epoch_chain, seal.epoch, &seal.author_id, retired_key)
-            .is_some_and(|cp| git::git_run(root, &["merge-base", "--is-ancestor", rev, &cp]).is_ok())
+    let live_sig_ok = match live_member {
+        Some(m) => verify_ed25519(&m.signature_key, &payload, &sig_bytes)?,
+        None => false,
     };
+    let hist_sig_ok = match hist_member {
+        Some(hm) => verify_ed25519(&hm.signature_key, &payload, &sig_bytes)?,
+        None => false,
+    };
+    let retired_key = hist_member.map(|hm| hm.signature_key.as_slice());
+    let is_ancestor_of_checkpoint =
+        epoch_log::main_checkpoint_for_retired_key(epoch_chain, seal.epoch, &seal.author_id, retired_key)
+            .is_some_and(|cp| git::git_run(root, &["merge-base", "--is-ancestor", rev, &cp]).is_ok());
 
-    if let Some(m) = live_roster.iter().find(|m| m.member_id == seal.author_id) {
-        if verify_ed25519(&m.signature_key, &payload, &sig_bytes)? {
-            return Ok(m.name.clone());
+    match crate::protocol::verify_commit_decision(
+        seal.epoch,
+        live_epoch,
+        live_sig_ok,
+        hist_sig_ok,
+        is_ancestor_of_checkpoint,
+    ) {
+        Ok(crate::protocol::CommitAuth::ActiveLiveKey) => {
+            Ok(live_member.map(|m| m.name.clone()).unwrap_or_default())
         }
-        // Retired Ed25519 key (after `mlsgit update` PCS rotation): ONLY accept if `rev` is an
-        // ancestor of the signed `main_checkpoint` recorded at the key-rotation epoch!
-        if seal.epoch < live_epoch {
-            if let Some(hm) = hist_member {
-                if hm.signature_key != m.signature_key
-                    && verify_ed25519(&hm.signature_key, &payload, &sig_bytes)?
-                {
-                    if is_checkpointed_for(Some(&hm.signature_key)) {
-                        return Ok(hm.name.clone());
-                    }
-                    anyhow::bail!(
-                        "commit {} was signed with a retired Ed25519 key for '{}' (rotated via `mlsgit update`) and is NOT an ancestor of the signed main_checkpoint — rejecting potential post-PCS forgery!",
-                        rev,
-                        seal.author_id
-                    );
-                }
+        Ok(crate::protocol::CommitAuth::CheckpointedHistoricalKey) => {
+            Ok(hist_member.map(|m| m.name.clone()).unwrap_or_default())
+        }
+        Err(_) => {
+            if seal.epoch < live_epoch && !is_ancestor_of_checkpoint && (live_member.is_none() || hist_sig_ok) {
+                anyhow::bail!(
+                    "commit {} author '{}' used a removed or retired key and commit is NOT an ancestor of the signed main_checkpoint on refs/mlsgit/epoch (epoch {}) — rejecting potential post-removal/post-PCS forgery!",
+                    rev,
+                    seal.author_id,
+                    seal.epoch
+                );
             }
-        }
-        anyhow::bail!("Ed25519 signature verification FAILED on {}", rev);
-    }
-
-    if seal.epoch < live_epoch {
-        if !is_checkpointed_for(None) {
-            anyhow::bail!(
-                "commit {} author '{}' was removed and commit is NOT an ancestor of the signed main_checkpoint on refs/mlsgit/epoch (epoch {}) — rejecting potential post-removal forgery!",
-                rev,
-                seal.author_id,
-                seal.epoch
-            );
-        }
-        if let Some(hm) = hist_member {
-            if verify_ed25519(&hm.signature_key, &payload, &sig_bytes)? {
-                return Ok(hm.name.clone());
+            if live_member.is_none() && hist_member.is_none() {
+                anyhow::bail!(
+                    "commit {} author '{}' is not an active member in the MLS roster (epoch {})",
+                    rev,
+                    seal.author_id,
+                    seal.epoch
+                );
             }
+            anyhow::bail!("Ed25519 signature verification FAILED on {}", rev)
         }
-        anyhow::bail!("Ed25519 signature verification FAILED on {}", rev);
     }
-
-    anyhow::bail!(
-        "commit {} author '{}' is not an active member in the MLS roster (epoch {})",
-        rev,
-        seal.author_id,
-        seal.epoch
-    )
 }
 
 fn is_forbidden_private_path(path: &str) -> bool {
