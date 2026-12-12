@@ -243,7 +243,13 @@ pub fn verify_epoch_chain(
             anyhow::bail!("epoch_meta.json version or group_id mismatch on {}", &oid[..8]);
         }
 
-        let commit_mls = if idx == 0 { Vec::new() } else { git::show_rev_blob(root, oid, "commit.mls")? };
+        let commit_mls = if idx == 0 {
+            Vec::new()
+        } else {
+            let cm = git::show_rev_blob(root, oid, "commit.mls")?;
+            mls::validate_commit_wire(&cm, expected_group_id, (idx - 1) as u64)?;
+            cm
+        };
         let prev_key_enc = if idx == 0 { Vec::new() } else { git::show_rev_blob(root, oid, "prev_key.enc")? };
         let welcome_mls = git::show_rev_blob(root, oid, "welcome.mls").unwrap_or_default();
         let heal_keys_enc = git::show_rev_blob(root, oid, "heal_keys.enc").unwrap_or_default();

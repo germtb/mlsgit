@@ -157,7 +157,7 @@ pub fn pre_commit(root: &Path) -> anyhow::Result<()> {
             root,
             &["update-index", "--cacheinfo", &format!("{},{},{}", mode, oid, path)],
         )?;
-        filter::cache_put(&paths, path, &plaintext, &ct)?;
+        filter::cache_put(&paths, path, &plaintext, &ct, &ctx.epoch_secret, &ctx.group_id, ctx.epoch)?;
     }
     Ok(())
 }
@@ -165,6 +165,14 @@ pub fn pre_commit(root: &Path) -> anyhow::Result<()> {
 /// Pre-push airlock hook: blocks pushing unencrypted content, private files, or unsealed commits,
 /// auto-publishes genesis `refs/mlsgit/epoch` on first push, and validates `refs/mlsgit/*` refs.
 pub fn pre_push(root: &Path, stdin_lines: &str) -> anyhow::Result<()> {
+    pre_push_inner(root, stdin_lines, true)
+}
+
+pub(crate) fn pre_push_inner(
+    root: &Path,
+    stdin_lines: &str,
+    auto_publish_epoch: bool,
+) -> anyhow::Result<()> {
     let mut pushed_epoch_ref = false;
     for line in stdin_lines.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let parts: Vec<&str> = line.split_whitespace().collect();
@@ -304,7 +312,8 @@ pub fn pre_push(root: &Path, stdin_lines: &str) -> anyhow::Result<()> {
     }
 
     // Auto-publish genesis `refs/mlsgit/epoch` on first `git push -u origin main` after `mlsgit init`.
-    if !pushed_epoch_ref
+    if auto_publish_epoch
+        && !pushed_epoch_ref
         && epoch_log::resolve_ref(root, EPOCH_REF).is_some()
         && epoch_log::resolve_ref(root, REMOTE_EPOCH_REF).is_none()
         && super::has_origin(root)

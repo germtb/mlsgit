@@ -6,6 +6,7 @@ pub mod keychain;
 pub mod mls;
 pub mod ops;
 pub mod paths;
+pub mod remote_helper;
 
 /// Re-exported pure Trusted Computing Base (`mlsgit-tcb`).
 pub use mlsgit_tcb::{aead, archive, delta, protocol, seal};

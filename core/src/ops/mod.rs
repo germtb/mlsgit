@@ -280,7 +280,7 @@ where
                     root,
                     &["update-index", "--cacheinfo", &format!("{},{},{}", mode, oid, f)],
                 )?;
-                filter::cache_put(&paths, &f, &pt, &ct)?;
+                filter::cache_put(&paths, &f, &pt, &ct, &new_secret, &group_id, new_epoch)?;
                 reencrypted_count += 1;
             }
         }

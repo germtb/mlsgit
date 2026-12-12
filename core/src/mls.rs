@@ -582,6 +582,34 @@ pub fn roster(group: &MlsGroup) -> anyhow::Result<Vec<RosterMember>> {
     Ok(members)
 }
 
+/// Stateless wire check verifying `commit_bytes` is a valid MLS Commit for `(expected_group_id, expected_epoch)`.
+pub fn validate_commit_wire(
+    commit_bytes: &[u8],
+    expected_group_id: &[u8],
+    expected_epoch: u64,
+) -> anyhow::Result<()> {
+    use openmls::prelude::ContentType;
+    let msg_in = MlsMessageIn::tls_deserialize_exact(commit_bytes)
+        .map_err(|e| anyhow::anyhow!("invalid commit.mls wire encoding: {}", e))?;
+    let proto = msg_in
+        .try_into_protocol_message()
+        .map_err(|e| anyhow::anyhow!("commit.mls is not an MLS ProtocolMessage: {}", e))?;
+    if proto.content_type() != ContentType::Commit {
+        anyhow::bail!("commit.mls is not an MLS Commit message");
+    }
+    if proto.group_id().as_slice() != expected_group_id {
+        anyhow::bail!("commit.mls group_id mismatch");
+    }
+    if proto.epoch().as_u64() != expected_epoch {
+        anyhow::bail!(
+            "commit.mls epoch mismatch: expected {}, got {}",
+            expected_epoch,
+            proto.epoch().as_u64()
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

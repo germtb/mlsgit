@@ -118,7 +118,7 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
                     root,
                     &["update-index", "--cacheinfo", &format!("{},{},{}", mode, oid, f)],
                 )?;
-                filter::cache_put(&paths, f, &plaintext, &ct)?;
+                filter::cache_put(&paths, f, &plaintext, &ct, &epoch_secret, &group_id, epoch)?;
                 migrated += 1;
             }
         } else if !f.starts_with(".mlsgit/") {

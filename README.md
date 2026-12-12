@@ -86,8 +86,9 @@ echo "LGTM" | mlsgit box --context pr-comment-v1 | mlsgit unbox --context pr-com
 | `mlsgit sync` | Fetch, verify fast-forward `refs/mlsgit/epoch` chain + `origin/<main>`, pull, verify, decrypt |
 | `mlsgit log [git-log-args...]` | Display commit history with encrypted commit messages decrypted & seal-checked |
 | `mlsgit rebase [git-rebase-args...]` | Rebase wrapper with decrypted commit subjects during interactive rebase |
-| `mlsgit verify [rev] [--json]` | Verify commit `gpgsig` Merkle seal, ciphertext, `main_checkpoint`, and Ed25519 signature |
-| `mlsgit audit [--history] [range]` | Stateless CI/server audit (no keys needed; verifies `refs/mlsgit/epoch` + real Ed25519 `CommitSeal` signatures + Merkle roots) |
+| `mlsgit verify [rev] [--json]` | Verify commit `gpgsig` Merkle seal, ciphertext, checkpoints, and Ed25519 signature |
+| `mlsgit audit [--history] [--expect-group-id <b64>] [--expect-genesis <oid>] [range]` | Stateless CI/server audit (no keys needed; verifies `refs/mlsgit/epoch`, Ed25519 seals, encrypted commit messages & Merkle roots) |
+| `git-remote-mlsgit` | Git remote helper for `mlsgit::<url>` remotes (verify-before-decrypt fetch/pull & unconditional push airlock) |
 
 ## Verification
 

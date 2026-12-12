@@ -942,4 +942,70 @@ fn attack_poisoned_prev_key_self_heals_on_remove_for_future_joiners() {
     assert_eq!(std::fs::read_to_string(carol.join("ep1.txt")).unwrap(), "epoch 1 history\n");
     assert_eq!(std::fs::read_to_string(carol.join("ep3.txt")).unwrap(), "epoch 3 post-heal\n");
     mlsgit(&carol, &["verify", "HEAD"]);
+
+    // Verify encrypted cache (`.git/mlsgit/cache/*.plain` never stores raw plaintext on disk!).
+    let cache_file = carol.join(".git/mlsgit/cache/ep0.txt.plain");
+    if cache_file.exists() {
+        let raw = std::fs::read(&cache_file).unwrap();
+        assert!(raw.starts_with(b"MLSC1"), "local cache must be encrypted with MLSC1");
+        assert!(!String::from_utf8_lossy(&raw).contains("epoch 0 history"));
+    }
+
+    // Verify `mlsgit audit --expect-group-id --expect-genesis` enforces external CI trust pins!
+    mlsgit(
+        &carol,
+        &[
+            "audit",
+            "--expect-group-id",
+            &cfg.group_id,
+            "--expect-genesis",
+            &cfg.genesis_oid,
+            "HEAD",
+        ],
+    );
+    assert!(mlsgit_try(
+        &carol,
+        &["audit", "--expect-genesis", &"0".repeat(40), "HEAD"],
+    )
+    .is_err());
+
+    // Verify `git-remote-mlsgit` (`mlsgit::<url>`) blocks an unsigned server commit BEFORE
+    // updating `refs/remotes/origin/main` or writing attacker plaintext to disk!
+    let helper_bin = std::path::Path::new(env!("CARGO_BIN_EXE_git-remote-mlsgit"));
+    let helper_dir = helper_bin.parent().unwrap();
+    let mut path_entries = vec![helper_dir.to_path_buf()];
+    if let Some(existing) = std::env::var_os("PATH") {
+        path_entries.extend(std::env::split_paths(&existing));
+    }
+    let new_path = std::env::join_paths(path_entries).unwrap();
+    let mlsgit_url = format!("mlsgit::{}", bare.to_string_lossy());
+    git(&carol, &["remote", "set-url", "origin", &mlsgit_url]);
+    let before_remote_main = git(&carol, &["rev-parse", "origin/main"]);
+
+    // Malicious server force-pushes an unsigned plaintext commit onto bare `refs/heads/main`.
+    let evil_clone = tmp.path().join("evil-server");
+    git(tmp.path(), &["clone", &bare.to_string_lossy(), "evil-server"]);
+    git(&evil_clone, &["config", "user.name", "Mallory"]);
+    git(&evil_clone, &["config", "user.email", "mallory@evil"]);
+    std::fs::write(evil_clone.join("pwned.txt"), "ATTACKER_PLAINTEXT\n").unwrap();
+    git(&evil_clone, &["add", "pwned.txt"]);
+    git(&evil_clone, &["commit", "--no-verify", "--no-gpg-sign", "-m", "forged server commit"]);
+    git(&evil_clone, &["push", "origin", "main"]);
+
+    // Carol runs plain `git pull` over `mlsgit::<url>`: MUST fail BEFORE updating origin/main or disk!
+    let pull_out = Command::new("git")
+        .args(["pull", "--ff-only"])
+        .current_dir(&carol)
+        .env("PATH", &new_path)
+        .env("MLSGIT_HOME", user_home(&carol))
+        .env("MLSGIT_MOCK_KEYCHAIN_DIR", tmp.path().join(".mock-keychain"))
+        .output()
+        .unwrap();
+    assert!(!pull_out.status.success(), "git-remote-mlsgit must block forged pull");
+    assert_eq!(
+        git(&carol, &["rev-parse", "origin/main"]),
+        before_remote_main,
+        "origin/main must NOT advance on rejected fetch"
+    );
+    assert!(!carol.join("pwned.txt").exists(), "attacker file must NEVER touch disk!");
 }

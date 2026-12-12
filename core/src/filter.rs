@@ -19,10 +19,50 @@ pub struct FilterContext {
     pub evicted_at: Option<u64>,
 }
 
-// --- Local per-checkout diff cache (<git_dir>/mlsgit/cache/) ---
+// --- Encrypted local per-checkout diff cache (<git_dir>/mlsgit/cache/) ---
 
-pub fn cache_get(paths: &MlsGitPaths, file_path: &str) -> Option<(Vec<u8>, String)> {
-    let plain = std::fs::read(paths.cache_plain(file_path)).ok()?;
+const CACHE_MAGIC: &[u8; 5] = b"MLSC1";
+
+fn cache_key(epoch_secret: &[u8], group_id: &[u8], file_path: &str, epoch: u64) -> [u8; 32] {
+    let hk = hkdf::Hkdf::<sha2::Sha256>::new(Some(file_path.as_bytes()), epoch_secret);
+    let mut info = Vec::with_capacity(28 + group_id.len());
+    info.extend_from_slice(b"mlsgit-cache-v1");
+    crate::crypto::write_len_prefixed(&mut info, group_id);
+    info.extend_from_slice(&epoch.to_be_bytes());
+    let mut key = [0u8; 32];
+    hk.expand(&info, &mut key).expect("HKDF 32B expand");
+    key
+}
+
+fn cache_aad(group_id: &[u8], file_path: &str, epoch: u64) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(28 + group_id.len() + file_path.len());
+    aad.extend_from_slice(b"mlsgit-cache-v1");
+    crate::crypto::write_len_prefixed(&mut aad, group_id);
+    crate::crypto::write_len_prefixed(&mut aad, file_path.as_bytes());
+    aad.extend_from_slice(&epoch.to_be_bytes());
+    aad
+}
+
+pub fn cache_get(
+    paths: &MlsGitPaths,
+    file_path: &str,
+    epoch_secret: &[u8],
+    group_id: &[u8],
+    epoch: u64,
+) -> Option<(Vec<u8>, String)> {
+    let raw = std::fs::read(paths.cache_plain(file_path)).ok()?;
+    if raw.len() < CACHE_MAGIC.len() + crate::crypto::NONCE_SIZE + 16 || &raw[..5] != CACHE_MAGIC {
+        return None;
+    }
+    let key = cache_key(epoch_secret, group_id, file_path, epoch);
+    let aad = cache_aad(group_id, file_path, epoch);
+    let plain = crate::crypto::aead_decrypt(
+        &key,
+        &raw[5..5 + crate::crypto::NONCE_SIZE],
+        &raw[5 + crate::crypto::NONCE_SIZE..],
+        &aad,
+    )
+    .ok()?;
     let ct = std::fs::read_to_string(paths.cache_ct(file_path)).ok()?;
     Some((plain, ct))
 }
@@ -32,12 +72,22 @@ pub fn cache_put(
     file_path: &str,
     plaintext: &[u8],
     ciphertext: &str,
+    epoch_secret: &[u8],
+    group_id: &[u8],
+    epoch: u64,
 ) -> anyhow::Result<()> {
     let p_plain = paths.cache_plain(file_path);
     if let Some(parent) = p_plain.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&p_plain, plaintext)?;
+    let key = cache_key(epoch_secret, group_id, file_path, epoch);
+    let aad = cache_aad(group_id, file_path, epoch);
+    let (nonce, enc) = crate::crypto::aead_encrypt(&key, plaintext, &aad)?;
+    let mut buf = Vec::with_capacity(CACHE_MAGIC.len() + nonce.len() + enc.len());
+    buf.extend_from_slice(CACHE_MAGIC);
+    buf.extend_from_slice(&nonce);
+    buf.extend_from_slice(&enc);
+    std::fs::write(&p_plain, buf)?;
     crate::paths::set_mode_0600(&p_plain);
     std::fs::write(paths.cache_ct(file_path), ciphertext)?;
     Ok(())
@@ -119,7 +169,7 @@ fn clean_with_ctx(
     plaintext: &[u8],
     paths: &MlsGitPaths,
 ) -> anyhow::Result<Vec<u8>> {
-    let cached = cache_get(paths, file_path);
+    let cached = cache_get(paths, file_path, &ctx.epoch_secret, &ctx.group_id, ctx.epoch);
 
     // Check the current index blob first so racy-git stat ties and branch switches return
     // the exact existing ciphertext verbatim (avoiding phantom `M <file>` in `git status`)
@@ -133,13 +183,13 @@ fn clean_with_ctx(
         if let Ok(index_plain) = decrypt_with_ctx(ctx, file_path, &index_ct) {
             if index_plain == plaintext {
                 if let Ok(ct_str) = std::str::from_utf8(&index_ct) {
-                    let _ = cache_put(paths, file_path, plaintext, ct_str);
+                    let _ = cache_put(paths, file_path, plaintext, ct_str, &ctx.epoch_secret, &ctx.group_id, ctx.epoch);
                 }
                 return Ok(index_ct);
             }
             if let Ok(old_ct_str) = std::str::from_utf8(&index_ct) {
                 let ciphertext = encrypt_next(ctx, file_path, &index_plain, old_ct_str, plaintext)?;
-                cache_put(paths, file_path, plaintext, &ciphertext)?;
+                cache_put(paths, file_path, plaintext, &ciphertext, &ctx.epoch_secret, &ctx.group_id, ctx.epoch)?;
                 return Ok(ciphertext.into_bytes());
             }
         }
@@ -150,7 +200,7 @@ fn clean_with_ctx(
         Some((old_plain, old_ct)) => encrypt_next(ctx, file_path, &old_plain, &old_ct, plaintext)?,
         None => delta::encrypt_full(plaintext, &ctx.epoch_secret, &ctx.group_id, file_path, ctx.epoch)?,
     };
-    cache_put(paths, file_path, plaintext, &ciphertext)?;
+    cache_put(paths, file_path, plaintext, &ciphertext, &ctx.epoch_secret, &ctx.group_id, ctx.epoch)?;
     Ok(ciphertext.into_bytes())
 }
 
@@ -188,7 +238,7 @@ fn smudge_with_ctx(
         }
         Err(err) => return Err(err),
     };
-    cache_put(paths, file_path, &plaintext, std::str::from_utf8(ciphertext)?)?;
+    cache_put(paths, file_path, &plaintext, std::str::from_utf8(ciphertext)?, &ctx.epoch_secret, &ctx.group_id, ctx.epoch)?;
     Ok(plaintext)
 }
 
@@ -275,7 +325,7 @@ pub fn merge_driver(
 
     if output.status.success() {
         let ct = delta::encrypt_full(&output.stdout, &ctx.epoch_secret, &ctx.group_id, repo_file_path, ctx.epoch)?;
-        cache_put(paths, repo_file_path, &output.stdout, &ct)?;
+        cache_put(paths, repo_file_path, &output.stdout, &ct, &ctx.epoch_secret, &ctx.group_id, ctx.epoch)?;
         std::fs::write(ours_path, ct.as_bytes())?;
         Ok(true)
     } else if output.status.code().is_some_and(|c| c > 0 && c < 128) {

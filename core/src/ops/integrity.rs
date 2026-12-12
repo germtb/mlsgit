@@ -450,9 +450,54 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
     Ok(())
 }
 
+/// Validate that a commit's message is a valid `mlsgit:box:` envelope (or single-line Git auto-merge subject).
+fn validate_commit_message(
+    unsigned_payload: &[u8],
+    expected_group_id: &str,
+    expected_sender_id: Option<&str>,
+) -> anyhow::Result<()> {
+    if let Some(msg_pos) = unsigned_payload.windows(2).position(|w| w == b"\n\n") {
+        let msg = std::str::from_utf8(&unsigned_payload[msg_pos + 2..])
+            .unwrap_or("")
+            .trim();
+        let is_git_auto_merge = !msg.contains('\n')
+            && (msg.starts_with("Merge branch '")
+                || msg.starts_with("Merge remote-tracking branch '")
+                || msg.starts_with("Merge pull request #")
+                || msg.starts_with("Merge tag '"));
+        if let Some(env) = msg.strip_prefix(super::hooks::COMMIT_MSG_PREFIX) {
+            super::session::validate_box_envelope_for_sender(
+                env.trim().as_bytes(),
+                expected_group_id,
+                expected_sender_id,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!("mlsgit blocked commit with invalid encrypted commit message: {}", e)
+            })?;
+        } else if !is_git_auto_merge
+            && !msg.starts_with(&format!("Revert \"{}", super::hooks::COMMIT_MSG_PREFIX))
+        {
+            anyhow::bail!(
+                "mlsgit blocked plaintext commit message (run `git commit` without `--no-verify` so the commit-msg hook encrypts it)"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Stateless audit for CI / bare Git servers (no private keys needed).
-/// Validates `refs/mlsgit/epoch` signatures/chain and verifies all content blobs + Merkle roots.
 pub fn audit(root: &Path, rev_or_range: &str, full_history: bool) -> anyhow::Result<usize> {
+    audit_with_pins(root, rev_or_range, full_history, None, None)
+}
+
+/// Stateless audit with optional external CI trust anchors (`--expect-group-id`, `--expect-genesis`).
+pub fn audit_with_pins(
+    root: &Path,
+    rev_or_range: &str,
+    full_history: bool,
+    expect_group_id: Option<&str>,
+    expect_genesis: Option<&str>,
+) -> anyhow::Result<usize> {
     let shas: Vec<String> = if rev_or_range.contains("..") || full_history {
         git::git_run(root, &["rev-list", rev_or_range])
             .map_err(|_| {
@@ -483,15 +528,41 @@ pub fn audit(root: &Path, rev_or_range: &str, full_history: bool) -> anyhow::Res
         return Ok(0);
     }
 
-    // Verify `refs/mlsgit/epoch` control-plane signature chain + pinned `genesis_oid` and extract
-    // authenticated public Ed25519 rosters + plaintext allowlist (zero private keys needed!).
     let cfg_blob = git::show_rev_blob(root, &shas[0], ".mlsgit/config.toml")
         .map_err(|_| anyhow::anyhow!("audit failed: missing .mlsgit/config.toml on {}", &shas[0][..8.min(shas[0].len())]))?;
     let cfg = RepoConfig::parse_bytes(&cfg_blob)?;
+    if let Some(exp_gid) = expect_group_id.filter(|s| !s.is_empty()) {
+        if cfg.group_id != exp_gid {
+            anyhow::bail!(
+                "audit failed: .mlsgit/config.toml group_id '{}' does not match --expect-group-id '{}'",
+                cfg.group_id,
+                exp_gid
+            );
+        }
+    }
+    let pinned_genesis = match expect_genesis.filter(|s| !s.is_empty()) {
+        Some(exp_gen) => {
+            if !cfg.genesis_oid.is_empty() && cfg.genesis_oid != exp_gen {
+                anyhow::bail!(
+                    "audit failed: .mlsgit/config.toml genesis_oid '{}' does not match --expect-genesis '{}'",
+                    cfg.genesis_oid,
+                    exp_gen
+                );
+            }
+            exp_gen
+        }
+        None => {
+            if cfg.genesis_oid.is_empty() {
+                anyhow::bail!(
+                    "audit failed: .mlsgit/config.toml is missing required genesis_oid (refusing unpinned control plane)"
+                );
+            }
+            cfg.genesis_oid.as_str()
+        }
+    };
     let gid = cfg.group_id_bytes()?;
-    let genesis = Some(cfg.genesis_oid.as_str()).filter(|s| !s.is_empty());
     let epoch_chain = match epoch_log::latest_epoch_ref(root) {
-        Some(tip) => epoch_log::verify_epoch_chain(root, &tip, &gid, genesis)?,
+        Some(tip) => epoch_log::verify_epoch_chain(root, &tip, &gid, Some(pinned_genesis))?,
         None => {
             anyhow::bail!(
                 "audit failed: missing refs/mlsgit/epoch (fetch it in CI with: git fetch origin refs/mlsgit/epoch:refs/mlsgit/epoch)"
@@ -542,6 +613,8 @@ pub fn audit(root: &Path, rev_or_range: &str, full_history: bool) -> anyhow::Res
             )
             .map_err(|e| anyhow::anyhow!("audit failed on {}: {}", short, e))?;
         }
+        validate_commit_message(&parsed.unsigned_payload, &cfg.group_id, None)
+            .map_err(|e| anyhow::anyhow!("audit failed on {}: {}", short, e))?;
         let (computed_root, content_count) =
             inspect_tree(root, &parsed.tree, TreeValidation::Stateless)
                 .map_err(|e| anyhow::anyhow!("audit failed on {}: {}", short, e))?;

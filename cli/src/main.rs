@@ -101,6 +101,12 @@ enum Commands {
         /// Scan full reachable commit ancestry (catches pre-init plaintext commits)
         #[arg(long)]
         history: bool,
+        /// External CI trust pin: require `.mlsgit/config.toml` group_id to match this base64 string
+        #[arg(long)]
+        expect_group_id: Option<String>,
+        /// External CI trust pin: require `refs/mlsgit/epoch` genesis C_0 OID to match this SHA
+        #[arg(long)]
+        expect_genesis: Option<String>,
     },
     /// Fetch remote, process new MLS commits, pull, verify, and decrypt
     Sync,
@@ -213,9 +219,19 @@ fn main() -> anyhow::Result<()> {
         Commands::Verify { rev, json } => {
             mlsgit_core::ops::integrity::verify_revision(&root, &rev, true, json)
         }
-        Commands::Audit { rev_range, history } => {
-            mlsgit_core::ops::integrity::audit(&root, &rev_range, history).map(|_| ())
-        }
+        Commands::Audit {
+            rev_range,
+            history,
+            expect_group_id,
+            expect_genesis,
+        } => mlsgit_core::ops::integrity::audit_with_pins(
+            &root,
+            &rev_range,
+            history,
+            expect_group_id.as_deref(),
+            expect_genesis.as_deref(),
+        )
+        .map(|_| ()),
         Commands::Sync => mlsgit_core::ops::session::sync(&root),
         Commands::Log { args } => mlsgit_core::ops::session::log(&root, &args),
         Commands::Rebase { args } => mlsgit_core::ops::session::rebase(&root, &args),
