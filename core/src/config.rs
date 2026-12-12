@@ -64,6 +64,9 @@ pub struct LocalIdentity {
     pub evicted_at_epoch: Option<u64>,
     #[serde(default)]
     pub max_verified_epoch: u64,
+    /// Last verified `main` HEAD commit OID (blocks within-epoch rollback on `main`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_verified_main_oid: String,
 }
 
 impl LocalIdentity {

@@ -310,6 +310,15 @@ pub fn merge_driver(
     let tmp_base = tmp_dir.join(format!("{tag}.base"));
     let tmp_ours = tmp_dir.join(format!("{tag}.ours"));
     let tmp_theirs = tmp_dir.join(format!("{tag}.theirs"));
+    struct MergeTmpGuard([std::path::PathBuf; 3]);
+    impl Drop for MergeTmpGuard {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    let tmp_guard = MergeTmpGuard([tmp_base.clone(), tmp_ours.clone(), tmp_theirs.clone()]);
     for (p, data) in [(&tmp_base, &base_pt), (&tmp_ours, &ours_pt), (&tmp_theirs, &theirs_pt)] {
         std::fs::write(p, data)?;
         crate::keychain::set_owner_only(p);
@@ -321,9 +330,7 @@ pub fn merge_driver(
         .arg(&tmp_base)
         .arg(&tmp_theirs)
         .output()?;
-    let _ = std::fs::remove_file(&tmp_base);
-    let _ = std::fs::remove_file(&tmp_ours);
-    let _ = std::fs::remove_file(&tmp_theirs);
+    drop(tmp_guard);
 
     if output.status.success() {
         let ct = delta::encrypt_full(&output.stdout, &ctx.epoch_secret, &ctx.group_id, repo_file_path, ctx.epoch)?;

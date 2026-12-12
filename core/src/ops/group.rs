@@ -69,6 +69,7 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
         keychain_account,
         evicted_at_epoch: None,
         max_verified_epoch: epoch,
+        last_verified_main_oid: String::new(),
     }
     .write(&paths.identity_toml())?;
     paths.pin_local_group_id(&config.group_id)?;
@@ -160,6 +161,15 @@ pub fn join(root: &Path, name: Option<&str>, expect_member_fp: Option<&str>) -> 
         join_phase1(root, &paths, name)
     } else {
         let identity = LocalIdentity::read(&paths.identity_toml())?;
+        // Allow previously evicted/removed members to cleanly re-join with `--name`!
+        if identity.evicted_at_epoch.is_some() {
+            let name = name.ok_or_else(|| {
+                anyhow::anyhow!("you were removed from this group; pass `--name <name>` to request re-joining")
+            })?;
+            let _ = std::fs::remove_file(paths.mls_sqlite());
+            let _ = std::fs::remove_file(paths.identity_toml());
+            return join_phase1(root, &paths, name);
+        }
         if !identity.group_id.is_empty() {
             if !paths.gpg_wrapper().exists() {
                 return super::session::attach(root);
@@ -193,6 +203,7 @@ fn join_phase1(root: &Path, paths: &MlsGitPaths, name: &str) -> anyhow::Result<(
         keychain_account,
         evicted_at_epoch: None,
         max_verified_epoch: 0,
+        last_verified_main_oid: String::new(),
     }
     .write(&paths.identity_toml())?;
 
@@ -276,6 +287,12 @@ fn join_phase2(
                 expected_fp
             );
         }
+    } else {
+        eprintln!(
+            "mlsgit warning: --expect-member-fp omitted (TOFU); verify welcomer '{}' fp {} out-of-band",
+            welcome_sender.name,
+            short_fingerprint(&welcome_sender.signature_key)
+        );
     }
     if group.group_id().as_slice() != config_gid.as_slice() {
         drop(group);

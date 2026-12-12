@@ -153,6 +153,11 @@ pub fn build_and_write_epoch_commit(
         Some(p) => hash_meta_bytes(&git::show_rev_blob(root, p, "epoch_meta.json")?),
         None => Vec::new(),
     };
+    let chain_before = parent_oid
+        .and_then(|p| verify_epoch_chain(root, p, group_id, None).ok())
+        .unwrap_or_default();
+    let prev_epoch = chain_before.last().map(|(_, m)| m.epoch).unwrap_or(0);
+    let prev_roster = chain_before.last().map(|(_, m)| m.roster.as_slice()).unwrap_or(&[]);
     let welcome_bytes = welcome_mls.map(|(_, b)| b);
     let mut meta = EpochMeta {
         v: PROTOCOL_VERSION,
@@ -166,7 +171,7 @@ pub fn build_and_write_epoch_commit(
         roster,
         welcomed_member_id: welcome_mls.map(|(m, _)| m.to_string()),
         collab_checkpoints: snapshot_collab_checkpoints(root),
-        branch_checkpoints: snapshot_branch_checkpoints(root),
+        branch_checkpoints: snapshot_branch_checkpoints(root, group_id, &chain_before, prev_epoch, prev_roster),
         sig: Vec::new(),
     };
     let payload = meta.signing_payload_for_blobs(
@@ -656,7 +661,14 @@ pub fn snapshot_collab_checkpoints(root: &Path) -> BTreeMap<String, String> {
     )
 }
 
-pub fn snapshot_branch_checkpoints(root: &Path) -> BTreeMap<String, String> {
+pub fn snapshot_branch_checkpoints(
+    root: &Path,
+    group_id: &[u8],
+    chain: &[(String, EpochMeta)],
+    live_epoch: u64,
+    live_roster: &[ArchivedMember],
+) -> BTreeMap<String, String> {
+    let expected_gid = B64.encode(group_id);
     snapshot_refs_ff(
         root,
         &["refs/remotes/origin/", "refs/heads/"],
@@ -665,13 +677,29 @@ pub fn snapshot_branch_checkpoints(root: &Path) -> BTreeMap<String, String> {
                 .strip_prefix("refs/remotes/origin/")
                 .or_else(|| refname.strip_prefix("refs/heads/"))?;
             if name == "HEAD" || name.starts_with("welcome/") { return None; }
-            let has_seal = git::cat_file_commit(root, oid)
-                .ok()
-                .and_then(|b| mlsgit_tcb::seal::parse_git_commit(&b).ok())
-                .and_then(|p| p.gpgsig)
-                .and_then(|a| mlsgit_tcb::seal::CommitSeal::from_pgp_armor(&a).ok())
-                .is_some();
-            has_seal.then(|| name.to_string())
+            // Bug B fix: cryptographically verify CommitSeal (group_id, parents, real Ed25519 sig)
+            // directly in-memory without re-acquiring `sync.lock`!
+            let raw = git::cat_file_commit(root, oid).ok()?;
+            let parsed = mlsgit_tcb::seal::parse_git_commit(&raw).ok()?;
+            let armor = parsed.gpgsig.as_deref()?;
+            let seal = mlsgit_tcb::seal::CommitSeal::from_pgp_armor(armor).ok()?;
+            if seal.v != PROTOCOL_VERSION || seal.group_id != expected_gid || seal.parents != parsed.parents {
+                return None;
+            }
+            if !chain.is_empty() {
+                crate::ops::integrity::verify_commit_seal_sig(
+                    root,
+                    oid,
+                    group_id,
+                    &seal,
+                    &parsed.unsigned_payload,
+                    chain,
+                    live_epoch,
+                    live_roster,
+                )
+                .ok()?;
+            }
+            Some(name.to_string())
         },
     )
 }

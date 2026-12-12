@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::path::Path;
 
 use aes_gcm::aead::{Aead, Payload};
-use aes_gcm::{Aes256Gcm, KeyInit, Nonce as GcmNonce};
+use aes_gcm::KeyInit;
 use aes_gcm_siv::{Aes256GcmSiv, Nonce as SivNonce};
 use hkdf::Hkdf;
 use openmls::prelude::tls_codec::{Deserialize, Serialize as TlsSerialize};
@@ -20,9 +20,7 @@ use crate::keychain::StorageKey;
 
 pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
 pub const EPOCH_SECRET_LABEL: &str = "mlsgit-epoch-secret";
-const SQLITE_MAGIC_V1: &[u8; 5] = b"MLSE1";
 const SQLITE_MAGIC_V2: &[u8; 5] = b"MLSE2";
-const SQLITE_AAD_V1: &[u8] = b"mlsgit-sqlite-v1";
 const SQLITE_AAD_V2: &[u8] = b"mlsgit-sqlite-v2";
 
 thread_local! {
@@ -119,20 +117,6 @@ impl Codec for EncryptedJsonCodec {
                         Payload {
                             msg: ct,
                             aad: SQLITE_AAD_V2,
-                        },
-                    )
-                    .map_err(|_| {
-                        CodecError("failed to decrypt MLS SQLite entry (wrong keychain key)".into())
-                    })
-            } else if magic == SQLITE_MAGIC_V1 {
-                let cipher = Aes256Gcm::new_from_slice(&master[..])
-                    .map_err(|e| CodecError(format!("AES key error: {}", e)))?;
-                cipher
-                    .decrypt(
-                        GcmNonce::from_slice(nonce),
-                        Payload {
-                            msg: ct,
-                            aad: SQLITE_AAD_V1,
                         },
                     )
                     .map_err(|_| {

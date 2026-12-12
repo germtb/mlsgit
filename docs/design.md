@@ -163,7 +163,7 @@ Local `$GIT_DIR/info/attributes` (non-overridable by tracked `.gitattributes`) l
 1. **Epoch secret** (32 bytes, per MLS epoch `E`):
    `epoch_secret[E] = MlsGroup::export_secret("mlsgit-epoch-secret", &[], 32)`
 2. **Per-file key:** `HKDF-SHA256(ikm=epoch_secret[E], salt=file_path, info="mlsgit-file-key" || lp(group_id) || E_be64)`
-3. **Backward key ladder (`prev_key.enc`):** `HKDF-SHA256(ikm=epoch_secret[E], salt=group_id, info="mlsgit-prev-epoch-key-v1" || E_be64 || lp(prev_auth))`
+3. **Backward key ladder (`prev_key.enc`):** `HKDF-SHA256(ikm=epoch_secret[E], salt=group_id, info="mlsgit-prev-key-v1" || E_be64)` with `prev_epoch_authenticator` bound in AEAD AAD.
 4. **Standalone `box` key:** `HKDF-SHA256(ikm=epoch_secret[E], salt=context, info="mlsgit-box-key-v2" || lp(group_id) || lp(sender_id) || E_be64)` (sender-separated AES-GCM nonce space).
 
 ### Ciphertext Chain Format (`SGitChar`)
@@ -174,7 +174,7 @@ Blocks are URL-safe base64 JSON separated by `\n---MLSGIT-DELTA---\n`:
 { "v": 1, "kind": "base|delta|binary", "path": "src/main.rs", "epoch": 3, "seq": 1, "prev": "<sha256-hex>", "iv": "...", "ct": "..." }
 ```
 
-- **AEAD AAD:** `"mlsgit-block\0" || v || kind || lp(group_id) || lp(file_path) || epoch_be64 || seq_be64 || prev_opt`.
+- **AEAD AAD:** `"mlsgit-block-v1\0" || v || kind || lp(group_id) || lp(file_path) || epoch_be64 || seq_be64 || prev_opt`.
 - **Mandatory hash chaining:** Every `seq > 0` delta MUST carry `prev = SHA-256(previous_block_wire_bytes)` (validated in both `decode_block` and `validate_wire_fields`, defeating cross-branch delta splicing).
 - **UTF-8 text files:** base block + appended exact char-level `EditOp` deltas (`similar`), compacted after `compaction_threshold` deltas; hard 64 MiB output cap.
 - **Binary files (non-UTF-8):** encrypted whole as `kind = "binary", seq = 0`.
@@ -186,8 +186,8 @@ Blocks are URL-safe base64 JSON separated by `\n---MLSGIT-DELTA---\n`:
 
 Mirrors `sgit`'s `MerkleDAG(f_ct, f_acs)` embedded in every commit's `gpgsig` header (`CommitSeal` v2, `#[serde(deny_unknown_fields)]`, strict Ed25519 `verify_strict`) via `commit.gpgsign = true` + `gpg.program`:
 
-- **Content leaves:** `SHA-256(0x00 || 0x01 || lp(path) || lp(mode) || SHA-256(ciphertext_blob))`
-- **Metadata leaves** (strict hardcoded whitelist: `.mlsgit/{config.toml,.gitattributes,README.md}`, `.gitattributes`, `.gitignore`): `SHA-256(0x00 || 0x02 || lp(path) || lp(mode) || SHA-256(blob))`
+- **Content leaves:** `SHA-256(0x00 || 0x01 || lp("mode:path") || SHA-256(ciphertext_blob))`
+- **Metadata leaves** (strict hardcoded whitelist: `.mlsgit/{config.toml,.gitattributes,README.md}`, `.gitattributes`, `.gitignore`): `SHA-256(0x00 || 0x02 || lp("mode:path") || SHA-256(blob))`
 - **Internal nodes:** `SHA-256(0x01 || left || right)` (odd node duplicated).
 - **Commit-time airlock (`mlsgit filter gpg`):** Blocks plaintext files, plaintext commit messages (except exact Git auto-merge subjects), symlinks/submodules, and unwhitelisted `.mlsgit/*` files even on `git commit --no-verify`, `merge`, `rebase`, `cherry-pick`, and `amend`.
 - **Read-boundary protection:** `$GIT_DIR/info/attributes` overrides tracked `.gitattributes`, and `post-checkout` / `post-rewrite` hooks run `mlsgit verify HEAD`.

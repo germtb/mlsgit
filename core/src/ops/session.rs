@@ -76,11 +76,15 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
 struct StatusJson {
     initialized: bool,
     group_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    genesis_oid: Option<String>,
     status: &'static str,
     member_id: Option<String>,
     name: Option<String>,
     fingerprint: Option<String>,
     epoch: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    epoch_authenticator: Option<String>,
     repo_epoch: Option<u64>,
     members: Option<usize>,
 }
@@ -95,11 +99,13 @@ pub fn status(root: &Path, json: bool) -> anyhow::Result<()> {
                 serde_json::to_string(&StatusJson {
                     initialized: false,
                     group_id: None,
+                    genesis_oid: None,
                     status: "uninitialized",
                     member_id: None,
                     name: None,
                     fingerprint: None,
                     epoch: None,
+                    epoch_authenticator: None,
                     repo_epoch: None,
                     members: None,
                 })?
@@ -111,6 +117,7 @@ pub fn status(root: &Path, json: bool) -> anyhow::Result<()> {
     }
     let config = RepoConfig::read(&paths.config_toml())?;
     let repo_latest = crate::filter::latest_repo_epoch(&paths);
+    let genesis_opt = (!config.genesis_oid.is_empty()).then_some(config.genesis_oid.clone());
 
     if !paths.identity_toml().exists() {
         if json {
@@ -119,11 +126,13 @@ pub fn status(root: &Path, json: bool) -> anyhow::Result<()> {
                 serde_json::to_string(&StatusJson {
                     initialized: true,
                     group_id: Some(config.group_id),
+                    genesis_oid: genesis_opt,
                     status: "not_member",
                     member_id: None,
                     name: None,
                     fingerprint: None,
                     epoch: None,
+                    epoch_authenticator: None,
                     repo_epoch: Some(repo_latest),
                     members: None,
                 })?
@@ -158,11 +167,13 @@ pub fn status(root: &Path, json: bool) -> anyhow::Result<()> {
                 serde_json::to_string(&StatusJson {
                     initialized: true,
                     group_id: Some(config.group_id),
+                    genesis_oid: genesis_opt,
                     status: st,
                     member_id: Some(identity.member_id),
                     name: Some(identity.name),
                     fingerprint: Some(pk_fp),
                     epoch: identity.evicted_at_epoch,
+                    epoch_authenticator: None,
                     repo_epoch: Some(repo_latest),
                     members: None,
                 })?
@@ -192,30 +203,38 @@ pub fn status(root: &Path, json: bool) -> anyhow::Result<()> {
     let group = mls::load_group(&provider, &gid)?;
     let local_ep = group.epoch().as_u64();
     let members = mls::roster(&group)?.len();
+    let auth_hex = crate::crypto::hex_encode(&mls::tree_hash(&group));
+    let genesis_opt = (!config.genesis_oid.is_empty()).then_some(config.genesis_oid.clone());
     if json {
         println!(
             "{}",
             serde_json::to_string(&StatusJson {
                 initialized: true,
                 group_id: Some(config.group_id),
+                genesis_oid: genesis_opt,
                 status: "active",
                 member_id: Some(identity.member_id),
                 name: Some(identity.name),
                 fingerprint: Some(pk_fp),
                 epoch: Some(local_ep),
+                epoch_authenticator: Some(auth_hex),
                 repo_epoch: Some(repo_latest),
                 members: Some(members),
             })?
         );
     } else {
-        println!("Group ID: {}", config.group_id);
-        println!("Member:   {} ({})", identity.name, identity.member_id);
-        println!("Key fp:   {}", pk_fp);
-        println!("Status:   active (OS Keychain)");
-        println!("Epoch:    {} (repo on disk: {})", local_ep, repo_latest);
-        println!("Members:  {}", members);
+        println!("Group ID:  {}", config.group_id);
+        if let Some(ref g) = genesis_opt {
+            println!("Genesis:   {}", g);
+        }
+        println!("Member:    {} ({})", identity.name, identity.member_id);
+        println!("Key fp:    {}", pk_fp);
+        println!("Status:    active (OS Keychain)");
+        println!("Epoch:     {} (repo on disk: {})", local_ep, repo_latest);
+        println!("Auth hash: {}", &auth_hex[..32.min(auth_hex.len())]);
+        println!("Members:   {}", members);
         if repo_latest > local_ep {
-            println!("  Next:   run `mlsgit sync` (or `git pull`) to apply newer epochs");
+            println!("  Next:    run `mlsgit sync` (or `git pull`) to apply newer epochs");
         }
     }
     Ok(())

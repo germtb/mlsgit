@@ -373,12 +373,33 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
         .as_deref()
         .is_some_and(|m| git::get_current_branch(root).ok().as_deref() == Some(m));
 
-    if rev == "HEAD" && on_main && seal.epoch < identity.max_verified_epoch {
-        anyhow::bail!(
-            "epoch rollback detected: HEAD is signed at epoch {}, local state already verified epoch {}",
-            seal.epoch,
-            identity.max_verified_epoch
-        );
+    if rev == "HEAD" && on_main {
+        if seal.epoch < identity.max_verified_epoch {
+            anyhow::bail!(
+                "epoch rollback detected: HEAD is signed at epoch {}, local state already verified epoch {}",
+                seal.epoch,
+                identity.max_verified_epoch
+            );
+        }
+        // Bug C fix: block within-epoch rollback on `main` (require HEAD to be a descendant of last verified main OID).
+        if !identity.last_verified_main_oid.is_empty() {
+            let head_oid = git::head_commit(root);
+            if !head_oid.is_empty()
+                && head_oid != identity.last_verified_main_oid
+                && git::git_run(root, &["cat-file", "-e", &identity.last_verified_main_oid]).is_ok()
+                && git::git_run(
+                    root,
+                    &["merge-base", "--is-ancestor", &identity.last_verified_main_oid, &head_oid],
+                )
+                .is_err()
+            {
+                anyhow::bail!(
+                    "within-epoch rollback detected on main: HEAD {} is NOT a descendant of last verified main commit {}",
+                    &head_oid[..8.min(head_oid.len())],
+                    &identity.last_verified_main_oid[..8.min(identity.last_verified_main_oid.len())]
+                );
+            }
+        }
     }
     if seal.group_id != config.group_id {
         anyhow::bail!("seal group_id mismatch: commit={}, local={}", seal.group_id, config.group_id);
@@ -409,7 +430,7 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
         group.epoch().as_u64(),
         &live_roster,
     )?;
-    validate_commit_message(&parsed.unsigned_payload, &config.group_id, None)?;
+    validate_commit_message(&parsed.unsigned_payload, &config.group_id, Some(&seal.author_id))?;
 
     let (computed_root, content_count) =
         inspect_tree(root, &parsed.tree, TreeValidation::Full(&ctx))?;
@@ -424,9 +445,20 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
         );
     }
 
-    if rev == "HEAD" && on_main && seal.epoch > identity.max_verified_epoch {
-        identity.max_verified_epoch = seal.epoch;
-        let _ = identity.write(&paths.identity_toml());
+    if rev == "HEAD" && on_main {
+        let head_oid = git::head_commit(root);
+        let mut dirty = false;
+        if seal.epoch > identity.max_verified_epoch {
+            identity.max_verified_epoch = seal.epoch;
+            dirty = true;
+        }
+        if !head_oid.is_empty() && identity.last_verified_main_oid != head_oid {
+            identity.last_verified_main_oid = head_oid;
+            dirty = true;
+        }
+        if dirty {
+            let _ = identity.write(&paths.identity_toml());
+        }
     }
     if json {
         println!(
@@ -475,9 +507,28 @@ fn validate_commit_message(
             .map_err(|e| {
                 anyhow::anyhow!("mlsgit blocked commit with invalid encrypted commit message: {}", e)
             })?;
-        } else if !is_git_auto_merge
-            && !msg.starts_with(&format!("Revert \"{}", super::hooks::COMMIT_MSG_PREFIX))
-        {
+        } else if let Some(rest) = msg.strip_prefix(&format!("Revert \"{}", super::hooks::COMMIT_MSG_PREFIX)) {
+            // Bug D2 fix: strictly validate inner `box` envelope (on first line before closing `"`)
+            // and forbid arbitrary plaintext trailer!
+            let (first_line, tail) = rest.split_once('\n').unwrap_or((rest, ""));
+            let Some(inner_env) = first_line.trim_end().strip_suffix('"') else {
+                anyhow::bail!("mlsgit blocked malformed Revert commit message");
+            };
+            super::session::validate_box_envelope_for_sender(
+                inner_env.trim().as_bytes(),
+                expected_group_id,
+                None,
+            )?;
+            let tail_trim = tail.trim();
+            let valid_tail = tail_trim.is_empty()
+                || tail_trim
+                    .strip_prefix("This reverts commit ")
+                    .and_then(|s| s.strip_suffix('.'))
+                    .is_some_and(|sha| mlsgit_tcb::seal::is_valid_git_oid_bytes(sha.as_bytes()));
+            if !valid_tail {
+                anyhow::bail!("mlsgit blocked plaintext content appended to Revert commit message");
+            }
+        } else if !is_git_auto_merge {
             anyhow::bail!(
                 "mlsgit blocked plaintext commit message (run `git commit` without `--no-verify` so the commit-msg hook encrypts it)"
             );
