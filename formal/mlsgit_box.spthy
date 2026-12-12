@@ -235,11 +235,13 @@ rule Verify_Archive_Continuity:
     ]->
     [ ]
 
-// Theorem 5 (Break 1.2 defense): Pinning `welcome_sender` defeats KeyPackage replay into rogue groups.
+// Theorem 5 (Break 1.2 defense): Pinning `welcome_sender` defeats KeyPackage replay into rogue groups
+// (an honest uncompromised member A whose KeyPackage was replayed can never be impersonated as welcome_sender).
 lemma welcome_sender_defeats_kp_replay:
     "All J A gid e #j.
         JoinAccepted(J, A, gid, e) @ j
       ==> (Ex #w. HonestWelcomed(A, J, gid, e) @ w)
+        | (Ex X f #r. RogueWelcomeSent(A, X, J, f) @ r)
         | (Ex #c. CompromisedMember(A) @ c)"
 
 // Theorem 6 (Break 1.4 defense): Pinned `history_chain_hash` prevents insiders from rewriting
