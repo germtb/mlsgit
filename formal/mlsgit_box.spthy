@@ -200,11 +200,13 @@ rule Honest_Welcome_Send:
   --[ HonestWelcomed($A, $J, gid, e) ]->
     [ Out(<'welcome_gi', gid, e, $A, $J, sign(<'gi', gid, e, $A, $J>, ~skA)>) ]
 
-// Malicious server/attacker $M creates a rogue group replaying $A's public KeyPackage in the tree,
-// but MUST sign GroupInfo as $M (cannot forge $A's signature on GroupInfo).
+// Malicious server/attacker $M (distinct from $A) creates a rogue group replaying $A's public
+// KeyPackage in the tree, but MUST sign GroupInfo as $M (cannot forge $A's signature on GroupInfo).
 rule Rogue_Welcome_Replaying_A_KP:
     [ !PublicKP($A, ~kp_id, pkA), !Ltk($M, ~skM), !Pk($J, pkJ), Fr(~fake_e) ]
-  --[ RogueWelcomeSent($M, $A, $J, ~fake_e) ]->
+  --[ RogueWelcomeSent($M, $A, $J, ~fake_e)
+    , Neq($M, $A)
+    ]->
     [ Out(<'welcome_gi', 'gid', ~fake_e, $M, $J, sign(<'gi', 'gid', ~fake_e, $M, $J>, ~skM)>) ]
 
 // Joiner $J verifies `--expect-member-fp` strictly against `welcome_sender` ($expected = GroupInfo signer).
