@@ -257,9 +257,11 @@ pub fn install_git_config(root: &Path, binary: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Install pre-commit, commit-msg, pre-push, post-merge, post-checkout, and post-rewrite hooks.
+/// Install pre-commit, commit-msg, pre-push, post-merge, post-checkout, and post-rewrite hooks
+/// (worktree-safe via `paths.git_dir().join("hooks")`).
 pub fn install_hooks(root: &Path, binary: &str) -> anyhow::Result<()> {
-    let hooks_dir = root.join(".git").join("hooks");
+    let paths = crate::paths::MlsGitPaths::new(root);
+    let hooks_dir = paths.git_dir().join("hooks");
     if !hooks_dir.exists() {
         std::fs::create_dir_all(&hooks_dir)?;
     }

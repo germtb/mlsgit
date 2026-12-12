@@ -1,6 +1,8 @@
 use std::path::Path;
 use std::process::Command;
 
+use zeroize::Zeroizing;
+
 use crate::archive::EpochKeyArchive;
 use crate::config::{LocalIdentity, RepoConfig};
 use crate::delta;
@@ -13,7 +15,7 @@ use crate::paths::MlsGitPaths;
 pub struct FilterContext {
     pub group_id: Vec<u8>,
     pub epoch: u64,
-    pub epoch_secret: Vec<u8>,
+    pub epoch_secret: Zeroizing<Vec<u8>>,
     pub archive: EpochKeyArchive,
     pub compaction_threshold: usize,
     pub evicted_at: Option<u64>,
@@ -117,7 +119,7 @@ pub fn load_context(paths: &MlsGitPaths) -> anyhow::Result<FilterContext> {
     let (provider, group, identity, archive) =
         epoch_log::sync_locked(paths, &storage_key, &group_id, genesis, true)?;
     let epoch = group.epoch().as_u64();
-    let epoch_secret = mls::export_epoch_secret(&provider, &group)?;
+    let epoch_secret = Zeroizing::new(mls::export_epoch_secret(&provider, &group)?);
 
     Ok(FilterContext {
         group_id,

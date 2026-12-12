@@ -105,17 +105,20 @@ pub fn derive_file_key(
     key
 }
 
-/// Derive a 32-byte key for standalone signed+encrypted `mlsgit box` envelopes.
+/// Derive a sender-separated 32-byte key for standalone signed+encrypted `mlsgit box` envelopes
+/// (isolating each sender's AES-256-GCM nonce space within `(group_id, context, epoch)`).
 pub fn derive_box_key(
     epoch_secret: &[u8],
     group_id: &[u8],
     context: &str,
+    sender_id: &str,
     epoch: u64,
 ) -> [u8; AES_KEY_SIZE] {
     let hk = Hkdf::<Sha256>::new(Some(context.as_bytes()), epoch_secret);
-    let mut info = Vec::with_capacity(29 + group_id.len());
-    info.extend_from_slice(b"mlsgit-box-key-v1");
+    let mut info = Vec::with_capacity(36 + group_id.len() + sender_id.len());
+    info.extend_from_slice(b"mlsgit-box-key-v2");
     write_len_prefixed(&mut info, group_id);
+    write_len_prefixed(&mut info, sender_id.as_bytes());
     info.extend_from_slice(&epoch.to_be_bytes());
     let mut key = [0u8; AES_KEY_SIZE];
     hk.expand(&info, &mut key).expect("HKDF 32B expand");

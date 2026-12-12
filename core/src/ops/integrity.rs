@@ -409,6 +409,7 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
         group.epoch().as_u64(),
         &live_roster,
     )?;
+    validate_commit_message(&parsed.unsigned_payload, &config.group_id, None)?;
 
     let (computed_root, content_count) =
         inspect_tree(root, &parsed.tree, TreeValidation::Full(&ctx))?;

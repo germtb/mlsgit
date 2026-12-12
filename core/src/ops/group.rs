@@ -338,11 +338,9 @@ fn join_phase2(
         };
         anyhow::bail!("Join rejected: {}", reason);
     }
-    let _ = std::fs::remove_file(&db_bak);
-    epoch_log::save_archive_secrets(paths, &storage_key, &config_gid, &welcome_archive);
-
-    // Advance along any subsequent epochs after `welcomed_epoch` and persist local secret cache!
-    let (full_archive, _) = epoch_log::sync_and_resolve_archive(
+    // Advance along any subsequent epochs after `welcomed_epoch` BEFORE deleting `db_bak`
+    // (so any mid-join failure restores the unconsumed KeyPackage cleanly — Bug #6b!).
+    let (full_archive, _) = match epoch_log::sync_and_resolve_archive(
         root,
         paths,
         &storage_key,
@@ -350,7 +348,18 @@ fn join_phase2(
         &mut group,
         &config_gid,
         genesis,
-    )?;
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            drop(group);
+            drop(provider);
+            let _ = std::fs::copy(&db_bak, paths.mls_sqlite());
+            let _ = std::fs::remove_file(&db_bak);
+            return Err(err);
+        }
+    };
+    let _ = std::fs::remove_file(&db_bak);
+    epoch_log::save_archive_secrets(paths, &storage_key, &config_gid, &welcome_archive);
     epoch_log::save_archive_secrets(paths, &storage_key, &config_gid, &full_archive);
 
     let epoch = group.epoch().as_u64();

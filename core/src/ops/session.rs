@@ -412,7 +412,13 @@ pub fn box_message_chained(
     let st = super::open_group_state(root)?;
     let keys = mls::load_signing_keys(&st.provider, &st.identity.public_key_bytes()?)?;
 
-    let key = derive_box_key(&ctx.epoch_secret, &ctx.group_id, context, ctx.epoch);
+    let key = derive_box_key(
+        &ctx.epoch_secret,
+        &ctx.group_id,
+        context,
+        &st.identity.member_id,
+        ctx.epoch,
+    );
     let aad = box_aad(&ctx.group_id, ctx.epoch, context, &st.identity.member_id, true, prev);
     let padded = Zeroizing::new(pad_box_plaintext(plaintext)?);
     let (nonce, ct) = aead_encrypt(&key, &padded, &aad)?;
@@ -493,7 +499,11 @@ fn unbox_with_loaded_state(
         env.prev.as_deref(),
     );
     let sig_valid = verify_ed25519(&sender_sig_key, &box_sig_payload(&aad, &nonce, &ct), &sig)?;
-    let is_commit_msg = env.context == super::hooks::COMMIT_MSG_CONTEXT;
+    // Bug #3 fix: ONLY treat as commit-message context when the CALLER explicitly pinned
+    // `expected_context == Some(COMMIT_MSG_CONTEXT)` (e.g. `mlsgit log` verifying CommitSeal),
+    // NEVER from untrusted `env.context` on unpinned `mlsgit unbox --allow-removed`!
+    let is_commit_msg = expected_context == Some(super::hooks::COMMIT_MSG_CONTEXT)
+        && env.context == super::hooks::COMMIT_MSG_CONTEXT;
     // Pass RAW epoch-chain checkpoint records directly into Lean-verified `verify_unbox_decision`!
     let collab_steps = if !key_is_live && allow_removed && !is_commit_msg {
         let genesis = st.identity.verify_against_config(&st.config)?;
@@ -550,7 +560,7 @@ fn unbox_with_loaded_state(
         })?
     };
 
-    let key = derive_box_key(epoch_secret, &ctx.group_id, &env.context, env.epoch);
+    let key = derive_box_key(epoch_secret, &ctx.group_id, &env.context, &env.sender_id, env.epoch);
     let decrypted = aead_decrypt(&key, &nonce, &ct, &aad)
         .map_err(|_| anyhow::anyhow!("envelope AEAD decryption failed"))?;
     let raw = if env.pad {
@@ -606,7 +616,7 @@ pub fn log(root: &Path, args: &[String]) -> anyhow::Result<()> {
         let date = fields.next().unwrap_or("");
         let raw_msg = fields.next().unwrap_or("").trim();
 
-        let (display_author, display_msg) =
+        let (display_author, display_msg, seal_badge) =
             if let Some(env) = raw_msg.strip_prefix(super::hooks::COMMIT_MSG_PREFIX) {
                 match &loaded {
                     Some((ctx, st, chain, live_roster)) => {
@@ -641,29 +651,30 @@ pub fn log(root: &Path, args: &[String]) -> anyhow::Result<()> {
                                         .ok()
                                     })
                                     .is_some();
-                                let badge = if seal_ok { "" } else { " [UNVERIFIED SEAL]" };
+                                let badge = if seal_ok { "" } else { "[UNVERIFIED SEAL] " };
                                 (
                                     format!(
                                         "{} ({}){}",
                                         m.sender_name,
                                         &m.sender_id[..8.min(m.sender_id.len())],
-                                        badge
+                                        if seal_ok { "" } else { " [UNVERIFIED SEAL]" }
                                     ),
                                     m.plaintext.unwrap_or_else(|| "<binary commit message>".to_string()),
+                                    badge,
                                 )
                             }
-                            Err(e) => (git_author.to_string(), format!("<unable to decrypt: {}>", e)),
+                            Err(e) => (git_author.to_string(), format!("<unable to decrypt: {}>", e), "[UNVERIFIED] "),
                         }
                     }
-                    None => (git_author.to_string(), "<unable to decrypt: no local MLS state>".to_string()),
+                    None => (git_author.to_string(), "<unable to decrypt: no local MLS state>".to_string(), ""),
                 }
             } else {
-                (git_author.to_string(), raw_msg.to_string())
+                (git_author.to_string(), raw_msg.to_string(), "")
             };
 
         if oneline {
             let subj = display_msg.lines().next().unwrap_or("");
-            println!("{} {}", &sha[..7.min(sha.len())], subj);
+            println!("{} {}{}", &sha[..7.min(sha.len())], seal_badge, subj);
         } else {
             println!("commit {}", sha);
             println!("Author: {}", display_author);

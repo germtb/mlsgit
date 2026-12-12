@@ -28,10 +28,10 @@ use crate::paths::MlsGitPaths;
 pub const EPOCH_REF: &str = "refs/mlsgit/epoch";
 pub const REMOTE_EPOCH_REF: &str = "refs/remotes/origin/mlsgit/epoch";
 
-/// Fetch `refs/mlsgit/epoch` from `origin` (strictly fast-forward — NO `+` force-fetch).
+/// Fetch `refs/mlsgit/epoch` from `origin` (strictly fast-forward — NO `+` force-fetch; logs failures).
 pub fn fetch_epoch_ref(root: &Path) {
     if crate::ops::has_origin(root) {
-        let _ = git::git_run(
+        if let Err(e) = git::git_run(
             root,
             &[
                 "fetch",
@@ -39,7 +39,16 @@ pub fn fetch_epoch_ref(root: &Path) {
                 "origin",
                 &format!("{}:{}", EPOCH_REF, REMOTE_EPOCH_REF),
             ],
-        );
+        ) {
+            let msg = e.to_string();
+            // Silence benign "couldn't find remote ref" on brand-new unpushed remotes; warn on real errors.
+            if !msg.contains("couldn't find remote ref") {
+                eprintln!(
+                    "mlsgit warning: failed to fetch {} from origin (possible rewrite or network error): {}",
+                    EPOCH_REF, msg
+                );
+            }
+        }
     }
 }
 
@@ -241,6 +250,12 @@ pub fn verify_epoch_chain(
         let meta: EpochMeta = serde_json::from_slice(&meta_raw)?;
         if meta.v != PROTOCOL_VERSION || meta.group_id != expected_gid_b64 {
             anyhow::bail!("epoch_meta.json version or group_id mismatch on {}", &oid[..8]);
+        }
+        if meta.secret_commitment.len() != 32 {
+            anyhow::bail!(
+                "epoch {} on refs/mlsgit/epoch is missing required 32-byte secret_commitment",
+                meta.epoch
+            );
         }
 
         let commit_mls = if idx == 0 {
@@ -692,9 +707,16 @@ pub fn sync_and_resolve_archive(
         if meta.epoch_authenticator != stepped_auth || meta_roster != stepped_roster {
             anyhow::bail!("OpenMLS state at epoch {} diverged from signed epoch_meta.json", meta.epoch);
         }
-        if let Ok(sec) = mls::export_epoch_secret(provider, group) {
-            save_local_secret(paths, storage_key, group_id, meta.epoch, &sec);
+        // Bug #1 fix: verify `meta.secret_commitment` against the REAL OpenMLS `export_epoch_secret`!
+        // Blocks a rogue insider from publishing a bogus commitment that would brick future joins.
+        let stepped_sec = mls::export_epoch_secret(provider, group)?;
+        if compute_secret_commitment(&stepped_sec, group_id, meta.epoch) != meta.secret_commitment {
+            anyhow::bail!(
+                "OpenMLS epoch {} secret_commitment mismatch in epoch_meta.json (rogue insider forged commitment!)",
+                meta.epoch
+            );
         }
+        save_local_secret(paths, storage_key, group_id, meta.epoch, &stepped_sec);
     }
 
     let local_epoch = group.epoch().as_u64();
@@ -711,6 +733,12 @@ pub fn sync_and_resolve_archive(
 
     let _ = git::git_run(root, &["update-ref", EPOCH_REF, local_oid]);
     let live_secret = mls::export_epoch_secret(provider, group)?;
+    if compute_secret_commitment(&live_secret, group_id, local_epoch) != local_meta.secret_commitment {
+        anyhow::bail!(
+            "local OpenMLS epoch {} secret_commitment mismatch in epoch_meta.json",
+            local_epoch
+        );
+    }
     let archive = unwrap_key_ladder(root, paths, storage_key, &chain, local_epoch, live_secret, group_id)?;
     Ok((archive, tip_epoch))
 }
@@ -803,33 +831,40 @@ pub fn snapshot_main_checkpoint(root: &Path) -> Option<String> {
     resolve_ref(root, "HEAD")
 }
 
-/// Snapshot current `refs/mlsgit/collab/*` tip OIDs (for `EpochMeta.collab_checkpoints`).
+/// Snapshot current `refs/mlsgit/collab/*` tip OIDs (preferring the fast-forward descendant between
+/// local and freshly fetched `refs/remotes/origin/mlsgit/collab/*` so stale local refs never shadow remote!).
 pub fn snapshot_collab_checkpoints(root: &Path) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
     if let Ok(out) = git::git_run(
         root,
         &[
             "for-each-ref",
             "--format=%(refname) %(objectname)",
-            "refs/mlsgit/collab/",
             "refs/remotes/origin/mlsgit/collab/",
+            "refs/mlsgit/collab/",
         ],
     ) {
         for line in out.lines().map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some((refname, oid)) = line.split_once(' ') {
-                let canonical = refname
-                    .strip_prefix("refs/remotes/origin/mlsgit/collab/")
-                    .map(|s| format!("refs/mlsgit/collab/{}", s))
-                    .unwrap_or_else(|| refname.to_string());
-                map.entry(canonical).or_insert_with(|| oid.to_string());
+            let Some((refname, oid)) = line.split_once(' ') else { continue };
+            let canonical = refname
+                .strip_prefix("refs/remotes/origin/mlsgit/collab/")
+                .map(|s| format!("refs/mlsgit/collab/{}", s))
+                .unwrap_or_else(|| refname.to_string());
+            if let Some(existing) = map.get(&canonical).cloned() {
+                if git::git_run(root, &["merge-base", "--is-ancestor", &existing, oid]).is_ok() {
+                    map.insert(canonical, oid.to_string());
+                }
+            } else {
+                map.insert(canonical, oid.to_string());
             }
         }
     }
     map
 }
 
-/// Snapshot all active branch tips (`refs/heads/*` and `refs/remotes/origin/*`, excluding `welcome/*`)
-/// so open PR / feature branches remain mergeable after `mlsgit update` or `mlsgit remove` (Break 5!).
+/// Snapshot all active VERIFIED branch tips (`refs/heads/*` and `refs/remotes/origin/*`, excluding `welcome/*`)
+/// so open PR / feature branches remain mergeable after `mlsgit update`/`remove` WITHOUT checkpointing
+/// unverified/unsigned server-injected branches!
 pub fn snapshot_branch_checkpoints(root: &Path) -> BTreeMap<String, String> {
     let mut map: BTreeMap<String, String> = BTreeMap::new();
     if let Ok(out) = git::git_run(
@@ -850,7 +885,16 @@ pub fn snapshot_branch_checkpoints(root: &Path) -> BTreeMap<String, String> {
             if name == "HEAD" || name.starts_with("welcome/") {
                 continue;
             }
-            // Prefer the fast-forward descendant if both local and origin/<branch> exist.
+            // Only checkpoint branches whose tip carries a valid `CommitSeal` armor (skip unsigned server branches).
+            let has_seal = git::cat_file_commit(root, oid)
+                .ok()
+                .and_then(|b| mlsgit_tcb::seal::parse_git_commit(&b).ok())
+                .and_then(|p| p.gpgsig)
+                .and_then(|a| mlsgit_tcb::seal::CommitSeal::from_pgp_armor(&a).ok())
+                .is_some();
+            if !has_seal {
+                continue;
+            }
             if let Some(existing) = map.get(name).cloned() {
                 if git::git_run(root, &["merge-base", "--is-ancestor", &existing, oid]).is_ok() {
                     map.insert(name.to_string(), oid.to_string());

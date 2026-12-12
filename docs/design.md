@@ -83,7 +83,7 @@ These are intentional protocol choices (not accidental gaps):
 
 ### Explicit Boundaries
 - **Metadata:** File paths, directory structure, branch names, Git author headers, timestamps, and approximate sizes remain visible to the Git host (commit messages and `mlsgit box` payloads are encrypted with `>=256B` power-of-two bucket padding; `SGitChar` file deltas are unpadded).
-- **Read boundary on raw `git pull`/`checkout`:** `mlsgit sync` verifies `origin/<main>` before fast-forwarding; raw `git pull`/`git checkout` invoke `smudge` before `post-merge`/`post-checkout` run `mlsgit verify HEAD`.
+- **Read boundary on `git pull`/`checkout`:** Use `mlsgit::<url>` remotes (`git-remote-mlsgit`) or `mlsgit sync` to verify `refs/mlsgit/epoch`, `CommitSeal`, and MerkleDAG *before* updating refs or smudging files to disk; raw `git pull`/`git checkout` on plain URLs invoke `smudge` before `post-merge`/`post-checkout` run `mlsgit verify HEAD`.
 - **Fresh unjoined clones:** Plaintext airlocks (`$GIT_DIR/info/attributes`, hooks, `gpg.program`, `<git_dir>/mlsgit/group_id`) activate once `mlsgit init`, `join`, or `attach` initializes a checkout.
 
 ---
@@ -149,7 +149,7 @@ Local `$GIT_DIR/info/attributes` (non-overridable by tracked `.gitattributes`) l
   cache/                    # local (plaintext, ciphertext) cache for delta computation
 ```
 
-- **At-rest encryption (`core/src/keychain.rs`):** `EncryptedJsonCodec` encrypts every SQLite key and value as `MLSE2 || nonce(12B) || AES-256-GCM-SIV(storage_key, nonce, json, AAD="mlsgit-sqlite-v2")` using real RFC 8452 `aes-gcm-siv`. `mlsgit` checks an optional `0600` client key agent at `${MLSGIT_HOME:-~/.mlsgit}/agent.sock` (`GET <account>\n` → `OK <hex>` / `LOCKED` fail-closed / `NOTFOUND` fallback) before falling back to the OS Keychain (`keyring` v4). Test-key env overrides (`MLSGIT_TEST_KEY_HEX`, `MLSGIT_MOCK_KEYCHAIN_DIR`) are compiled out of release builds.
+- **At-rest encryption (`core/src/keychain.rs`):** `EncryptedJsonCodec` encrypts every SQLite key and value as `MLSE2 || nonce(12B) || AES-256-GCM-SIV(storage_key, nonce, json, AAD="mlsgit-sqlite-v2")` using real RFC 8452 `aes-gcm-siv`, and `.git/mlsgit/cache/*.plain` is encrypted as `MLSC1` AES-256-GCM under per-file `HKDF(epoch_secret, path)`. `mlsgit` checks an optional `0600` client key agent at `${MLSGIT_HOME:-~/.mlsgit}/agent.sock` (`GET`/`PUT` → fails closed on `LOCKED` or `NOTFOUND` when reachable; falls back to OS Keychain only when `agent.sock` is absent). Test-key env overrides (`MLSGIT_TEST_KEY_HEX`, `MLSGIT_MOCK_KEYCHAIN_DIR`) are compiled out of release builds.
 - **Zero plaintext exceptions:** Every tracked content file is encrypted (no remote plaintext-allowlist downgrade surface). Only the strict hardcoded metadata whitelist (`.mlsgit/{config.toml,.gitattributes,README.md}`, `.gitattributes`, `.gitignore`) is unencrypted and hashed into `MerkleDAG` (`LeafKind::Meta`).
 - **Immutable backward key ladder & historical rosters (`refs/mlsgit/epoch`):** Each epoch commit `C_E` wraps `epoch_secret[E-1]` under `epoch_secret[E]` in `prev_key.enc` and signs `epoch_meta.json` (binding `prev_meta_hash`, `secret_commitment`, `roster`, `main_checkpoint`, `collab_checkpoints`, `commit.mls`, `welcome.mls`, and `prev_key.enc`). `C_0`'s OID is pinned as `genesis_oid` in `.mlsgit/config.toml`, `refs/mlsgit/epoch` enforces strict fast-forward ancestry, and a poisoned historical `prev_key.enc` rung fails `secret_commitment` gracefully without bricking live epoch `E` or `mlsgit remove`.
 - **Multi-device & client-managed recovery:** Each active laptop/phone joins as its own MLS leaf (`mlsgit join` / `welcome`), enabling independent revocation (`mlsgit remove <device-id>`). Any disaster-recovery UX (secondary device, offline paper key, or dedicated recovery leaf) is handled by external clients rather than built into the CLI protocol.
@@ -164,7 +164,7 @@ Local `$GIT_DIR/info/attributes` (non-overridable by tracked `.gitattributes`) l
    `epoch_secret[E] = MlsGroup::export_secret("mlsgit-epoch-secret", &[], 32)`
 2. **Per-file key:** `HKDF-SHA256(ikm=epoch_secret[E], salt=file_path, info="mlsgit-file-key" || lp(group_id) || E_be64)`
 3. **Backward key ladder (`prev_key.enc`):** `HKDF-SHA256(ikm=epoch_secret[E], salt=group_id, info="mlsgit-prev-epoch-key-v1" || E_be64 || lp(prev_auth))`
-4. **Standalone `box` key:** `HKDF-SHA256(ikm=epoch_secret[E], salt=context, info="mlsgit-box-key-v1" || lp(group_id) || E_be64)`
+4. **Standalone `box` key:** `HKDF-SHA256(ikm=epoch_secret[E], salt=context, info="mlsgit-box-key-v2" || lp(group_id) || lp(sender_id) || E_be64)` (sender-separated AES-GCM nonce space).
 
 ### Ciphertext Chain Format (`SGitChar`)
 
