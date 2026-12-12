@@ -78,12 +78,14 @@ inductive protocol.UnboxAuth where
 | HistoricalRetiredKey : protocol.UnboxAuth
 
 /-- [mlsgit_tcb::protocol::LadderRungData]
-    Source: 'tcb/src/protocol.rs', lines 199:0-204:1
+    Source: 'tcb/src/protocol.rs', lines 200:0-207:1
     Visibility: public -/
 structure protocol.LadderRungData where
   decrypt_ok : Bool
+  heal_ok : Bool
   has_commitment : Bool
   computed_commitment : Array Std.U8 32#usize
+  heal_commitment : Array Std.U8 32#usize
   expected_commitment : Array Std.U8 32#usize
 
 /-- [mlsgit_tcb::seal::LeafKind]

@@ -1635,10 +1635,24 @@ theorem verify_unbox_decision_pcs_and_checkpoint_soundness
               · simp only [↓reduceIte]; apply (WP.spec_ok _).mpr; simp [hle, hev]
           · simp only [↓reduceIte]; apply (WP.spec_ok _).mpr; simp [hle, hev]
 
-/-- Predicate: backward key-ladder rung `r` decrypted cleanly AND its ACTUAL 32-byte
-    `computed_commitment` equals `expected_commitment` (no pre-computed boolean!). -/
+/-- Predicate: backward key-ladder rung `r` is verified via EITHER `prev_key.enc` OR a later commit's
+    `heal_keys.enc`, strictly checking ACTUAL 32-byte `secret_commitment` equality inside `tcb/`. -/
 def ValidLadderRung (r : protocol.LadderRungData) : Prop :=
-  r.decrypt_ok = true ∧ (r.has_commitment = true → r.computed_commitment.val = r.expected_commitment.val)
+  (r.decrypt_ok = true ∧ (r.has_commitment = true → r.computed_commitment.val = r.expected_commitment.val)) ∨
+  (r.heal_ok = true ∧ (r.has_commitment = true → r.heal_commitment.val = r.expected_commitment.val))
+
+private theorem check_commitment_spec
+    (ok_flag has_c : Bool) (cand expected : Array Std.U8 32#usize) :
+    (if ok_flag then if has_c then protocol.bytes_eq_32 cand expected else ok true else ok false)
+    ⦃ b => b = true ↔ (ok_flag = true ∧ (has_c = true → cand.val = expected.val)) ⦄ := by
+  cases ok_flag
+  · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; simp
+  · simp only [↓reduceIte]
+    cases has_c
+    · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; simp
+    · simp only [↓reduceIte]
+      step as ⟨b, hb⟩
+      simpa using hb
 
 private theorem unwrap_ladder_decision_loop_spec
     (rungs : Slice protocol.LadderRungData) (accepted : Std.Usize)
@@ -1665,44 +1679,41 @@ private theorem unwrap_ladder_decision_loop_spec
     · simp only [hlt, ↓reduceIte]
       have hcur_lt : cur.val < rungs.length := by scalar_tac
       step as ⟨r, _, hr_eq⟩
-      cases hdec : r.decrypt_ok
+      have hp := check_commitment_spec r.decrypt_ok r.has_commitment r.computed_commitment r.expected_commitment
+      step with hp as ⟨prev_ok, hprev_ok⟩
+      have hh := check_commitment_spec r.heal_ok r.has_commitment r.heal_commitment r.expected_commitment
+      step with hh as ⟨healed_ok, hhealed_ok⟩
+      cases prev_ok
       · simp only [Bool.false_eq_true, ↓reduceIte]
-        apply (WP.spec_ok _).mpr
-        refine ⟨hcur_le, hcur_prev, fun _ hv => ?_⟩
-        rw [← hr_eq] at hv; exact Bool.false_ne_true (hdec ▸ hv.1)
-      · simp only [↓reduceIte]
-        cases hhc : r.has_commitment
+        cases healed_ok
         · simp only [Bool.false_eq_true, ↓reduceIte]
+          apply (WP.spec_ok _).mpr
+          refine ⟨hcur_le, hcur_prev, fun _ hv => ?_⟩
+          rw [← hr_eq] at hv
+          rcases hv with hv1 | hv2
+          · exact Bool.false_ne_true (hprev_ok.mpr hv1)
+          · exact Bool.false_ne_true (hhealed_ok.mpr hv2)
+        · simp only [↓reduceIte]
           step as ⟨cur1, hcur1⟩
-          refine ⟨by scalar_tac, ?_, by scalar_tac⟩
+          refine ⟨by omega, ?_, by omega⟩
           intro j hj hj_len
           by_cases hjeq : j = cur.val
-          · subst hjeq; rw [← hr_eq]; exact ⟨hdec, fun hf => by rw [hhc] at hf; cases hf⟩
-          · exact hcur_prev j (by scalar_tac) hj_len
-        · simp only [↓reduceIte]
-          step as ⟨bcm, hbcm⟩
-          cases bcm
-          · simp only [Bool.false_eq_true, ↓reduceIte]
-            apply (WP.spec_ok _).mpr
-            refine ⟨hcur_le, hcur_prev, fun _ hv => ?_⟩
-            rw [← hr_eq] at hv
-            have heq := hv.2 hhc
-            exact Bool.false_ne_true (hbcm.mpr heq)
-          · simp only [↓reduceIte]
-            have hcm_eq : r.computed_commitment.val = r.expected_commitment.val := hbcm.mp rfl
-            step as ⟨cur1, hcur1⟩
-            refine ⟨by scalar_tac, ?_, by scalar_tac⟩
-            intro j hj hj_len
-            by_cases hjeq : j = cur.val
-            · subst hjeq; rw [← hr_eq]; exact ⟨hdec, fun _ => hcm_eq⟩
-            · exact hcur_prev j (by scalar_tac) hj_len
+          · subst hjeq; rw [← hr_eq]; exact Or.inr (hhealed_ok.mp rfl)
+          · exact hcur_prev j (by omega) hj_len
+      · simp only [↓reduceIte]
+        step as ⟨cur1, hcur1⟩
+        refine ⟨by omega, ?_, by omega⟩
+        intro j hj hj_len
+        by_cases hjeq : j = cur.val
+        · subst hjeq; rw [← hr_eq]; exact Or.inl (hprev_ok.mp rfl)
+        · exact hcur_prev j (by omega) hj_len
     · simp only [hlt, ↓reduceIte]
       have hcur_eq : cur.val = rungs.length := by scalar_tac
       apply (WP.spec_ok _).mpr
       exact ⟨hcur_le, hcur_prev, fun hlt2 => by omega⟩
   · exact ⟨hle, hprev⟩
 
-/-- BIG PROTOCOL THEOREM 4 (Verifiable, Non-Bricking Backward Key Ladder over ACTUAL 32-byte
+/-- BIG PROTOCOL THEOREM 4 (Verifiable, Self-Healing, Non-Bricking Backward Key Ladder over ACTUAL 32-byte
     `secret_commitment` arrays on extracted `protocol::unwrap_ladder_decision`): -/
 theorem unwrap_ladder_decision_verifiable_and_non_bricking
     (rungs : Slice protocol.LadderRungData) :

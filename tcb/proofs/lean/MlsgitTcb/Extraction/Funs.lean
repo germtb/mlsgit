@@ -716,7 +716,7 @@ def protocol.verify_unbox_decision
       else ok (core.result.Result.Err 3#u8)
 
 /-- [mlsgit_tcb::protocol::unwrap_ladder_decision]: loop body 0:
-    Source: 'tcb/src/protocol.rs', lines 209:4-218:5
+    Source: 'tcb/src/protocol.rs', lines 213:4-223:5
     Visibility: public -/
 @[rust_loop_body]
 def protocol.unwrap_ladder_decision_loop.body
@@ -727,23 +727,32 @@ def protocol.unwrap_ladder_decision_loop.body
   if accepted < i
   then
     let r ← Slice.index_usize rungs accepted
-    if r.decrypt_ok
-    then
-      if r.has_commitment
+    let prev_ok ←
+      if r.decrypt_ok
       then
-        let b ←
-          protocol.bytes_eq_32 r.computed_commitment r.expected_commitment
-        if b
-        then let accepted1 ← accepted + 1#usize
-             ok (cont accepted1)
-        else ok (done accepted)
-      else let accepted1 ← accepted + 1#usize
+        if r.has_commitment
+        then protocol.bytes_eq_32 r.computed_commitment r.expected_commitment
+        else ok true
+      else ok false
+    let healed_ok ←
+      if r.heal_ok
+      then
+        if r.has_commitment
+        then protocol.bytes_eq_32 r.heal_commitment r.expected_commitment
+        else ok true
+      else ok false
+    if prev_ok
+    then let accepted1 ← accepted + 1#usize
+         ok (cont accepted1)
+    else
+      if healed_ok
+      then let accepted1 ← accepted + 1#usize
            ok (cont accepted1)
-    else ok (done accepted)
+      else ok (done accepted)
   else ok (done accepted)
 
 /-- [mlsgit_tcb::protocol::unwrap_ladder_decision]: loop 0:
-    Source: 'tcb/src/protocol.rs', lines 209:4-218:5
+    Source: 'tcb/src/protocol.rs', lines 213:4-223:5
     Visibility: public -/
 @[rust_loop]
 def protocol.unwrap_ladder_decision_loop
@@ -756,7 +765,7 @@ def protocol.unwrap_ladder_decision_loop
     accepted
 
 /-- [mlsgit_tcb::protocol::unwrap_ladder_decision]:
-    Source: 'tcb/src/protocol.rs', lines 207:0-220:1
+    Source: 'tcb/src/protocol.rs', lines 211:0-225:1
     Visibility: public -/
 @[reducible]
 def protocol.unwrap_ladder_decision
@@ -764,7 +773,7 @@ def protocol.unwrap_ladder_decision
   protocol.unwrap_ladder_decision_loop rungs 0#usize
 
 /-- [mlsgit_tcb::protocol::verify_join_decision]:
-    Source: 'tcb/src/protocol.rs', lines 224:0-246:1
+    Source: 'tcb/src/protocol.rs', lines 229:0-251:1
     Visibility: public -/
 def protocol.verify_join_decision
   (welcomed_epoch : Std.U64) (group_epoch : Std.U64)

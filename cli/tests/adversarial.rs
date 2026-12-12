@@ -573,7 +573,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
         let sig0 = mlsgit_core::mls::sign_bytes(
             &mal_keys,
             &mlsgit_core::archive::EpochMeta::signing_payload(
-                &gid, 0, &[], &[], &auth0, &sc0, &mal_id, &r0, None, &empty_cp, None, &empty_cp, &[], &[], &[],
+                &gid, 0, &[], &[], &auth0, &sc0, &mal_id, &r0, None, &empty_cp, None, &empty_cp, &[], &[], &[], &[],
             ),
         )
         .unwrap();
@@ -594,7 +594,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
             sig: sig0,
         };
         let m0_hash = mlsgit_core::archive::hash_meta_bytes(&serde_json::to_vec(&m0).unwrap());
-        let c0 = mlsgit_core::epoch_log::write_epoch_commit(&carol, None, &m0, None, None, None).unwrap();
+        let c0 = mlsgit_core::epoch_log::write_epoch_commit(&carol, None, &m0, None, None, None, None).unwrap();
 
         let (replayed_bob_kp, _) = mlsgit_core::mls::parse_key_package(&mal_p, &bob_kp_bytes).unwrap();
         let (cm1, _, _) = mlsgit_core::mls::add_member(&mal_p, &mut rogue, &mal_keys, replayed_bob_kp).unwrap();
@@ -614,7 +614,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
         let sig1 = mlsgit_core::mls::sign_bytes(
             &mal_keys,
             &mlsgit_core::archive::EpochMeta::signing_payload(
-                &gid, 1, &m0_hash, &auth0, &auth1, &sc1, &mal_id, &r1, None, &empty_cp, None, &empty_cp, &cm1, &[], &pk1,
+                &gid, 1, &m0_hash, &auth0, &auth1, &sc1, &mal_id, &r1, None, &empty_cp, None, &empty_cp, &cm1, &[], &pk1, &[],
             ),
         )
         .unwrap();
@@ -635,7 +635,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
             sig: sig1,
         };
         let m1_hash = mlsgit_core::archive::hash_meta_bytes(&serde_json::to_vec(&m1).unwrap());
-        let c1 = mlsgit_core::epoch_log::write_epoch_commit(&carol, Some(&c0), &m1, Some(&cm1), None, Some(&pk1)).unwrap();
+        let c1 = mlsgit_core::epoch_log::write_epoch_commit(&carol, Some(&c0), &m1, Some(&cm1), None, Some(&pk1), None).unwrap();
 
         let (carol_kp, _) = mlsgit_core::mls::parse_key_package(&mal_p, &carol_kp_bytes).unwrap();
         let (cm2, rogue_welcome, _) = mlsgit_core::mls::add_member(&mal_p, &mut rogue, &mal_keys, carol_kp).unwrap();
@@ -655,7 +655,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
         let sig2 = mlsgit_core::mls::sign_bytes(
             &mal_keys,
             &mlsgit_core::archive::EpochMeta::signing_payload(
-                &gid, 2, &m1_hash, &auth1, &auth2, &sc2, &mal_id, &r2, Some(&carol_id), &empty_cp, None, &empty_cp, &cm2, &rogue_welcome, &pk2,
+                &gid, 2, &m1_hash, &auth1, &auth2, &sc2, &mal_id, &r2, Some(&carol_id), &empty_cp, None, &empty_cp, &cm2, &rogue_welcome, &pk2, &[],
             ),
         )
         .unwrap();
@@ -675,7 +675,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
             branch_checkpoints: empty_cp,
             sig: sig2,
         };
-        let _c2 = mlsgit_core::epoch_log::write_epoch_commit(&carol, Some(&c1), &m2, Some(&cm2), Some(&rogue_welcome), Some(&pk2)).unwrap();
+        let _c2 = mlsgit_core::epoch_log::write_epoch_commit(&carol, Some(&c1), &m2, Some(&cm2), Some(&rogue_welcome), Some(&pk2), None).unwrap();
         // Remove origin on Carol so join reads the attacker's local spoofed `refs/mlsgit/epoch`.
         git(&carol, &["remote", "remove", "origin"]);
 
@@ -830,4 +830,116 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
     assert!(
         mlsgit_core::archive::unwrap_prev_epoch_secret(&wrapped, gid, 1, &[0xFF; 32], &[0x22; 32]).is_err()
     );
+}
+
+#[test]
+fn attack_poisoned_prev_key_self_heals_on_remove_for_future_joiners() {
+    let tmp = TempDir::new().unwrap();
+    let (bare, alice) = setup_repo(tmp.path());
+
+    // Epoch 0 file by Alice.
+    std::fs::write(alice.join("ep0.txt"), "epoch 0 history\n").unwrap();
+    git(&alice, &["add", "ep0.txt"]);
+    git(&alice, &["commit", "-m", "ep0"]);
+    git(&alice, &["push", "origin", "main"]);
+
+    // Bob joins at epoch 1 and adds an epoch-1 file.
+    let bob = tmp.path().join("bob");
+    git(tmp.path(), &["clone", &bare.to_string_lossy(), "bob"]);
+    git(&bob, &["config", "user.name", "Bob"]);
+    git(&bob, &["config", "user.email", "bob@test.local"]);
+    mlsgit(&bob, &["join", "--name", "bob"]);
+    let bob_id = read_member_id(&bob);
+    git(&bob, &["push", "-u", "origin", &format!("welcome/{bob_id}")]);
+    mlsgit(&alice, &["welcome", &bob_id]);
+    mlsgit(&bob, &["join"]);
+    std::fs::write(bob.join("ep1.txt"), "epoch 1 history\n").unwrap();
+    git(&bob, &["add", "ep1.txt"]);
+    git(&bob, &["commit", "-m", "ep1"]);
+    git(&bob, &["push", "origin", "main"]);
+
+    // Rogue insider Bob publishes a valid OpenMLS self_update at epoch 2 with POISONED garbage `prev_key.enc`!
+    let cfg = mlsgit_core::config::RepoConfig::read(&bob.join(".mlsgit/config.toml")).unwrap();
+    let gid = cfg.group_id_bytes().unwrap();
+    let bob_state = user_home(&bob).join("groups").join(mlsgit_core::crypto::hex_encode(&gid));
+    let bob_id_rec = mlsgit_core::config::LocalIdentity::read(&bob_state.join("identity.toml")).unwrap();
+    let bob_kc_hex = std::fs::read_to_string(
+        tmp.path().join(".mock-keychain").join(&bob_id_rec.keychain_account),
+    )
+    .unwrap();
+    let bob_sk = mlsgit_core::keychain::parse_key_hex(bob_kc_hex.trim()).unwrap();
+    let bob_p = mlsgit_core::mls::SqliteProvider::open(&bob_state.join("mls.sqlite"), &bob_sk).unwrap();
+    let mut bob_g = mlsgit_core::mls::load_group(&bob_p, &gid).unwrap();
+    let bob_keys = mlsgit_core::mls::load_signing_keys(
+        &bob_p,
+        &bob_id_rec.public_key_bytes().unwrap(),
+    )
+    .unwrap();
+    let parent_oid = git(&bob, &["rev-parse", "refs/mlsgit/epoch"]);
+    let prev_auth = mlsgit_core::mls::tree_hash(&bob_g);
+    let (cm2, new_ep2) = mlsgit_core::mls::self_update(&bob_p, &mut bob_g, &bob_keys).unwrap();
+    assert_eq!(new_ep2, 2);
+    let new_sec2 = mlsgit_core::mls::export_epoch_secret(&bob_p, &bob_g).unwrap();
+    let new_auth2 = mlsgit_core::mls::tree_hash(&bob_g);
+    let roster2: Vec<_> = mlsgit_core::mls::roster(&bob_g)
+        .unwrap()
+        .into_iter()
+        .map(|m| mlsgit_core::archive::ArchivedMember {
+            member_id: m.member_id,
+            name: m.name,
+            signature_key: m.signature_key,
+        })
+        .collect();
+    // Wrap WRONG 32-byte secret [0xDE; 32] instead of real epoch_secret[1]!
+    let poisoned_pk2 = mlsgit_core::archive::wrap_prev_epoch_secret(
+        &gid, 2, &prev_auth, &new_sec2, &[0xDE; 32],
+    )
+    .unwrap();
+    mlsgit_core::epoch_log::build_and_write_epoch_commit(
+        &bob,
+        Some(&parent_oid),
+        &gid,
+        2,
+        &prev_auth,
+        &new_auth2,
+        &new_sec2,
+        &bob_id,
+        &bob_keys,
+        roster2,
+        Some(&cm2),
+        None,
+        Some(&poisoned_pk2),
+        None,
+    )
+    .unwrap();
+    git(&bob, &["push", "origin", "refs/mlsgit/epoch:refs/mlsgit/epoch"]);
+
+    // 1. Honest Alice syncs: does NOT brick and retains epoch 0 & 1 decryption via `secrets_cache.enc`!
+    mlsgit(&alice, &["sync"]);
+    assert_eq!(std::fs::read_to_string(alice.join("ep0.txt")).unwrap(), "epoch 0 history\n");
+    assert_eq!(std::fs::read_to_string(alice.join("ep1.txt")).unwrap(), "epoch 1 history\n");
+
+    // 2. Alice runs `mlsgit remove <bob>` (epoch 3): automatically writes `heal_keys.enc`!
+    mlsgit(&alice, &["remove", &bob_id]);
+    let heal_ls = git(&alice, &["ls-tree", "--name-only", "refs/mlsgit/epoch"]);
+    assert!(heal_ls.contains("heal_keys.enc"), "remove must emit heal_keys.enc, got: {heal_ls}");
+    std::fs::write(alice.join("ep3.txt"), "epoch 3 post-heal\n").unwrap();
+    git(&alice, &["add", "ep3.txt"]);
+    git(&alice, &["commit", "-m", "ep3"]);
+    git(&alice, &["push", "origin", "main"]);
+
+    // 3. Brand-new joiner Carol joins at epoch 4 and decrypts epoch-0, epoch-1, AND epoch-3 cleanly!
+    let carol = tmp.path().join("carol");
+    git(tmp.path(), &["clone", &bare.to_string_lossy(), "carol"]);
+    git(&carol, &["config", "user.name", "Carol"]);
+    git(&carol, &["config", "user.email", "carol@test.local"]);
+    mlsgit(&carol, &["join", "--name", "carol"]);
+    let carol_id = read_member_id(&carol);
+    git(&carol, &["push", "-u", "origin", &format!("welcome/{carol_id}")]);
+    mlsgit(&alice, &["welcome", &carol_id]);
+    mlsgit(&carol, &["join"]);
+    assert_eq!(std::fs::read_to_string(carol.join("ep0.txt")).unwrap(), "epoch 0 history\n");
+    assert_eq!(std::fs::read_to_string(carol.join("ep1.txt")).unwrap(), "epoch 1 history\n");
+    assert_eq!(std::fs::read_to_string(carol.join("ep3.txt")).unwrap(), "epoch 3 post-heal\n");
+    mlsgit(&carol, &["verify", "HEAD"]);
 }

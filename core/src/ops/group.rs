@@ -56,6 +56,7 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
         None,
         None,
         None,
+        None,
     )?;
     config.write(&paths.config_toml())?;
 

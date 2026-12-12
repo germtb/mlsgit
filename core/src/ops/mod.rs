@@ -206,6 +206,17 @@ where
             &new_secret,
             &old_secret,
         )?;
+        let heal_keys_enc = epoch_log::build_heal_keys_if_needed(
+            root,
+            &paths,
+            &storage_key,
+            &group_id,
+            genesis,
+            old_epoch,
+            &old_secret,
+            new_epoch,
+            &new_secret,
+        )?;
         let welcome_pair = mut_out
             .welcomed_member_id
             .as_deref()
@@ -224,6 +235,7 @@ where
             Some(&mut_out.commit_mls),
             welcome_pair,
             Some(&prev_key_enc),
+            heal_keys_enc.as_deref(),
         )?;
         (new_epoch, new_secret, keys.to_public_vec(), mut_out.new_public_key, mut_out.extra)
     }; // `provider` & `group` cleanly closed here BEFORE push or rollback!

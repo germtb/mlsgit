@@ -194,24 +194,29 @@ pub fn verify_unbox_decision(
 }
 
 /// Outcome of attempting to unwrap a single backward `prev_key.enc` rung `E -> E-1`
-/// using REAL 32-byte `secret_commitment` comparison inside `tcb/`.
+/// (with optional self-healing fallback from a later commit's `heal_keys.enc`), comparing REAL
+/// 32-byte `secret_commitment` arrays inside `tcb/`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LadderRungData {
     pub decrypt_ok: bool,
+    pub heal_ok: bool,
     pub has_commitment: bool,
     pub computed_commitment: [u8; 32],
+    pub heal_commitment: [u8; 32],
     pub expected_commitment: [u8; 32],
 }
 
-/// Pure non-bricking backward key-ladder decision comparing ACTUAL 32-byte commitments inside `tcb/`.
+/// Pure non-bricking backward key-ladder decision supporting self-healing `heal_keys.enc` rungs
+/// verified against the immutable 32-byte `secret_commitment` inside `tcb/`.
 pub fn unwrap_ladder_decision(rungs: &[LadderRungData]) -> usize {
     let mut accepted: usize = 0;
     while accepted < rungs.len() {
         let r = &rungs[accepted];
-        if !r.decrypt_ok {
-            break;
-        }
-        if r.has_commitment && !bytes_eq_32(&r.computed_commitment, &r.expected_commitment) {
+        let prev_ok = r.decrypt_ok
+            && (!r.has_commitment || bytes_eq_32(&r.computed_commitment, &r.expected_commitment));
+        let healed_ok = r.heal_ok
+            && (!r.has_commitment || bytes_eq_32(&r.heal_commitment, &r.expected_commitment));
+        if !prev_ok && !healed_ok {
             break;
         }
         accepted += 1;
