@@ -113,6 +113,18 @@ enum Commands {
     },
     /// Fetch remote, process new MLS commits, pull, verify, and decrypt
     Sync,
+    /// Show git log with encrypted commit messages decrypted
+    Log {
+        /// Additional arguments forwarded to `git log` (e.g. `-n 10`, `--oneline`, `main..HEAD`)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Run `git rebase` (including `-i`) with encrypted commit subjects decrypted in the todo editor
+    Rebase {
+        /// Arguments forwarded to `git rebase` (e.g. `-i HEAD~3`)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Internal git filter, diff, merge, signing, and hook subcommands
     #[command(hide = true)]
     Filter {
@@ -138,6 +150,8 @@ enum FilterCommands {
         args: Vec<String>,
     },
     PreCommit,
+    CommitMsg { msg_file: PathBuf },
+    RebaseTodo { todo_file: PathBuf },
     PrePush {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         _args: Vec<String>,
@@ -204,6 +218,8 @@ fn main() -> anyhow::Result<()> {
             mlsgit_core::ops::integrity::audit(&root, &rev_range, history).map(|_| ())
         }
         Commands::Sync => mlsgit_core::ops::session::sync(&root),
+        Commands::Log { args } => mlsgit_core::ops::session::log(&root, &args),
+        Commands::Rebase { args } => mlsgit_core::ops::session::rebase(&root, &args),
         Commands::Filter { command } => {
             let paths = mlsgit_core::paths::MlsGitPaths::new(&root);
             match command {
@@ -263,6 +279,12 @@ fn main() -> anyhow::Result<()> {
                     Ok(())
                 }
                 FilterCommands::PreCommit => mlsgit_core::ops::hooks::pre_commit(&root),
+                FilterCommands::CommitMsg { msg_file } => {
+                    mlsgit_core::ops::hooks::commit_msg(&root, &msg_file)
+                }
+                FilterCommands::RebaseTodo { todo_file } => {
+                    mlsgit_core::ops::hooks::rebase_todo(&root, &todo_file)
+                }
                 FilterCommands::PrePush { .. } => {
                     let mut stdin = String::new();
                     std::io::stdin().read_to_string(&mut stdin)?;

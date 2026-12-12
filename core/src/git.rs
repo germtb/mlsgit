@@ -217,6 +217,13 @@ pub fn install_hooks(root: &Path, binary: &str) -> anyhow::Result<()> {
         set_executable(&pre_commit)?;
     }
 
+    let commit_msg = hooks_dir.join("commit-msg");
+    if !hook_has_marker(&commit_msg, marker) {
+        let script = format!("#!/bin/sh\nset -e\n{marker}\nexec {quoted} filter commit-msg \"$1\"\n");
+        std::fs::write(&commit_msg, script)?;
+        set_executable(&commit_msg)?;
+    }
+
     let pre_push = hooks_dir.join("pre-push");
     if !hook_has_marker(&pre_push, marker) {
         let script = format!("#!/bin/sh\nset -e\n{marker}\nexec {quoted} filter pre-push \"$@\"\n");

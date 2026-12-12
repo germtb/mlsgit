@@ -7,6 +7,79 @@ use crate::git;
 use crate::paths::MlsGitPaths;
 
 const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
+pub const COMMIT_MSG_PREFIX: &str = "mlsgit:box:";
+pub const COMMIT_MSG_CONTEXT: &str = "mlsgit-commit-msg-v1";
+
+/// `commit-msg` hook: automatically encrypts & signs commit messages via `mlsgit box`.
+pub fn commit_msg(root: &Path, msg_file: &Path) -> anyhow::Result<()> {
+    let paths = MlsGitPaths::new(root);
+    if !paths.config_toml().exists() || !paths.identity_toml().exists() {
+        return Ok(());
+    }
+    let identity = crate::config::LocalIdentity::read(&paths.identity_toml())?;
+    if identity.group_id.is_empty() {
+        return Ok(());
+    }
+    let raw = std::fs::read_to_string(msg_file)?;
+    let cleaned: String = raw
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed.starts_with(COMMIT_MSG_PREFIX) {
+        return Ok(());
+    }
+    let envelope = super::session::box_message(root, COMMIT_MSG_CONTEXT, trimmed.as_bytes())?;
+    std::fs::write(msg_file, format!("{}{}\n", COMMIT_MSG_PREFIX, envelope))?;
+    Ok(())
+}
+
+/// Interactive rebase sequence editor: decrypts `mlsgit:box:...` subjects in git's rebase todo list,
+/// opens the user's editor (`$VISUAL` / `$EDITOR` / `vi`), and lets Git run the rebase seamlessly.
+pub fn rebase_todo(root: &Path, todo_file: &Path) -> anyhow::Result<()> {
+    let content = std::fs::read_to_string(todo_file)?;
+    let mut rewritten = String::with_capacity(content.len());
+    for line in content.lines() {
+        if let Some(pos) = line.find(COMMIT_MSG_PREFIX) {
+            let prefix = &line[..pos];
+            let env_str = line[pos + COMMIT_MSG_PREFIX.len()..].trim();
+            let decoded = super::session::unbox_message(
+                root,
+                Some(COMMIT_MSG_CONTEXT),
+                true,
+                env_str.as_bytes(),
+            )
+            .ok()
+            .and_then(|m| m.plaintext)
+            .map(|p| p.lines().next().unwrap_or("").to_string());
+            if let Some(subj) = decoded {
+                rewritten.push_str(prefix);
+                rewritten.push_str(&subj);
+                rewritten.push('\n');
+                continue;
+            }
+        }
+        rewritten.push_str(line);
+        rewritten.push('\n');
+    }
+    std::fs::write(todo_file, &rewritten)?;
+
+    let editor = std::env::var("MLSGIT_REBASE_EDITOR")
+        .or_else(|_| std::env::var("VISUAL"))
+        .or_else(|_| std::env::var("EDITOR"))
+        .unwrap_or_else(|_| "vi".to_string());
+    if editor == "true" || editor == ":" {
+        return Ok(());
+    }
+    let status = std::process::Command::new("sh")
+        .args(["-c", &format!("{} \"$1\"", editor), "mlsgit-rebase-editor", &todo_file.to_string_lossy()])
+        .status()?;
+    if !status.success() {
+        anyhow::bail!("rebase editor '{}' exited with {}", editor, status);
+    }
+    Ok(())
+}
 
 /// Pre-commit hook: transparently re-encrypts staged `git mv` renamed content files under their new path.
 pub fn pre_commit(root: &Path) -> anyhow::Result<()> {

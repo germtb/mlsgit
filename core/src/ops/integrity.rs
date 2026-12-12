@@ -187,6 +187,24 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
     }
     let (root_hash, content_count) = inspect_tree(root, &parsed.tree, TreeValidation::Full(&ctx))?;
 
+    // Enforce encrypted commit messages (catches `git commit --no-verify -m "plaintext"`).
+    if let Some(msg_pos) = parsed.unsigned_payload.windows(2).position(|w| w == b"\n\n") {
+        let msg = std::str::from_utf8(&parsed.unsigned_payload[msg_pos + 2..])
+            .unwrap_or("")
+            .trim();
+        if let Some(env) = msg.strip_prefix(super::hooks::COMMIT_MSG_PREFIX) {
+            super::session::validate_box_envelope(env.trim().as_bytes(), &config.group_id).map_err(|e| {
+                anyhow::anyhow!("mlsgit blocked commit with invalid encrypted commit message: {}", e)
+            })?;
+        } else if !msg.starts_with("Merge ")
+            && !msg.starts_with(&format!("Revert \"{}", super::hooks::COMMIT_MSG_PREFIX))
+        {
+            anyhow::bail!(
+                "mlsgit blocked plaintext commit message (run `git commit` without `--no-verify` so the commit-msg hook encrypts it)"
+            );
+        }
+    }
+
     let storage_key = crate::keychain::resolve_storage_key(&identity)?;
     let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
     let keys = mls::load_signing_keys(&provider, &identity.public_key_bytes()?)?;

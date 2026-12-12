@@ -199,10 +199,33 @@ fn agent_silent_git_workflow_pull_merge_rebase_cherry_pick_no_verify() {
     let (bare, alice) = setup_bare_and_alice(tmp.path());
     let (bob, _bob_id) = onboard_member(&bare, tmp.path(), &alice, "bob", "bob");
 
-    // 1. Agent commits with `--no-verify`: gpg.program STILL seals and verify passes.
+    // 1. Plaintext commit message via `--no-verify` is blocked by gpg.program; normal `git commit`
+    //    auto-encrypts the commit message via `commit-msg`, readable via `mlsgit log` & `mlsgit rebase -i`.
     std::fs::write(alice.join("doc.txt"), "line1\nline2\nline3\nline4\nline5\n").unwrap();
     git(&alice, &["add", "doc.txt"]);
-    git(&alice, &["commit", "--no-verify", "-m", "agent commit with --no-verify"]);
+    let nv_err = git_try(&alice, &["commit", "--no-verify", "-m", "leaked plaintext msg"]).unwrap_err();
+    assert!(nv_err.contains("plaintext commit message"), "got: {nv_err}");
+    git(&alice, &["commit", "-m", "TOP_SECRET_COMMIT_SUBJECT"]);
+    let raw_msg = git(&alice, &["log", "-1", "--format=%B"]);
+    assert!(raw_msg.starts_with("mlsgit:box:"), "raw commit message must be boxed: {raw_msg}");
+    assert!(!raw_msg.contains("TOP_SECRET_COMMIT_SUBJECT"));
+    let dec_log = mlsgit(&alice, &["log", "--oneline", "-n", "1"]);
+    assert!(dec_log.contains("TOP_SECRET_COMMIT_SUBJECT"), "mlsgit log must decrypt: {dec_log}");
+    // Verify `mlsgit rebase -i` decrypts todo subjects and completes cleanly (no interactive TTY).
+    let rebase_out = Command::new(MLSGIT_BIN)
+        .args(["rebase", "-i", "HEAD~1"])
+        .current_dir(&alice)
+        .env("MLSGIT_BIN", MLSGIT_BIN)
+        .env("MLSGIT_HOME", user_home(&alice))
+        .env("MLSGIT_MOCK_KEYCHAIN_DIR", tmp.path().join(".mock-keychain"))
+        .env("MLSGIT_REBASE_EDITOR", "true")
+        .output()
+        .unwrap();
+    assert!(
+        rebase_out.status.success(),
+        "mlsgit rebase -i failed: {}",
+        String::from_utf8_lossy(&rebase_out.stderr)
+    );
     git(&alice, &["push", "origin", "main"]);
     mlsgit(&alice, &["verify"]);
 

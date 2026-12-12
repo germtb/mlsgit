@@ -733,3 +733,65 @@ pub fn unbox_message(
         raw_plaintext: raw,
     })
 }
+
+/// Print commit history with `mlsgit:box:...` commit messages transparently decrypted.
+pub fn log(root: &Path, args: &[String]) -> anyhow::Result<()> {
+    let oneline = args.iter().any(|a| a == "--oneline");
+    let mut git_args: Vec<&str> = vec!["log", "--format=%H%x1f%an%x1f%ad%x1f%B%x1e"];
+    for a in args {
+        if a != "--oneline" {
+            git_args.push(a.as_str());
+        }
+    }
+    let out = git::git_run(root, &git_args)?;
+    for rec in out.split('\x1e').filter(|s| !s.trim().is_empty()) {
+        let mut fields = rec.trim_start_matches('\n').splitn(4, '\x1f');
+        let sha = fields.next().unwrap_or("");
+        let git_author = fields.next().unwrap_or("");
+        let date = fields.next().unwrap_or("");
+        let raw_msg = fields.next().unwrap_or("").trim();
+
+        let (display_author, display_msg) =
+            if let Some(env) = raw_msg.strip_prefix(super::hooks::COMMIT_MSG_PREFIX) {
+                match unbox_message(root, Some(super::hooks::COMMIT_MSG_CONTEXT), true, env.trim().as_bytes()) {
+                    Ok(m) => (
+                        format!("{} ({})", m.sender_name, &m.sender_id[..8.min(m.sender_id.len())]),
+                        m.plaintext.unwrap_or_else(|| "<binary commit message>".to_string()),
+                    ),
+                    Err(e) => (git_author.to_string(), format!("<unable to decrypt: {}>", e)),
+                }
+            } else {
+                (git_author.to_string(), raw_msg.to_string())
+            };
+
+        if oneline {
+            let subj = display_msg.lines().next().unwrap_or("");
+            println!("{} {}", &sha[..7.min(sha.len())], subj);
+        } else {
+            println!("commit {}", sha);
+            println!("Author: {}", display_author);
+            println!("Date:   {}", date);
+            println!();
+            for line in display_msg.lines() {
+                println!("    {}", line);
+            }
+            println!();
+        }
+    }
+    Ok(())
+}
+
+/// Run `git rebase` with an interactive sequence editor that decrypts `mlsgit:box:...` commit subjects.
+pub fn rebase(root: &Path, args: &[String]) -> anyhow::Result<()> {
+    let binary = git::resolve_binary()?;
+    let seq_editor = format!("'{}' filter rebase-todo", binary.replace('\\', "/").replace('\'', "'\\''"));
+    let mut cmd = std::process::Command::new("git");
+    cmd.current_dir(root)
+        .args(["-c", &format!("sequence.editor={}", seq_editor), "rebase"])
+        .args(args);
+    let status = cmd.status()?;
+    if !status.success() {
+        anyhow::bail!("git rebase exited with {}", status);
+    }
+    Ok(())
+}
