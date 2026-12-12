@@ -111,23 +111,6 @@ rule Unbox_Verify:
     ]->
     [ ]
 
-// =========================================================================
-// 3. In-Repo Cold Recovery Blob (`.mlsgit/recovery/<id>.enc` + Keychain Key)
-// =========================================================================
-
-rule Backup_Create_Recovery:
-    let
-        rec_ct = senc(<'recovery', gid, e, ~skR>, ~rk)
-    in
-    [ !GroupEpoch(gid, e, s), Fr(~skR), Fr(~rk) ]
-  --[ RecoveryCreated(gid, e, ~skR) ]->
-    [ !RecoveryKey(gid, ~rk), Out(<gid, e, rec_ct>) ]
-
-rule Compromise_Recovery_Key:
-    [ !RecoveryKey(gid, ~rk) ]
-  --[ CompromisedRecoveryKey(gid) ]->
-    [ Out(~rk) ]
-
 restriction Equality:
     "All x y #i. Eq(x, y) @ i ==> x = y"
 
@@ -135,32 +118,22 @@ restriction Inequality:
     "All x #i. Neq(x, x) @ i ==> F"
 
 // =========================================================================
-// 4. Verified Theorems
+// 3. Verified Theorems
 // =========================================================================
 
 // Executability: $B boxes a PR at epoch 1, gets removed at epoch 2, and $C still unboxes
-// $B's historical epoch-1 PR cleanly while recovery blob is also created.
-lemma exec_historical_unbox_after_removal_and_recovery:
+// $B's historical epoch-1 PR cleanly.
+lemma exec_historical_unbox_after_removal:
     exists-trace
-    "Ex A B C gid e1 e2 ctx msg skR #i #b #r #u #rec.
+    "Ex A B C gid e1 e2 ctx msg #i #b #r #u.
         EpochInit(gid, e1, A, B) @ i
       & Boxed(B, gid, e1, ctx, msg) @ b
       & RemovedMember(gid, e2, B) @ r
       & Epoch2Created(gid, e2, A, C) @ r
       & Unboxed(C, gid, e1, ctx, B, msg) @ u
-      & RecoveryCreated(gid, e2, skR) @ rec
-      & not (Ex X #k. CompromisedMember(X) @ k)
-      & not (Ex g #rk. CompromisedRecoveryKey(g) @ rk)"
+      & not (Ex X #k. CompromisedMember(X) @ k)"
 
-// Theorem 1: In-repo `.mlsgit/recovery/<id>.enc` keeps the Cold Recovery MLS private key
-// secret on a public Git repo unless the 32-byte Keychain recovery key is compromised.
-lemma recovery_blob_key_secrecy:
-    "All gid e skR #r #k.
-        RecoveryCreated(gid, e, skR) @ r
-      & K(skR) @ k
-      ==> (Ex #c. CompromisedRecoveryKey(gid) @ c)"
-
-// Theorem 2: Post-removal forward secrecy for `box` envelopes at epoch 2 — even if removed
+// Theorem 1: Post-removal forward secrecy for `box` envelopes at epoch 2 — even if removed
 // member $B compromises their own signing key AND leaks their old epoch-1 secret!
 lemma box_post_removal_forward_secrecy:
     "All gid e2 B ctx msg #r #s #k.

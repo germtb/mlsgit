@@ -47,8 +47,6 @@ pub struct EpochMeta {
     pub secret_commitment: Vec<u8>,
     pub author_id: String,
     pub roster: Vec<ArchivedMember>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub plaintext: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub welcomed_member_id: Option<String>,
     /// Snapshot of `refs/mlsgit/collab/*` tip OIDs at this epoch boundary (anchors pre-removal envelopes).
@@ -79,8 +77,7 @@ pub fn compute_secret_commitment(epoch_secret: &[u8], group_id: &[u8], epoch: u6
 
 impl EpochMeta {
     /// Canonical SHA-256 signing payload binding every file in a `refs/mlsgit/epoch` commit tree
-    /// (prev_meta_hash, metadata, secret_commitment, roster, policy, main/collab checkpoints,
-    /// commit.mls, welcome.mls, prev_key.enc, recovery).
+    /// (prev_meta_hash, metadata, secret_commitment, roster, main/collab checkpoints, commit.mls, welcome.mls, prev_key.enc).
     #[allow(clippy::too_many_arguments)]
     pub fn signing_payload(
         group_id: &[u8],
@@ -91,17 +88,15 @@ impl EpochMeta {
         secret_commitment: &[u8],
         author_id: &str,
         roster: &[ArchivedMember],
-        plaintext: &[String],
         welcomed_member_id: Option<&str>,
         collab_checkpoints: &BTreeMap<String, String>,
         main_checkpoint: Option<&str>,
         commit_mls: &[u8],
         welcome_mls: &[u8],
         prev_key_enc: &[u8],
-        recovery_blob: &[u8],
     ) -> [u8; 32] {
         let mut h = Sha256::new();
-        h.update(b"mlsgit-epoch-meta-v4");
+        h.update(b"mlsgit-epoch-meta-v5");
         hash_len_prefixed(&mut h, group_id);
         h.update(epoch.to_be_bytes());
         hash_len_prefixed(&mut h, prev_meta_hash);
@@ -117,10 +112,6 @@ impl EpochMeta {
             hash_len_prefixed(&mut h, m.name.as_bytes());
             hash_len_prefixed(&mut h, &m.signature_key);
         }
-        h.update((plaintext.len() as u32).to_be_bytes());
-        for p in plaintext {
-            hash_len_prefixed(&mut h, p.as_bytes());
-        }
         hash_len_prefixed(&mut h, welcomed_member_id.unwrap_or("").as_bytes());
         h.update((collab_checkpoints.len() as u32).to_be_bytes());
         for (ref_name, oid) in collab_checkpoints {
@@ -131,7 +122,6 @@ impl EpochMeta {
         h.update(Sha256::digest(commit_mls));
         h.update(Sha256::digest(welcome_mls));
         h.update(Sha256::digest(prev_key_enc));
-        h.update(Sha256::digest(recovery_blob));
         h.finalize().into()
     }
 }

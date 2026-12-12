@@ -123,7 +123,7 @@ pub fn pre_commit(root: &Path) -> anyhow::Result<()> {
     let mut needs_reencrypt = Vec::new();
     for path in out
         .split('\0')
-        .filter(|s| !s.is_empty() && git::is_content_file(s) && !ctx.is_plaintext_allowed(s))
+        .filter(|s| !s.is_empty() && git::is_content_file(s))
     {
         if let Ok(blob) = git::show_index_blob(root, path) {
             if delta::peek_path(&blob).is_some_and(|embedded| embedded != path) {

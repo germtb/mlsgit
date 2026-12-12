@@ -4,8 +4,7 @@ use std::path::Path;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::Serialize;
 
-use crate::archive::EpochMeta;
-use crate::config::{LocalIdentity, RepoConfig, PROTOCOL_VERSION};
+use crate::config::{LocalIdentity, RepoConfig};
 use crate::crypto::{generate_member_id, random_bytes, short_fingerprint};
 use crate::delta;
 use crate::epoch_log::{self, EPOCH_REF};
@@ -42,48 +41,22 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
     let roster = super::snapshot_roster(&group)?;
 
     let mut config = RepoConfig::new(&group_id);
-
     // Write genesis control-plane commit C_0 on `refs/mlsgit/epoch` and pin its OID in `.mlsgit/config.toml`!
-    let empty_cp = std::collections::BTreeMap::new();
-    let main_cp = epoch_log::snapshot_main_checkpoint(root);
-    let secret_commit = mlsgit_tcb::archive::compute_secret_commitment(&epoch_secret, &group_id, epoch);
-    let sig_payload = EpochMeta::signing_payload(
+    config.genesis_oid = epoch_log::build_and_write_epoch_commit(
+        root,
+        None,
         &group_id,
         epoch,
         &[],
-        &[],
         &auth,
-        &secret_commit,
+        &epoch_secret,
         &member_id,
-        &roster,
-        &[],
-        None,
-        &empty_cp,
-        main_cp.as_deref(),
-        &[],
-        &[],
-        &[],
-        &[],
-    );
-    let sig = mls::sign_bytes(&keys, &sig_payload)?;
-    let genesis_meta = EpochMeta {
-        v: PROTOCOL_VERSION,
-        group_id: config.group_id.clone(),
-        epoch,
-        prev_meta_hash: Vec::new(),
-        prev_epoch_authenticator: Vec::new(),
-        epoch_authenticator: auth,
-        secret_commitment: secret_commit,
-        author_id: member_id.clone(),
+        &keys,
         roster,
-        plaintext: Vec::new(),
-        welcomed_member_id: None,
-        collab_checkpoints: empty_cp,
-        main_checkpoint: main_cp,
-        sig,
-    };
-    let genesis_oid = epoch_log::write_epoch_commit(root, None, &genesis_meta, None, None, None, None)?;
-    config.genesis_oid = genesis_oid;
+        None,
+        None,
+        None,
+    )?;
     config.write(&paths.config_toml())?;
 
     LocalIdentity {
@@ -306,7 +279,7 @@ fn join_phase2(
     }
 
     // Verify the ENTIRE `C_0 .. C_E` control-plane chain + pinned genesis_oid + backward key ladder!
-    let (_archive, _plaintext, _) =
+    let (_archive, _) =
         epoch_log::sync_and_resolve_archive(root, &provider, &mut group, &config_gid, genesis)?;
 
     let epoch = group.epoch().as_u64();
@@ -381,8 +354,6 @@ pub fn welcome(root: &Path, member_id: &str, expect_fp: Option<&str>) -> anyhow:
                 new_epoch,
                 welcome_mls: Some(welcome_mls),
                 welcomed_member_id: Some(mid),
-                plaintext_override: None,
-                recovery_entry: None,
                 new_public_key: None,
                 extra: (),
             })
@@ -415,8 +386,6 @@ pub fn remove(root: &Path, member_id: &str, reencrypt: bool) -> anyhow::Result<(
                 new_epoch,
                 welcome_mls: None,
                 welcomed_member_id: None,
-                plaintext_override: None,
-                recovery_entry: None,
                 new_public_key: None,
                 extra: target.name,
             })
@@ -438,64 +407,23 @@ pub fn update(root: &Path) -> anyhow::Result<()> {
         member_id: identity.member_id,
         name: identity.name,
     };
-    let (new_epoch, _, _, _, (new_fp, recovery_leaves)) =
+    let (new_epoch, _, _, _, new_fp) =
         super::advance_epoch(root, false, |provider, group, keys, _, _| {
             let (commit_mls, new_epoch, new_pub) =
                 mls::self_update_with_new_signer(provider, group, keys, &cred)?;
             let fp = short_fingerprint(&new_pub);
-            let rec_leaves: Vec<(String, String)> = mls::roster(group)?
-                .into_iter()
-                .filter(|m| m.name.ends_with("-recovery"))
-                .map(|m| (m.name, m.member_id))
-                .collect();
             Ok(EpochMutation {
                 commit_mls,
                 new_epoch,
                 welcome_mls: None,
                 welcomed_member_id: None,
-                plaintext_override: None,
-                recovery_entry: None,
                 new_public_key: Some(new_pub),
-                extra: (fp, rec_leaves),
+                extra: fp,
             })
         })?;
     println!("Rotated HPKE leaf key and Ed25519 signing key (full PCS)");
     println!("  New epoch:   {}", new_epoch);
     println!("  New key fp:  {}", new_fp);
-    for (rname, rid) in recovery_leaves {
-        eprintln!(
-            "Warning: passive Cold Recovery leaf '{}' ({}) is still active and can decrypt future epochs; run `mlsgit remove {}` if your device/Keychain was compromised.",
-            rname, rid, rid
-        );
-    }
-    Ok(())
-}
-
-/// Update the authenticated `plaintext = [...]` allowlist on `refs/mlsgit/epoch` (never trusted from working tree).
-pub fn set_plaintext(root: &Path, patterns: Vec<String>) -> anyhow::Result<()> {
-    RepoConfig::validate_patterns(&patterns)?;
-    let (new_epoch, _, _, _, _) =
-        super::advance_epoch(root, false, |provider, group, keys, _, _| {
-            let (commit_mls, new_epoch) = mls::self_update(provider, group, keys)?;
-            Ok(EpochMutation {
-                commit_mls,
-                new_epoch,
-                welcome_mls: None,
-                welcomed_member_id: None,
-                plaintext_override: Some(patterns.clone()),
-                recovery_entry: None,
-                new_public_key: None,
-                extra: (),
-            })
-        })?;
-    println!("Updated plaintext allowlist on {} (epoch {}):", EPOCH_REF, new_epoch);
-    if patterns.is_empty() {
-        println!("  (none)");
-    } else {
-        for p in &patterns {
-            println!("  - {}", p);
-        }
-    }
     Ok(())
 }
 

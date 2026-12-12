@@ -35,18 +35,6 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Commit an encrypted Cold Recovery blob to `.mlsgit/recovery/<id>.enc` and save its 32-byte key in OS Keychain
-    Backup {
-        /// Print the 32-byte hex recovery key (for 1Password / Apple Passwords)
-        #[arg(long)]
-        show_key: bool,
-    },
-    /// Restore local MLS state into a fresh clone from `.mlsgit/recovery/` using OS Keychain or `--recovery-key`
-    Restore {
-        /// 32-byte hex recovery key (or set MLSGIT_RECOVERY_KEY; defaults to OS Keychain)
-        #[arg(long)]
-        recovery_key: Option<String>,
-    },
     /// Encrypt and sign arbitrary stdin bytes into a self-contained authenticated envelope
     Box {
         /// Domain separation context (e.g. `pr-comment-v1`)
@@ -92,11 +80,6 @@ enum Commands {
     },
     /// Rotate your own MLS leaf keypair (post-compromise security)
     Update,
-    /// Set the authenticated plaintext allowlist on `refs/mlsgit/epoch` (e.g. `.github/workflows/*.yml`)
-    Plaintext {
-        /// Scoped plaintext patterns (pass empty to clear)
-        patterns: Vec<String>,
-    },
     /// List active members from the authenticated MLS roster
     Ls {
         /// Output machine-readable JSON
@@ -182,10 +165,6 @@ fn main() -> anyhow::Result<()> {
         } => mlsgit_core::ops::group::join(&root, name.as_deref(), expect_member_fp.as_deref()),
         Commands::Attach => mlsgit_core::ops::session::attach(&root),
         Commands::Status { json } => mlsgit_core::ops::session::status(&root, json),
-        Commands::Backup { show_key } => mlsgit_core::ops::session::backup(&root, show_key),
-        Commands::Restore { recovery_key } => {
-            mlsgit_core::ops::session::restore(&root, recovery_key.as_deref())
-        }
         Commands::Box { context, prev } => {
             let mut buf = Vec::new();
             std::io::stdin().read_to_end(&mut buf)?;
@@ -230,7 +209,6 @@ fn main() -> anyhow::Result<()> {
             reencrypt,
         } => mlsgit_core::ops::group::remove(&root, &member_id, reencrypt),
         Commands::Update => mlsgit_core::ops::group::update(&root),
-        Commands::Plaintext { patterns } => mlsgit_core::ops::group::set_plaintext(&root, patterns),
         Commands::Ls { json } => mlsgit_core::ops::group::ls(&root, json),
         Commands::Verify { rev, json } => {
             mlsgit_core::ops::integrity::verify_revision(&root, &rev, true, json)

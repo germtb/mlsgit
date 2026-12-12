@@ -1,4 +1,3 @@
-use std::fs::OpenOptions;
 use std::path::Path;
 use std::process::Command;
 
@@ -18,14 +17,6 @@ pub struct FilterContext {
     pub archive: EpochKeyArchive,
     pub compaction_threshold: usize,
     pub evicted_at: Option<u64>,
-    /// Verified plaintext allowlist sourced EXCLUSIVELY from `refs/mlsgit/epoch` (never working tree).
-    pub plaintext: Vec<String>,
-}
-
-impl FilterContext {
-    pub fn is_plaintext_allowed(&self, path: &str) -> bool {
-        RepoConfig::matches_any_pattern(&self.plaintext, path)
-    }
 }
 
 // --- Local per-checkout diff cache (<git_dir>/mlsgit/cache/) ---
@@ -68,134 +59,26 @@ pub fn load_context(paths: &MlsGitPaths) -> anyhow::Result<FilterContext> {
     }
     let config = RepoConfig::read(&paths.config_toml())?;
     let group_id = config.group_id_bytes()?;
-    let mut identity = LocalIdentity::read(&paths.identity_toml())?;
+    let identity = LocalIdentity::read(&paths.identity_toml())?;
     if identity.group_id != config.group_id {
         anyhow::bail!("local identity group_id does not match .mlsgit/config.toml");
     }
-
     let storage_key = crate::keychain::resolve_storage_key(&identity)?;
-    let provider = mls::SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
-    let mut group = mls::load_group(&provider, &group_id)?;
-    let mut evicted_at = identity.evicted_at_epoch;
-
     let genesis = Some(config.genesis_oid.as_str()).filter(|s| !s.is_empty());
-    let (archive, plaintext) = if evicted_at.is_none()
-        && epoch_log::latest_epoch_number(&paths.root) > group.epoch().as_u64()
-    {
-        let lock_file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(paths.sync_lock())?;
-        lock_file.lock()?;
-        identity = LocalIdentity::read(&paths.identity_toml())?;
-        evicted_at = identity.evicted_at_epoch;
-        group = mls::load_group(&provider, &group_id)?;
 
-        let sync_bak = paths.state_dir().join("mls.sqlite.sync.bak");
-        std::fs::copy(paths.mls_sqlite(), &sync_bak)?;
-
-        let res = epoch_log::sync_and_resolve_archive(
-            &paths.root,
-            &provider,
-            &mut group,
-            &group_id,
-            genesis,
-        )
-        .map(|(a, pt, _)| (a, pt));
-
-        match res {
-            Ok((arch, pt)) => {
-                let _ = std::fs::remove_file(&sync_bak);
-                lock_file.unlock()?;
-                (arch, pt)
-            }
-            Err(err) => {
-                if let Some(ev) = err.downcast_ref::<mls::EvictedError>() {
-                    let _ = std::fs::remove_file(&sync_bak);
-                    evicted_at = Some(ev.0);
-                    identity.evicted_at_epoch = Some(ev.0);
-                    let _ = identity.write(&paths.identity_toml());
-                    // Reopen at last authorized epoch and resolve archive up to that epoch.
-                    group = mls::load_group(&provider, &group_id)?;
-                    let (arch, pt) =
-                        resolve_evicted_archive(paths, &provider, &group, &group_id, genesis)?;
-                    lock_file.unlock()?;
-                    (arch, pt)
-                } else {
-                    // Drop SQLite connection BEFORE restoring backup over mls.sqlite!
-                    drop(group);
-                    drop(provider);
-                    let _ = std::fs::copy(&sync_bak, paths.mls_sqlite());
-                    let _ = std::fs::remove_file(&sync_bak);
-                    lock_file.unlock()?;
-                    return Err(err);
-                }
-            }
-        }
-    } else if evicted_at.is_some() {
-        resolve_evicted_archive(paths, &provider, &group, &group_id, genesis)?
-    } else {
-        let (arch, pt, _) = epoch_log::sync_and_resolve_archive(
-            &paths.root,
-            &provider,
-            &mut group,
-            &group_id,
-            genesis,
-        )?;
-        (arch, pt)
-    };
-
-    let local_epoch = group.epoch().as_u64();
+    let (provider, group, identity, archive) =
+        epoch_log::sync_locked(paths, &storage_key, &group_id, genesis, true)?;
+    let epoch = group.epoch().as_u64();
     let epoch_secret = mls::export_epoch_secret(&provider, &group)?;
 
     Ok(FilterContext {
         group_id,
-        epoch: local_epoch,
+        epoch,
         epoch_secret,
         archive,
         compaction_threshold: config.compaction_threshold,
-        evicted_at,
-        plaintext,
+        evicted_at: identity.evicted_at_epoch,
     })
-}
-
-/// For an evicted member left at their last authorized epoch, unwrap the backward key ladder
-/// strictly from `local_epoch` down to 0 (no newer epochs are accessible).
-fn resolve_evicted_archive(
-    paths: &MlsGitPaths,
-    provider: &mls::SqliteProvider,
-    group: &openmls::prelude::MlsGroup,
-    group_id: &[u8],
-    genesis: Option<&str>,
-) -> anyhow::Result<(EpochKeyArchive, Vec<String>)> {
-    let tip = epoch_log::latest_epoch_ref(&paths.root)
-        .ok_or_else(|| anyhow::anyhow!("missing refs/mlsgit/epoch"))?;
-    let chain = epoch_log::verify_epoch_chain(&paths.root, &tip, group_id, genesis)?;
-    let local_ep = group.epoch().as_u64();
-    let (_, local_meta) = chain
-        .get(local_ep as usize)
-        .ok_or_else(|| anyhow::anyhow!("epoch {} missing on refs/mlsgit/epoch", local_ep))?;
-
-    let mut cur_secret = mls::export_epoch_secret(provider, group)?;
-    let mut archive = EpochKeyArchive::with_secret(local_ep, cur_secret.clone());
-    archive.insert_roster(local_ep, local_meta.roster.clone());
-
-    for e in (1..=local_ep as usize).rev() {
-        let (oid_e, meta_e) = &chain[e];
-        let (_, meta_prev) = &chain[e - 1];
-        let prev_key_enc = git::show_rev_blob(&paths.root, oid_e, "prev_key.enc")?;
-        cur_secret = crate::archive::unwrap_prev_epoch_secret(
-            &prev_key_enc,
-            group_id,
-            meta_e.epoch,
-            &meta_prev.epoch_authenticator,
-            &cur_secret,
-        )?;
-        archive.insert(meta_prev.epoch, cur_secret.clone());
-        archive.insert_roster(meta_prev.epoch, meta_prev.roster.clone());
-    }
-    Ok((archive, local_meta.plaintext.clone()))
 }
 
 /// Highest MLS epoch visible on `refs/mlsgit/epoch` / `refs/remotes/origin/mlsgit/epoch`.
@@ -238,9 +121,6 @@ fn clean_with_ctx(
     plaintext: &[u8],
     paths: &MlsGitPaths,
 ) -> anyhow::Result<Vec<u8>> {
-    if ctx.is_plaintext_allowed(file_path) {
-        return Ok(plaintext.to_vec());
-    }
     let cached = cache_get(paths, file_path);
 
     // Check the current index blob first so racy-git stat ties and branch switches return
@@ -296,9 +176,6 @@ fn smudge_with_ctx(
     ciphertext: &[u8],
     paths: &MlsGitPaths,
 ) -> anyhow::Result<Vec<u8>> {
-    if ctx.is_plaintext_allowed(file_path) {
-        return Ok(ciphertext.to_vec());
-    }
     let plaintext = match decrypt_with_ctx(ctx, file_path, ciphertext) {
         Ok(pt) => pt,
         Err(err) if err.to_string().contains("ciphertext path mismatch") => {
@@ -364,17 +241,6 @@ pub fn merge_driver(
     paths: &MlsGitPaths,
 ) -> anyhow::Result<bool> {
     let ctx = load_context(paths)?;
-    if ctx.is_plaintext_allowed(repo_file_path) {
-        let status = Command::new("git")
-            .args([
-                "merge-file",
-                &ours_path.to_string_lossy(),
-                &base_path.to_string_lossy(),
-                &theirs_path.to_string_lossy(),
-            ])
-            .status()?;
-        return Ok(status.success());
-    }
     let base_pt = decrypt_or_empty(&ctx, repo_file_path, &std::fs::read(base_path)?)?;
     let ours_pt = decrypt_or_empty(&ctx, repo_file_path, &std::fs::read(ours_path)?)?;
     let theirs_pt = decrypt_or_empty(&ctx, repo_file_path, &std::fs::read(theirs_path)?)?;
