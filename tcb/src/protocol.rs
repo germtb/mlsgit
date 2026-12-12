@@ -157,7 +157,8 @@ pub enum UnboxAuth {
     HistoricalRetiredKey,
 }
 
-/// Pure `unbox` authorization decision calling `verify_collab_checkpoint_decision` directly on chain data.
+/// Pure general `unbox` authorization decision: NEVER skips `verify_collab_checkpoint_decision`
+/// for any removed or rotated key (removes `is_commit_msg_context` bypass class completely!).
 pub fn verify_unbox_decision(
     env_epoch: u64,
     live_epoch: u64,
@@ -166,7 +167,6 @@ pub fn verify_unbox_decision(
     key_is_live: bool,
     sig_valid: bool,
     allow_removed: bool,
-    is_commit_msg_context: bool,
     collab_steps: &[CollabCheckpointStep],
 ) -> Result<UnboxAuth, u8> {
     if has_evicted_at && env_epoch >= evicted_at {
@@ -184,13 +184,10 @@ pub fn verify_unbox_decision(
     if !allow_removed {
         return Err(4);
     }
-    if !is_commit_msg_context {
-        match verify_collab_checkpoint_decision(env_epoch, collab_steps) {
-            Ok(()) => {}
-            Err(e) => return Err(e),
-        }
+    match verify_collab_checkpoint_decision(env_epoch, collab_steps) {
+        Ok(()) => Ok(UnboxAuth::HistoricalRetiredKey),
+        Err(e) => Err(e),
     }
-    Ok(UnboxAuth::HistoricalRetiredKey)
 }
 
 /// Outcome of attempting to unwrap a single backward `prev_key.enc` rung `E -> E-1`

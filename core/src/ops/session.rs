@@ -438,7 +438,8 @@ pub fn box_message_chained(
     })?)
 }
 
-/// Verify Ed25519 sender signature against the MLS roster (live or archived) and decrypt a `box` envelope.
+/// Verify Ed25519 sender signature against the MLS roster (live or archived) and decrypt a general
+/// `box` envelope. ALWAYS enforces fail-closed `collab_checkpoints` for removed/rotated keys.
 pub fn unbox_message(
     root: &Path,
     expected_context: Option<&str>,
@@ -448,7 +449,27 @@ pub fn unbox_message(
     let paths = MlsGitPaths::new(root);
     let ctx = crate::filter::load_context(&paths)?;
     let st = super::open_group_state(root)?;
-    unbox_with_loaded_state(root, &ctx, &st, expected_context, allow_removed, envelope_bytes)
+    unbox_with_loaded_state(root, &ctx, &st, expected_context, allow_removed, false, envelope_bytes)
+}
+
+/// Decrypt an `mlsgit:box:` commit message (only callable from `mlsgit log` / `rebase_todo`, which
+/// verify the commit's Ed25519 `CommitSeal` + branch checkpoints rather than `refs/mlsgit/collab/*`).
+pub(crate) fn unbox_commit_message(
+    root: &Path,
+    envelope_bytes: &[u8],
+) -> anyhow::Result<UnboxedMessage> {
+    let paths = MlsGitPaths::new(root);
+    let ctx = crate::filter::load_context(&paths)?;
+    let st = super::open_group_state(root)?;
+    unbox_with_loaded_state(
+        root,
+        &ctx,
+        &st,
+        Some(super::hooks::COMMIT_MSG_CONTEXT),
+        true,
+        true,
+        envelope_bytes,
+    )
 }
 
 fn unbox_with_loaded_state(
@@ -457,6 +478,7 @@ fn unbox_with_loaded_state(
     st: &super::GroupState,
     expected_context: Option<&str>,
     allow_removed: bool,
+    commit_msg_mode: bool,
     envelope_bytes: &[u8],
 ) -> anyhow::Result<UnboxedMessage> {
     let env: BoxEnvelope = serde_json::from_slice(envelope_bytes)
@@ -499,58 +521,66 @@ fn unbox_with_loaded_state(
         env.prev.as_deref(),
     );
     let sig_valid = verify_ed25519(&sender_sig_key, &box_sig_payload(&aad, &nonce, &ct), &sig)?;
-    // Bug #3 fix: ONLY treat as commit-message context when the CALLER explicitly pinned
-    // `expected_context == Some(COMMIT_MSG_CONTEXT)` (e.g. `mlsgit log` verifying CommitSeal),
-    // NEVER from untrusted `env.context` on unpinned `mlsgit unbox --allow-removed`!
-    let is_commit_msg = expected_context == Some(super::hooks::COMMIT_MSG_CONTEXT)
-        && env.context == super::hooks::COMMIT_MSG_CONTEXT;
-    // Pass RAW epoch-chain checkpoint records directly into Lean-verified `verify_unbox_decision`!
-    let collab_steps = if !key_is_live && allow_removed && !is_commit_msg {
-        let genesis = st.identity.verify_against_config(&st.config)?;
-        epoch_log::collect_collab_checkpoint_steps(
-            root,
-            &ctx.group_id,
-            genesis,
-            &env.sender_id,
-            &sender_sig_key,
-            envelope_bytes,
-        )?
+    let sender_active = if commit_msg_mode {
+        if let Some(ev) = ctx.evicted_at {
+            if env.epoch >= ev {
+                return Err(mls::EvictedError(ev).into());
+            }
+        }
+        if env.epoch > ctx.epoch {
+            anyhow::bail!("envelope claims future epoch {}", env.epoch);
+        }
+        if !sig_valid {
+            anyhow::bail!("envelope Ed25519 signature verification FAILED");
+        }
+        key_is_live
     } else {
-        Vec::new()
+        // General `unbox`: ALWAYS delegate to Lean-verified `verify_unbox_decision` (cannot bypass `collab_checkpoints`!).
+        let collab_steps = if !key_is_live && allow_removed {
+            let genesis = st.identity.verify_against_config(&st.config)?;
+            epoch_log::collect_collab_checkpoint_steps(
+                root,
+                &ctx.group_id,
+                genesis,
+                &env.sender_id,
+                &sender_sig_key,
+                envelope_bytes,
+            )?
+        } else {
+            Vec::new()
+        };
+        let auth = crate::protocol::verify_unbox_decision(
+            env.epoch,
+            ctx.epoch,
+            ctx.evicted_at.is_some(),
+            ctx.evicted_at.unwrap_or(0),
+            key_is_live,
+            sig_valid,
+            allow_removed,
+            &collab_steps,
+        )
+        .map_err(|code| match code {
+            1 => anyhow::Error::from(mls::EvictedError(ctx.evicted_at.unwrap_or(0))),
+            2 => anyhow::anyhow!("envelope claims future epoch {}", env.epoch),
+            3 => anyhow::anyhow!("envelope Ed25519 signature verification FAILED"),
+            4 => anyhow::anyhow!(
+                "envelope key for '{}' ({}) was removed or rotated via `mlsgit update`; pass --allow-removed to accept historical pre-rotation/pre-removal envelopes",
+                sender_name,
+                env.sender_id
+            ),
+            5 => anyhow::anyhow!("no retirement/removal epoch found for sender '{}'", env.sender_id),
+            6 => anyhow::anyhow!(
+                "no collab checkpoint recorded for refs/mlsgit/collab/{} at retirement/removal epoch (fail-closed anti-backdating)",
+                env.sender_id
+            ),
+            _ => anyhow::anyhow!(
+                "envelope from removed/rotated member '{}' was NOT present in checkpointed refs/mlsgit/collab/{} (post-removal/post-PCS backdating rejected)",
+                env.sender_id,
+                env.sender_id
+            ),
+        })?;
+        auth == crate::protocol::UnboxAuth::ActiveLiveKey
     };
-
-    let auth = crate::protocol::verify_unbox_decision(
-        env.epoch,
-        ctx.epoch,
-        ctx.evicted_at.is_some(),
-        ctx.evicted_at.unwrap_or(0),
-        key_is_live,
-        sig_valid,
-        allow_removed,
-        is_commit_msg,
-        &collab_steps,
-    )
-    .map_err(|code| match code {
-        1 => anyhow::Error::from(mls::EvictedError(ctx.evicted_at.unwrap_or(0))),
-        2 => anyhow::anyhow!("envelope claims future epoch {}", env.epoch),
-        3 => anyhow::anyhow!("envelope Ed25519 signature verification FAILED"),
-        4 => anyhow::anyhow!(
-            "envelope key for '{}' ({}) was removed or rotated via `mlsgit update`; pass --allow-removed to accept historical pre-rotation/pre-removal envelopes",
-            sender_name,
-            env.sender_id
-        ),
-        5 => anyhow::anyhow!("no retirement/removal epoch found for sender '{}'", env.sender_id),
-        6 => anyhow::anyhow!(
-            "no collab checkpoint recorded for refs/mlsgit/collab/{} at retirement/removal epoch (fail-closed anti-backdating)",
-            env.sender_id
-        ),
-        _ => anyhow::anyhow!(
-            "envelope from removed/rotated member '{}' was NOT present in checkpointed refs/mlsgit/collab/{} (post-removal/post-PCS backdating rejected)",
-            env.sender_id,
-            env.sender_id
-        ),
-    })?;
-    let sender_active = auth == crate::protocol::UnboxAuth::ActiveLiveKey;
 
     let epoch_secret = if env.epoch == ctx.epoch {
         ctx.epoch_secret.as_slice()
@@ -625,6 +655,7 @@ pub fn log(root: &Path, args: &[String]) -> anyhow::Result<()> {
                             ctx,
                             st,
                             Some(super::hooks::COMMIT_MSG_CONTEXT),
+                            true,
                             true,
                             env.trim().as_bytes(),
                         ) {

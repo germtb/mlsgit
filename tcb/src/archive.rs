@@ -52,11 +52,8 @@ pub struct EpochMeta {
     /// Snapshot of `refs/mlsgit/collab/*` tip OIDs at this epoch boundary (anchors pre-removal envelopes).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub collab_checkpoints: BTreeMap<String, String>,
-    /// Signed snapshot of the `main` branch tip OID at this epoch transition (bounds historical roster lookup).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub main_checkpoint: Option<String>,
-    /// Signed snapshot of all active branch tips (`refs/heads/*` & `origin/*`, excluding `welcome/*`)
-    /// so open PR/feature branches stay mergeable after `mlsgit update` / `remove`.
+    /// Signed snapshot of all active verified branch tips (`main` + open PR/feature branches,
+    /// excluding `welcome/*`) bounding historical commits signed by removed or rotated keys.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub branch_checkpoints: BTreeMap<String, String>,
     #[serde(with = "b64url")]
@@ -80,36 +77,25 @@ pub fn compute_secret_commitment(epoch_secret: &[u8], group_id: &[u8], epoch: u6
 }
 
 impl EpochMeta {
-    /// Canonical SHA-256 signing payload binding every file in a `refs/mlsgit/epoch` commit tree.
-    #[allow(clippy::too_many_arguments)]
-    pub fn signing_payload(
+    /// Canonical SHA-256 signing payload binding this `EpochMeta` and every blob in its `refs/mlsgit/epoch` tree.
+    pub fn signing_payload_for_blobs(
+        &self,
         group_id: &[u8],
-        epoch: u64,
-        prev_meta_hash: &[u8],
-        prev_auth: &[u8],
-        auth: &[u8],
-        secret_commitment: &[u8],
-        author_id: &str,
-        roster: &[ArchivedMember],
-        welcomed_member_id: Option<&str>,
-        collab_checkpoints: &BTreeMap<String, String>,
-        main_checkpoint: Option<&str>,
-        branch_checkpoints: &BTreeMap<String, String>,
         commit_mls: &[u8],
         welcome_mls: &[u8],
         prev_key_enc: &[u8],
         heal_keys_enc: &[u8],
     ) -> [u8; 32] {
         let mut h = Sha256::new();
-        h.update(b"mlsgit-epoch-meta-v7");
+        h.update(b"mlsgit-epoch-meta-v8");
         hash_len_prefixed(&mut h, group_id);
-        h.update(epoch.to_be_bytes());
-        hash_len_prefixed(&mut h, prev_meta_hash);
-        hash_len_prefixed(&mut h, prev_auth);
-        hash_len_prefixed(&mut h, auth);
-        hash_len_prefixed(&mut h, secret_commitment);
-        hash_len_prefixed(&mut h, author_id.as_bytes());
-        let mut sorted = roster.to_vec();
+        h.update(self.epoch.to_be_bytes());
+        hash_len_prefixed(&mut h, &self.prev_meta_hash);
+        hash_len_prefixed(&mut h, &self.prev_epoch_authenticator);
+        hash_len_prefixed(&mut h, &self.epoch_authenticator);
+        hash_len_prefixed(&mut h, &self.secret_commitment);
+        hash_len_prefixed(&mut h, self.author_id.as_bytes());
+        let mut sorted = self.roster.clone();
         sorted.sort();
         h.update((sorted.len() as u32).to_be_bytes());
         for m in &sorted {
@@ -117,15 +103,14 @@ impl EpochMeta {
             hash_len_prefixed(&mut h, m.name.as_bytes());
             hash_len_prefixed(&mut h, &m.signature_key);
         }
-        hash_len_prefixed(&mut h, welcomed_member_id.unwrap_or("").as_bytes());
-        h.update((collab_checkpoints.len() as u32).to_be_bytes());
-        for (ref_name, oid) in collab_checkpoints {
+        hash_len_prefixed(&mut h, self.welcomed_member_id.as_deref().unwrap_or("").as_bytes());
+        h.update((self.collab_checkpoints.len() as u32).to_be_bytes());
+        for (ref_name, oid) in &self.collab_checkpoints {
             hash_len_prefixed(&mut h, ref_name.as_bytes());
             hash_len_prefixed(&mut h, oid.as_bytes());
         }
-        hash_len_prefixed(&mut h, main_checkpoint.unwrap_or("").as_bytes());
-        h.update((branch_checkpoints.len() as u32).to_be_bytes());
-        for (br, oid) in branch_checkpoints {
+        h.update((self.branch_checkpoints.len() as u32).to_be_bytes());
+        for (br, oid) in &self.branch_checkpoints {
             hash_len_prefixed(&mut h, br.as_bytes());
             hash_len_prefixed(&mut h, oid.as_bytes());
         }

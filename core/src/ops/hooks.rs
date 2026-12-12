@@ -44,15 +44,10 @@ pub fn rebase_todo(root: &Path, todo_file: &Path) -> anyhow::Result<()> {
         if let Some(pos) = line.find(COMMIT_MSG_PREFIX) {
             let prefix = &line[..pos];
             let env_str = line[pos + COMMIT_MSG_PREFIX.len()..].trim();
-            let decoded = super::session::unbox_message(
-                root,
-                Some(COMMIT_MSG_CONTEXT),
-                true,
-                env_str.as_bytes(),
-            )
-            .ok()
-            .and_then(|m| m.plaintext)
-            .map(|p| p.lines().next().unwrap_or("").to_string());
+            let decoded = super::session::unbox_commit_message(root, env_str.as_bytes())
+                .ok()
+                .and_then(|m| m.plaintext)
+                .map(|p| p.lines().next().unwrap_or("").to_string());
             if let Some(subj) = decoded {
                 rewritten.push_str(prefix);
                 rewritten.push_str(&subj);

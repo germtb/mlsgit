@@ -649,13 +649,12 @@ def protocol.verify_collab_checkpoint_decision
   protocol.verify_collab_checkpoint_decision_loop env_epoch steps 0#usize
 
 /-- [mlsgit_tcb::protocol::verify_unbox_decision]:
-    Source: 'tcb/src/protocol.rs', lines 161:0-194:1
+    Source: 'tcb/src/protocol.rs', lines 162:0-191:1
     Visibility: public -/
 def protocol.verify_unbox_decision
   (env_epoch : Std.U64) (live_epoch : Std.U64) (has_evicted_at : Bool)
   (evicted_at : Std.U64) (key_is_live : Bool) (sig_valid : Bool)
-  (allow_removed : Bool) (is_commit_msg_context : Bool)
-  (collab_steps : Slice protocol.CollabCheckpointStep) :
+  (allow_removed : Bool) (collab_steps : Slice protocol.CollabCheckpointStep) :
   RustM (core.result.Result protocol.UnboxAuth Std.U8)
   := do
   if has_evicted_at
@@ -673,19 +672,14 @@ def protocol.verify_unbox_decision
           else
             if allow_removed
             then
-              if is_commit_msg_context
-              then
+              let r ←
+                protocol.verify_collab_checkpoint_decision env_epoch
+                  collab_steps
+              match r with
+              | core.result.Result.Ok _ =>
                 ok (core.result.Result.Ok
                   protocol.UnboxAuth.HistoricalRetiredKey)
-              else
-                let r ←
-                  protocol.verify_collab_checkpoint_decision env_epoch
-                    collab_steps
-                match r with
-                | core.result.Result.Ok _ =>
-                  ok (core.result.Result.Ok
-                    protocol.UnboxAuth.HistoricalRetiredKey)
-                | core.result.Result.Err e => ok (core.result.Result.Err e)
+              | core.result.Result.Err e => ok (core.result.Result.Err e)
             else ok (core.result.Result.Err 4#u8)
         else ok (core.result.Result.Err 3#u8)
   else
@@ -699,24 +693,18 @@ def protocol.verify_unbox_decision
         else
           if allow_removed
           then
-            if is_commit_msg_context
-            then
+            let r ←
+              protocol.verify_collab_checkpoint_decision env_epoch collab_steps
+            match r with
+            | core.result.Result.Ok _ =>
               ok (core.result.Result.Ok
                 protocol.UnboxAuth.HistoricalRetiredKey)
-            else
-              let r ←
-                protocol.verify_collab_checkpoint_decision env_epoch
-                  collab_steps
-              match r with
-              | core.result.Result.Ok _ =>
-                ok (core.result.Result.Ok
-                  protocol.UnboxAuth.HistoricalRetiredKey)
-              | core.result.Result.Err e => ok (core.result.Result.Err e)
+            | core.result.Result.Err e => ok (core.result.Result.Err e)
           else ok (core.result.Result.Err 4#u8)
       else ok (core.result.Result.Err 3#u8)
 
 /-- [mlsgit_tcb::protocol::unwrap_ladder_decision]: loop body 0:
-    Source: 'tcb/src/protocol.rs', lines 213:4-223:5
+    Source: 'tcb/src/protocol.rs', lines 210:4-220:5
     Visibility: public -/
 @[rust_loop_body]
 def protocol.unwrap_ladder_decision_loop.body
@@ -752,7 +740,7 @@ def protocol.unwrap_ladder_decision_loop.body
   else ok (done accepted)
 
 /-- [mlsgit_tcb::protocol::unwrap_ladder_decision]: loop 0:
-    Source: 'tcb/src/protocol.rs', lines 213:4-223:5
+    Source: 'tcb/src/protocol.rs', lines 210:4-220:5
     Visibility: public -/
 @[rust_loop]
 def protocol.unwrap_ladder_decision_loop
@@ -765,7 +753,7 @@ def protocol.unwrap_ladder_decision_loop
     accepted
 
 /-- [mlsgit_tcb::protocol::unwrap_ladder_decision]:
-    Source: 'tcb/src/protocol.rs', lines 211:0-225:1
+    Source: 'tcb/src/protocol.rs', lines 208:0-222:1
     Visibility: public -/
 @[reducible]
 def protocol.unwrap_ladder_decision
@@ -773,7 +761,7 @@ def protocol.unwrap_ladder_decision
   protocol.unwrap_ladder_decision_loop rungs 0#usize
 
 /-- [mlsgit_tcb::protocol::verify_join_decision]:
-    Source: 'tcb/src/protocol.rs', lines 229:0-251:1
+    Source: 'tcb/src/protocol.rs', lines 226:0-248:1
     Visibility: public -/
 def protocol.verify_join_decision
   (welcomed_epoch : Std.U64) (group_epoch : Std.U64)

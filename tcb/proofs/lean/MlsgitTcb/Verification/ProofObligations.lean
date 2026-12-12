@@ -1568,15 +1568,15 @@ theorem verify_collab_checkpoint_decision_fail_closed
     (fun _ hk _ _ => by have : (0#usize : Std.Usize).val = 0 := rfl; omega)
 
 /-- BIG PROTOCOL THEOREM 3b (End-to-End Post-Removal & Post-PCS Box Unforgeability on ACTUAL extracted
-    `protocol::verify_unbox_decision` calling `verify_collab_checkpoint_decision` directly on chain data): -/
+    `protocol::verify_unbox_decision` — UNCONDITIONAL `ValidCollabCheckpointWitness` for every retired/removed key!): -/
 theorem verify_unbox_decision_pcs_and_checkpoint_soundness
     (env_epoch live_epoch : Std.U64)
     (has_evicted_at : Bool) (evicted_at : Std.U64)
-    (key_is_live sig_valid allow_removed is_commit_msg_context : Bool)
+    (key_is_live sig_valid allow_removed : Bool)
     (collab_steps : Slice protocol.CollabCheckpointStep) :
     protocol.verify_unbox_decision
       env_epoch live_epoch has_evicted_at evicted_at
-      key_is_live sig_valid allow_removed is_commit_msg_context collab_steps ⦃ r =>
+      key_is_live sig_valid allow_removed collab_steps ⦃ r =>
       ∀ auth, r = core.result.Result.Ok auth →
         sig_valid = true ∧
         env_epoch.val ≤ live_epoch.val ∧
@@ -1585,7 +1585,7 @@ theorem verify_unbox_decision_pcs_and_checkpoint_soundness
         (key_is_live = false →
           auth = protocol.UnboxAuth.HistoricalRetiredKey ∧
           allow_removed = true ∧
-          (is_commit_msg_context = false → ValidCollabCheckpointWitness env_epoch collab_steps)) ⦄ := by
+          ValidCollabCheckpointWitness env_epoch collab_steps) ⦄ := by
   unfold protocol.verify_unbox_decision
   cases has_evicted_at
   · simp only [Bool.false_eq_true, ↓reduceIte]
@@ -1601,13 +1601,10 @@ theorem verify_unbox_decision_pcs_and_checkpoint_soundness
           cases allow_removed
           · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; simp
           · simp only [↓reduceIte]
-            cases is_commit_msg_context
-            · simp only [Bool.false_eq_true, ↓reduceIte]
-              step as ⟨rc, hrc⟩
-              cases rc with
-              | Err _ => apply (WP.spec_ok _).mpr; simp
-              | Ok u => cases u; apply (WP.spec_ok _).mpr; have hw := hrc rfl; simp [hle, hw]
-            · simp only [↓reduceIte]; apply (WP.spec_ok _).mpr; simp [hle]
+            step as ⟨rc, hrc⟩
+            cases rc with
+            | Err _ => apply (WP.spec_ok _).mpr; simp
+            | Ok u => cases u; apply (WP.spec_ok _).mpr; have hw := hrc rfl; simp [hle, hw]
         · simp only [↓reduceIte]; apply (WP.spec_ok _).mpr; simp [hle]
   · simp only [↓reduceIte]
     by_cases hge : env_epoch >= evicted_at
@@ -1626,13 +1623,10 @@ theorem verify_unbox_decision_pcs_and_checkpoint_soundness
             cases allow_removed
             · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; simp
             · simp only [↓reduceIte]
-              cases is_commit_msg_context
-              · simp only [Bool.false_eq_true, ↓reduceIte]
-                step as ⟨rc, hrc⟩
-                cases rc with
-                | Err _ => apply (WP.spec_ok _).mpr; simp
-                | Ok u => cases u; apply (WP.spec_ok _).mpr; have hw := hrc rfl; simp [hle, hev, hw]
-              · simp only [↓reduceIte]; apply (WP.spec_ok _).mpr; simp [hle, hev]
+              step as ⟨rc, hrc⟩
+              cases rc with
+              | Err _ => apply (WP.spec_ok _).mpr; simp
+              | Ok u => cases u; apply (WP.spec_ok _).mpr; have hw := hrc rfl; simp [hle, hev, hw]
           · simp only [↓reduceIte]; apply (WP.spec_ok _).mpr; simp [hle, hev]
 
 /-- Predicate: backward key-ladder rung `r` is verified via EITHER `prev_key.enc` OR a later commit's

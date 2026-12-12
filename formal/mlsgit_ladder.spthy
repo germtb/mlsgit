@@ -59,8 +59,8 @@ rule Honest_Genesis_And_E1:
     , Compromised($B)
     ]->
     [ !ReadyForE2(~gid, ~e1, ~s1, ~auth1, h_meta1, $A, $B, c1_main, b_env)
+    , !RealEpochSecret(~gid, ~e1, ~s1, ~auth1)
     , !GroupMembers(~gid, ~e1, $B, pk(~skB))
-    , !HonestCommitment(~gid, ~e1, ~auth1, sc1)
     // Adversary gets removed $B's signing key ~skB, old secrets ~s0 & ~s1, and all public objects!
     , Out(<~skB, ~s0, ~s1, ~gid, ~e0, ~e1, ~auth0, ~auth1, ~t0, ~t1, c0_main, c1_main, b_env, meta0, meta1, pk1>)
     ]
@@ -173,17 +173,22 @@ rule Verify_Removed_Box_Fail_Closed:
     ]->
     [ ]
 
-// Verifiable `prev_key.enc` Unwrap Against `secret_commitment` (Break 3 Defense!).
-rule Unwrap_Prev_Key_With_Commitment:
+// Verifiable `prev_key.enc` Unwrap Against OpenMLS-Verified `secret_commitment` (Bug #1 + Break 3 Defense!):
+// Malicious active insider $B can supply ANY forged `sc_claimed` in `epoch_meta` via `In(...)`;
+// honest sync MUST cross-check `scommit(s1_openmls, gid, e1) == sc_claimed` BEFORE accepting!
+rule Sync_Verify_And_Unwrap_Prev_Key:
     let
         k_wrap      = h(<'kdf_prev', s2, gid, e2>)
         prev_key_ct = senc(<'prev_key', gid, e2, auth1, s_unwrapped>, k_wrap)
     in
     [ !LiveSecret(gid, e2, s2)
-    , !HonestCommitment(gid, e1, auth1, sc1)
-    , In(prev_key_ct)
+    , !RealEpochSecret(gid, e1, s1_real, auth1)
+    , In(<sc_claimed, prev_key_ct>)
     ]
-  --[ Eq(scommit(s_unwrapped, gid, e1), sc1)
+  --[ // Bug #1 fix: cross-check `epoch_meta.secret_commitment` against OpenMLS's real `s1_real` on sync!
+      Eq(sc_claimed, scommit(s1_real, gid, e1))
+    , Eq(scommit(s_unwrapped, gid, e1), sc_claimed)
+    , AcceptedCommitment(gid, e1, sc_claimed)
     , AcceptedArchiveSecret(gid, e1, s_unwrapped)
     ]->
     [ ]
@@ -213,11 +218,18 @@ lemma removed_member_cannot_backdate_box_under_withholding:
       ==> (Ex B #p. PreRemovalBox(gid, B, env) @ p)
         | (Ex #c. Compromised(A) @ c)"
 
-// Theorem 4 (Break 3 — Poisoned `prev_key.enc` Rejection):
+// Theorem 4 (Bug #1 + Break 3 — Forged `secret_commitment` & Poisoned `prev_key.enc` Rejection):
+// Even when a rogue active insider authors `epoch_meta` with an arbitrary fake `sc_claimed` AND
+// arbitrary poisoned `prev_key_ct` via `In(...)`, neither a fake commitment nor a poisoned secret can pass!
 lemma poisoned_prev_key_never_accepted:
     "All gid e1 s #a.
         AcceptedArchiveSecret(gid, e1, s) @ a
       ==> (Ex #h. HonestSecret(gid, e1, s) @ h)"
+
+lemma forged_secret_commitment_never_accepted:
+    "All gid e1 sc #a.
+        AcceptedCommitment(gid, e1, sc) @ a
+      ==> (Ex s #h. HonestSecret(gid, e1, s) @ h & sc = scommit(s, gid, e1))"
 
 // Theorem 5 (Post-Removal Secrecy of Backward Ladder):
 lemma prev_key_ladder_never_leaks_future_epoch:
