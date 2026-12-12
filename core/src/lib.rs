@@ -1,4 +1,5 @@
 pub mod config;
+pub mod epoch_log;
 pub mod filter;
 pub mod git;
 pub mod keychain;

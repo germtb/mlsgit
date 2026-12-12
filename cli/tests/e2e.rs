@@ -346,10 +346,13 @@ fn agent_plaintext_leak_airlocks() {
         "pre-push must block unsigned commits even if blobs are encrypted"
     );
 
-    // 5. Server epoch rollback attack: advance to epoch 1, verify, then rewind HEAD to valid epoch-0 commit.
+    // 5. Server epoch rollback attack: advance to epoch 1, commit & verify, then rewind HEAD to valid epoch-0 commit.
     git(&alice, &["reset", "--hard", "HEAD~1"]);
     let epoch0_sha = git(&alice, &["rev-parse", "HEAD"]);
     mlsgit(&alice, &["update"]);
+    std::fs::write(alice.join("ep1.txt"), "epoch 1 commit\n").unwrap();
+    git(&alice, &["add", "ep1.txt"]);
+    git(&alice, &["commit", "-m", "epoch 1 commit"]);
     mlsgit(&alice, &["verify"]);
     // Explicit historical verification still succeeds:
     mlsgit(&alice, &["verify", &epoch0_sha]);

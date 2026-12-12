@@ -269,12 +269,15 @@ fn decode_block(
     if wire.seq != expected_seq {
         anyhow::bail!("ciphertext seq mismatch: expected {}, got {}", expected_seq, wire.seq);
     }
-    if expected_seq == 0 && wire.prev.is_some() {
-        anyhow::bail!("base block cannot carry prev hash");
-    }
-    if let (Some(actual), Some(exp)) = (wire.prev.as_deref(), expected_prev) {
-        if actual != exp {
-            anyhow::bail!("delta chain hash link mismatch at seq {} (spliced chain)", expected_seq);
+    if expected_seq == 0 {
+        if wire.prev.is_some() {
+            anyhow::bail!("base block cannot carry prev hash");
+        }
+    } else if let Some(exp) = expected_prev {
+        match wire.prev.as_deref() {
+            Some(actual) if actual == exp => {}
+            Some(_) => anyhow::bail!("delta chain hash link mismatch at seq {} (spliced chain)", expected_seq),
+            None => anyhow::bail!("delta block at seq {} is missing mandatory prev hash link", expected_seq),
         }
     }
     let iv = B64URL.decode(&wire.iv)?;
@@ -339,12 +342,15 @@ fn validate_wire_fields(
     if wire.seq != expected_seq {
         anyhow::bail!("ciphertext seq mismatch: expected {}, got {}", expected_seq, wire.seq);
     }
-    if expected_seq == 0 && wire.prev.is_some() {
-        anyhow::bail!("base block cannot carry prev hash");
-    }
-    if let (Some(actual), Some(exp)) = (wire.prev.as_deref(), expected_prev) {
-        if actual != exp {
-            anyhow::bail!("delta chain hash link mismatch at seq {} (spliced chain)", expected_seq);
+    if expected_seq == 0 {
+        if wire.prev.is_some() {
+            anyhow::bail!("base block cannot carry prev hash");
+        }
+    } else if let Some(exp) = expected_prev {
+        match wire.prev.as_deref() {
+            Some(actual) if actual == exp => {}
+            Some(_) => anyhow::bail!("delta chain hash link mismatch at seq {} (spliced chain)", expected_seq),
+            None => anyhow::bail!("delta block at seq {} is missing mandatory prev hash link", expected_seq),
         }
     }
     let iv = B64URL.decode(&wire.iv).map_err(|_| anyhow::anyhow!("invalid IV base64"))?;

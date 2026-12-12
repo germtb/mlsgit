@@ -1,11 +1,11 @@
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::aead::{hash_len_prefixed, hex_encode, write_len_prefixed};
 
-/// Verify an Ed25519 signature against a raw 32-byte public key.
+/// Strictly verify an Ed25519 signature against a raw 32-byte public key (rejects malleable signatures).
 pub fn verify_ed25519(public_key: &[u8], payload: &[u8], signature: &[u8]) -> anyhow::Result<bool> {
     let pk_arr: [u8; 32] = public_key
         .try_into()
@@ -14,7 +14,7 @@ pub fn verify_ed25519(public_key: &[u8], payload: &[u8], signature: &[u8]) -> an
         .map_err(|e| anyhow::anyhow!("invalid Ed25519 public key: {}", e))?;
     let sig = Signature::from_slice(signature)
         .map_err(|e| anyhow::anyhow!("invalid Ed25519 signature: {}", e))?;
-    Ok(vk.verify(payload, &sig).is_ok())
+    Ok(vk.verify_strict(payload, &sig).is_ok())
 }
 
 // --- Domain-separated SHA-256 MerkleDAG ---
@@ -71,7 +71,19 @@ pub fn merkle_node_preimage(left: &[u8; 32], right: &[u8; 32]) -> Vec<u8> {
     out
 }
 
-/// Compute domain-separated leaf hash: SHA256(merkle_leaf_preimage(kind, path, SHA256(blob))).
+/// Compute domain-separated leaf hash: SHA256(merkle_leaf_preimage(kind, mode:path, SHA256(blob))).
+pub fn compute_leaf_with_mode(kind: LeafKind, mode: &str, path: &str, blob: &[u8]) -> MerkleLeaf {
+    let key = format!("{}:{}", mode, path);
+    let content_hash: [u8; 32] = Sha256::digest(blob).into();
+    let preimage = merkle_leaf_preimage(kind, key.as_bytes(), &content_hash);
+    MerkleLeaf {
+        kind,
+        path: key,
+        hash: Sha256::digest(&preimage).into(),
+    }
+}
+
+/// Compute domain-separated leaf hash (default mode-free helper for unit tests).
 pub fn compute_leaf(kind: LeafKind, path: &str, blob: &[u8]) -> MerkleLeaf {
     let content_hash: [u8; 32] = Sha256::digest(blob).into();
     let preimage = merkle_leaf_preimage(kind, path.as_bytes(), &content_hash);
@@ -104,6 +116,7 @@ pub fn compute_merkle_root(mut leaves: Vec<MerkleLeaf>) -> String {
 
 /// Signed Merkle seal embedded inside a Git commit's `gpgsig` header.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CommitSeal {
     pub v: u32,
     pub group_id: String,
@@ -134,7 +147,7 @@ impl CommitSeal {
         ))
     }
 
-    /// Strict PGP armor parser (rejects pre-header/post-footer junk).
+    /// Strict PGP armor parser (rejects pre-header junk, arbitrary Key: Value headers, and post-footer junk).
     pub fn from_pgp_armor(armor: &str) -> anyhow::Result<Self> {
         let mut b64 = String::new();
         let mut state = 0u8;
@@ -144,7 +157,8 @@ impl CommitSeal {
                 0 if trimmed == "-----BEGIN PGP SIGNATURE-----" => state = 1,
                 0 if !trimmed.is_empty() => anyhow::bail!("unexpected data before signature header"),
                 1 if trimmed == "-----END PGP SIGNATURE-----" => state = 2,
-                1 if !trimmed.is_empty() && !trimmed.contains(':') => b64.push_str(trimmed),
+                1 if trimmed.contains(':') => anyhow::bail!("unexpected armor header inside mlsgit signature"),
+                1 if !trimmed.is_empty() => b64.push_str(trimmed),
                 2 if !trimmed.is_empty() => anyhow::bail!("unexpected data after signature footer"),
                 _ => {}
             }
@@ -250,7 +264,7 @@ pub fn parse_git_commit(raw: &[u8]) -> anyhow::Result<ParsedCommit> {
     })
 }
 
-/// Canonical length-prefixed payload signed in CommitSeal.
+/// Canonical length-prefixed payload signed in CommitSeal (binds v, group_id, epoch, author_id, parents, file_count, root_hash, unsigned_commit).
 pub fn seal_payload(
     group_id: &[u8],
     epoch: u64,
@@ -259,9 +273,23 @@ pub fn seal_payload(
     root_hash: &str,
     unsigned_commit_payload: &[u8],
 ) -> [u8; 32] {
+    seal_payload_v2(crate::PROTOCOL_VERSION, group_id, epoch, author_id, parents, 0, root_hash, unsigned_commit_payload)
+}
+
+pub fn seal_payload_v2(
+    version: u32,
+    group_id: &[u8],
+    epoch: u64,
+    author_id: &str,
+    parents: &[String],
+    file_count: usize,
+    root_hash: &str,
+    unsigned_commit_payload: &[u8],
+) -> [u8; 32] {
     let commit_hash = Sha256::digest(unsigned_commit_payload);
     let mut h = Sha256::new();
-    h.update(b"mlsgit-seal-v1");
+    h.update(b"mlsgit-seal-v2");
+    h.update(version.to_be_bytes());
     hash_len_prefixed(&mut h, group_id);
     h.update(epoch.to_be_bytes());
     hash_len_prefixed(&mut h, author_id.as_bytes());
@@ -269,6 +297,7 @@ pub fn seal_payload(
     for p in parents {
         hash_len_prefixed(&mut h, p.as_bytes());
     }
+    h.update((file_count as u64).to_be_bytes());
     hash_len_prefixed(&mut h, root_hash.as_bytes());
     h.update(commit_hash);
     h.finalize().into()

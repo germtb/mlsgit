@@ -1,7 +1,6 @@
 use std::path::Path;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use openmls::prelude::MlsGroup;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -10,16 +9,20 @@ use crate::crypto::{
     aead_decrypt, aead_encrypt, derive_box_key, hex_encode, random_bytes, verify_ed25519,
     write_len_prefixed, NONCE_SIZE,
 };
+use crate::epoch_log;
 use crate::git;
 use crate::keychain;
 use crate::mls::{self, SqliteProvider};
 use crate::paths::MlsGitPaths;
 
+use super::EpochMutation;
+
 const KEY_BACKUP_MAGIC: &[u8; 5] = b"MLSGK";
 
 // --- Sync ---
 
-/// Fetch remote, process new MLS commits in strict order, fast-forward merge, verify, and decrypt.
+/// Fetch remote (`refs/mlsgit/epoch` + branches), process new MLS commits in strict order,
+/// fast-forward merge if on main, verify, and decrypt.
 pub fn sync(root: &Path) -> anyhow::Result<()> {
     let mut st = super::open_group_state(root)?;
     if let Some(ep) = st.identity.evicted_at_epoch {
@@ -31,30 +34,15 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
     let has_remote = super::has_origin(root);
     if has_remote {
         git::git_run(root, &["fetch", "--prune", "origin"])?;
+        epoch_log::fetch_epoch_ref(root);
     }
 
     let before_epoch = st.group.epoch().as_u64();
     let sync_bak = st.paths.state_dir().join("mls.sqlite.sync.bak");
     std::fs::copy(st.paths.mls_sqlite(), &sync_bak)?;
 
-    let remote_main = format!("origin/{}", main_branch);
-    let apply_res = (|| -> anyhow::Result<()> {
-        if has_remote && git::git_run(root, &["rev-parse", "--verify", &remote_main]).is_ok() {
-            apply_commits_from_ref(root, &st.provider, &mut st.group, &remote_main)?;
-        } else {
-            apply_commits_from_disk(&st.paths, &st.provider, &mut st.group)?;
-        }
-        let ep = st.group.epoch().as_u64();
-        let sec = mls::export_epoch_secret(&st.provider, &st.group)?;
-        let arch = crate::filter::load_archive_for_epoch(&st.paths, &st.group_id, ep, &sec)?;
-        super::verify_and_pin_archive_continuity(
-            &mut st.identity,
-            &st.paths.identity_toml(),
-            &st.group,
-            &arch,
-        )?;
-        Ok(())
-    })();
+    let apply_res =
+        epoch_log::sync_and_resolve_archive(root, &st.provider, &mut st.group, &st.group_id);
     if let Err(err) = apply_res {
         if let Some(ev) = err.downcast_ref::<mls::EvictedError>() {
             let _ = std::fs::remove_file(&sync_bak);
@@ -72,10 +60,14 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
     if after_epoch > before_epoch {
         crate::filter::cache_invalidate_all(&st.paths)?;
     }
-    if has_remote && current_branch == main_branch {
+    let remote_main = format!("origin/{}", main_branch);
+    if has_remote
+        && current_branch == main_branch
+        && git::git_run(root, &["rev-parse", "--verify", &remote_main]).is_ok()
+    {
         git::git_run(root, &["merge", "--ff-only", &remote_main])?;
     }
-    if git::head_commit(root) != "" {
+    if !git::head_commit(root).is_empty() {
         super::integrity::verify(root)?;
     }
 
@@ -86,65 +78,6 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
         mls::roster(&st.group)?.len()
     );
     Ok(())
-}
-
-/// Apply any `.mlsgit/commits/<epoch>.mls` newer than `group.epoch()` from a git ref.
-pub fn apply_commits_from_ref(
-    root: &Path,
-    provider: &SqliteProvider,
-    group: &mut MlsGroup,
-    git_ref: &str,
-) -> anyhow::Result<u64> {
-    let listing = git::git_run(
-        root,
-        &["ls-tree", "-r", "--name-only", git_ref, "--", ".mlsgit/commits"],
-    )
-    .unwrap_or_default();
-    let mut epochs: Vec<(u64, String)> = listing
-        .lines()
-        .filter_map(|p| {
-            let stem = p.strip_prefix(".mlsgit/commits/")?.strip_suffix(".mls")?;
-            Some((stem.parse::<u64>().ok()?, p.to_string()))
-        })
-        .collect();
-    epochs.sort_by_key(|(ep, _)| *ep);
-
-    let mut applied = 0u64;
-    for (ep, path) in epochs {
-        let cur = group.epoch().as_u64();
-        if ep <= cur {
-            continue;
-        }
-        if ep != cur + 1 {
-            anyhow::bail!("missing MLS commit for epoch {} (found {} next)", cur + 1, ep);
-        }
-        let bytes = git::show_rev_blob(root, git_ref, &path)?;
-        mls::process_commit(provider, group, &bytes)?;
-        applied += 1;
-    }
-    Ok(applied)
-}
-
-/// Apply any `.mlsgit/commits/<epoch>.mls` newer than `group.epoch()` from the working tree.
-pub fn apply_commits_from_disk(
-    paths: &MlsGitPaths,
-    provider: &SqliteProvider,
-    group: &mut MlsGroup,
-) -> anyhow::Result<u64> {
-    let mut applied = 0u64;
-    for ep in paths.list_commit_epochs()? {
-        let cur = group.epoch().as_u64();
-        if ep <= cur {
-            continue;
-        }
-        if ep != cur + 1 {
-            anyhow::bail!("missing MLS commit for epoch {} (found {} next)", cur + 1, ep);
-        }
-        let bytes = std::fs::read(paths.commit_file(ep))?;
-        mls::process_commit(provider, group, &bytes)?;
-        applied += 1;
-    }
-    Ok(applied)
 }
 
 // --- Status ---
@@ -322,6 +255,7 @@ pub fn attach(root: &Path) -> anyhow::Result<()> {
     let binary = git::resolve_binary()?;
     git::install_git_config(root, &binary)?;
     git::install_hooks(root, &binary)?;
+    epoch_log::fetch_epoch_ref(root);
 
     let _ctx = crate::filter::load_context(&paths)?;
     git::recheckout_content_files(root)?;
@@ -371,7 +305,7 @@ fn resolve_recovery_key(flag: Option<&str>, group_id: &[u8]) -> anyhow::Result<k
 }
 
 /// Enroll a revocable Cold Recovery MLS device (`<name>-recovery`), commit its AES-256-GCM
-/// ciphertext to `.mlsgit/recovery/<id>.enc`, and store the 32-byte key in the OS Keychain.
+/// ciphertext atomically to `refs/mlsgit/epoch` (`recovery/<id>.enc`), and store the 32-byte key in OS Keychain.
 pub fn backup(root: &Path, show_key: bool) -> anyhow::Result<()> {
     let paths = MlsGitPaths::new(root);
     let config = RepoConfig::read(&paths.config_toml())?;
@@ -390,7 +324,6 @@ pub fn backup(root: &Path, show_key: bool) -> anyhow::Result<()> {
     let rec_storage_key = Zeroizing::new(random_bytes::<32>());
     let rec_key = Zeroizing::new(random_bytes::<32>());
     let tmp_db = paths.state_dir().join(format!("tmp-recovery-{}.sqlite", &rec_id[..8]));
-    let rec_file = paths.recovery_file(&rec_id);
     let _ = std::fs::remove_file(&tmp_db);
 
     let (rec_kp_bytes, rec_pub_key) = {
@@ -400,10 +333,9 @@ pub fn backup(root: &Path, show_key: bool) -> anyhow::Result<()> {
         (kp, rec_keys.to_public_vec())
     };
 
-    let msg = format!("mlsgit: add recovery key {} ({})", rec_name, rec_id);
-    let add_res = super::advance_epoch(root, &msg, false, |provider, group, keys, paths, gid| {
+    let add_res = super::advance_epoch(root, false, |provider, group, keys, _, gid| {
         let (kp, _) = mls::parse_key_package(provider, &rec_kp_bytes)?;
-        let (commit_bytes, welcome_bytes, new_epoch) = mls::add_member(provider, group, keys, kp)?;
+        let (commit_mls, welcome_bytes, new_epoch) = mls::add_member(provider, group, keys, kp)?;
         {
             let rec_provider = SqliteProvider::open(&tmp_db, &rec_storage_key)?;
             let _ = mls::join_from_welcome(&rec_provider, &welcome_bytes)?;
@@ -434,23 +366,30 @@ pub fn backup(root: &Path, show_key: bool) -> anyhow::Result<()> {
         blob.extend_from_slice(KEY_BACKUP_MAGIC);
         blob.extend_from_slice(&nonce);
         blob.extend_from_slice(&ct);
-        std::fs::create_dir_all(paths.recovery_dir())?;
-        std::fs::write(paths.recovery_file(&rec_id), &blob)?;
-        Ok((commit_bytes, new_epoch, ()))
+        Ok(EpochMutation {
+            commit_mls,
+            new_epoch,
+            welcome_mls: None,
+            welcomed_member_id: None,
+            plaintext_override: None,
+            recovery_entry: Some((rec_id.clone(), blob)),
+            extra: (),
+        })
     });
     let (new_epoch, _, _, _, _) = match add_res {
         Ok(v) => v,
         Err(e) => {
             let _ = std::fs::remove_file(&tmp_db);
-            let _ = std::fs::remove_file(&rec_file);
             return Err(e);
         }
     };
 
-    let account = recovery_keychain_account(&group_id);
-    keychain::store_in_keychain(&account, &rec_key)?;
-    println!("Encrypted recovery blob committed to .mlsgit/recovery/{}.enc", rec_id);
-    println!("  Keychain:     saved 32-byte recovery key under '{}'", account);
+    let per_id_account = format!("recovery-{}-{}", hex_encode(&group_id), rec_id);
+    let latest_account = recovery_keychain_account(&group_id);
+    keychain::store_in_keychain(&per_id_account, &rec_key)?;
+    keychain::store_in_keychain(&latest_account, &rec_key)?;
+    println!("Encrypted recovery blob committed to {} (recovery/{}.enc)", epoch_log::EPOCH_REF, rec_id);
+    println!("  Keychain:     saved 32-byte recovery key under '{}' (and '{}')", per_id_account, latest_account);
     if show_key {
         println!("  Recovery key: {}", hex_encode(&rec_key[..]));
     } else {
@@ -461,7 +400,7 @@ pub fn backup(root: &Path, show_key: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Restore local MLS state from `.mlsgit/recovery/*.enc` using OS Keychain or `--recovery-key <hex>`.
+/// Restore local MLS state from `refs/mlsgit/epoch` (`recovery/*.enc`) using OS Keychain or `--recovery-key <hex>`.
 pub fn restore(root: &Path, recovery_key: Option<&str>) -> anyhow::Result<()> {
     let paths = MlsGitPaths::new(root);
     if !paths.config_toml().exists() {
@@ -471,19 +410,15 @@ pub fn restore(root: &Path, recovery_key: Option<&str>) -> anyhow::Result<()> {
     let group_id = config.group_id_bytes()?;
     let rk = resolve_recovery_key(recovery_key, &group_id)?;
 
-    let rec_dir = paths.recovery_dir();
-    if !rec_dir.exists() {
-        anyhow::bail!("no in-repo recovery blobs found under .mlsgit/recovery/");
+    epoch_log::fetch_epoch_ref(root);
+    let blobs = epoch_log::find_recovery_blobs(root, &group_id)?;
+    if blobs.is_empty() {
+        anyhow::bail!("no encrypted recovery blobs found on {}", epoch_log::EPOCH_REF);
     }
     let aad = recovery_aad(&group_id);
     let hdr = KEY_BACKUP_MAGIC.len() + NONCE_SIZE;
     let mut found = None;
-    for entry in std::fs::read_dir(&rec_dir)? {
-        let p = entry?.path();
-        if p.extension().and_then(|s| s.to_str()) != Some("enc") {
-            continue;
-        }
-        let raw = std::fs::read(&p)?;
+    for raw in blobs {
         if raw.len() < hdr + 16 || &raw[..5] != KEY_BACKUP_MAGIC {
             continue;
         }
@@ -493,7 +428,7 @@ pub fn restore(root: &Path, recovery_key: Option<&str>) -> anyhow::Result<()> {
         }
     }
     let plain = found.ok_or_else(|| {
-        anyhow::anyhow!("recovery key did not match any encrypted blob in .mlsgit/recovery/")
+        anyhow::anyhow!("recovery key did not match any encrypted blob on {}", epoch_log::EPOCH_REF)
     })?;
 
     let bundle: BackupBundle = serde_json::from_slice(&plain)?;

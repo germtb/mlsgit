@@ -223,12 +223,12 @@ def aead.write_len_prefixed
   aead.write_len_prefixed_loop buf4 data n 0#usize
 
 /-- [mlsgit_tcb::archive::HEADER_SIZE]
-    Source: 'tcb/src/archive.rs', lines 12:0-12:42 -/
+    Source: 'tcb/src/archive.rs', lines 13:0-13:42 -/
 @[global_simps, irreducible]
 def archive.HEADER_SIZE : RustM Std.Usize := 8#usize + aead.NONCE_SIZE
 
 /-- [mlsgit_tcb::archive::{mlsgit_tcb::archive::EpochKeyArchive}::header_epoch_checked]:
-    Source: 'tcb/src/archive.rs', lines 147:4-152:5
+    Source: 'tcb/src/archive.rs', lines 209:4-214:5
     Visibility: public -/
 def archive.EpochKeyArchive.header_epoch_checked
   (data : Slice Std.U8) : RustM (core.result.Result Std.U64 Str) := do
@@ -574,7 +574,7 @@ def seal.merkle_node_preimage
   seal.merkle_node_preimage_loop1 right out2 0#usize
 
 /-- [mlsgit_tcb::seal::is_valid_git_oid_bytes::{impl core::ops::function::FnMut<(&'_0 u8,), bool> for mlsgit_tcb::seal::is_valid_git_oid_bytes::{closure}<'_0>}::call_mut]:
-    Source: 'tcb/src/seal.rs', lines 163:17-163:60 -/
+    Source: 'tcb/src/seal.rs', lines 177:17-177:60 -/
 def
   seal.is_valid_git_oid_bytes.closure.Insts.CoreOpsFunctionFnMutTupleShared0U8Bool.call_mut
   (c : seal.is_valid_git_oid_bytes.closure) (tupled_args : Std.U8) :
@@ -598,7 +598,7 @@ def
     else ok (false, ())
 
 /-- [mlsgit_tcb::seal::is_valid_git_oid_bytes::{impl core::ops::function::FnOnce<(&'_0 u8,), bool> for mlsgit_tcb::seal::is_valid_git_oid_bytes::{closure}<'_0>}::call_once]:
-    Source: 'tcb/src/seal.rs', lines 163:17-163:60 -/
+    Source: 'tcb/src/seal.rs', lines 177:17-177:60 -/
 def
   seal.is_valid_git_oid_bytes.closure.Insts.CoreOpsFunctionFnOnceTupleShared0U8Bool.call_once
   (c : seal.is_valid_git_oid_bytes.closure) (i : Std.U8) : RustM Bool := do
@@ -608,7 +608,7 @@ def
   ok b
 
 /-- Trait implementation: [mlsgit_tcb::seal::is_valid_git_oid_bytes::{impl core::ops::function::FnOnce<(&'_0 u8,), bool> for mlsgit_tcb::seal::is_valid_git_oid_bytes::{closure}<'_0>}]
-    Source: 'tcb/src/seal.rs', lines 163:17-163:60 -/
+    Source: 'tcb/src/seal.rs', lines 177:17-177:60 -/
 @[reducible]
 def
   seal.is_valid_git_oid_bytes.closure.Insts.CoreOpsFunctionFnOnceTupleShared0U8Bool
@@ -619,7 +619,7 @@ def
 }
 
 /-- Trait implementation: [mlsgit_tcb::seal::is_valid_git_oid_bytes::{impl core::ops::function::FnMut<(&'_0 u8,), bool> for mlsgit_tcb::seal::is_valid_git_oid_bytes::{closure}<'_0>}]
-    Source: 'tcb/src/seal.rs', lines 163:17-163:60 -/
+    Source: 'tcb/src/seal.rs', lines 177:17-177:60 -/
 @[reducible]
 def
   seal.is_valid_git_oid_bytes.closure.Insts.CoreOpsFunctionFnMutTupleShared0U8Bool
@@ -632,7 +632,7 @@ def
 }
 
 /-- [mlsgit_tcb::seal::is_valid_git_oid_bytes]:
-    Source: 'tcb/src/seal.rs', lines 159:0-164:1
+    Source: 'tcb/src/seal.rs', lines 173:0-178:1
     Visibility: public -/
 def seal.is_valid_git_oid_bytes (oid : Slice Std.U8) : RustM Bool := do
   let i ← core.slice.Slice.len oid
@@ -656,7 +656,7 @@ def seal.is_valid_git_oid_bytes (oid : Slice Std.U8) : RustM Bool := do
     else ok false
 
 /-- [mlsgit_tcb::seal::find_commit_body_split]: loop body 0:
-    Source: 'tcb/src/seal.rs', lines 181:4-187:5
+    Source: 'tcb/src/seal.rs', lines 195:4-201:5
     Visibility: public -/
 @[rust_loop_body]
 def seal.find_commit_body_split_loop.body
@@ -685,7 +685,7 @@ def seal.find_commit_body_split_loop.body
   else ok (done found)
 
 /-- [mlsgit_tcb::seal::find_commit_body_split]: loop 0:
-    Source: 'tcb/src/seal.rs', lines 181:4-187:5
+    Source: 'tcb/src/seal.rs', lines 195:4-201:5
     Visibility: public -/
 @[rust_loop]
 def seal.find_commit_body_split_loop
@@ -699,7 +699,7 @@ def seal.find_commit_body_split_loop
     (i, found, seen)
 
 /-- [mlsgit_tcb::seal::find_commit_body_split]:
-    Source: 'tcb/src/seal.rs', lines 175:0-189:1
+    Source: 'tcb/src/seal.rs', lines 189:0-203:1
     Visibility: public -/
 def seal.find_commit_body_split (raw : Slice Std.U8) : RustM Std.Usize := do
   let n ← core.slice.Slice.len raw

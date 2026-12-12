@@ -8,9 +8,9 @@ use std::path::Path;
 use openmls::prelude::MlsGroup;
 use openmls_basic_credential::SignatureKeyPair;
 
-use crate::archive::{ArchivedMember, EpochKeyArchive};
-use crate::config::{LocalIdentity, RepoConfig};
-use crate::crypto::hex_encode;
+use crate::archive::{wrap_prev_epoch_secret, ArchivedMember, EpochKeyArchive, EpochMeta};
+use crate::config::{LocalIdentity, RepoConfig, PROTOCOL_VERSION};
+use crate::epoch_log::{self, EPOCH_REF};
 use crate::filter;
 use crate::git;
 use crate::mls::{self, SqliteProvider};
@@ -52,22 +52,21 @@ pub(crate) fn open_group_state(root: &Path) -> anyhow::Result<GroupState> {
     })
 }
 
-/// Snapshot the authenticated OpenMLS roster into `EpochKeyArchive` format.
+/// Snapshot the authenticated OpenMLS roster into canonical sorted `ArchivedMember` form.
 pub(crate) fn snapshot_roster(group: &MlsGroup) -> anyhow::Result<Vec<ArchivedMember>> {
-    Ok(mls::roster(group)?
+    let mut members: Vec<ArchivedMember> = mls::roster(group)?
         .into_iter()
         .map(|m| ArchivedMember {
             member_id: m.member_id,
             name: m.name,
             signature_key: m.signature_key,
         })
-        .collect())
+        .collect();
+    members.sort();
+    Ok(members)
 }
 
 /// Resolve `(name, signature_key, is_currently_active)` for `member_id` at `target_epoch`.
-/// Uses the live MLS roster for `current_epoch`, and the authenticated historical roster in
-/// `EpochKeyArchive` for earlier epochs (so commits/envelopes authored before a member was
-/// removed remain verifiable while removed members cannot forge anything at post-removal epochs).
 pub(crate) fn lookup_member_at_epoch(
     group: &MlsGroup,
     archive: &EpochKeyArchive,
@@ -84,57 +83,27 @@ pub(crate) fn lookup_member_at_epoch(
     if target_epoch > current_epoch {
         return Ok(None);
     }
-    if archive.has_roster(target_epoch) {
-        return Ok(archive
-            .roster_member(target_epoch, member_id)
-            .map(|m| (m.name.clone(), m.signature_key.clone(), live_match.is_some())));
-    }
-    // Legacy pre-roster archive fallback: only accept currently active members.
-    Ok(live_match.map(|m| (m.name.clone(), m.signature_key.clone(), true)))
+    Ok(archive
+        .roster_member(target_epoch, member_id)
+        .map(|m| (m.name.clone(), m.signature_key.clone(), live_match.is_some())))
 }
 
-/// Verify that `archive` binds to the live OpenMLS group at `epoch` AND preserves the previously
-/// verified append-only history chain (blocks insiders from rewriting past rosters or wiping secrets).
-pub(crate) fn verify_and_pin_archive_continuity(
-    identity: &mut LocalIdentity,
-    identity_path: &Path,
-    group: &MlsGroup,
-    archive: &EpochKeyArchive,
-) -> anyhow::Result<()> {
-    let cur_ep = group.epoch().as_u64();
-    let live_roster = snapshot_roster(group)?;
-    archive.verify_epoch_binding(cur_ep, &mls::tree_hash(group), &live_roster)?;
-
-    if !identity.verified_history_hash.is_empty() && identity.verified_history_epoch <= cur_ep {
-        let actual = archive
-            .history_chain_hash(identity.verified_history_epoch)
-            .map(|h| hex_encode(&h))
-            .unwrap_or_default();
-        if actual != identity.verified_history_hash {
-            anyhow::bail!(
-                "epoch_keys.enc history tampering detected: archived secrets/rosters through epoch {} were modified or deleted",
-                identity.verified_history_epoch
-            );
-        }
-    }
-
-    if cur_ep >= identity.verified_history_epoch {
-        if let Some(chain) = archive.history_chain_hash(cur_ep) {
-            let hex = hex_encode(&chain);
-            if cur_ep > identity.verified_history_epoch || identity.verified_history_hash.is_empty() {
-                identity.verified_history_epoch = cur_ep;
-                identity.verified_history_hash = hex;
-                let _ = identity.write(identity_path);
-            }
-        }
-    }
-    Ok(())
+/// Payload produced by a control-plane mutation inside `advance_epoch`.
+pub(crate) struct EpochMutation<T> {
+    pub commit_mls: Vec<u8>,
+    pub new_epoch: u64,
+    pub welcome_mls: Option<Vec<u8>>,
+    pub welcomed_member_id: Option<String>,
+    pub plaintext_override: Option<Vec<String>>,
+    pub recovery_entry: Option<(String, Vec<u8>)>,
+    pub extra: T,
 }
 
-/// Shared atomic CAS epoch-advancement engine for `welcome`, `remove`, `update`, and `backup`.
+/// Shared atomic CAS epoch-advancement engine operating strictly on `refs/mlsgit/epoch` via Git plumbing.
+/// NEVER touches the working tree, index, or `HEAD` (compatible with protected `main` branches and dirty
+/// working trees). Rolls back `mls.sqlite`, `identity.toml`, and `refs/mlsgit/epoch` atomically on CAS race.
 pub(crate) fn advance_epoch<T, F>(
     root: &Path,
-    commit_msg: &str,
     reencrypt_all: bool,
     mutate: F,
 ) -> anyhow::Result<(u64, Vec<u8>, Vec<u8>, usize, T)>
@@ -145,117 +114,157 @@ where
         &SignatureKeyPair,
         &MlsGitPaths,
         &[u8],
-    ) -> anyhow::Result<(Vec<u8>, u64, T)>,
+    ) -> anyhow::Result<EpochMutation<T>>,
 {
     let GroupState {
         paths,
         config,
         group_id,
-        mut identity,
+        identity,
         provider,
         mut group,
     } = open_group_state(root)?;
+
+    // Auto-sync any already-fetched newer epochs from `refs/remotes/origin/mlsgit/epoch`
+    // (since `git pull` fetches `refs/mlsgit/epoch` even when `main` had no new code commits).
+    if epoch_log::latest_epoch_number(root) > group.epoch().as_u64() {
+        epoch_log::sync_and_resolve_archive(root, &provider, &mut group, &group_id)?;
+    }
     let old_epoch = group.epoch().as_u64();
 
-    // Require main branch and up-to-date local epoch before mutating group state.
-    let branch = git::get_current_branch(root)?;
-    let main_branch = git::get_main_branch(root)?;
-    if branch != main_branch {
+    let parent_oid = epoch_log::resolve_ref(root, EPOCH_REF)
+        .or_else(|| epoch_log::resolve_ref(root, epoch_log::REMOTE_EPOCH_REF))
+        .ok_or_else(|| anyhow::anyhow!("missing control plane ref `{}`", EPOCH_REF))?;
+    let parent_meta = epoch_log::read_epoch_meta(root, &parent_oid)?;
+    if parent_meta.epoch != old_epoch {
         anyhow::bail!(
-            "membership/epoch changes must run on '{}', currently on '{}'",
-            main_branch,
-            branch
+            "control plane ref `{}` is at epoch {}, local MLS state is at epoch {} (run `mlsgit sync`)",
+            EPOCH_REF,
+            parent_meta.epoch,
+            old_epoch
         );
-    }
-    if let Some(&latest) = paths.list_commit_epochs()?.last() {
-        if latest > old_epoch {
-            anyhow::bail!(
-                "local MLS state is at epoch {} behind repo epoch {}; run `mlsgit sync` first",
-                old_epoch,
-                latest
-            );
-        }
     }
 
     let keys = mls::load_signing_keys(&provider, &identity.public_key_bytes()?)?;
     let old_secret = mls::export_epoch_secret(&provider, &group)?;
-    let mut archive = EpochKeyArchive::decrypt(
-        &std::fs::read(paths.epoch_keys())?,
+    let prev_auth = mls::tree_hash(&group);
+
+    let guard = EpochRollbackGuard::begin(root, &paths, &parent_oid)?;
+    let mut_out = mutate(&provider, &mut group, &keys, &paths, &group_id)?;
+    let new_epoch = mut_out.new_epoch;
+    let new_secret = mls::export_epoch_secret(&provider, &group)?;
+    let new_auth = mls::tree_hash(&group);
+    let new_roster = snapshot_roster(&group)?;
+    let plaintext = match mut_out.plaintext_override {
+        Some(p) => {
+            RepoConfig::validate_patterns(&p)?;
+            p
+        }
+        None => parent_meta.plaintext.clone(),
+    };
+
+    let prev_key_enc = wrap_prev_epoch_secret(
         &group_id,
-        old_epoch,
+        new_epoch,
+        &prev_auth,
+        &new_secret,
         &old_secret,
     )?;
-    if !archive.has_roster(old_epoch) {
-        archive.insert_roster(old_epoch, snapshot_roster(&group)?);
-    }
-    archive.insert_tree_hash(old_epoch, mls::tree_hash(&group));
+    let sig_payload = EpochMeta::signing_payload(
+        &group_id,
+        new_epoch,
+        &prev_auth,
+        &new_auth,
+        &identity.member_id,
+        &new_roster,
+        &plaintext,
+        mut_out.welcomed_member_id.as_deref(),
+        &mut_out.commit_mls,
+        &prev_key_enc,
+    );
+    let sig = mls::sign_bytes(&keys, &sig_payload)?;
+    let meta = EpochMeta {
+        v: PROTOCOL_VERSION,
+        group_id: config.group_id.clone(),
+        epoch: new_epoch,
+        prev_epoch_authenticator: prev_auth,
+        epoch_authenticator: new_auth,
+        author_id: identity.member_id.clone(),
+        roster: new_roster,
+        plaintext: plaintext.clone(),
+        welcomed_member_id: mut_out.welcomed_member_id,
+        sig,
+    };
 
-    let guard = EpochRollbackGuard::begin(root, &paths)?;
-    let (commit_bytes, new_epoch, extra) = mutate(&provider, &mut group, &keys, &paths, &group_id)?;
-    let new_secret = mls::export_epoch_secret(&provider, &group)?;
-
-    // Write Commit + EpochKeyArchive BEFORE touching index/files so git filters see the new epoch.
-    archive.insert(new_epoch, new_secret.clone());
-    archive.insert_roster(new_epoch, snapshot_roster(&group)?);
-    archive.insert_tree_hash(new_epoch, mls::tree_hash(&group));
-    std::fs::create_dir_all(paths.commits_dir())?;
-    std::fs::write(paths.commit_file(new_epoch), &commit_bytes)?;
-    std::fs::write(
-        paths.epoch_keys(),
-        archive.encrypt(&group_id, new_epoch, &new_secret)?,
+    let rec_ref = mut_out
+        .recovery_entry
+        .as_ref()
+        .map(|(id, b)| (id.as_str(), b.as_slice()));
+    let _new_oid = epoch_log::write_epoch_commit(
+        root,
+        Some(&parent_oid),
+        &meta,
+        Some(&mut_out.commit_mls),
+        mut_out.welcome_mls.as_deref(),
+        Some(&prev_key_enc),
+        rec_ref,
     )?;
 
+    if has_origin(root) {
+        if let Err(e) = git::git_run(
+            root,
+            &["push", "origin", &format!("{}:{}", EPOCH_REF, EPOCH_REF)],
+        ) {
+            drop(provider);
+            guard.rollback();
+            anyhow::bail!(
+                "push to origin {} rejected (concurrent update?): {}\nRolled back local state; run `mlsgit sync` and retry.",
+                EPOCH_REF,
+                e
+            );
+        }
+        // Keep remote-tracking ref in sync immediately.
+        if let Some(cur_oid) = epoch_log::resolve_ref(root, EPOCH_REF) {
+            let _ = git::git_run(root, &["update-ref", epoch_log::REMOTE_EPOCH_REF, &cur_oid]);
+        }
+    }
+
+    guard.commit();
     filter::cache_invalidate_all(&paths)?;
 
+    // Optional `--reencrypt`: re-encrypt all tracked content files under `new_epoch` and commit on current branch.
     let mut reencrypted_count = 0usize;
     if reencrypt_all {
         for f in git::ls_content_files(root)? {
-            if config.is_plaintext_allowed(&f) {
+            if RepoConfig::matches_any_pattern(&plaintext, &f) {
                 continue;
             }
             let disk = root.join(&f);
             if disk.is_file() {
-                let plaintext = std::fs::read(&disk)?;
-                let ct = crate::delta::encrypt_full(&plaintext, &new_secret, &group_id, &f, new_epoch)?;
+                let pt = std::fs::read(&disk)?;
+                let ct = crate::delta::encrypt_full(&pt, &new_secret, &group_id, &f, new_epoch)?;
                 let oid = git::hash_object_write(root, ct.as_bytes())?;
                 let mode = git::index_file_mode(root, &f)?;
                 git::git_run(
                     root,
                     &["update-index", "--cacheinfo", &format!("{},{},{}", mode, oid, f)],
                 )?;
-                filter::cache_put(&paths, &f, &plaintext, &ct)?;
+                filter::cache_put(&paths, &f, &pt, &ct)?;
                 reencrypted_count += 1;
+            }
+        }
+        if reencrypted_count > 0 && git::git_run(root, &["diff", "--cached", "--quiet"]).is_err() {
+            let msg = format!("mlsgit: re-encrypt tracked files under epoch {}", new_epoch);
+            git::git_run(root, &["commit", "-m", &msg])?;
+            if has_origin(root) {
+                if let Ok(branch) = git::get_current_branch(root) {
+                    let _ = git::git_run(root, &["push", "origin", &branch]);
+                }
             }
         }
     }
 
-    // Stage .mlsgit/ (and any re-encrypted files already updated in index) and commit (gpgsig-sealed).
-    git::git_run(root, &["add", ".mlsgit/"])?;
-    if git::git_run(root, &["diff", "--cached", "--quiet"]).is_err() {
-        git::git_run(root, &["commit", "-m", commit_msg])?;
-    }
-
-    if has_origin(root) {
-        if let Err(e) = git::git_run(root, &["push", "origin", &main_branch]) {
-            guard.rollback();
-            anyhow::bail!(
-                "push to origin/{} rejected (concurrent update?): {}\nRolled back local state; run `mlsgit sync` and retry.",
-                main_branch,
-                e
-            );
-        }
-    }
-    guard.commit();
-    // Advance monotonic verified epoch & pinned history hash so subsequent sync/verify catches rollbacks & tampering.
-    if new_epoch > identity.max_verified_epoch {
-        identity.max_verified_epoch = new_epoch;
-    }
-    if let Some(chain) = archive.history_chain_hash(new_epoch) {
-        identity.verified_history_epoch = new_epoch;
-        identity.verified_history_hash = hex_encode(&chain);
-    }
-    let _ = identity.write(&paths.identity_toml());
-    Ok((new_epoch, new_secret, keys.to_public_vec(), reencrypted_count, extra))
+    Ok((new_epoch, new_secret, keys.to_public_vec(), reencrypted_count, mut_out.extra))
 }
 
 struct EpochRollbackGuard {
@@ -264,12 +273,12 @@ struct EpochRollbackGuard {
     bak_path: std::path::PathBuf,
     id_path: std::path::PathBuf,
     id_bak_path: std::path::PathBuf,
-    old_head: String,
+    old_epoch_oid: String,
     committed: bool,
 }
 
 impl EpochRollbackGuard {
-    fn begin(root: &Path, paths: &MlsGitPaths) -> anyhow::Result<Self> {
+    fn begin(root: &Path, paths: &MlsGitPaths, old_epoch_oid: &str) -> anyhow::Result<Self> {
         let db_path = paths.mls_sqlite();
         let bak_path = paths.state_dir().join("mls.sqlite.bak");
         let id_path = paths.identity_toml();
@@ -282,7 +291,7 @@ impl EpochRollbackGuard {
             bak_path,
             id_path,
             id_bak_path,
-            old_head: git::head_commit(root),
+            old_epoch_oid: old_epoch_oid.to_string(),
             committed: false,
         })
     }
@@ -299,9 +308,7 @@ impl EpochRollbackGuard {
         let _ = std::fs::remove_file(&self.bak_path);
         let _ = std::fs::copy(&self.id_bak_path, &self.id_path);
         let _ = std::fs::remove_file(&self.id_bak_path);
-        if !self.old_head.is_empty() {
-            let _ = git::git_run(&self.root, &["reset", "--hard", &self.old_head]);
-        }
+        let _ = git::git_run(&self.root, &["update-ref", EPOCH_REF, &self.old_epoch_oid]);
     }
 }
 
@@ -312,9 +319,7 @@ impl Drop for EpochRollbackGuard {
             let _ = std::fs::remove_file(&self.bak_path);
             let _ = std::fs::copy(&self.id_bak_path, &self.id_path);
             let _ = std::fs::remove_file(&self.id_bak_path);
-            if !self.old_head.is_empty() {
-                let _ = git::git_run(&self.root, &["reset", "--hard", &self.old_head]);
-            }
+            let _ = git::git_run(&self.root, &["update-ref", EPOCH_REF, &self.old_epoch_oid]);
         }
     }
 }

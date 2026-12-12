@@ -4,17 +4,20 @@ use std::path::Path;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::Serialize;
 
-use crate::archive::EpochKeyArchive;
-use crate::config::{LocalIdentity, RepoConfig};
-use crate::crypto::{generate_member_id, hex_encode, random_bytes, short_fingerprint};
+use crate::archive::EpochMeta;
+use crate::config::{LocalIdentity, RepoConfig, PROTOCOL_VERSION};
+use crate::crypto::{generate_member_id, random_bytes, short_fingerprint};
 use crate::delta;
+use crate::epoch_log::{self, EPOCH_REF};
 use crate::filter;
 use crate::git;
 use crate::keychain;
 use crate::mls::{self, MemberCredential, SqliteProvider};
 use crate::paths::MlsGitPaths;
 
-/// Initialize mlsgit at epoch 0, migrating any pre-existing tracked files in the index.
+use super::EpochMutation;
+
+/// Initialize mlsgit at epoch 0 on `refs/mlsgit/epoch`, migrating any pre-existing tracked files in the index.
 pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
     if MlsGitPaths::new(root).mlsgit_dir().exists() {
         anyhow::bail!("mlsgit is already initialized in this repository");
@@ -35,20 +38,39 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
     let group = mls::create_group(&provider, &keys, &group_id, &cred)?;
     let epoch = group.epoch().as_u64();
     let epoch_secret = mls::export_epoch_secret(&provider, &group)?;
+    let auth = mls::tree_hash(&group);
+    let roster = super::snapshot_roster(&group)?;
 
     let config = RepoConfig::new(&group_id);
     config.write(&paths.config_toml())?;
-    let mut archive = EpochKeyArchive::with_secret(epoch, epoch_secret.clone());
-    archive.insert_roster(epoch, super::snapshot_roster(&group)?);
-    archive.insert_tree_hash(epoch, mls::tree_hash(&group));
-    let history_hash = archive
-        .history_chain_hash(epoch)
-        .map(|h| hex_encode(&h))
-        .unwrap_or_default();
-    std::fs::write(
-        paths.epoch_keys(),
-        archive.encrypt(&group_id, epoch, &epoch_secret)?,
-    )?;
+
+    // Write genesis control-plane commit C_0 on `refs/mlsgit/epoch`.
+    let sig_payload = EpochMeta::signing_payload(
+        &group_id,
+        epoch,
+        &[],
+        &auth,
+        &member_id,
+        &roster,
+        &[],
+        None,
+        &[],
+        &[],
+    );
+    let sig = mls::sign_bytes(&keys, &sig_payload)?;
+    let genesis_meta = EpochMeta {
+        v: PROTOCOL_VERSION,
+        group_id: config.group_id.clone(),
+        epoch,
+        prev_epoch_authenticator: Vec::new(),
+        epoch_authenticator: auth,
+        author_id: member_id.clone(),
+        roster,
+        plaintext: Vec::new(),
+        welcomed_member_id: None,
+        sig,
+    };
+    epoch_log::write_epoch_commit(root, None, &genesis_meta, None, None, None, None)?;
 
     LocalIdentity {
         member_id: member_id.clone(),
@@ -59,7 +81,7 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
         evicted_at_epoch: None,
         max_verified_epoch: epoch,
         verified_history_epoch: epoch,
-        verified_history_hash: history_hash,
+        verified_history_hash: String::new(),
     }
     .write(&paths.identity_toml())?;
 
@@ -80,8 +102,8 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
          ```sh\n\
          mlsgit join --name <your-name>\n\
          git push -u origin welcome/<your-member-id>\n\
-         # Ask an existing member to approve with: mlsgit welcome <your-member-id>\n\
-         mlsgit join\n\
+         # Ask an existing member to approve with: mlsgit welcome <your-member-id> --expect-fp <your-kp-fp>\n\
+         mlsgit join --expect-member-fp <welcomer-fp>\n\
          ```\n\n\
          Already joined on this machine? Run `mlsgit attach`.\n\
          Check current state anytime with `mlsgit status`.\n",
@@ -103,7 +125,10 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
                 let ct = delta::encrypt_full(&plaintext, &epoch_secret, &group_id, f, epoch)?;
                 let oid = git::hash_object_write(root, ct.as_bytes())?;
                 let mode = git::index_file_mode(root, f)?;
-                git::git_run(root, &["update-index", "--cacheinfo", &format!("{},{},{}", mode, oid, f)])?;
+                git::git_run(
+                    root,
+                    &["update-index", "--cacheinfo", &format!("{},{},{}", mode, oid, f)],
+                )?;
                 filter::cache_put(&paths, f, &plaintext, &ct)?;
                 migrated += 1;
             }
@@ -116,30 +141,26 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
     println!("  Member ID:   {}", member_id);
     println!("  Fingerprint: {}", short_fingerprint(keys.public()));
     println!("  Group ID:    {}", config.group_id);
-    println!("  Epoch:       {}", epoch);
+    println!("  Epoch:       {} (control plane: {})", epoch, EPOCH_REF);
     if migrated > 0 {
+        println!("  Migrated:    {} existing tracked file(s) encrypted in Git index", migrated);
+    }
+    if !plaintext_meta.is_empty() {
         println!(
-            "  Migrated:    {} existing tracked file(s) re-encrypted in index",
-            migrated
+            "  Note:        {} metadata file(s) stay plaintext by design ({})",
+            plaintext_meta.len(),
+            plaintext_meta.join(", ")
         );
-        if !plaintext_meta.is_empty() {
-            println!(
-                "  Plaintext:   {} kept unencrypted for Git ({})",
-                plaintext_meta.len(),
-                plaintext_meta.join(", ")
-            );
-        }
-        println!("  Warning:     pre-init commits in git history remain plaintext; rotate any previously committed secrets (or rewrite history).");
     }
     println!();
     println!("Next steps:");
     println!("  1. git add .mlsgit .gitattributes .gitignore");
     println!("  2. git commit -m 'init mlsgit'");
-    println!("  3. Standard git add/commit/push now encrypt and sign automatically (use `git diff` for plaintext diffs).");
+    println!("  3. Standard git add/commit/push now encrypt and sign automatically (use `mlsgit log` for decrypted commit messages).");
     Ok(())
 }
 
-/// Join an mlsgit repository (Phase 1: publish KeyPackage; Phase 2: process Welcome; auto-attaches same-machine re-clones).
+/// Join an mlsgit repository (Phase 1: publish KeyPackage; Phase 2: join from `refs/mlsgit/epoch`; auto-attaches same-machine re-clones).
 pub fn join(root: &Path, name: Option<&str>, expect_member_fp: Option<&str>) -> anyhow::Result<()> {
     let paths = MlsGitPaths::new(root);
     if !paths.config_toml().exists() {
@@ -190,22 +211,29 @@ fn join_phase1(root: &Path, paths: &MlsGitPaths, name: &str) -> anyhow::Result<(
     let branch = format!("welcome/{}", member_id);
     git::git_run(root, &["checkout", "-b", &branch])?;
     std::fs::write(paths.pending_kp(&member_id), &kp_bytes)?;
-    git::git_run(root, &["add", &format!(".mlsgit/pending/{}.kp", member_id)])?;
+    git::git_run(root, &["add", "-f", &format!(".mlsgit/pending/{}.kp", member_id)])?;
     git::git_run(
         root,
-        &["commit", "--no-verify", "--no-gpg-sign", "-m", &format!("mlsgit: join request for {}", name)],
+        &[
+            "commit",
+            "--no-verify",
+            "--no-gpg-sign",
+            "-m",
+            &format!("mlsgit: join request for {}", name),
+        ],
     )?;
 
+    let fp = short_fingerprint(&kp_bytes);
     println!("Join request created for '{}'", name);
     println!("  Member ID:   {}", member_id);
     println!("  Branch:      {}", branch);
-    println!("  Fingerprint: {}", short_fingerprint(&kp_bytes));
+    println!("  Fingerprint: {}", fp);
     println!();
     println!("Next steps:");
     println!("  1. git push -u origin {}", branch);
     println!("  2. Share your fingerprint with an existing member and ask them to run:");
-    println!("     mlsgit welcome {}", member_id);
-    println!("  3. Once welcomed, run: mlsgit join (fetches automatically)");
+    println!("     mlsgit welcome {} --expect-fp {}", member_id, fp);
+    println!("  3. Once welcomed, run: mlsgit join --expect-member-fp <welcomer-fp>");
     Ok(())
 }
 
@@ -217,19 +245,17 @@ fn join_phase2(
 ) -> anyhow::Result<()> {
     let member_id = identity.member_id.clone();
     let welcome_branch = format!("welcome/{}", member_id);
-    let welcome_rel = format!(".mlsgit/welcome/{}.mls", member_id);
+
+    let config = RepoConfig::read(&paths.config_toml())?;
+    let config_gid = config.group_id_bytes()?;
 
     if super::has_origin(root) {
         let _ = git::git_run(root, &["fetch", "--prune", "origin"]);
-        let _ = git::git_run(
-            root,
-            &["fetch", "origin", &format!("refs/heads/{}:refs/remotes/origin/{}", welcome_branch, welcome_branch)],
-        );
+        epoch_log::fetch_epoch_ref(root);
     }
-    let welcome_bytes = git::show_rev_blob(root, &format!("origin/{}", welcome_branch), &welcome_rel)
-        .or_else(|_| std::fs::read(paths.welcome_file(&member_id)).map_err(anyhow::Error::from))
-        .map_err(|_| anyhow::anyhow!("no Welcome found for '{}' (has a member run `mlsgit welcome {}`?)", member_id, member_id))?;
 
+    let (_welcomed_epoch, welcome_bytes) =
+        epoch_log::find_welcome_for_member(root, &config_gid, &member_id)?;
     let storage_key = keychain::resolve_storage_key(&identity)?;
 
     let db_bak = paths.state_dir().join("mls.sqlite.join.bak");
@@ -244,8 +270,7 @@ fn join_phase2(
         }
     };
 
-    // Verify `--expect-member-fp` strictly against the authenticated `welcome_sender` who signed
-    // GroupInfo (blocks RFC 9420 §7.2 KeyPackage replay into a rogue server-created group).
+    // Pin `--expect-member-fp` strictly against the authenticated `welcome_sender` who signed GroupInfo.
     if let Some(expected_fp) = expect_member_fp {
         let sender_fp = short_fingerprint(&welcome_sender.signature_key);
         if !sender_fp.eq_ignore_ascii_case(expected_fp.trim()) {
@@ -261,7 +286,18 @@ fn join_phase2(
         }
     }
     let _ = std::fs::remove_file(&db_bak);
-    let joined_gid = group.group_id().as_slice().to_vec();
+
+    if group.group_id().as_slice() != config_gid.as_slice() {
+        anyhow::bail!("Welcome group_id does not match .mlsgit/config.toml");
+    }
+
+    // Verify the ENTIRE `C_0 .. C_E` control-plane chain + backward key ladder and advance to tip!
+    let (_archive, _plaintext, _) =
+        epoch_log::sync_and_resolve_archive(root, &provider, &mut group, &config_gid)?;
+
+    let epoch = group.epoch().as_u64();
+    identity.group_id = config.group_id;
+    identity.write(&paths.identity_toml())?;
 
     let main_branch = git::get_main_branch(root)?;
     if git::get_current_branch(root)? != main_branch {
@@ -269,30 +305,10 @@ fn join_phase2(
     }
     if super::has_origin(root) {
         let remote_main = format!("origin/{}", main_branch);
-        super::session::apply_commits_from_ref(root, &provider, &mut group, &remote_main)?;
-        git::git_run(root, &["merge", "--ff-only", &remote_main])?;
-    } else {
-        super::session::apply_commits_from_disk(paths, &provider, &mut group)?;
+        if git::git_run(root, &["rev-parse", "--verify", &remote_main]).is_ok() {
+            git::git_run(root, &["merge", "--ff-only", &remote_main])?;
+        }
     }
-
-    let config = RepoConfig::read(&paths.config_toml())?;
-    let config_gid = config.group_id_bytes()?;
-    if joined_gid != config_gid {
-        anyhow::bail!("Welcome group_id does not match .mlsgit/config.toml");
-    }
-    identity.group_id = config.group_id;
-
-    // Verify access and binding to existing epoch_keys.enc (never overwrite history!).
-    let epoch = group.epoch().as_u64();
-    let epoch_secret = mls::export_epoch_secret(&provider, &group)?;
-    let archive = EpochKeyArchive::decrypt(
-        &std::fs::read(paths.epoch_keys())?,
-        &config_gid,
-        epoch,
-        &epoch_secret,
-    )?;
-    super::verify_and_pin_archive_continuity(&mut identity, &paths.identity_toml(), &group, &archive)?;
-    identity.write(&paths.identity_toml())?;
 
     let binary = git::resolve_binary()?;
     git::install_git_config(root, &binary)?;
@@ -302,7 +318,6 @@ fn join_phase2(
     if super::has_origin(root) {
         git::delete_remote_branch(root, &welcome_branch);
     }
-    let _ = std::fs::remove_file(paths.welcome_file(&member_id));
 
     git::recheckout_content_files(root)?;
     super::integrity::verify(root)?;
@@ -314,10 +329,10 @@ fn join_phase2(
     Ok(())
 }
 
-/// Approve a pending member's KeyPackage, advance epoch via shared CAS engine, and deliver Welcome.
+/// Approve a pending member's KeyPackage and deliver Welcome atomically on `refs/mlsgit/epoch`.
 pub fn welcome(root: &Path, member_id: &str, expect_fp: Option<&str>) -> anyhow::Result<()> {
     let paths = MlsGitPaths::new(root);
-    let (kp_bytes, remote_branch) = fetch_pending_kp(root, &paths, member_id)?;
+    let kp_bytes = fetch_pending_kp(root, &paths, member_id)?;
     let kp_fp = short_fingerprint(&kp_bytes);
     if let Some(expected) = expect_fp {
         if !kp_fp.eq_ignore_ascii_case(expected.trim()) {
@@ -331,36 +346,41 @@ pub fn welcome(root: &Path, member_id: &str, expect_fp: Option<&str>) -> anyhow:
     }
     let preview = mls::inspect_key_package(&kp_bytes)?;
     if preview.member_id != member_id {
-        anyhow::bail!("KeyPackage member_id '{}' does not match '{}'", preview.member_id, member_id);
+        anyhow::bail!(
+            "KeyPackage member_id '{}' does not match '{}'",
+            preview.member_id,
+            member_id
+        );
     }
 
-    let msg = format!("mlsgit: welcome {} ({})", preview.name, member_id);
-    let (new_epoch, _secret, own_pk, _reenc, welcome_bytes) =
-        super::advance_epoch(root, &msg, false, |provider, group, keys, paths, _| {
+    let mid = member_id.to_string();
+    let (new_epoch, _secret, own_pk, _reenc, ()) =
+        super::advance_epoch(root, false, |provider, group, keys, paths, _| {
             let (kp, _) = mls::parse_key_package(provider, &kp_bytes)?;
-            let (commit_bytes, welcome_bytes, ep) = mls::add_member(provider, group, keys, kp)?;
-            let local_kp = paths.pending_kp(member_id);
+            let (commit_mls, welcome_mls, new_epoch) = mls::add_member(provider, group, keys, kp)?;
+            let local_kp = paths.pending_kp(&mid);
             if local_kp.exists() {
                 let _ = std::fs::remove_file(&local_kp);
             }
-            Ok((commit_bytes, ep, welcome_bytes))
+            Ok(EpochMutation {
+                commit_mls,
+                new_epoch,
+                welcome_mls: Some(welcome_mls),
+                welcomed_member_id: Some(mid),
+                plaintext_override: None,
+                recovery_entry: None,
+                extra: (),
+            })
         })?;
-
-    if let Some(branch) = remote_branch {
-        push_welcome_to_branch(root, &paths, member_id, &welcome_bytes, &branch)?;
-    } else {
-        std::fs::create_dir_all(paths.welcome_dir())?;
-        std::fs::write(paths.welcome_file(member_id), &welcome_bytes)?;
-    }
 
     println!("Welcomed '{}' ({})", preview.name, member_id);
     println!("  Member KP fp:  {}", kp_fp);
     println!("  Your key fp:   {}", short_fingerprint(&own_pk));
-    println!("  New epoch:     {}", new_epoch);
+    println!("  New epoch:     {} (pushed atomically on {})", new_epoch, EPOCH_REF);
     Ok(())
 }
 
-/// Remove a member by immutable member_id, advancing epoch via shared CAS engine.
+/// Remove a member by immutable member_id, advancing `refs/mlsgit/epoch` via shared CAS engine.
 pub fn remove(root: &Path, member_id: &str, reencrypt: bool) -> anyhow::Result<()> {
     let paths = MlsGitPaths::new(root);
     let identity = LocalIdentity::read(&paths.identity_toml())?;
@@ -368,15 +388,22 @@ pub fn remove(root: &Path, member_id: &str, reencrypt: bool) -> anyhow::Result<(
         anyhow::bail!("cannot remove yourself from the group");
     }
 
-    let msg = format!("mlsgit: remove member {}", member_id);
     let (new_epoch, _secret, _pk, reencrypted, target_name) =
-        super::advance_epoch(root, &msg, reencrypt, |provider, group, keys, _, _| {
+        super::advance_epoch(root, reencrypt, |provider, group, keys, _, _| {
             let target = mls::roster(group)?
                 .into_iter()
                 .find(|m| m.member_id == member_id)
                 .ok_or_else(|| anyhow::anyhow!("member '{}' not found in MLS roster", member_id))?;
-            let (commit_bytes, new_epoch) = mls::remove_member(provider, group, keys, target.index)?;
-            Ok((commit_bytes, new_epoch, target.name))
+            let (commit_mls, new_epoch) = mls::remove_member(provider, group, keys, target.index)?;
+            Ok(EpochMutation {
+                commit_mls,
+                new_epoch,
+                welcome_mls: None,
+                welcomed_member_id: None,
+                plaintext_override: None,
+                recovery_entry: None,
+                extra: target.name,
+            })
         })?;
 
     println!("Removed '{}' ({})", target_name, member_id);
@@ -387,18 +414,50 @@ pub fn remove(root: &Path, member_id: &str, reencrypt: bool) -> anyhow::Result<(
     Ok(())
 }
 
-/// Rotate caller's own MLS leaf keypair (PCS) via shared CAS engine.
+/// Rotate caller's own MLS leaf keypair (PCS) on `refs/mlsgit/epoch`.
 pub fn update(root: &Path) -> anyhow::Result<()> {
-    let paths = MlsGitPaths::new(root);
-    let identity = LocalIdentity::read(&paths.identity_toml())?;
-    let msg = format!("mlsgit: key update by {} ({})", identity.name, identity.member_id);
     let (new_epoch, _, _, _, _) =
-        super::advance_epoch(root, &msg, false, |provider, group, keys, _, _| {
-            let (commit_bytes, ep) = mls::self_update(provider, group, keys)?;
-            Ok((commit_bytes, ep, ()))
+        super::advance_epoch(root, false, |provider, group, keys, _, _| {
+            let (commit_mls, new_epoch) = mls::self_update(provider, group, keys)?;
+            Ok(EpochMutation {
+                commit_mls,
+                new_epoch,
+                welcome_mls: None,
+                welcomed_member_id: None,
+                plaintext_override: None,
+                recovery_entry: None,
+                extra: (),
+            })
         })?;
     println!("Rotated leaf keypair");
     println!("  New epoch: {}", new_epoch);
+    Ok(())
+}
+
+/// Update the authenticated `plaintext = [...]` allowlist on `refs/mlsgit/epoch` (never trusted from working tree).
+pub fn set_plaintext(root: &Path, patterns: Vec<String>) -> anyhow::Result<()> {
+    RepoConfig::validate_patterns(&patterns)?;
+    let (new_epoch, _, _, _, _) =
+        super::advance_epoch(root, false, |provider, group, keys, _, _| {
+            let (commit_mls, new_epoch) = mls::self_update(provider, group, keys)?;
+            Ok(EpochMutation {
+                commit_mls,
+                new_epoch,
+                welcome_mls: None,
+                welcomed_member_id: None,
+                plaintext_override: Some(patterns.clone()),
+                recovery_entry: None,
+                extra: (),
+            })
+        })?;
+    println!("Updated plaintext allowlist on {} (epoch {}):", EPOCH_REF, new_epoch);
+    if patterns.is_empty() {
+        println!("  (none)");
+    } else {
+        for p in &patterns {
+            println!("  - {}", p);
+        }
+    }
     Ok(())
 }
 
@@ -424,7 +483,7 @@ pub fn review(root: &Path, json: bool) -> anyhow::Result<()> {
             if p.extension().and_then(|s| s.to_str()) == Some("kp") {
                 let kp = std::fs::read(&p)?;
                 let cred = mls::inspect_key_package(&kp)?;
-                let is_welcomed = paths.welcome_file(&cred.member_id).exists() || active_ids.contains(&cred.member_id);
+                let is_welcomed = active_ids.contains(&cred.member_id);
                 entries.push(ReviewEntry {
                     member_id: cred.member_id,
                     name: cred.name,
@@ -447,8 +506,7 @@ pub fn review(root: &Path, json: bool) -> anyhow::Result<()> {
             if let Some(id) = r.strip_prefix("origin/welcome/") {
                 if let Ok(kp) = git::show_rev_blob(root, r, &format!(".mlsgit/pending/{}.kp", id)) {
                     let cred = mls::inspect_key_package(&kp)?;
-                    let is_welcomed = git::show_rev_blob(root, r, &format!(".mlsgit/welcome/{}.mls", id)).is_ok()
-                        || active_ids.contains(&cred.member_id);
+                    let is_welcomed = active_ids.contains(&cred.member_id);
                     entries.push(ReviewEntry {
                         member_id: cred.member_id,
                         name: cred.name,
@@ -543,72 +601,22 @@ pub fn ls(root: &Path, json: bool) -> anyhow::Result<()> {
 
 // --- Helpers ---
 
-fn fetch_pending_kp(root: &Path, paths: &MlsGitPaths, member_id: &str) -> anyhow::Result<(Vec<u8>, Option<String>)> {
+fn fetch_pending_kp(root: &Path, paths: &MlsGitPaths, member_id: &str) -> anyhow::Result<Vec<u8>> {
     let local = paths.pending_kp(member_id);
     if local.exists() {
-        return Ok((std::fs::read(&local)?, None));
+        return Ok(std::fs::read(&local)?);
     }
     let branch = format!("welcome/{}", member_id);
     if super::has_origin(root) {
-        let _ = git::git_run(root, &["fetch", "origin", &format!("refs/heads/{}:refs/remotes/origin/{}", branch, branch)]);
+        let _ = git::git_run(
+            root,
+            &["fetch", "origin", &format!("refs/heads/{}:refs/remotes/origin/{}", branch, branch)],
+        );
     }
     let rel = format!(".mlsgit/pending/{}.kp", member_id);
-    let kp = git::show_rev_blob(root, &format!("origin/{}", branch), &rel)
+    git::show_rev_blob(root, &format!("origin/{}", branch), &rel)
         .or_else(|_| git::show_rev_blob(root, &branch, &rel))
-        .map_err(|_| anyhow::anyhow!("no pending KeyPackage found for '{}'", member_id))?;
-    Ok((kp, Some(branch)))
-}
-
-fn push_welcome_to_branch(
-    root: &Path,
-    paths: &MlsGitPaths,
-    member_id: &str,
-    welcome_bytes: &[u8],
-    branch: &str,
-) -> anyhow::Result<()> {
-    let wt_dir = paths.local_dir().join("tmp-welcome-wt");
-    let _ = git::git_run(root, &["worktree", "remove", "--force", &wt_dir.to_string_lossy()]);
-    let _ = std::fs::remove_dir_all(&wt_dir);
-
-    let start_ref = if git::git_run(root, &["rev-parse", "--verify", &format!("origin/{}", branch)]).is_ok() {
-        format!("origin/{}", branch)
-    } else {
-        branch.to_string()
-    };
-    let no_filter = [
-        "-c", "filter.mlsgit.required=false",
-        "-c", "filter.mlsgit.process=",
-        "-c", "filter.mlsgit.clean=cat",
-        "-c", "filter.mlsgit.smudge=cat",
-    ];
-    let mut add_args = no_filter.to_vec();
-    let wt_str = wt_dir.to_string_lossy().to_string();
-    add_args.extend(["worktree", "add", "--detach", &wt_str, &start_ref]);
-    git::git_run(root, &add_args)?;
-
-    let res = (|| -> anyhow::Result<()> {
-        let wt_paths = MlsGitPaths::new(&wt_dir);
-        std::fs::create_dir_all(wt_paths.welcome_dir())?;
-        std::fs::write(wt_paths.welcome_file(member_id), welcome_bytes)?;
-        let rel = format!(".mlsgit/welcome/{}.mls", member_id);
-        let mut a = no_filter.to_vec();
-        a.extend(["add", &rel]);
-        git::git_run(&wt_dir, &a)?;
-        let msg = format!("mlsgit: welcome {}", member_id);
-        let mut c = no_filter.to_vec();
-        c.extend(["commit", "--no-verify", "--no-gpg-sign", "-m", &msg]);
-        git::git_run(&wt_dir, &c)?;
-        if super::has_origin(root) {
-            git::git_run(&wt_dir, &["push", "origin", &format!("HEAD:refs/heads/{}", branch)])?;
-        } else {
-            git::git_run(&wt_dir, &["branch", "-f", branch, "HEAD"])?;
-        }
-        Ok(())
-    })();
-
-    let _ = git::git_run(root, &["worktree", "remove", "--force", &wt_str]);
-    let _ = std::fs::remove_dir_all(&wt_dir);
-    res
+        .map_err(|_| anyhow::anyhow!("no pending KeyPackage found for '{}'", member_id))
 }
 
 fn load_active_member_ids(paths: &MlsGitPaths) -> HashSet<String> {
@@ -626,16 +634,16 @@ fn load_active_member_ids(paths: &MlsGitPaths) -> HashSet<String> {
 fn awaiting_join_ids(root: &Path, paths: &MlsGitPaths) -> HashSet<String> {
     let mut ids = HashSet::new();
     if let Ok(refs) = git::git_run(root, &["for-each-ref", "--format=%(refname:short)", "refs/remotes/origin/welcome/"]) {
-        for r in refs.lines().map(str::trim) {
+        for r in refs.lines().map(str::trim).filter(|s| !s.is_empty()) {
             if let Some(id) = r.strip_prefix("origin/welcome/") {
                 ids.insert(id.to_string());
             }
         }
     }
-    if let Ok(entries) = std::fs::read_dir(paths.welcome_dir()) {
-        for entry in entries.flatten() {
-            if let Some(id) = entry.file_name().to_string_lossy().strip_suffix(".mls") {
-                ids.insert(id.to_string());
+    if let Ok(entries) = std::fs::read_dir(paths.pending_dir()) {
+        for e in entries.flatten() {
+            if let Some(stem) = e.path().file_stem().and_then(|s| s.to_str()) {
+                ids.insert(stem.to_string());
             }
         }
     }
@@ -643,13 +651,24 @@ fn awaiting_join_ids(root: &Path, paths: &MlsGitPaths) -> HashSet<String> {
 }
 
 fn ensure_gitignore(path: &Path) -> anyhow::Result<()> {
-    let mut content = if path.exists() { std::fs::read_to_string(path)? } else { String::new() };
-    if !content.contains(".git/mlsgit/") {
+    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    let entries = [".mlsgit/pending/", ".mlsgit/welcome/"];
+    let mut additions = Vec::new();
+    for entry in entries {
+        if !existing.lines().any(|l| l.trim() == entry) {
+            additions.push(entry);
+        }
+    }
+    if !additions.is_empty() {
+        let mut content = existing;
         if !content.is_empty() && !content.ends_with('\n') {
             content.push('\n');
         }
-        content.push_str(".git/mlsgit/\n");
+        for a in additions {
+            content.push_str(a);
+            content.push('\n');
+        }
+        std::fs::write(path, content)?;
     }
-    std::fs::write(path, content)?;
     Ok(())
 }

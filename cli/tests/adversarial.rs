@@ -254,8 +254,8 @@ fn attack_gitattributes_tampering_and_epoch_archive_downgrade() {
     let tmp = TempDir::new().unwrap();
     let (_bare, alice) = setup_repo(tmp.path());
 
-    let epoch0_archive_oid = git(&alice, &["rev-parse", "HEAD:.mlsgit/epoch_keys.enc"]);
-    mlsgit(&alice, &["update"]); // advances to epoch 1
+    let epoch0_ref_oid = git(&alice, &["rev-parse", "refs/mlsgit/epoch"]);
+    mlsgit(&alice, &["update"]); // advances refs/mlsgit/epoch to epoch 1
 
     std::fs::write(alice.join("secret.txt"), "epoch 1 secret\n").unwrap();
     git(&alice, &["add", "secret.txt"]);
@@ -275,33 +275,23 @@ fn attack_gitattributes_tampering_and_epoch_archive_downgrade() {
     let bad_attr_commit = forge_commit_with_stolen_gpgsig(&alice, &good_sha, &bad_attr_tree);
     assert!(mlsgit_try(&alice, &["verify", &bad_attr_commit]).is_err());
 
-    // 2. Rogue local agent deletes `.gitattributes` and tries to commit new plaintext -> `gpg.program` blocks!
+    // 2. Rogue local agent deletes `.gitattributes`: `$GIT_DIR/info/attributes` STILL encrypts `oops.txt`
+    //    AND `gpg.program` blocks plaintext commits even with `--no-verify`!
     std::fs::remove_file(alice.join(".gitattributes")).unwrap();
     std::fs::write(alice.join("oops.txt"), "leaked secret").unwrap();
     git(&alice, &["add", "-A"]);
+    assert!(!git(&alice, &["show", ":oops.txt"]).contains("leaked secret"));
     assert!(
         git_try(&alice, &["commit", "--no-verify", "-m", "deleted gitattributes"]).is_err(),
-        "gpg.program must block plaintext even if .gitattributes was deleted"
+        "gpg.program must block plaintext commit message even if .gitattributes was deleted"
     );
     git(&alice, &["reset", "--hard", "HEAD"]);
     let _ = std::fs::remove_file(alice.join("oops.txt"));
 
-    // 3. Malicious server downgrades `.mlsgit/epoch_keys.enc` from epoch 1 back to epoch 0!
-    let mlsgit_tree = git(&alice, &["ls-tree", "HEAD:.mlsgit"]);
-    let old_arch_oid = git(&alice, &["rev-parse", "HEAD:.mlsgit/epoch_keys.enc"]);
-    let bad_mlsgit_tree = git_stdin(
-        &alice,
-        &["mktree"],
-        (mlsgit_tree.replace(&old_arch_oid, &epoch0_archive_oid) + "\n").as_bytes(),
-    );
-    let old_mlsgit_tree_oid = git(&alice, &["rev-parse", "HEAD:.mlsgit"]);
-    let bad_root_tree = git_stdin(
-        &alice,
-        &["mktree"],
-        (tree_listing.replace(&old_mlsgit_tree_oid, &bad_mlsgit_tree) + "\n").as_bytes(),
-    );
-    let downgrade_commit = forge_commit_with_stolen_gpgsig(&alice, &good_sha, &bad_root_tree);
-    assert!(mlsgit_try(&alice, &["verify", &downgrade_commit]).is_err());
+    // 3. Malicious server downgrades `refs/mlsgit/epoch` from epoch 1 back to epoch 0!
+    git(&alice, &["update-ref", "refs/mlsgit/epoch", &epoch0_ref_oid]);
+    git(&alice, &["update-ref", "refs/remotes/origin/mlsgit/epoch", &epoch0_ref_oid]);
+    assert!(mlsgit_try(&alice, &["verify"]).is_err());
 }
 
 #[test]
@@ -554,27 +544,122 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
         let carol_kp_bytes = std::fs::read(carol.join(format!(".mlsgit/pending/{carol_id}.kp"))).unwrap();
 
         // Mallory creates a rogue group with the SAME group_id, replays Bob's public KeyPackage,
-        // adds Carol, and writes the rogue Welcome into Carol's welcome file!
-        let gid = mlsgit_core::config::RepoConfig::read(&alice.join(".mlsgit/config.toml"))
-            .unwrap()
-            .group_id_bytes()
-            .unwrap();
+        // adds Carol, and publishes the rogue chain on Carol's `refs/mlsgit/epoch`!
+        let cfg = mlsgit_core::config::RepoConfig::read(&alice.join(".mlsgit/config.toml")).unwrap();
+        let gid = cfg.group_id_bytes().unwrap();
         let mal_db = tmp.path().join("mallory.sqlite");
         let mal_key = zeroize::Zeroizing::new(mlsgit_core::crypto::random_bytes::<32>());
         let mal_p = mlsgit_core::mls::SqliteProvider::open(&mal_db, &mal_key).unwrap();
         let mal_keys = mlsgit_core::mls::generate_signing_keys(&mal_p).unwrap();
+        let mal_id = "mallory0000000000000000000000000".to_string();
         let mal_cred = mlsgit_core::mls::MemberCredential {
-            member_id: "mallory0000000000000000000000000".into(),
+            member_id: mal_id.clone(),
             name: "mallory".into(),
         };
         let mut rogue = mlsgit_core::mls::create_group(&mal_p, &mal_keys, &gid, &mal_cred).unwrap();
-        let (replayed_bob_kp, _) = mlsgit_core::mls::parse_key_package(&mal_p, &bob_kp_bytes).unwrap();
-        let _ = mlsgit_core::mls::add_member(&mal_p, &mut rogue, &mal_keys, replayed_bob_kp).unwrap();
-        let (carol_kp, _) = mlsgit_core::mls::parse_key_package(&mal_p, &carol_kp_bytes).unwrap();
-        let (_c, rogue_welcome, _) = mlsgit_core::mls::add_member(&mal_p, &mut rogue, &mal_keys, carol_kp).unwrap();
+        let auth0 = mlsgit_core::mls::tree_hash(&rogue);
+        let sec0 = mlsgit_core::mls::export_epoch_secret(&mal_p, &rogue).unwrap();
+        let r0: Vec<_> = mlsgit_core::mls::roster(&rogue)
+            .unwrap()
+            .into_iter()
+            .map(|m| mlsgit_core::archive::ArchivedMember {
+                member_id: m.member_id,
+                name: m.name,
+                signature_key: m.signature_key,
+            })
+            .collect();
+        let sig0 = mlsgit_core::mls::sign_bytes(
+            &mal_keys,
+            &mlsgit_core::archive::EpochMeta::signing_payload(
+                &gid, 0, &[], &auth0, &mal_id, &r0, &[], None, &[], &[],
+            ),
+        )
+        .unwrap();
+        let m0 = mlsgit_core::archive::EpochMeta {
+            v: 1,
+            group_id: cfg.group_id.clone(),
+            epoch: 0,
+            prev_epoch_authenticator: vec![],
+            epoch_authenticator: auth0.clone(),
+            author_id: mal_id.clone(),
+            roster: r0,
+            plaintext: vec![],
+            welcomed_member_id: None,
+            sig: sig0,
+        };
+        let c0 = mlsgit_core::epoch_log::write_epoch_commit(&carol, None, &m0, None, None, None, None).unwrap();
 
-        std::fs::create_dir_all(carol.join(".mlsgit/welcome")).unwrap();
-        std::fs::write(carol.join(format!(".mlsgit/welcome/{carol_id}.mls")), &rogue_welcome).unwrap();
+        let (replayed_bob_kp, _) = mlsgit_core::mls::parse_key_package(&mal_p, &bob_kp_bytes).unwrap();
+        let (cm1, _, _) = mlsgit_core::mls::add_member(&mal_p, &mut rogue, &mal_keys, replayed_bob_kp).unwrap();
+        let auth1 = mlsgit_core::mls::tree_hash(&rogue);
+        let sec1 = mlsgit_core::mls::export_epoch_secret(&mal_p, &rogue).unwrap();
+        let pk1 = mlsgit_core::archive::wrap_prev_epoch_secret(&gid, 1, &auth0, &sec1, &sec0).unwrap();
+        let r1: Vec<_> = mlsgit_core::mls::roster(&rogue)
+            .unwrap()
+            .into_iter()
+            .map(|m| mlsgit_core::archive::ArchivedMember {
+                member_id: m.member_id,
+                name: m.name,
+                signature_key: m.signature_key,
+            })
+            .collect();
+        let sig1 = mlsgit_core::mls::sign_bytes(
+            &mal_keys,
+            &mlsgit_core::archive::EpochMeta::signing_payload(
+                &gid, 1, &auth0, &auth1, &mal_id, &r1, &[], None, &cm1, &pk1,
+            ),
+        )
+        .unwrap();
+        let m1 = mlsgit_core::archive::EpochMeta {
+            v: 1,
+            group_id: cfg.group_id.clone(),
+            epoch: 1,
+            prev_epoch_authenticator: auth0,
+            epoch_authenticator: auth1.clone(),
+            author_id: mal_id.clone(),
+            roster: r1,
+            plaintext: vec![],
+            welcomed_member_id: None,
+            sig: sig1,
+        };
+        let c1 = mlsgit_core::epoch_log::write_epoch_commit(&carol, Some(&c0), &m1, Some(&cm1), None, Some(&pk1), None).unwrap();
+
+        let (carol_kp, _) = mlsgit_core::mls::parse_key_package(&mal_p, &carol_kp_bytes).unwrap();
+        let (cm2, rogue_welcome, _) = mlsgit_core::mls::add_member(&mal_p, &mut rogue, &mal_keys, carol_kp).unwrap();
+        let auth2 = mlsgit_core::mls::tree_hash(&rogue);
+        let sec2 = mlsgit_core::mls::export_epoch_secret(&mal_p, &rogue).unwrap();
+        let pk2 = mlsgit_core::archive::wrap_prev_epoch_secret(&gid, 2, &auth1, &sec2, &sec1).unwrap();
+        let r2: Vec<_> = mlsgit_core::mls::roster(&rogue)
+            .unwrap()
+            .into_iter()
+            .map(|m| mlsgit_core::archive::ArchivedMember {
+                member_id: m.member_id,
+                name: m.name,
+                signature_key: m.signature_key,
+            })
+            .collect();
+        let sig2 = mlsgit_core::mls::sign_bytes(
+            &mal_keys,
+            &mlsgit_core::archive::EpochMeta::signing_payload(
+                &gid, 2, &auth1, &auth2, &mal_id, &r2, &[], Some(&carol_id), &cm2, &pk2,
+            ),
+        )
+        .unwrap();
+        let m2 = mlsgit_core::archive::EpochMeta {
+            v: 1,
+            group_id: cfg.group_id,
+            epoch: 2,
+            prev_epoch_authenticator: auth1,
+            epoch_authenticator: auth2,
+            author_id: mal_id,
+            roster: r2,
+            plaintext: vec![],
+            welcomed_member_id: Some(carol_id.clone()),
+            sig: sig2,
+        };
+        let _c2 = mlsgit_core::epoch_log::write_epoch_commit(&carol, Some(&c1), &m2, Some(&cm2), Some(&rogue_welcome), Some(&pk2), None).unwrap();
+        // Remove origin on Carol so join reads the attacker's local spoofed `refs/mlsgit/epoch`.
+        git(&carol, &["remote", "remove", "origin"]);
 
         // Carol pins Bob's signing-key fingerprint; MUST reject because GroupInfo was signed by Mallory!
         let err = mlsgit_try(&carol, &["join", "--expect-member-fp", &bob_sig_fp]).unwrap_err();
@@ -582,7 +667,10 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
     }
 
     // --- Break 1.1: Removed Bob cannot forge a fast-forward child on `origin/main` claiming epoch 1 ---
-    mlsgit(&alice, &["remove", &bob_id]); // epoch 2 on main (note: Alice does NOT run `verify` after `remove`!)
+    mlsgit(&alice, &["remove", &bob_id]); // epoch 2 on refs/mlsgit/epoch
+    std::fs::write(alice.join("ep2.txt"), "epoch 2 commit by alice\n").unwrap();
+    git(&alice, &["add", "ep2.txt"]);
+    git(&alice, &["commit", "-m", "alice ep2"]);
     let c2_sha = git(&alice, &["rev-parse", "HEAD"]);
     let c2_tree_spec = git(&alice, &["ls-tree", "HEAD"]);
 
@@ -657,11 +745,11 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
     let c_evil = git_stdin(&alice, &["hash-object", "-t", "commit", "-w", "--stdin"], forged_commit.as_bytes());
     git(&alice, &["update-ref", "refs/remotes/origin/main", &c_evil]);
 
-    // `verify origin/main` MUST reject C_evil (tree epoch 2 > seal epoch 1 + origin/main untrusted)!
+    // `verify origin/main` MUST reject C_evil (claims epoch 1 behind parent C2's epoch 2)!
     let err = mlsgit_try(&alice, &["verify", "origin/main"]).unwrap_err();
     assert!(
-        err.contains("behind its own tree epoch"),
-        "expected Break 1.1 tree-epoch rejection, got: {err}"
+        err.contains("behind parent"),
+        "expected Break 1.1 parent-epoch rejection, got: {err}"
     );
 
     // --- Section 2.4 airlock bypasses ---
@@ -694,37 +782,14 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
         .to_string();
     assert!(splice_err.contains("hash link mismatch"), "expected delta splice rejection, got: {splice_err}");
 
-    // --- Break 1.4: Insider tampering with archived roster/secrets in `epoch_keys.enc` is rejected ---
-    let mut arch = mlsgit_core::archive::EpochKeyArchive::with_secret(0, vec![1u8; 32]);
-    arch.insert_roster(
-        0,
-        vec![mlsgit_core::archive::ArchivedMember {
-            member_id: "alice".into(),
-            name: "Alice".into(),
-            signature_key: vec![0xAA; 32],
-        }],
+    // --- Break 1.4: Immutable `prev_key.enc` backward ladder binds `prev_epoch_authenticator` in AAD ---
+    let wrapped = mlsgit_core::archive::wrap_prev_epoch_secret(gid, 1, &[0x11; 32], &[0x22; 32], &[0x01; 32]).unwrap();
+    assert_eq!(
+        mlsgit_core::archive::unwrap_prev_epoch_secret(&wrapped, gid, 1, &[0x11; 32], &[0x22; 32]).unwrap(),
+        vec![0x01; 32]
     );
-    arch.insert_tree_hash(0, vec![0x11; 32]);
-    let orig_chain = arch.history_chain_hash(0).unwrap();
-
-    // Insider swaps Alice's epoch-0 signature_key with attacker's key at epoch 1!
-    let mut tampered = arch.clone();
-    tampered.insert(1, vec![2u8; 32]);
-    tampered.insert_roster(
-        0,
-        vec![mlsgit_core::archive::ArchivedMember {
-            member_id: "alice".into(),
-            name: "Alice".into(),
-            signature_key: vec![0xBB; 32],
-        }],
+    // Swapping prev_epoch_authenticator (rewriting epoch-0 roster/history) MUST fail AEAD decryption!
+    assert!(
+        mlsgit_core::archive::unwrap_prev_epoch_secret(&wrapped, gid, 1, &[0xFF; 32], &[0x22; 32]).is_err()
     );
-    assert_ne!(tampered.history_chain_hash(0).unwrap(), orig_chain);
-    // Live epoch binding also rejects tampered current roster or tree_hash.
-    assert!(tampered
-        .verify_epoch_binding(0, &[0x11; 32], &[mlsgit_core::archive::ArchivedMember {
-            member_id: "alice".into(),
-            name: "Alice".into(),
-            signature_key: vec![0xAA; 32],
-        }])
-        .is_err());
 }

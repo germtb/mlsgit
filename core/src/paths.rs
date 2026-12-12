@@ -68,7 +68,9 @@ impl MlsGitPaths {
     pub fn sync_lock(&self) -> PathBuf { self.state_dir.join("sync.lock") }
 
     // Per-checkout untracked paths under <git_dir>/mlsgit/
+    pub fn git_dir(&self) -> &Path { &self.git_dir }
     pub fn local_dir(&self) -> PathBuf { self.git_dir.join("mlsgit") }
+    pub fn tmp_dir(&self) -> PathBuf { self.local_dir().join("tmp") }
     pub fn gpg_wrapper(&self) -> PathBuf {
         #[cfg(windows)]
         {

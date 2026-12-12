@@ -2,6 +2,7 @@ use std::path::Path;
 
 use crate::config::RepoConfig;
 use crate::delta;
+use crate::epoch_log::{self, EPOCH_REF, REMOTE_EPOCH_REF};
 use crate::filter;
 use crate::git;
 use crate::paths::MlsGitPaths;
@@ -35,8 +36,7 @@ pub fn commit_msg(root: &Path, msg_file: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Interactive rebase sequence editor: decrypts `mlsgit:box:...` subjects in git's rebase todo list,
-/// opens the user's editor (`$VISUAL` / `$EDITOR` / `vi`), and lets Git run the rebase seamlessly.
+/// Interactive rebase sequence editor: decrypts `mlsgit:box:...` subjects in git's rebase todo list.
 pub fn rebase_todo(root: &Path, todo_file: &Path) -> anyhow::Result<()> {
     let content = std::fs::read_to_string(todo_file)?;
     let mut rewritten = String::with_capacity(content.len());
@@ -73,12 +73,39 @@ pub fn rebase_todo(root: &Path, todo_file: &Path) -> anyhow::Result<()> {
         return Ok(());
     }
     let status = std::process::Command::new("sh")
-        .args(["-c", &format!("{} \"$1\"", editor), "mlsgit-rebase-editor", &todo_file.to_string_lossy()])
+        .args([
+            "-c",
+            &format!("{} \"$1\"", editor),
+            "mlsgit-rebase-editor",
+            &todo_file.to_string_lossy(),
+        ])
         .status()?;
     if !status.success() {
         anyhow::bail!("rebase editor '{}' exited with {}", editor, status);
     }
     Ok(())
+}
+
+/// `post-checkout` / `post-rewrite` hook: enforces `mlsgit verify HEAD` on branch/commit checkouts.
+pub fn post_checkout(root: &Path, args: &[String]) -> anyhow::Result<()> {
+    // Git passes `<prev_head> <new_head> <branch_flag>` to post-checkout; flag "0" is file checkout.
+    if args.get(2).map(String::as_str) == Some("0") {
+        return Ok(());
+    }
+    let paths = MlsGitPaths::new(root);
+    if !paths.config_toml().exists() || !paths.identity_toml().exists() {
+        return Ok(());
+    }
+    let identity = crate::config::LocalIdentity::read(&paths.identity_toml())?;
+    if identity.group_id.is_empty() || git::head_commit(root).is_empty() {
+        return Ok(());
+    }
+    if let Ok(branch) = git::get_current_branch(root) {
+        if branch.starts_with("welcome/") {
+            return Ok(());
+        }
+    }
+    super::integrity::verify_revision(root, "HEAD", false, false)
 }
 
 /// Pre-commit hook: transparently re-encrypts staged `git mv` renamed content files under their new path.
@@ -87,7 +114,7 @@ pub fn pre_commit(root: &Path) -> anyhow::Result<()> {
     if !paths.config_toml().exists() || !paths.identity_toml().exists() {
         return Ok(());
     }
-    let config = RepoConfig::read(&paths.config_toml())?;
+    let ctx = filter::load_context(&paths)?;
     let out = git::git_run(
         root,
         &["diff", "--cached", "--diff-filter=ACR", "--name-only", "-z"],
@@ -96,7 +123,7 @@ pub fn pre_commit(root: &Path) -> anyhow::Result<()> {
     let mut needs_reencrypt = Vec::new();
     for path in out
         .split('\0')
-        .filter(|s| !s.is_empty() && git::is_content_file(s) && !config.is_plaintext_allowed(s))
+        .filter(|s| !s.is_empty() && git::is_content_file(s) && !ctx.is_plaintext_allowed(s))
     {
         if let Ok(blob) = git::show_index_blob(root, path) {
             if delta::peek_path(&blob).is_some_and(|embedded| embedded != path) {
@@ -108,7 +135,6 @@ pub fn pre_commit(root: &Path) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let ctx = filter::load_context(&paths)?;
     for path in needs_reencrypt {
         let disk = root.join(path);
         if !disk.is_file() {
@@ -127,8 +153,10 @@ pub fn pre_commit(root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Pre-push airlock hook: blocks pushing unencrypted content, private files, or unsealed commits.
+/// Pre-push airlock hook: blocks pushing unencrypted content, private files, or unsealed commits,
+/// auto-publishes genesis `refs/mlsgit/epoch` on first push, and validates `refs/mlsgit/*` refs.
 pub fn pre_push(root: &Path, stdin_lines: &str) -> anyhow::Result<()> {
+    let mut pushed_epoch_ref = false;
     for line in stdin_lines.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.len() < 4 || parts[1] == ZERO_SHA {
@@ -136,21 +164,26 @@ pub fn pre_push(root: &Path, stdin_lines: &str) -> anyhow::Result<()> {
         }
         let (local_sha, remote_ref, remote_sha) = (parts[1], parts[2], parts[3]);
 
+        if remote_ref == EPOCH_REF {
+            pushed_epoch_ref = true;
+            let config = RepoConfig::read(&MlsGitPaths::new(root).config_toml())?;
+            let gid = config.group_id_bytes()?;
+            epoch_log::verify_epoch_chain(root, local_sha, &gid)?;
+            continue;
+        }
+
         if remote_ref.starts_with("refs/heads/welcome/") {
-            // Inspect EVERY commit being pushed on welcome/* (prevents multi-commit plaintext smuggling).
             let range = if remote_sha == ZERO_SHA {
-                let main_ref = git::get_main_branch(root)
-                    .ok()
-                    .and_then(|m| {
-                        let origin_m = format!("origin/{}", m);
-                        if git::git_run(root, &["rev-parse", "--verify", &origin_m]).is_ok() {
-                            Some(origin_m)
-                        } else if git::git_run(root, &["rev-parse", "--verify", &m]).is_ok() {
-                            Some(m)
-                        } else {
-                            None
-                        }
-                    });
+                let main_ref = git::get_main_branch(root).ok().and_then(|m| {
+                    let origin_m = format!("origin/{}", m);
+                    if git::git_run(root, &["rev-parse", "--verify", &origin_m]).is_ok() {
+                        Some(origin_m)
+                    } else if git::git_run(root, &["rev-parse", "--verify", &m]).is_ok() {
+                        Some(m)
+                    } else {
+                        None
+                    }
+                });
                 match main_ref {
                     Some(m) => format!("{}..{}", m, local_sha),
                     None => local_sha.to_string(),
@@ -182,16 +215,14 @@ pub fn pre_push(root: &Path, stdin_lines: &str) -> anyhow::Result<()> {
             continue;
         }
 
-        let range = if remote_sha == ZERO_SHA {
-            local_sha.to_string()
-        } else {
-            format!("{}..{}", remote_sha, local_sha)
-        };
-
-        // Allow `refs/mlsgit/*` metadata/collab refs (e.g. `refs/mlsgit/collab/<id>`) ONLY if every
-        // file in every pushed commit is a regular blob containing valid `mlsgit box` ciphertext envelopes.
+        // Allow `refs/mlsgit/*` collab refs ONLY if every file contains valid `mlsgit box` envelopes.
         if remote_ref.starts_with("refs/mlsgit/") {
             let config = RepoConfig::read(&MlsGitPaths::new(root).config_toml())?;
+            let range = if remote_sha == ZERO_SHA {
+                local_sha.to_string()
+            } else {
+                format!("{}..{}", remote_sha, local_sha)
+            };
             for sha in git::git_run(root, &["rev-list", &range])?
                 .lines()
                 .map(str::trim)
@@ -204,7 +235,12 @@ pub fn pre_push(root: &Path, stdin_lines: &str) -> anyhow::Result<()> {
                         .ok_or_else(|| anyhow::anyhow!("malformed ls-tree entry on {}", sha))?;
                     let mode = meta.split_whitespace().next().unwrap_or("");
                     if mode != "100644" && mode != "100755" {
-                        anyhow::bail!("pre-push blocked non-regular file '{}' (mode {}) on {}", path, mode, remote_ref);
+                        anyhow::bail!(
+                            "pre-push blocked non-regular file '{}' (mode {}) on {}",
+                            path,
+                            mode,
+                            remote_ref
+                        );
                     }
                     let blob = git::show_rev_blob(root, sha, path)?;
                     let text = std::str::from_utf8(&blob).map_err(|_| {
@@ -231,11 +267,21 @@ pub fn pre_push(root: &Path, stdin_lines: &str) -> anyhow::Result<()> {
             continue;
         }
 
-        for sha in git::git_run(root, &["rev-list", &range])?
+        // For new branches (`remote_sha == ZERO_SHA`), scan only commits not yet on origin (O(new), not O(history))
+        // and skip pre-mlsgit commits in migrated repositories.
+        let rev_list_out = if remote_sha == ZERO_SHA {
+            git::git_run(root, &["rev-list", local_sha, "--not", "--remotes=origin"])?
+        } else {
+            git::git_run(root, &["rev-list", &format!("{}..{}", remote_sha, local_sha)])?
+        };
+        for sha in rev_list_out
             .lines()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            if git::show_rev_blob(root, sha, ".mlsgit/config.toml").is_err() {
+                continue;
+            }
             super::integrity::verify_revision(root, sha, false, false).map_err(|e| {
                 anyhow::anyhow!(
                     "pre-push blocked commit {}: {}\n\
@@ -244,6 +290,24 @@ pub fn pre_push(root: &Path, stdin_lines: &str) -> anyhow::Result<()> {
                     e
                 )
             })?;
+        }
+    }
+
+    // Auto-publish genesis `refs/mlsgit/epoch` on first `git push -u origin main` after `mlsgit init`.
+    if !pushed_epoch_ref
+        && epoch_log::resolve_ref(root, EPOCH_REF).is_some()
+        && epoch_log::resolve_ref(root, REMOTE_EPOCH_REF).is_none()
+        && super::has_origin(root)
+    {
+        if git::git_run(
+            root,
+            &["push", "--no-verify", "origin", &format!("{}:{}", EPOCH_REF, EPOCH_REF)],
+        )
+        .is_ok()
+        {
+            if let Some(oid) = epoch_log::resolve_ref(root, EPOCH_REF) {
+                let _ = git::git_run(root, &["update-ref", REMOTE_EPOCH_REF, &oid]);
+            }
         }
     }
     Ok(())

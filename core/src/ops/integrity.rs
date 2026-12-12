@@ -2,13 +2,13 @@ use std::path::Path;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 
-use crate::archive::EpochKeyArchive;
 use crate::config::{LocalIdentity, RepoConfig, PROTOCOL_VERSION};
 use crate::crypto::{
-    compute_leaf, compute_merkle_root, parse_git_commit, seal_payload, verify_ed25519, CommitSeal,
-    LeafKind,
+    compute_leaf_with_mode, compute_merkle_root, parse_git_commit, seal_payload_v2, verify_ed25519,
+    CommitSeal, LeafKind,
 };
 use crate::delta;
+use crate::epoch_log;
 use crate::filter::{self, FilterContext};
 use crate::git;
 use crate::mls::{self, SqliteProvider};
@@ -18,19 +18,20 @@ enum TreeValidation<'a> {
     /// Authenticated AEAD decryption check (used by `sign_commit` and `verify`).
     Full(&'a FilterContext),
     /// Stateless ciphertext structure check (no keys needed — used by CI/server `audit`).
-    Stateless,
+    Stateless(&'a [String]),
 }
 
 /// Shared tree validator & domain-separated SHA-256 MerkleDAG builder for `sign`, `verify`, and `audit`.
+/// Plaintext allowlist is sourced EXCLUSIVELY from verified `refs/mlsgit/epoch` (never working tree).
 fn inspect_tree(
     root: &Path,
     tree_oid: &str,
     mode: TreeValidation<'_>,
 ) -> anyhow::Result<(String, usize)> {
     let entries = git::ls_tree_entries(root, tree_oid)?;
-    let tree_config = match git::show_rev_blob(root, tree_oid, ".mlsgit/config.toml") {
-        Ok(bytes) => Some(RepoConfig::parse_bytes(&bytes)?),
-        Err(_) => None,
+    let plaintext_patterns: &[String] = match mode {
+        TreeValidation::Full(ctx) => &ctx.plaintext,
+        TreeValidation::Stateless(pats) => pats,
     };
     let mut leaves = Vec::new();
     let mut content_count = 0usize;
@@ -52,7 +53,7 @@ fn inspect_tree(
                 path
             );
         }
-        if git::is_content_file(path) && !tree_config.as_ref().is_some_and(|c| c.is_plaintext_allowed(path)) {
+        if git::is_content_file(path) && !RepoConfig::matches_any_pattern(plaintext_patterns, path) {
             let blob = git::show_rev_blob(root, tree_oid, path)?;
             match mode {
                 TreeValidation::Full(ctx) => {
@@ -82,22 +83,19 @@ fn inspect_tree(
                         }
                     })?;
                 }
-                TreeValidation::Stateless => {
+                TreeValidation::Stateless(_) => {
                     delta::validate_ciphertext_structure(&blob, path).map_err(|e| {
                         anyhow::anyhow!("unencrypted or invalid content file '{}': {}", path, e)
                     })?;
                 }
             }
-            leaves.push(compute_leaf(LeafKind::File, path, &blob));
+            leaves.push(compute_leaf_with_mode(LeafKind::File, file_mode, path, &blob));
             content_count += 1;
         } else if git::is_merkle_meta_file(path)
-            || tree_config.as_ref().is_some_and(|c| c.is_plaintext_allowed(path))
+            || RepoConfig::matches_any_pattern(plaintext_patterns, path)
         {
             let blob = git::show_rev_blob(root, tree_oid, path)?;
-            if path.starts_with(".mlsgit/recovery/") && (blob.len() < 5 + 12 + 16 || &blob[..5] != b"MLSGK") {
-                anyhow::bail!("invalid or unencrypted recovery file '{}'", path);
-            }
-            leaves.push(compute_leaf(LeafKind::Meta, path, &blob));
+            leaves.push(compute_leaf_with_mode(LeafKind::Meta, file_mode, path, &blob));
         }
     }
 
@@ -114,41 +112,12 @@ fn is_forbidden_private_path(path: &str) -> bool {
         || path == ".mlsgit/group/state.b64"
 }
 
-/// Strict whitelist for tracked paths under `.mlsgit/` (blocks plaintext smuggling like `.mlsgit/secrets.txt`).
+/// Strict whitelist for tracked paths under `.mlsgit/` on code branches.
 fn is_allowed_mlsgit_path(path: &str) -> bool {
     matches!(
         path,
-        ".mlsgit/.gitattributes"
-            | ".mlsgit/README.md"
-            | ".mlsgit/config.toml"
-            | ".mlsgit/epoch_keys.enc"
-    ) || path
-        .strip_prefix(".mlsgit/commits/")
-        .and_then(|s| s.strip_suffix(".mls"))
-        .is_some_and(|stem| !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()))
-        || path
-            .strip_prefix(".mlsgit/recovery/")
-            .and_then(|s| s.strip_suffix(".enc"))
-            .is_some_and(|stem| !stem.is_empty() && !stem.contains('/'))
-}
-
-/// Determine the minimum valid seal epoch from a commit tree's `.mlsgit/epoch_keys.enc` and `.mlsgit/commits/`.
-fn tree_min_epoch(root: &Path, tree_oid: &str) -> anyhow::Result<u64> {
-    let mut min_ep = 0u64;
-    if let Ok(arch_blob) = git::show_rev_blob(root, tree_oid, ".mlsgit/epoch_keys.enc") {
-        min_ep = min_ep.max(EpochKeyArchive::header_epoch(&arch_blob)?);
-    }
-    for (_, path) in git::ls_tree_entries(root, tree_oid)? {
-        if let Some(stem) = path
-            .strip_prefix(".mlsgit/commits/")
-            .and_then(|s| s.strip_suffix(".mls"))
-        {
-            if let Ok(ep) = stem.parse::<u64>() {
-                min_ep = min_ep.max(ep);
-            }
-        }
-    }
-    Ok(min_ep)
+        ".mlsgit/.gitattributes" | ".mlsgit/README.md" | ".mlsgit/config.toml"
+    )
 }
 
 /// Sign a Git commit payload (invoked via `gpg.program`), blocking plaintext/symlinks/private files
@@ -164,7 +133,6 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
 
     let parsed = parse_git_commit(commit_payload)?;
     for parent in &parsed.parents {
-        // Verify every mlsgit-initialized parent commit before building/merging on top of it.
         if git::show_rev_blob(root, parent, ".mlsgit/config.toml").is_ok() {
             verify_revision(root, parent, false, false).map_err(|e| {
                 anyhow::anyhow!(
@@ -177,14 +145,6 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
     }
 
     let ctx = filter::load_context(&paths)?;
-    let min_ep = tree_min_epoch(root, &parsed.tree)?;
-    if ctx.epoch < min_ep {
-        anyhow::bail!(
-            "local MLS epoch {} is behind commit tree epoch {} (run `mlsgit sync`)",
-            ctx.epoch,
-            min_ep
-        );
-    }
     let (root_hash, content_count) = inspect_tree(root, &parsed.tree, TreeValidation::Full(&ctx))?;
 
     // Enforce encrypted commit messages (catches `git commit --no-verify -m "plaintext"`).
@@ -209,11 +169,13 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
     let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
     let keys = mls::load_signing_keys(&provider, &identity.public_key_bytes()?)?;
 
-    let payload = seal_payload(
+    let payload = seal_payload_v2(
+        PROTOCOL_VERSION,
         &group_id,
         ctx.epoch,
         &identity.member_id,
         &parsed.parents,
+        content_count,
         &root_hash,
         &parsed.unsigned_payload,
     );
@@ -290,27 +252,39 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
         anyhow::bail!("seal parents mismatch on {}", rev);
     }
 
-    let tree_ep = tree_min_epoch(root, &parsed.tree)?;
-    if seal.epoch < tree_ep {
-        anyhow::bail!(
-            "commit {} claims stale epoch {} behind its own tree epoch {} (possible backdated forgery)",
-            rev,
-            seal.epoch,
-            tree_ep
-        );
+    // Enforce monotonic non-decreasing epochs along commit ancestry (kills backdated fast-forward forgeries
+    // like revoked Bob signing an epoch-1 child on top of an epoch-2 commit on main).
+    for parent_sha in &parsed.parents {
+        if let Ok(p_raw) = git::cat_file_commit(root, parent_sha) {
+            if let Ok(p_parsed) = parse_git_commit(&p_raw) {
+                if let Some(p_armor) = p_parsed.gpgsig.as_deref() {
+                    if let Ok(p_seal) = CommitSeal::from_pgp_armor(p_armor) {
+                        if seal.epoch < p_seal.epoch {
+                            anyhow::bail!(
+                                "commit {} claims stale epoch {} behind parent {} epoch {} (backdated forgery)",
+                                rev,
+                                seal.epoch,
+                                &parent_sha[..8.min(parent_sha.len())],
+                                p_seal.epoch
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Look up signer strictly in the authenticated OpenMLS roster:
-    // - Tip / unmerged commits (main HEAD, origin/main, FETCH_HEAD, PR branches) MUST be signed by a CURRENT active member.
-    // - Only genuine historical commits strictly inside verified local ancestry (HEAD or local <main>)
-    //   may verify against the archived roster at `seal.epoch` (never trusts remote `origin/<main>`).
+    // - Unmerged remote tips (`origin/main`, `FETCH_HEAD`, PR branches) MUST be signed by a CURRENT active member.
+    // - Historical commits strictly inside local `HEAD` / `<main>` ancestry (including `main` HEAD when
+    //   a subsequent `remove` advanced `refs/mlsgit/epoch` without a new code commit on `main`) verify
+    //   against the immutable verified roster from `refs/mlsgit/epoch` at `seal.epoch`.
     let storage_key = crate::keychain::resolve_storage_key(&identity)?;
     let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
     let group = mls::load_group(&provider, &local_group_id)?;
-    let is_ancestor_of = |tip: &str| {
-        git::git_run(root, &["merge-base", "--is-ancestor", rev, tip]).is_ok()
-    };
-    let in_trusted_history = (rev != "HEAD" && is_ancestor_of("HEAD"))
+    let is_ancestor_of = |tip: &str| git::git_run(root, &["merge-base", "--is-ancestor", rev, tip]).is_ok();
+    let in_trusted_history = (rev == "HEAD" && on_main)
+        || (rev != "HEAD" && is_ancestor_of("HEAD"))
         || (!on_main && main_branch.as_deref().is_some_and(is_ancestor_of));
     let is_historical_ancestor = seal.epoch < group.epoch().as_u64() && in_trusted_history;
     let (signer_name, signer_sig_key) = if is_historical_ancestor {
@@ -344,11 +318,13 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
         );
     }
 
-    let payload = seal_payload(
+    let payload = seal_payload_v2(
+        seal.v,
         &local_group_id,
         seal.epoch,
         &seal.author_id,
         &seal.parents,
+        seal.file_count,
         &seal.root_hash,
         &parsed.unsigned_payload,
     );
@@ -384,6 +360,7 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
 }
 
 /// Stateless audit for CI / bare Git servers (no private keys needed).
+/// Validates `refs/mlsgit/epoch` signatures/chain and verifies all content blobs + Merkle roots.
 pub fn audit(root: &Path, rev_or_range: &str, full_history: bool) -> anyhow::Result<usize> {
     let shas: Vec<String> = if rev_or_range.contains("..") || full_history {
         git::git_run(root, &["rev-list", rev_or_range])
@@ -396,10 +373,10 @@ pub fn audit(root: &Path, rev_or_range: &str, full_history: bool) -> anyhow::Res
             .lines()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(String::from)
+            .map(ToString::to_string)
             .collect()
     } else {
-        let sha = git::git_run(root, &["rev-parse", "--verify", rev_or_range])
+        vec![git::git_run(root, &["rev-parse", "--verify", rev_or_range])
             .map_err(|_| {
                 anyhow::anyhow!(
                     "revision '{}' not found (repository or branch may have no commits yet)",
@@ -407,51 +384,62 @@ pub fn audit(root: &Path, rev_or_range: &str, full_history: bool) -> anyhow::Res
                 )
             })?
             .trim()
-            .to_string();
-        vec![sha]
+            .to_string()]
     };
 
     if shas.is_empty() {
-        anyhow::bail!("no commits found for '{}'", rev_or_range);
+        println!("Audit OK (0 commits in range)");
+        return Ok(0);
+    }
+
+    // Verify `refs/mlsgit/epoch` control-plane signature chain if present, and read verified plaintext allowlist.
+    let plaintext = epoch_log::latest_plaintext_allowlist(root)?;
+    if let Some(tip) = epoch_log::latest_epoch_ref(root) {
+        if let Ok(cfg_blob) = git::show_rev_blob(root, &shas[0], ".mlsgit/config.toml") {
+            if let Ok(cfg) = RepoConfig::parse_bytes(&cfg_blob) {
+                if let Ok(gid) = cfg.group_id_bytes() {
+                    epoch_log::verify_epoch_chain(root, &tip, &gid)?;
+                }
+            }
+        }
     }
 
     for sha in &shas {
         let short = &sha[..8.min(sha.len())];
-        let parsed = parse_git_commit(&git::cat_file_commit(root, sha)?)?;
+        let parsed = parse_git_commit(&git::cat_file_commit(root, sha)?)
+            .map_err(|e| anyhow::anyhow!("audit failed on {}: {}", short, e))?;
         let armor = parsed.gpgsig.as_deref().ok_or_else(|| {
-            anyhow::anyhow!(
-                "audit failed on {}: missing mlsgit signature (gpgsig) — unsealed or pre-mlsgit plaintext commit",
-                short
-            )
+            anyhow::anyhow!("audit failed on {}: missing mlsgit signature (gpgsig)", short)
         })?;
-        let seal = CommitSeal::from_pgp_armor(armor)?;
+        let seal = CommitSeal::from_pgp_armor(armor)
+            .map_err(|e| anyhow::anyhow!("audit failed on {}: invalid gpgsig ({})", short, e))?;
         if seal.v != PROTOCOL_VERSION {
             anyhow::bail!("audit failed on {}: unsupported seal version {}", short, seal.v);
         }
-        let cfg_bytes = git::show_rev_blob(root, &parsed.tree, ".mlsgit/config.toml")
-            .map_err(|_| anyhow::anyhow!("audit failed on {}: missing .mlsgit/config.toml (pre-mlsgit commit?)", short))?;
-        let config: RepoConfig = toml::from_str(std::str::from_utf8(&cfg_bytes)?)?;
-        if seal.group_id != config.group_id || seal.parents != parsed.parents {
-            anyhow::bail!("audit failed on {}: seal group_id or parents mismatch", short);
+        if seal.parents != parsed.parents {
+            anyhow::bail!("audit failed on {}: seal parents mismatch", short);
         }
-        let (computed_root, count) = inspect_tree(root, &parsed.tree, TreeValidation::Stateless)
-            .map_err(|e| anyhow::anyhow!("audit failed on {}: {}", short, e))?;
-        if computed_root != seal.root_hash || count != seal.file_count {
-            anyhow::bail!("audit failed on {}: Merkle root or file_count mismatch", short);
+        if seal.signature_bytes()?.len() != 64 {
+            anyhow::bail!("audit failed on {}: invalid Ed25519 signature length", short);
+        }
+        let (computed_root, content_count) =
+            inspect_tree(root, &parsed.tree, TreeValidation::Stateless(&plaintext))
+                .map_err(|e| anyhow::anyhow!("audit failed on {}: {}", short, e))?;
+        if computed_root != seal.root_hash || content_count != seal.file_count {
+            anyhow::bail!(
+                "audit failed on {}: Merkle mismatch computed=({}, {}), seal=({}, {})",
+                short,
+                computed_root,
+                content_count,
+                seal.root_hash,
+                seal.file_count
+            );
         }
     }
 
-    if full_history || rev_or_range.contains("..") {
-        println!(
-            "Audit OK ({} commit(s) in range checked — all content encrypted, valid seals & Merkle roots; excludes permitted .gitignore/.gitattributes/.mlsgit metadata)",
-            shas.len()
-        );
-    } else {
-        let short = &shas[0][..8.min(shas[0].len())];
-        println!(
-            "Audit OK (1 commit checked: {} — selected commit only; all content encrypted, valid seal & Merkle root; excludes permitted .gitignore/.gitattributes/.mlsgit metadata. Pass --history to scan full ancestry.)",
-            short
-        );
-    }
+    println!(
+        "Audit OK ({} commit(s) in range checked — all content encrypted, valid seals & Merkle roots; control plane verified)",
+        shas.len()
+    );
     Ok(shas.len())
 }

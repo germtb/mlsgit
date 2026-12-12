@@ -54,13 +54,17 @@ impl RepoConfig {
 
     /// Reject unsafe catch-all or traversal patterns in `plaintext = [...]`.
     pub fn validate_plaintext_patterns(&self) -> anyhow::Result<()> {
-        for pat in &self.plaintext {
+        Self::validate_patterns(&self.plaintext)
+    }
+
+    pub fn validate_patterns(patterns: &[String]) -> anyhow::Result<()> {
+        for pat in patterns {
             if pat.is_empty() || pat.starts_with('/') || pat.contains('\\') || pat.contains("..") {
-                anyhow::bail!("invalid plaintext pattern '{}' in .mlsgit/config.toml", pat);
+                anyhow::bail!("invalid plaintext pattern '{}'", pat);
             }
             if pat.contains("**") {
                 anyhow::bail!(
-                    "recursive wildcard '{}' is not allowed in .mlsgit/config.toml `plaintext` (use explicit directory globs like `.github/workflows/*.yml`)",
+                    "recursive wildcard '{}' is not allowed in `plaintext` (use explicit directory globs like `.github/workflows/*.yml`)",
                     pat
                 );
             }
@@ -68,18 +72,13 @@ impl RepoConfig {
             if segs.iter().any(|s| s.is_empty()) {
                 anyhow::bail!("empty path segment in plaintext pattern '{}'", pat);
             }
-            // Reject wildcards in directory segments (e.g. `*/*` or `*/audit.yml`).
             if segs[..segs.len() - 1].iter().any(|s| s.contains('*')) {
-                anyhow::bail!(
-                    "wildcard directory segment in '{}' is not allowed in .mlsgit/config.toml `plaintext`",
-                    pat
-                );
+                anyhow::bail!("wildcard directory segment in '{}' is not allowed in `plaintext`", pat);
             }
             let file_seg = segs[segs.len() - 1];
-            // Reject repo-root wildcards (`*`, `*.yml`) and bare directory catch-alls (`src/*`).
             if file_seg.contains('*') && (segs.len() == 1 || file_seg.trim_matches('*').is_empty()) {
                 anyhow::bail!(
-                    "overly broad wildcard '{}' is not allowed in .mlsgit/config.toml `plaintext` (use an exact filename or scoped extension glob like `.github/workflows/*.yml`)",
+                    "overly broad wildcard '{}' is not allowed in `plaintext` (use an exact filename or scoped extension glob like `.github/workflows/*.yml`)",
                     pat
                 );
             }
@@ -87,9 +86,14 @@ impl RepoConfig {
         Ok(())
     }
 
+    /// True if `path` matches any validated pattern in `patterns`.
+    pub fn matches_any_pattern(patterns: &[String], path: &str) -> bool {
+        patterns.iter().any(|pat| match_path_pattern(pat, path))
+    }
+
     /// True if `path` matches an explicit entry in `.mlsgit/config.toml`'s `plaintext = [...]`.
     pub fn is_plaintext_allowed(&self, path: &str) -> bool {
-        self.plaintext.iter().any(|pat| match_path_pattern(pat, path))
+        Self::matches_any_pattern(&self.plaintext, path)
     }
 }
 

@@ -96,14 +96,45 @@ pub fn is_content_file(path: &str) -> bool {
     !path.starts_with(".mlsgit/") && file_name != ".gitattributes" && file_name != ".gitignore"
 }
 
-/// True for metadata paths covered by the Merkle tree (includes nested `.gitattributes` to block filter stripping).
+/// True for metadata paths covered by the Merkle tree (includes `.gitattributes`, `.gitignore`, and `.mlsgit/*`).
 pub fn is_merkle_meta_file(path: &str) -> bool {
     let file_name = path.rsplit('/').next().unwrap_or(path);
     file_name == ".gitattributes"
+        || file_name == ".gitignore"
         || path == ".mlsgit/config.toml"
+        || path == ".mlsgit/README.md"
+        || path == ".mlsgit/.gitattributes"
         || path == ".mlsgit/epoch_keys.enc"
         || (path.starts_with(".mlsgit/commits/") && path.ends_with(".mls"))
         || (path.starts_with(".mlsgit/recovery/") && path.ends_with(".enc"))
+}
+
+/// Run a git command with stdin bytes and return stdout as UTF-8.
+pub fn git_run_stdin(root: &Path, args: &[&str], input: &[u8]) -> anyhow::Result<String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(input)?;
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("git {} failed: {}", args.join(" "), stderr.trim());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// Return parent commit OIDs of `rev`.
+pub fn commit_parents(root: &Path, rev: &str) -> anyhow::Result<Vec<String>> {
+    let out = git_run(root, &["rev-list", "--parents", "-n", "1", rev])?;
+    Ok(out.split_whitespace().skip(1).map(ToString::to_string).collect())
 }
 
 /// Read raw blob bytes from the git index (`git show :<path>`).
@@ -198,10 +229,33 @@ pub fn install_git_config(root: &Path, binary: &str) -> anyhow::Result<()> {
     git_run(root, &["config", "gpg.format", "openpgp"])?;
     git_run(root, &["config", "gpg.program", &gpg_cfg_path])?;
     git_run(root, &["config", "user.signingkey", "mlsgit"])?;
+
+    // Lock filter rules inside `$GIT_DIR/info/attributes` (highest Git precedence — overrides tracked
+    // `.gitattributes` so a malicious server can NEVER strip filters on checkout).
+    let info_dir = paths.git_dir().join("info");
+    std::fs::create_dir_all(&info_dir)?;
+    std::fs::write(
+        info_dir.join("attributes"),
+        "* -text filter=mlsgit diff=mlsgit merge=mlsgit\n\
+         .gitattributes -filter !diff !merge\n\
+         .gitignore -filter !diff !merge\n\
+         **/.gitattributes -filter !diff !merge\n\
+         **/.gitignore -filter !diff !merge\n\
+         .mlsgit/** -filter !diff !merge\n",
+    )?;
+
+    // Configure `remote.origin.fetch` to fetch `refs/mlsgit/epoch` automatically on plain `git fetch`/`pull`.
+    if git_run(root, &["remote", "get-url", "origin"]).is_ok() {
+        let spec = format!("+{}:{}", crate::epoch_log::EPOCH_REF, crate::epoch_log::REMOTE_EPOCH_REF);
+        let existing = git_run(root, &["config", "--get-all", "remote.origin.fetch"]).unwrap_or_default();
+        if !existing.lines().any(|l| l.trim() == spec) {
+            let _ = git_run(root, &["config", "--add", "remote.origin.fetch", &spec]);
+        }
+    }
     Ok(())
 }
 
-/// Install pre-commit (auto re-encrypt git mv renames), pre-push (airlock), and post-merge (verify) hooks.
+/// Install pre-commit, commit-msg, pre-push, post-merge, post-checkout, and post-rewrite hooks.
 pub fn install_hooks(root: &Path, binary: &str) -> anyhow::Result<()> {
     let hooks_dir = root.join(".git").join("hooks");
     if !hooks_dir.exists() {
@@ -210,32 +264,20 @@ pub fn install_hooks(root: &Path, binary: &str) -> anyhow::Result<()> {
     let marker = "# mlsgit-managed hook";
     let quoted = shell_quote(binary);
 
-    let pre_commit = hooks_dir.join("pre-commit");
-    if !hook_has_marker(&pre_commit, marker) {
-        let script = format!("#!/bin/sh\nset -e\n{marker}\nexec {quoted} filter pre-commit\n");
-        std::fs::write(&pre_commit, script)?;
-        set_executable(&pre_commit)?;
-    }
-
-    let commit_msg = hooks_dir.join("commit-msg");
-    if !hook_has_marker(&commit_msg, marker) {
-        let script = format!("#!/bin/sh\nset -e\n{marker}\nexec {quoted} filter commit-msg \"$1\"\n");
-        std::fs::write(&commit_msg, script)?;
-        set_executable(&commit_msg)?;
-    }
-
-    let pre_push = hooks_dir.join("pre-push");
-    if !hook_has_marker(&pre_push, marker) {
-        let script = format!("#!/bin/sh\nset -e\n{marker}\nexec {quoted} filter pre-push \"$@\"\n");
-        std::fs::write(&pre_push, script)?;
-        set_executable(&pre_push)?;
-    }
-
-    let post_merge = hooks_dir.join("post-merge");
-    if !hook_has_marker(&post_merge, marker) {
-        let script = format!("#!/bin/sh\nset -e\n{marker}\n{quoted} verify\n");
-        std::fs::write(&post_merge, script)?;
-        set_executable(&post_merge)?;
+    for (name, cmd) in [
+        ("pre-commit", format!("exec {quoted} filter pre-commit")),
+        ("commit-msg", format!("exec {quoted} filter commit-msg \"$1\"")),
+        ("pre-push", format!("exec {quoted} filter pre-push \"$@\"")),
+        ("post-merge", format!("{quoted} verify")),
+        ("post-checkout", format!("{quoted} filter post-checkout \"$@\"")),
+        ("post-rewrite", format!("{quoted} filter post-checkout")),
+    ] {
+        let path = hooks_dir.join(name);
+        if !hook_has_marker(&path, marker) {
+            let script = format!("#!/bin/sh\nset -e\n{marker}\n{cmd}\n");
+            std::fs::write(&path, script)?;
+            set_executable(&path)?;
+        }
     }
     Ok(())
 }

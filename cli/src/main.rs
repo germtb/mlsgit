@@ -89,6 +89,11 @@ enum Commands {
     },
     /// Rotate your own MLS leaf keypair (post-compromise security)
     Update,
+    /// Set the authenticated plaintext allowlist on `refs/mlsgit/epoch` (e.g. `.github/workflows/*.yml`)
+    Plaintext {
+        /// Scoped plaintext patterns (pass empty to clear)
+        patterns: Vec<String>,
+    },
     /// List active members from the authenticated MLS roster
     Ls {
         /// Output machine-readable JSON
@@ -152,6 +157,10 @@ enum FilterCommands {
     PreCommit,
     CommitMsg { msg_file: PathBuf },
     RebaseTodo { todo_file: PathBuf },
+    PostCheckout {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        _args: Vec<String>,
+    },
     PrePush {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         _args: Vec<String>,
@@ -210,6 +219,7 @@ fn main() -> anyhow::Result<()> {
             reencrypt,
         } => mlsgit_core::ops::group::remove(&root, &member_id, reencrypt),
         Commands::Update => mlsgit_core::ops::group::update(&root),
+        Commands::Plaintext { patterns } => mlsgit_core::ops::group::set_plaintext(&root, patterns),
         Commands::Ls { json } => mlsgit_core::ops::group::ls(&root, json),
         Commands::Verify { rev, json } => {
             mlsgit_core::ops::integrity::verify_revision(&root, &rev, true, json)
@@ -284,6 +294,9 @@ fn main() -> anyhow::Result<()> {
                 }
                 FilterCommands::RebaseTodo { todo_file } => {
                     mlsgit_core::ops::hooks::rebase_todo(&root, &todo_file)
+                }
+                FilterCommands::PostCheckout { _args } => {
+                    mlsgit_core::ops::hooks::post_checkout(&root, &_args)
                 }
                 FilterCommands::PrePush { .. } => {
                     let mut stdin = String::new();
