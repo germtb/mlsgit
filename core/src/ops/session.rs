@@ -30,7 +30,7 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
     let current_branch = git::get_current_branch(root)?;
     let has_remote = super::has_origin(root);
     if has_remote {
-        git::git_run(root, &["fetch", "origin"])?;
+        git::git_run(root, &["fetch", "--prune", "origin"])?;
     }
 
     let before_epoch = st.group.epoch().as_u64();

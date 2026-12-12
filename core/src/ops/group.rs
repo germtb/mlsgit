@@ -220,7 +220,7 @@ fn join_phase2(
     let welcome_rel = format!(".mlsgit/welcome/{}.mls", member_id);
 
     if super::has_origin(root) {
-        let _ = git::git_run(root, &["fetch", "origin"]);
+        let _ = git::git_run(root, &["fetch", "--prune", "origin"]);
         let _ = git::git_run(
             root,
             &["fetch", "origin", &format!("refs/heads/{}:refs/remotes/origin/{}", welcome_branch, welcome_branch)],
@@ -437,7 +437,10 @@ pub fn review(root: &Path, json: bool) -> anyhow::Result<()> {
         }
     }
     if super::has_origin(root) {
-        let _ = git::git_run(root, &["fetch", "origin", "refs/heads/welcome/*:refs/remotes/origin/welcome/*"]);
+        let _ = git::git_run(
+            root,
+            &["fetch", "--prune", "origin", "refs/heads/welcome/*:refs/remotes/origin/welcome/*"],
+        );
     }
     if let Ok(refs) = git::git_run(root, &["for-each-ref", "--format=%(refname:short)", "refs/remotes/origin/welcome/"]) {
         for r in refs.lines().map(str::trim).filter(|s| !s.is_empty()) {
