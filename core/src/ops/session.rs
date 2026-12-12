@@ -499,6 +499,8 @@ pub fn restore(root: &Path, recovery_key: Option<&str>) -> anyhow::Result<()> {
 
 // --- Standalone Signed + Encrypted Envelopes (`box` / `unbox`) ---
 
+const BOX_MIN_BUCKET: usize = 256;
+
 #[derive(Serialize, Deserialize)]
 struct BoxEnvelope {
     v: u32,
@@ -506,6 +508,8 @@ struct BoxEnvelope {
     epoch: u64,
     context: String,
     sender_id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pad: bool,
     nonce: String,
     ct: String,
     sig: String,
@@ -525,13 +529,48 @@ pub struct UnboxedMessage {
     pub raw_plaintext: Vec<u8>,
 }
 
-fn box_aad(group_id: &[u8], epoch: u64, context: &str, sender_id: &str) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(32 + group_id.len() + context.len() + sender_id.len());
+/// Power-of-two bucket padding (`>= 256B`): `u32_be(len) || plaintext || 0x00...`.
+fn pad_box_plaintext(plaintext: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let len: u32 = plaintext
+        .len()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("box payload exceeds u32::MAX"))?;
+    let total = plaintext
+        .len()
+        .checked_add(4)
+        .ok_or_else(|| anyhow::anyhow!("box payload length overflow"))?;
+    let bucket = total.max(BOX_MIN_BUCKET).next_power_of_two();
+    let mut out = vec![0u8; bucket];
+    out[..4].copy_from_slice(&len.to_be_bytes());
+    out[4..4 + plaintext.len()].copy_from_slice(plaintext);
+    Ok(out)
+}
+
+fn unpad_box_plaintext(padded: &[u8]) -> anyhow::Result<Vec<u8>> {
+    if padded.len() < 4 {
+        anyhow::bail!("truncated padded box payload");
+    }
+    let len = u32::from_be_bytes(padded[..4].try_into().unwrap()) as usize;
+    let end = 4usize
+        .checked_add(len)
+        .filter(|&e| e <= padded.len())
+        .ok_or_else(|| anyhow::anyhow!("invalid padded box length"))?;
+    if !padded[end..].iter().all(|&b| b == 0) {
+        anyhow::bail!("non-zero box padding bytes");
+    }
+    Ok(padded[4..end].to_vec())
+}
+
+fn box_aad(group_id: &[u8], epoch: u64, context: &str, sender_id: &str, pad: bool) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(33 + group_id.len() + context.len() + sender_id.len());
     aad.extend_from_slice(b"mlsgit-box-v1");
     write_len_prefixed(&mut aad, group_id);
     aad.extend_from_slice(&epoch.to_be_bytes());
     write_len_prefixed(&mut aad, context.as_bytes());
     write_len_prefixed(&mut aad, sender_id.as_bytes());
+    if pad {
+        aad.push(1);
+    }
     aad
 }
 
@@ -572,8 +611,9 @@ pub fn box_message(root: &Path, context: &str, plaintext: &[u8]) -> anyhow::Resu
     let keys = mls::load_signing_keys(&st.provider, &st.identity.public_key_bytes()?)?;
 
     let key = derive_box_key(&ctx.epoch_secret, &ctx.group_id, context, ctx.epoch);
-    let aad = box_aad(&ctx.group_id, ctx.epoch, context, &st.identity.member_id);
-    let (nonce, ct) = aead_encrypt(&key, plaintext, &aad)?;
+    let aad = box_aad(&ctx.group_id, ctx.epoch, context, &st.identity.member_id, true);
+    let padded = Zeroizing::new(pad_box_plaintext(plaintext)?);
+    let (nonce, ct) = aead_encrypt(&key, &padded, &aad)?;
     let sig = mls::sign_bytes(&keys, &box_sig_payload(&aad, &nonce, &ct))?;
 
     Ok(serde_json::to_string(&BoxEnvelope {
@@ -582,6 +622,7 @@ pub fn box_message(root: &Path, context: &str, plaintext: &[u8]) -> anyhow::Resu
         epoch: ctx.epoch,
         context: context.to_string(),
         sender_id: st.identity.member_id,
+        pad: true,
         nonce: B64.encode(nonce),
         ct: B64.encode(&ct),
         sig: B64.encode(&sig),
@@ -631,7 +672,7 @@ pub fn unbox_message(
     let nonce = B64.decode(&env.nonce)?;
     let ct = B64.decode(&env.ct)?;
     let sig = B64.decode(&env.sig)?;
-    let aad = box_aad(&ctx.group_id, env.epoch, &env.context, &env.sender_id);
+    let aad = box_aad(&ctx.group_id, env.epoch, &env.context, &env.sender_id, env.pad);
     if !verify_ed25519(&sender_sig_key, &box_sig_payload(&aad, &nonce, &ct), &sig)? {
         anyhow::bail!("envelope Ed25519 signature verification FAILED");
     }
@@ -645,8 +686,13 @@ pub fn unbox_message(
     };
 
     let key = derive_box_key(epoch_secret, &ctx.group_id, &env.context, env.epoch);
-    let raw = aead_decrypt(&key, &nonce, &ct, &aad)
+    let decrypted = aead_decrypt(&key, &nonce, &ct, &aad)
         .map_err(|_| anyhow::anyhow!("envelope AEAD decryption failed"))?;
+    let raw = if env.pad {
+        unpad_box_plaintext(&decrypted)?
+    } else {
+        decrypted
+    };
     let plaintext = std::str::from_utf8(&raw).ok().map(ToString::to_string);
     Ok(UnboxedMessage {
         sender_id: env.sender_id,

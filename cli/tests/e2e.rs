@@ -581,6 +581,18 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
     assert!(env_out.status.success());
     let envelope = env_out.stdout;
 
+    // Bucket padding hides exact length: 13-byte and 180-byte comments produce identical ct lengths.
+    let long_comment = "Please tighten the bounds check on line 42 before merging; ".repeat(3);
+    let long_out = mlsgit_stdin(&alice, &["box", "--context", "pr-comment-v1"], long_comment.as_bytes());
+    assert!(long_out.status.success());
+    let env_short: serde_json::Value = serde_json::from_slice(&envelope).unwrap();
+    let env_long: serde_json::Value = serde_json::from_slice(&long_out.stdout).unwrap();
+    assert_eq!(env_short["pad"], true);
+    assert_eq!(env_short["ct"].as_str().unwrap().len(), env_long["ct"].as_str().unwrap().len());
+    let mut stripped_pad = env_short.clone();
+    stripped_pad["pad"] = serde_json::json!(false);
+    assert!(!mlsgit_stdin(&bob, &["unbox", "--context", "pr-comment-v1"], &serde_json::to_vec(&stripped_pad).unwrap()).status.success());
+
     let raw_out = mlsgit_stdin(&bob, &["unbox", "--context", "pr-comment-v1"], &envelope);
     assert!(raw_out.status.success());
     assert_eq!(raw_out.stdout, b"LGTM ship it!");
