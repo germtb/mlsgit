@@ -494,20 +494,19 @@ fn unbox_with_loaded_state(
     );
     let sig_valid = verify_ed25519(&sender_sig_key, &box_sig_payload(&aad, &nonce, &ct), &sig)?;
     let is_commit_msg = env.context == super::hooks::COMMIT_MSG_CONTEXT;
-    let checkpoint_missing = if !key_is_live && allow_removed && !is_commit_msg {
+    // Pass RAW epoch-chain checkpoint records directly into Lean-verified `verify_unbox_decision`!
+    let collab_steps = if !key_is_live && allow_removed && !is_commit_msg {
         let genesis = st.identity.verify_against_config(&st.config)?;
-        epoch_log::verify_removed_box_checkpoint(
+        epoch_log::collect_collab_checkpoint_steps(
             root,
             &ctx.group_id,
             genesis,
             &env.sender_id,
             &sender_sig_key,
-            env.epoch,
             envelope_bytes,
-        )
-        .is_err()
+        )?
     } else {
-        false
+        Vec::new()
     };
 
     let auth = crate::protocol::verify_unbox_decision(
@@ -519,7 +518,7 @@ fn unbox_with_loaded_state(
         sig_valid,
         allow_removed,
         is_commit_msg,
-        checkpoint_missing,
+        &collab_steps,
     )
     .map_err(|code| match code {
         1 => anyhow::Error::from(mls::EvictedError(ctx.evicted_at.unwrap_or(0))),
@@ -530,8 +529,13 @@ fn unbox_with_loaded_state(
             sender_name,
             env.sender_id
         ),
+        5 => anyhow::anyhow!("no retirement/removal epoch found for sender '{}'", env.sender_id),
+        6 => anyhow::anyhow!(
+            "no collab checkpoint recorded for refs/mlsgit/collab/{} at retirement/removal epoch (fail-closed anti-backdating)",
+            env.sender_id
+        ),
         _ => anyhow::anyhow!(
-            "envelope from removed/rotated member '{}' was NOT present in checkpointed refs/mlsgit/collab/{} (post-removal backdating rejected)",
+            "envelope from removed/rotated member '{}' was NOT present in checkpointed refs/mlsgit/collab/{} (post-removal/post-PCS backdating rejected)",
             env.sender_id,
             env.sender_id
         ),

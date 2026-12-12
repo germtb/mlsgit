@@ -35,43 +35,56 @@ inductive delta.EditOp where
 | Insert : alloc.string.String → delta.EditOp
 
 /-- [mlsgit_tcb::protocol::CommitAuth]
-    Source: 'tcb/src/protocol.rs', lines 11:0-17:1
+    Source: 'tcb/src/protocol.rs', lines 21:0-27:1
     Visibility: public -/
 @[discriminant isize]
 inductive protocol.CommitAuth where
 | ActiveLiveKey : protocol.CommitAuth
 | CheckpointedHistoricalKey : protocol.CommitAuth
 
-/-- [mlsgit_tcb::protocol::EpochStepInput]
-    Source: 'tcb/src/protocol.rs', lines 46:0-57:1
+/-- [mlsgit_tcb::protocol::EpochStepData]
+    Source: 'tcb/src/protocol.rs', lines 53:0-67:1
     Visibility: public -/
-structure protocol.EpochStepInput where
+structure protocol.EpochStepData where
   epoch : Std.U64
-  oid_matches_pinned_genesis : Bool
-  parent_matches_prev_oid : Bool
+  oid_hash : Array Std.U8 32#usize
+  has_single_parent : Bool
+  parent_oid_hash : Array Std.U8 32#usize
+  meta_hash : Array Std.U8 32#usize
   prev_meta_hash_empty : Bool
+  prev_meta_hash : Array Std.U8 32#usize
+  auth_hash : Array Std.U8 32#usize
   prev_auth_empty : Bool
-  prev_meta_hash_matches : Bool
-  prev_auth_matches : Bool
+  prev_auth_hash : Array Std.U8 32#usize
   author_in_expected_roster : Bool
   sig_valid : Bool
   tree_whitelist_ok : Bool
 
+/-- [mlsgit_tcb::protocol::CollabCheckpointStep]
+    Source: 'tcb/src/protocol.rs', lines 120:0-125:1
+    Visibility: public -/
+structure protocol.CollabCheckpointStep where
+  epoch : Std.U64
+  key_still_live : Bool
+  has_collab_checkpoint : Bool
+  envelope_in_checkpoint : Bool
+
 /-- [mlsgit_tcb::protocol::UnboxAuth]
-    Source: 'tcb/src/protocol.rs', lines 112:0-118:1
+    Source: 'tcb/src/protocol.rs', lines 152:0-158:1
     Visibility: public -/
 @[discriminant isize]
 inductive protocol.UnboxAuth where
 | ActiveLiveKey : protocol.UnboxAuth
 | HistoricalRetiredKey : protocol.UnboxAuth
 
-/-- [mlsgit_tcb::protocol::LadderRungInput]
-    Source: 'tcb/src/protocol.rs', lines 155:0-159:1
+/-- [mlsgit_tcb::protocol::LadderRungData]
+    Source: 'tcb/src/protocol.rs', lines 199:0-204:1
     Visibility: public -/
-structure protocol.LadderRungInput where
+structure protocol.LadderRungData where
   decrypt_ok : Bool
   has_commitment : Bool
-  commitment_matches : Bool
+  computed_commitment : Array Std.U8 32#usize
+  expected_commitment : Array Std.U8 32#usize
 
 /-- [mlsgit_tcb::seal::LeafKind]
     Source: 'tcb/src/seal.rs', lines 23:0-26:1

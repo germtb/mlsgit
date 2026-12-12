@@ -1,27 +1,32 @@
 //! Pure, zero-I/O protocol security decision state machine (`mlsgit-tcb`).
 //!
-//! All critical security decisions (commit-seal PCS/checkpoint authorization, `refs/mlsgit/epoch`
-//! chain integrity & genesis pinning, `unbox` retired-key & collab-checkpoint gating, and
-//! non-bricking verifiable backward key-ladder unwrapping) live here and are extracted via
-//! `hax` (`Charon` + `Aeneas`) directly into Lean 4 (`tcb/proofs/lean/`) where end-to-end
-//! security theorems are proved with zero `sorry`.
+//! All critical security decisions operate directly on **real byte hashes and epoch-chain tables**
+//! (NOT pre-computed `*_matches: bool` flags from `core/`) and are extracted via `hax` (`Charon` + `Aeneas`)
+//! directly into Lean 4 (`tcb/proofs/lean/`) where end-to-end security theorems are proved with zero `sorry`.
 
-/// Result of authorizing a `CommitSeal` signature against the live roster and signed `main_checkpoint`.
+/// Constant-structure byte-for-byte equality over two 32-byte hashes (proved exact iff in Lean 4).
+pub fn bytes_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut i: usize = 0;
+    while i < 32 {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Result of authorizing a `CommitSeal` signature against the live roster and signed checkpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommitAuth {
     /// Signed by an active member's current live Ed25519 signing key at `live_epoch`.
     ActiveLiveKey,
     /// Signed by a retired (rotated) or removed Ed25519 key at `seal_epoch < live_epoch`,
-    /// verified as an ancestor of the signed `main_checkpoint` recorded at retirement/removal.
+    /// verified as an ancestor of a signed branch checkpoint recorded at retirement/removal.
     CheckpointedHistoricalKey,
 }
 
-/// Pure CommitSeal authorization decision (single source of truth for BOTH `verify` and stateless `audit`).
-///
-/// Enforces:
-/// - `seal_epoch <= live_epoch` (no future-epoch claims)
-/// - Any key NOT currently active at `live_epoch` (removed member OR retired key after `mlsgit update`)
-///   is accepted ONLY if `seal_epoch < live_epoch && hist_sig_ok && is_ancestor_of_checkpoint`.
+/// Pure CommitSeal authorization decision (single source of truth for `verify`, `audit`, and `log`).
 pub fn verify_commit_decision(
     seal_epoch: u64,
     live_epoch: u64,
@@ -41,30 +46,31 @@ pub fn verify_commit_decision(
     Err(2)
 }
 
-/// Pre-checked pure boolean facts for a single commit `C_i` on `refs/mlsgit/epoch`.
+/// Real 32-byte cryptographic hashes and facts for a single commit `C_i` on `refs/mlsgit/epoch`.
+/// Hash chaining (`oid_hash`, `parent_oid_hash`, `meta_hash`, `prev_meta_hash`, `auth_hash`, `prev_auth_hash`)
+/// is checked directly inside `tcb/` — NEVER via pre-computed booleans from `core/`!
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EpochStepInput {
+pub struct EpochStepData {
     pub epoch: u64,
-    pub oid_matches_pinned_genesis: bool,
-    pub parent_matches_prev_oid: bool,
+    pub oid_hash: [u8; 32],
+    pub has_single_parent: bool,
+    pub parent_oid_hash: [u8; 32],
+    pub meta_hash: [u8; 32],
     pub prev_meta_hash_empty: bool,
+    pub prev_meta_hash: [u8; 32],
+    pub auth_hash: [u8; 32],
     pub prev_auth_empty: bool,
-    pub prev_meta_hash_matches: bool,
-    pub prev_auth_matches: bool,
+    pub prev_auth_hash: [u8; 32],
     pub author_in_expected_roster: bool,
     pub sig_valid: bool,
     pub tree_whitelist_ok: bool,
 }
 
-/// Pure verifier over an entire `refs/mlsgit/epoch` control-plane chain `C_0 .. C_{N-1}`.
-///
-/// Enforces non-empty chain, pinned `genesis_oid` at `C_0` when `require_genesis_pin` is true,
-/// strict tree whitelist, exact sequential epochs `0 .. N-1`, empty predecessor hashes on `C_0`,
-/// single-parent linearity + `prev_meta_hash` + `prev_epoch_authenticator` chaining on `i > 0`,
-/// predecessor-roster membership, and Ed25519 signature validity at every step.
+/// Pure verifier over an entire `refs/mlsgit/epoch` chain `C_0 .. C_{N-1}` comparing ACTUAL 32-byte hashes.
 pub fn verify_epoch_chain_decision(
-    steps: &[EpochStepInput],
+    steps: &[EpochStepData],
     require_genesis_pin: bool,
+    pinned_genesis_hash: &[u8; 32],
 ) -> Result<u64, u8> {
     if steps.is_empty() {
         return Err(1);
@@ -79,20 +85,21 @@ pub fn verify_epoch_chain_decision(
             return Err(3);
         }
         if i == 0 {
-            if require_genesis_pin && !s.oid_matches_pinned_genesis {
+            if require_genesis_pin && !bytes_eq_32(&s.oid_hash, pinned_genesis_hash) {
                 return Err(4);
             }
             if !s.prev_meta_hash_empty || !s.prev_auth_empty {
                 return Err(5);
             }
         } else {
-            if !s.parent_matches_prev_oid {
+            let prev = &steps[i - 1];
+            if !s.has_single_parent || !bytes_eq_32(&s.parent_oid_hash, &prev.oid_hash) {
                 return Err(6);
             }
-            if !s.prev_meta_hash_matches {
+            if s.prev_meta_hash_empty || !bytes_eq_32(&s.prev_meta_hash, &prev.meta_hash) {
                 return Err(7);
             }
-            if !s.prev_auth_matches {
+            if s.prev_auth_empty || !bytes_eq_32(&s.prev_auth_hash, &prev.auth_hash) {
                 return Err(8);
             }
         }
@@ -107,17 +114,50 @@ pub fn verify_epoch_chain_decision(
     Ok((steps.len() - 1) as u64)
 }
 
+/// Per-epoch collab-checkpoint record handed directly from `refs/mlsgit/epoch` into `tcb/`
+/// (eliminates pre-computed `checkpoint_missing: bool` and makes fail-open `return Ok(())` impossible!).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CollabCheckpointStep {
+    pub epoch: u64,
+    pub key_still_live: bool,
+    pub has_collab_checkpoint: bool,
+    pub envelope_in_checkpoint: bool,
+}
+
+/// Fail-closed walk over `chain` to find the FIRST epoch `> env_epoch` where the sender's key was
+/// removed or rotated, and verify that a `collab_checkpoint` existed AND contained the envelope.
+pub fn verify_collab_checkpoint_decision(
+    env_epoch: u64,
+    steps: &[CollabCheckpointStep],
+) -> Result<(), u8> {
+    let mut i: usize = 0;
+    while i < steps.len() {
+        let s = &steps[i];
+        if s.epoch > env_epoch && !s.key_still_live {
+            if !s.has_collab_checkpoint {
+                return Err(6);
+            }
+            if !s.envelope_in_checkpoint {
+                return Err(7);
+            }
+            return Ok(());
+        }
+        i += 1;
+    }
+    Err(5)
+}
+
 /// Result of authorizing a `box` envelope on `unbox`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnboxAuth {
     /// Sender is active AND envelope was verified by sender's CURRENT live Ed25519 signing key.
     ActiveLiveKey,
     /// Sender was removed OR rotated their Ed25519 key; accepted only with `allow_removed = true`
-    /// and (for non-commit-message contexts) checkpoint verification.
+    /// and (for non-commit-message contexts) fail-closed `verify_collab_checkpoint_decision`.
     HistoricalRetiredKey,
 }
 
-/// Pure `unbox` authorization decision enforcing post-removal & post-PCS signing-key isolation.
+/// Pure `unbox` authorization decision calling `verify_collab_checkpoint_decision` directly on chain data.
 pub fn verify_unbox_decision(
     env_epoch: u64,
     live_epoch: u64,
@@ -127,7 +167,7 @@ pub fn verify_unbox_decision(
     sig_valid: bool,
     allow_removed: bool,
     is_commit_msg_context: bool,
-    checkpoint_required_and_missing: bool,
+    collab_steps: &[CollabCheckpointStep],
 ) -> Result<UnboxAuth, u8> {
     if has_evicted_at && env_epoch >= evicted_at {
         return Err(1);
@@ -144,32 +184,34 @@ pub fn verify_unbox_decision(
     if !allow_removed {
         return Err(4);
     }
-    if !is_commit_msg_context && checkpoint_required_and_missing {
-        return Err(5);
+    if !is_commit_msg_context {
+        match verify_collab_checkpoint_decision(env_epoch, collab_steps) {
+            Ok(()) => {}
+            Err(e) => return Err(e),
+        }
     }
     Ok(UnboxAuth::HistoricalRetiredKey)
 }
 
-/// Outcome of attempting to unwrap a single backward `prev_key.enc` rung `E -> E-1`.
+/// Outcome of attempting to unwrap a single backward `prev_key.enc` rung `E -> E-1`
+/// using REAL 32-byte `secret_commitment` comparison inside `tcb/`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LadderRungInput {
+pub struct LadderRungData {
     pub decrypt_ok: bool,
     pub has_commitment: bool,
-    pub commitment_matches: bool,
+    pub computed_commitment: [u8; 32],
+    pub expected_commitment: [u8; 32],
 }
 
-/// Pure non-bricking backward key-ladder decision over `rungs[0..N]` (newest -> oldest).
-///
-/// Returns the exact count `k <= N` of contiguous verified historical rungs accepted before
-/// hitting any corrupt/poisoned/mismatched rung. Never fails or bricks live epoch `E`.
-pub fn unwrap_ladder_decision(rungs: &[LadderRungInput]) -> usize {
+/// Pure non-bricking backward key-ladder decision comparing ACTUAL 32-byte commitments inside `tcb/`.
+pub fn unwrap_ladder_decision(rungs: &[LadderRungData]) -> usize {
     let mut accepted: usize = 0;
     while accepted < rungs.len() {
         let r = &rungs[accepted];
         if !r.decrypt_ok {
             break;
         }
-        if r.has_commitment && !r.commitment_matches {
+        if r.has_commitment && !bytes_eq_32(&r.computed_commitment, &r.expected_commitment) {
             break;
         }
         accepted += 1;
@@ -178,19 +220,14 @@ pub fn unwrap_ladder_decision(rungs: &[LadderRungInput]) -> usize {
 }
 
 /// Pure `join` onboarding security decision enforcing transitive authentication of `refs/mlsgit/epoch`
-/// (`C_0 .. C_{welcomed_epoch}`) via the OpenMLS-authenticated `welcome_sender`!
-///
-/// Enforces (defeating external-server joiner hijacking — Break 1):
-/// - `chain[welcomed_epoch]` was authored & signed by `welcome_sender` (whose Ed25519 key signed GroupInfo,
-///   transitively authenticating `prev_meta_hash` all the way back to `C_0`!),
-/// - `chain[0]` matches `.mlsgit/config.toml`'s `genesis_oid`,
-/// - `welcomed_epoch` equals OpenMLS's post-Welcome group epoch,
-/// - every historical backward key-ladder rung `0..welcomed_epoch` unwrapped cleanly (`accepted_rungs == welcomed_epoch`).
+/// (`C_0 .. C_{welcomed_epoch}`) via the OpenMLS-authenticated `welcome_sender` and REAL 32-byte genesis hashes.
 pub fn verify_join_decision(
     welcomed_epoch: u64,
     group_epoch: u64,
     welcome_sender_signed_epoch_meta: bool,
-    genesis_matches_config: bool,
+    has_config_genesis: bool,
+    chain_genesis_hash: &[u8; 32],
+    config_genesis_hash: &[u8; 32],
     accepted_rungs: u64,
 ) -> Result<(), u8> {
     if welcomed_epoch != group_epoch {
@@ -199,7 +236,7 @@ pub fn verify_join_decision(
     if !welcome_sender_signed_epoch_meta {
         return Err(2);
     }
-    if !genesis_matches_config {
+    if !has_config_genesis || !bytes_eq_32(chain_genesis_hash, config_genesis_hash) {
         return Err(3);
     }
     if accepted_rungs != welcomed_epoch {

@@ -1,16 +1,26 @@
 /*
- * Layer 2 Symbolic Model: `refs/mlsgit/epoch` Immutable Backward Key Ladder (`prev_key.enc`),
- * Signed `epoch_meta` Roster Chain, `main_checkpoint` Post-Removal Commit Enforcement (Regression 1),
- * and Pinned `genesis_oid` Anti-History-Rewrite Enforcement (Regression 2).
+ * Honest Untrusted-Git-Host Symbolic Model (`refs/mlsgit/epoch` Control Plane, Join Anti-Hijack,
+ * Cryptographic Git Parent-Hash `main_checkpoint`, Fail-Closed `collab_checkpoints`, and
+ * Verifiable `secret_commitment` Backward Key Ladder).
+ *
+ * ZERO toy axioms:
+ *   - NO `!PinnedGenesis` fact for joiners (server supplies untrusted `config_genesis`, `C_0..C_2`,
+ *     and `welcome` via `In(...)`; joiner pins ONLY welcomer `$A`'s out-of-band Ed25519 key!).
+ *   - NO `!IsAncestor` axiom (ancestry is verified via real cryptographic Git parent-hash preimages!).
+ *   - Adversary controls the entire Git server (can fabricate chains, copy public `welcome.mls`,
+ *     choose whether to deliver or withhold `refs/mlsgit/collab/<id>`, and collude with removed `$B`).
  *
  * Verified with Tamarin Prover 1.12.0:
  *   tamarin-prover +RTS -N2 -RTS --prove formal/mlsgit_ladder.spthy
  */
 
-theory MLSGitEpochLadder
+theory MLSGitUntrustedHost
 begin
 
 builtins: hashing, signing, symmetric-encryption
+
+functions:
+    scommit/3
 
 rule Register:
     [ Fr(~sk) ]
@@ -22,114 +32,198 @@ rule Compromise:
   --[ Compromised($M) ]->
     [ Out(~sk) ]
 
-// Genesis C_0 -> C_1 (A+B active, main at C1) -> C_2 (A removes B, signs main_checkpoint = C1).
-// Adversary gets ALL pre-removal secrets (~s0, ~s1), ALL public control-plane commits, AND removed
-// member $B's Ed25519 key (modeling removed $B attempting to forge C_evil on top of C1!).
-rule Genesis_And_Removal_Ladder:
+// Honest founder $A creates C_0 -> C_1 (main: C0 -> C1 by $B) -> C_2 (removes $B, welcomes $J).
+// Distinct tags ('m0','m1','m2','gi') match domain-separated `epoch` numbers 0,1,2 & GroupInfo.
+rule Honest_Genesis_And_E1:
     let
-        c0_oid = h(<'epoch_c0', ~gid, ~e0, ~auth0, $A>)
-        pk1    = senc(<'prev_key', ~gid, ~e1, ~auth0, ~s0>, h(<'kdf_prev', ~s1, ~gid, ~e1>))
-        sig1   = sign(<'epoch_meta', ~gid, ~e1, ~auth0, ~auth1, $A, h(pk1), ~c0_main>, ~skA)
-        // At e2, $A removes $B and signs `main_checkpoint = ~c1_main` (main has ZERO epoch-2 commits!).
-        pk2    = senc(<'prev_key', ~gid, ~e2, ~auth1, ~s1>, h(<'kdf_prev', ~s2, ~gid, ~e2>))
-        sig2   = sign(<'epoch_meta', ~gid, ~e2, ~auth1, ~auth2, $A, h(pk2), ~c1_main>, ~skA)
-        // Honest historical commit C1 signed by $B BEFORE removal:
-        c1_sig = sign(<'commit_seal', ~gid, ~e1, $B, ~c1_main>, ~skB)
+        c0_main = h(<'git_commit', 'root', ~t0, $A>)
+        c1_main = h(<'git_commit', c0_main, ~t1, $B>)
+        b_env   = <'box', ~gid, ~e1, $B, ~b_msg>
+        sc0     = scommit(~s0, ~gid, ~e0)
+        sc1     = scommit(~s1, ~gid, ~e1)
+        meta0   = <'m0', ~gid, ~e0, ~auth0, sc0, $A>
+        h_meta0 = h(meta0)
+        pk1     = senc(<'prev_key', ~gid, ~e1, ~auth0, ~s0>, h(<'kdf_prev', ~s1, ~gid, ~e1>))
+        meta1   = <'m1', ~gid, ~e1, h_meta0, ~auth1, sc1, $A, c0_main>
+        h_meta1 = h(meta1)
     in
     [ !Ltk($A, ~skA), !Ltk($B, ~skB)
-    , Fr(~gid), Fr(~e0), Fr(~e1), Fr(~e2)
-    , Fr(~s0), Fr(~s1), Fr(~s2)
-    , Fr(~auth0), Fr(~auth1), Fr(~auth2)
-    , Fr(~c0_main), Fr(~c1_main)
+    , Fr(~gid), Fr(~e0), Fr(~e1), Fr(~s0), Fr(~s1)
+    , Fr(~auth0), Fr(~auth1), Fr(~t0), Fr(~t1), Fr(~b_msg)
     ]
-  --[ RecordedGenesis(~gid, c0_oid)
-    , PublishedMeta($A, ~gid, ~e1, ~auth0, ~auth1, h(pk1), ~c0_main)
-    , PublishedMeta($A, ~gid, ~e2, ~auth1, ~auth2, h(pk2), ~c1_main)
-    , PreRemovalAncestor(~gid, ~c0_main)
-    , PreRemovalAncestor(~gid, ~c1_main)
-    , RemovedAtEpoch(~gid, $B, ~e2, ~c1_main)
-    , PostRemovalEpoch2Secret(~gid, ~e2, ~s2)
+  --[ HonestGenesis(~gid, h_meta0)
+    , HonestSecret(~gid, ~e1, ~s1)
+    , PreRemovalCommit(~gid, c0_main)
+    , PreRemovalCommit(~gid, c1_main)
+    , PreRemovalBox(~gid, $B, b_env)
     , Compromised($B)
     ]->
-    [ !PinnedGenesis(~gid, c0_oid)
-    , !Roster(~gid, ~e0, $A, pk(~skA))
-    , !Roster(~gid, ~e1, $A, pk(~skA))
-    , !Roster(~gid, ~e1, $B, pk(~skB))
-    , !SignedCheckpoint(~gid, ~e2, ~c1_main)
-    // Ancestor relation: only C0 and C1 are ancestors of checkpoint C1 (any fresh C_evil child is NOT!).
-    , !IsAncestor(~c0_main, ~c1_main)
-    , !IsAncestor(~c1_main, ~c1_main)
-    // Removed $B has full access to ~skB, ~s0, ~s1, and all public control-plane commits!
-    , Out(<~skB, ~s0, ~s1, c0_oid, ~gid, ~e1, ~auth0, ~auth1, pk1, sig1, ~e2, ~auth2, pk2, sig2, ~c0_main, ~c1_main, c1_sig>)
+    [ !ReadyForE2(~gid, ~e1, ~s1, ~auth1, h_meta1, $A, $B, c1_main, b_env)
+    , !GroupMembers(~gid, ~e1, $B, pk(~skB))
+    , !HonestCommitment(~gid, ~e1, ~auth1, sc1)
+    // Adversary gets removed $B's signing key ~skB, old secrets ~s0 & ~s1, and all public objects!
+    , Out(<~skB, ~s0, ~s1, ~gid, ~e0, ~e1, ~auth0, ~auth1, ~t0, ~t1, c0_main, c1_main, b_env, meta0, meta1, pk1>)
     ]
 
-// Active insider + malicious server attempt to forge an alternate genesis chain C'_0 -> C'_1 -> C'_2!
-rule Insider_Fabricates_Rewrite_Chain:
+// Case A: Server delivers $B's collab ref during remove/welcome.
+rule Honest_E2_With_Collab_Checkpoint:
     let
-        forged_c0 = h(<'forged_c0', ~gid_fake, $M>)
+        sc2        = scommit(~s2, gid, ~e2)
+        pk2        = senc(<'prev_key', gid, ~e2, auth1, s1>, h(<'kdf_prev', ~s2, gid, ~e2>))
+        meta2      = <'m2', gid, ~e2, h_meta1, ~auth2, sc2, $A, c1_main, h(<'events', b_env>)>
+        sig2       = sign(meta2, ~skA)
+        welcome_gi = <'gi', gid, ~e2, ~auth2, $A, $J>
+        gi_sig     = sign(welcome_gi, ~skA)
     in
-    [ !Ltk($M, ~skM), Fr(~gid_fake) ]
-  --[ FabricatedChain($M, forged_c0) ]->
-    [ Out(forged_c0) ]
-
-// Verifier checks `epoch_meta` chain strictly against pinned `genesis_oid` AND predecessor roster!
-rule Verify_Meta_With_Genesis:
-    [ !PinnedGenesis(gid, gen_oid)
-    , !Roster(gid, e_prev, $author, pk_author)
-    , In(<'epoch_commit', c0_presented, gid, e_next, auth_prev, auth_next, $author, prev_key_ct, main_cp, meta_sig>)
+    [ !ReadyForE2(gid, e1, s1, auth1, h_meta1, $A, $B, c1_main, b_env)
+    , !Ltk($A, ~skA), !Pk($J, pkJ)
+    , Fr(~e2), Fr(~s2), Fr(~auth2)
     ]
-  --[ Eq(c0_presented, gen_oid)
-    , Eq(verify(meta_sig, <'epoch_meta', gid, e_next, auth_prev, auth_next, $author, h(prev_key_ct), main_cp>, pk_author), true)
-    , VerifiedMeta($author, gid, e_next, auth_prev, auth_next, h(prev_key_ct), main_cp)
-    , AcceptedGenesis(gid, c0_presented)
+  --[ PostRemovalSecret(gid, ~e2, ~s2)
+    , RemovedMember(gid, $B, ~e2)
+    ]->
+    [ !LiveSecret(gid, ~e2, ~s2)
+    , Out(<~e2, ~auth2, meta2, sig2, pk2, welcome_gi, gi_sig>)
+    ]
+
+// Case B: Malicious server WITHHOLDS refs/mlsgit/collab/$B during remove, forcing $A to sign ccp = 'none'!
+rule Honest_E2_Server_Withheld_Collab:
+    let
+        sc2        = scommit(~s2, gid, ~e2)
+        pk2        = senc(<'prev_key', gid, ~e2, auth1, s1>, h(<'kdf_prev', ~s2, gid, ~e2>))
+        meta2      = <'m2', gid, ~e2, h_meta1, ~auth2, sc2, $A, c1_main, 'none'>
+        sig2       = sign(meta2, ~skA)
+        welcome_gi = <'gi', gid, ~e2, ~auth2, $A, $J>
+        gi_sig     = sign(welcome_gi, ~skA)
+    in
+    [ !ReadyForE2(gid, e1, s1, auth1, h_meta1, $A, $B, c1_main, b_env)
+    , !Ltk($A, ~skA), !Pk($J, pkJ)
+    , Fr(~e2), Fr(~s2), Fr(~auth2)
+    ]
+  --[ PostRemovalSecret(gid, ~e2, ~s2)
+    , RemovedMember(gid, $B, ~e2)
+    ]->
+    [ !LiveSecret(gid, ~e2, ~s2)
+    , Out(<~e2, ~auth2, meta2, sig2, pk2, welcome_gi, gi_sig>)
+    ]
+
+// Joiner Verification (Break 1 Defense — ZERO trusted genesis axioms; server supplies ALL refs via In(...)!).
+rule Joiner_Verify_And_Pin_Genesis:
+    let
+        meta0      = <'m0', gid, e0, auth0, sc0, $a0>
+        meta1      = <'m1', gid, e1, h_m0, auth1, sc1, $a1, cp1>
+        meta2      = <'m2', gid, e2, h_m1, auth2, sc2, $sender, cp2, ccp2>
+        welcome_gi = <'gi', gid, e2, auth2, $sender, $J>
+    in
+    [ !Pk($A, pkA)
+    , In(<config_genesis, meta0, meta1, meta2, sig2, welcome_gi, gi_sig>)
+    ]
+  --[ Eq($sender, $A)
+    , Eq(verify(gi_sig, welcome_gi, pkA), true)
+    , Eq(verify(sig2, meta2, pkA), true)
+    , Eq(h_m1, h(meta1))
+    , Eq(h_m0, h(meta0))
+    , Eq(config_genesis, h(meta0))
+    , JoinerPinnedGenesis($J, $A, gid, config_genesis)
     ]->
     [ ]
 
-// Verifier checks historical commit `c` claiming pre-removal epoch `e1` strictly against `main_checkpoint`!
-rule Verify_Historical_Commit_With_Checkpoint:
-    [ !Roster(gid, e1, $author, pk_author)
-    , !SignedCheckpoint(gid, e2, main_cp)
-    , !IsAncestor(c, main_cp)
-    , In(<'hist_commit', gid, e1, $author, c, c_sig>)
+// Historical Commit Verification via REAL Git Parent-Hash Ancestry (NO `!IsAncestor` axiom!).
+rule Verify_Commit_Equal_To_Checkpoint:
+    let
+        meta2 = <'m2', gid, e2, h_m1, auth2, sc2, $A, cp2, ccp2>
+    in
+    [ !Pk($A, pkA)
+    , !GroupMembers(gid, e1, $B, pkB)
+    , In(<meta2, sig2, c_oid, c_sig>)
     ]
-  --[ Eq(verify(c_sig, <'commit_seal', gid, e1, $author, c>, pk_author), true)
-    , AcceptedHistoricalCommit(gid, e1, $author, c)
+  --[ Eq(verify(sig2, meta2, pkA), true)
+    , Eq(c_oid, cp2)
+    , Eq(verify(c_sig, <'commit_seal', gid, e1, $B, c_oid>, pkB), true)
+    , AcceptedHistoricalCommit(gid, e1, $A, $B, c_oid)
+    ]->
+    [ ]
+
+rule Verify_Commit_Direct_Parent_Of_Checkpoint:
+    let
+        meta2 = <'m2', gid, e2, h_m1, auth2, sc2, $A, cp2, ccp2>
+    in
+    [ !Pk($A, pkA)
+    , !GroupMembers(gid, e1, $B, pkB)
+    , In(<meta2, sig2, c_oid, t_cp, author_cp, c_sig>)
+    ]
+  --[ Eq(verify(sig2, meta2, pkA), true)
+    , Eq(cp2, h(<'git_commit', c_oid, t_cp, author_cp>))
+    , Eq(verify(c_sig, <'commit_seal', gid, e1, $B, c_oid>, pkB), true)
+    , AcceptedHistoricalCommit(gid, e1, $A, $B, c_oid)
+    ]->
+    [ ]
+
+// Fail-Closed `collab_checkpoints` Verification (rejects `'none'` even under server withholding!).
+rule Verify_Removed_Box_Fail_Closed:
+    let
+        meta2 = <'m2', gid, e2, h_m1, auth2, sc2, $A, cp2, ccp2>
+    in
+    [ !Pk($A, pkA)
+    , In(<meta2, sig2, env>)
+    ]
+  --[ Eq(verify(sig2, meta2, pkA), true)
+    , Eq(ccp2, h(<'events', env>))
+    , AcceptedRemovedBox(gid, $A, env)
+    ]->
+    [ ]
+
+// Verifiable `prev_key.enc` Unwrap Against `secret_commitment` (Break 3 Defense!).
+rule Unwrap_Prev_Key_With_Commitment:
+    let
+        k_wrap      = h(<'kdf_prev', s2, gid, e2>)
+        prev_key_ct = senc(<'prev_key', gid, e2, auth1, s_unwrapped>, k_wrap)
+    in
+    [ !LiveSecret(gid, e2, s2)
+    , !HonestCommitment(gid, e1, auth1, sc1)
+    , In(prev_key_ct)
+    ]
+  --[ Eq(scommit(s_unwrapped, gid, e1), sc1)
+    , AcceptedArchiveSecret(gid, e1, s_unwrapped)
     ]->
     [ ]
 
 restriction Equality:
     "All x y #i. Eq(x, y) @ i ==> x = y"
 
-// Theorem 1 (`refs/mlsgit/epoch` control-plane unforgeability):
-lemma epoch_meta_chain_unforgeability:
-    "All author gid e a1 a2 hpk cp #v.
-        VerifiedMeta(author, gid, e, a1, a2, hpk, cp) @ v
-      ==> (Ex #p. PublishedMeta(author, gid, e, a1, a2, hpk, cp) @ p)
-        | (Ex #c. Compromised(author) @ c)"
+// Theorem 1 (Break 1 — Anti-Joiner-Hijack, ZERO trusted genesis axioms):
+lemma joiner_anti_hijack_transitive_genesis:
+    "All J A gid gen #j.
+        JoinerPinnedGenesis(J, A, gid, gen) @ j
+      ==> (Ex #h. HonestGenesis(gid, gen) @ h)
+        | (Ex #c. Compromised(A) @ c)"
 
-// Theorem 2 (`prev_key.enc` backward key ladder post-removal secrecy):
+// Theorem 2 (Break 1.1 / Regression 1 — Real Git Parent-Hash `main_checkpoint`, ZERO `!IsAncestor` axioms):
+lemma removed_member_cannot_forge_post_checkpoint_commit:
+    "All gid e1 A B c #v #r e2.
+        AcceptedHistoricalCommit(gid, e1, A, B, c) @ v
+      & RemovedMember(gid, B, e2) @ r
+      ==> (Ex #h. PreRemovalCommit(gid, c) @ h)
+        | (Ex #cA. Compromised(A) @ cA)"
+
+// Theorem 3 (Break 4 — Fail-Closed `collab_checkpoints` even when server withholds collab ref):
+lemma removed_member_cannot_backdate_box_under_withholding:
+    "All gid A env #v.
+        AcceptedRemovedBox(gid, A, env) @ v
+      ==> (Ex B #p. PreRemovalBox(gid, B, env) @ p)
+        | (Ex #c. Compromised(A) @ c)"
+
+// Theorem 4 (Break 3 — Poisoned `prev_key.enc` Rejection):
+lemma poisoned_prev_key_never_accepted:
+    "All gid e1 s #a.
+        AcceptedArchiveSecret(gid, e1, s) @ a
+      ==> (Ex #h. HonestSecret(gid, e1, s) @ h)"
+
+// Theorem 5 (Post-Removal Secrecy of Backward Ladder):
 lemma prev_key_ladder_never_leaks_future_epoch:
     "All gid e2 s2 #n #k.
-        PostRemovalEpoch2Secret(gid, e2, s2) @ n
+        PostRemovalSecret(gid, e2, s2) @ n
       & K(s2) @ k
       ==> F"
-
-// Theorem 3 (Defeats Regression 1 — `main_checkpoint` enforcement):
-// Even with ZERO epoch-2 commits on `main` and full control of removed $B's Ed25519 key + ~s1,
-// NO post-removal forged commit `C_evil` by removed $B can EVER pass verification — ONLY genuine
-// pre-removal ancestors of the signed `main_checkpoint`!
-lemma removed_member_cannot_forge_post_checkpoint_commit:
-    "All gid e1 B c #v #r cp e2.
-        AcceptedHistoricalCommit(gid, e1, B, c) @ v
-      & RemovedAtEpoch(gid, B, e2, cp) @ r
-      ==> (Ex #h. PreRemovalAncestor(gid, c) @ h)"
-
-// Theorem 4 (Defeats Regression 2 — pinned `genesis_oid` & fast-forward enforcement):
-// No insider + server can force an honest member to accept a fabricated `C'_0` control-plane rewrite!
-lemma pinned_genesis_defeats_insider_epoch_rewrite:
-    "All gid c0 #a.
-        AcceptedGenesis(gid, c0) @ a
-      ==> (Ex #p. RecordedGenesis(gid, c0) @ p)
-        & not (Ex M #f. FabricatedChain(M, c0) @ f)"
 
 end

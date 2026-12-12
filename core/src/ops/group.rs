@@ -300,8 +300,14 @@ fn join_phase2(
         &welcome_sender.signature_key,
     )
     .unwrap_or(false);
-    let genesis_matches_config =
-        !config.genesis_oid.is_empty() && chain.first().is_some_and(|(oid, _)| oid == &config.genesis_oid);
+    let chain_genesis_hash: [u8; 32] = chain
+        .first()
+        .map(|(oid, _)| mlsgit_tcb::archive::hash_meta_bytes(oid.as_bytes()))
+        .and_then(|v| v.try_into().ok())
+        .unwrap_or([0u8; 32]);
+    let config_genesis_hash: [u8; 32] = mlsgit_tcb::archive::hash_meta_bytes(config.genesis_oid.as_bytes())
+        .try_into()
+        .unwrap_or([0u8; 32]);
     let live_secret = mls::export_epoch_secret(&provider, &group)?;
     let (welcome_archive, accepted_rungs) = epoch_log::unwrap_key_ladder_counted(
         root,
@@ -314,7 +320,9 @@ fn join_phase2(
         welcomed_epoch,
         group_epoch_at_welcome,
         welcome_sender_signed_meta,
-        genesis_matches_config,
+        !config.genesis_oid.is_empty(),
+        &chain_genesis_hash,
+        &config_genesis_hash,
         accepted_rungs as u64,
     ) {
         drop(group);

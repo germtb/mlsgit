@@ -192,6 +192,19 @@ pub fn build_and_write_epoch_commit(
 
 /// Walk and cryptographically verify the entire linear control-plane chain `C_0 .. C_E` at `tip_rev`.
 /// Delegates chain-integrity & genesis-pinning enforcement to Lean-verified `verify_epoch_chain_decision`.
+fn sha256_32(data: &[u8]) -> [u8; 32] {
+    let h = hash_meta_bytes(data);
+    h.try_into().unwrap_or([0u8; 32])
+}
+
+fn to_arr_32(bytes: &[u8]) -> [u8; 32] {
+    if bytes.len() == 32 {
+        bytes.try_into().unwrap_or([0u8; 32])
+    } else {
+        sha256_32(bytes)
+    }
+}
+
 pub fn verify_epoch_chain(
     root: &Path,
     tip_rev: &str,
@@ -206,9 +219,10 @@ pub fn verify_epoch_chain(
         .map(ToString::to_string)
         .collect();
     let pinned_gen = expected_genesis_oid.filter(|s| !s.is_empty());
+    let pinned_genesis_hash = pinned_gen.map(|g| sha256_32(g.as_bytes())).unwrap_or([0u8; 32]);
 
     let mut chain: Vec<(String, EpochMeta)> = Vec::with_capacity(oids.len());
-    let mut steps: Vec<crate::protocol::EpochStepInput> = Vec::with_capacity(oids.len());
+    let mut steps: Vec<crate::protocol::EpochStepData> = Vec::with_capacity(oids.len());
 
     for (idx, oid) in oids.iter().enumerate() {
         let tree_whitelist_ok = git::ls_tree_entries(root, oid)?.into_iter().all(|(mode, path)| {
@@ -228,30 +242,26 @@ pub fn verify_epoch_chain(
         let prev_key_enc = if idx == 0 { Vec::new() } else { git::show_rev_blob(root, oid, "prev_key.enc")? };
         let welcome_mls = git::show_rev_blob(root, oid, "welcome.mls").unwrap_or_default();
 
-        let (parent_matches_prev_oid, prev_meta_hash_matches, prev_auth_matches, signer_key) =
-            if idx == 0 {
-                let sk = meta
-                    .roster
-                    .iter()
-                    .find(|m| m.member_id == meta.author_id)
-                    .map(|m| m.signature_key.clone());
-                (true, true, true, sk)
-            } else {
-                let (prev_oid, prev_meta) = &chain[idx - 1];
-                let parent_ok = git::commit_parents(root, oid)?.as_slice() == [prev_oid.as_str()];
-                let prev_hash = hash_meta_bytes(&git::show_rev_blob(root, prev_oid, "epoch_meta.json")?);
-                let sk = prev_meta
-                    .roster
-                    .iter()
-                    .find(|m| m.member_id == meta.author_id)
-                    .map(|m| m.signature_key.clone());
-                (
-                    parent_ok,
-                    meta.prev_meta_hash == prev_hash,
-                    meta.prev_epoch_authenticator == prev_meta.epoch_authenticator,
-                    sk,
-                )
-            };
+        let parents = if idx == 0 { Vec::new() } else { git::commit_parents(root, oid)? };
+        let (has_single_parent, parent_oid_hash) = if parents.len() == 1 {
+            (true, sha256_32(parents[0].as_bytes()))
+        } else {
+            (false, [0u8; 32])
+        };
+
+        let signer_key = if idx == 0 {
+            meta.roster
+                .iter()
+                .find(|m| m.member_id == meta.author_id)
+                .map(|m| m.signature_key.clone())
+        } else {
+            chain[idx - 1]
+                .1
+                .roster
+                .iter()
+                .find(|m| m.member_id == meta.author_id)
+                .map(|m| m.signature_key.clone())
+        };
 
         let payload = EpochMeta::signing_payload(
             expected_group_id,
@@ -275,14 +285,17 @@ pub fn verify_epoch_chain(
             None => false,
         };
 
-        steps.push(crate::protocol::EpochStepInput {
+        steps.push(crate::protocol::EpochStepData {
             epoch: meta.epoch,
-            oid_matches_pinned_genesis: pinned_gen.is_some_and(|g| oid == g),
-            parent_matches_prev_oid,
+            oid_hash: sha256_32(oid.as_bytes()),
+            has_single_parent,
+            parent_oid_hash,
+            meta_hash: sha256_32(&meta_raw),
             prev_meta_hash_empty: meta.prev_meta_hash.is_empty(),
+            prev_meta_hash: to_arr_32(&meta.prev_meta_hash),
+            auth_hash: to_arr_32(&meta.epoch_authenticator),
             prev_auth_empty: meta.prev_epoch_authenticator.is_empty(),
-            prev_meta_hash_matches,
-            prev_auth_matches,
+            prev_auth_hash: to_arr_32(&meta.prev_epoch_authenticator),
             author_in_expected_roster: signer_key.is_some(),
             sig_valid,
             tree_whitelist_ok,
@@ -290,7 +303,11 @@ pub fn verify_epoch_chain(
         chain.push((oid.clone(), meta));
     }
 
-    if let Err(code) = crate::protocol::verify_epoch_chain_decision(&steps, pinned_gen.is_some()) {
+    if let Err(code) = crate::protocol::verify_epoch_chain_decision(
+        &steps,
+        pinned_gen.is_some(),
+        &pinned_genesis_hash,
+    ) {
         let msg = match code {
             1 => "refs/mlsgit/epoch is empty",
             2 => "unexpected entry inside refs/mlsgit/epoch commit",
@@ -461,22 +478,23 @@ pub fn unwrap_key_ladder_counted(
             )
             .ok()
         });
-        let (decrypt_ok, commitment_matches) = match &unwrapped {
+        let (decrypt_ok, computed_commitment) = match &unwrapped {
             Some(s) => {
-                let cm = meta_prev.secret_commitment.is_empty()
-                    || compute_secret_commitment(s, group_id, meta_prev.epoch)
-                        == meta_prev.secret_commitment;
-                if cm {
+                let comp = to_arr_32(&compute_secret_commitment(s, group_id, meta_prev.epoch));
+                if meta_prev.secret_commitment.is_empty()
+                    || comp.as_slice() == meta_prev.secret_commitment.as_slice()
+                {
                     cur_secret = s.clone();
                 }
-                (true, cm)
+                (true, comp)
             }
-            None => (false, false),
+            None => (false, [0u8; 32]),
         };
-        rungs.push(crate::protocol::LadderRungInput {
+        rungs.push(crate::protocol::LadderRungData {
             decrypt_ok,
             has_commitment: !meta_prev.secret_commitment.is_empty(),
-            commitment_matches,
+            computed_commitment,
+            expected_commitment: to_arr_32(&meta_prev.secret_commitment),
         });
         candidates.push((meta_prev.epoch, unwrapped));
     }
@@ -800,50 +818,45 @@ pub fn checkpoints_for_retired_key(
         .unwrap_or_default()
 }
 
-/// Fail-closed verification that a removed or key-rotated member's `box` envelope existed in
-/// `collab_checkpoints` at the retirement/removal epoch (rejects backdating even if the member had
-/// no collab ref or the server withheld `refs/mlsgit/collab/<id>` — Break 4!).
-pub fn verify_removed_box_checkpoint(
+/// Build raw per-epoch `CollabCheckpointStep` data from `refs/mlsgit/epoch` so Lean-verified
+/// `mlsgit_tcb::protocol::verify_unbox_decision` performs the fail-closed retirement & checkpoint walk directly!
+pub fn collect_collab_checkpoint_steps(
     root: &Path,
     group_id: &[u8],
     expected_genesis_oid: Option<&str>,
     sender_id: &str,
     retired_sig_key: &[u8],
-    env_epoch: u64,
     raw_envelope: &[u8],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<crate::protocol::CollabCheckpointStep>> {
     let tip = latest_epoch_ref(root)
         .ok_or_else(|| anyhow::anyhow!("missing refs/mlsgit/epoch for collab_checkpoint verification"))?;
     let chain = verify_epoch_chain(root, &tip, group_id, expected_genesis_oid)?;
-    let Some(ret_meta) = chain.iter().find_map(|(_, m)| {
+    let collab_ref = format!("refs/mlsgit/collab/{}", sender_id);
+    let needle = std::str::from_utf8(raw_envelope).unwrap_or("").trim();
+    let mut out = Vec::with_capacity(chain.len());
+    for (_, m) in &chain {
         let key_still_live = m
             .roster
             .iter()
             .any(|r| r.member_id == sender_id && r.signature_key.as_slice() == retired_sig_key);
-        (m.epoch > env_epoch && !key_still_live).then_some(m)
-    }) else {
-        anyhow::bail!("no retirement/removal epoch found for sender '{}'", sender_id);
-    };
-    let collab_ref = format!("refs/mlsgit/collab/{}", sender_id);
-    let Some(checkpoint_oid) = ret_meta.collab_checkpoints.get(&collab_ref) else {
-        anyhow::bail!(
-            "no collab checkpoint recorded for '{}' at epoch {} (fail-closed anti-backdating)",
-            collab_ref,
-            ret_meta.epoch
-        );
-    };
-    let needle = std::str::from_utf8(raw_envelope).unwrap_or("").trim();
-    if let Ok(blob) = git::show_rev_blob(root, checkpoint_oid, "events.jsonl") {
-        if std::str::from_utf8(&blob).is_ok_and(|t| t.lines().any(|l| l.trim() == needle)) {
-            return Ok(());
-        }
+        let (has_collab_checkpoint, envelope_in_checkpoint) = match m.collab_checkpoints.get(&collab_ref) {
+            Some(cp_oid) => {
+                let present = git::show_rev_blob(root, cp_oid, "events.jsonl")
+                    .ok()
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .is_some_and(|t| t.lines().any(|l| l.trim() == needle));
+                (true, present)
+            }
+            None => (false, false),
+        };
+        out.push(crate::protocol::CollabCheckpointStep {
+            epoch: m.epoch,
+            key_still_live,
+            has_collab_checkpoint,
+            envelope_in_checkpoint,
+        });
     }
-    anyhow::bail!(
-        "envelope from removed/rotated member '{}' was NOT present in checkpointed {} at epoch {} (post-removal/post-PCS backdating rejected)",
-        sender_id,
-        collab_ref,
-        ret_meta.epoch
-    )
+    Ok(out)
 }
 
 /// Find the atomic `welcome.mls` for `member_id` on `refs/mlsgit/epoch`.
