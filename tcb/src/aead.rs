@@ -105,17 +105,6 @@ pub fn derive_file_key(
     key
 }
 
-/// Derive a 32-byte key for encrypting the EpochKeyArchive at `epoch`.
-pub fn derive_archive_key(epoch_secret: &[u8], group_id: &[u8], epoch: u64) -> [u8; AES_KEY_SIZE] {
-    let hk = Hkdf::<Sha256>::new(Some(group_id), epoch_secret);
-    let mut info = Vec::with_capacity(28);
-    info.extend_from_slice(b"mlsgit-epoch-archive");
-    info.extend_from_slice(&epoch.to_be_bytes());
-    let mut key = [0u8; AES_KEY_SIZE];
-    hk.expand(&info, &mut key).expect("HKDF 32B expand");
-    key
-}
-
 /// Derive a 32-byte key for standalone signed+encrypted `mlsgit box` envelopes.
 pub fn derive_box_key(
     epoch_secret: &[u8],

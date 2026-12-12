@@ -1,0 +1,80 @@
+/*
+ * Layer 2 Symbolic Model: `refs/mlsgit/epoch` Immutable Backward Key Ladder (`prev_key.enc`)
+ * & Signed `epoch_meta` Roster Chain (decoupled from MLS internals).
+ *
+ * Verified with Tamarin Prover 1.12.0:
+ *   tamarin-prover +RTS -N2 -RTS --prove formal/mlsgit_ladder.spthy
+ */
+
+theory MLSGitEpochLadder
+begin
+
+builtins: hashing, signing, symmetric-encryption
+
+rule Register:
+    [ Fr(~sk) ]
+  --[ Reg($M, pk(~sk)) ]->
+    [ !Ltk($M, ~sk), !Pk($M, pk(~sk)), Out(pk(~sk)) ]
+
+rule Compromise:
+    [ !Ltk($M, ~sk) ]
+  --[ Compromised($M) ]->
+    [ Out(~sk) ]
+
+// Genesis C_0 -> C_1 -> C_2 backward key ladder:
+// C_1 wraps ~s0 under ~s1; C_2 wraps ~s1 under ~s2; each `epoch_meta` is signed by a member
+// of the predecessor epoch's authenticated roster. Even if BOTH ~s0 and ~s1 leak (e.g. removed
+// member compromised at e0 and e1), ~s2 remains completely secret!
+rule Genesis_And_Ladder:
+    let
+        pk1  = senc(<'prev_key', ~gid, ~e1, ~auth0, ~s0>, h(<'kdf_prev', ~s1, ~gid, ~e1>))
+        sig1 = sign(<'epoch_meta', ~gid, ~e1, ~auth0, ~auth1, $A, h(pk1)>, ~skA)
+        pk2  = senc(<'prev_key', ~gid, ~e2, ~auth1, ~s1>, h(<'kdf_prev', ~s2, ~gid, ~e2>))
+        sig2 = sign(<'epoch_meta', ~gid, ~e2, ~auth1, ~auth2, $B, h(pk2)>, ~skB)
+    in
+    [ !Ltk($A, ~skA), !Ltk($B, ~skB)
+    , Fr(~gid), Fr(~e0), Fr(~e1), Fr(~e2)
+    , Fr(~s0), Fr(~s1), Fr(~s2)
+    , Fr(~auth0), Fr(~auth1), Fr(~auth2)
+    ]
+  --[ PublishedMeta($A, ~gid, ~e1, ~auth0, ~auth1, h(pk1))
+    , PublishedMeta($B, ~gid, ~e2, ~auth1, ~auth2, h(pk2))
+    , PostRemovalEpoch2Secret(~gid, ~e2, ~s2)
+    ]->
+    [ !Roster(~gid, ~e0, $A, pk(~skA))
+    , !Roster(~gid, ~e1, $B, pk(~skB))
+    // Adversary gets ALL past epoch secrets (~s0, ~s1) plus ALL public ladder commits!
+    , Out(<~s0, ~s1, ~gid, ~e1, ~auth0, ~auth1, $A, pk1, sig1, ~e2, ~auth2, $B, pk2, sig2>)
+    ]
+
+rule Verify_Meta:
+    [ !Roster(gid, e_prev, $author, pk_author)
+    , In(<'epoch_commit', gid, e_next, auth_prev, auth_next, $author, prev_key_ct, meta_sig>)
+    ]
+  --[ Eq(verify(meta_sig, <'epoch_meta', gid, e_next, auth_prev, auth_next, $author, h(prev_key_ct)>, pk_author), true)
+    , VerifiedMeta($author, gid, e_next, auth_prev, auth_next, h(prev_key_ct))
+    ]->
+    [ ]
+
+restriction Equality:
+    "All x y #i. Eq(x, y) @ i ==> x = y"
+
+// Theorem 1 (`refs/mlsgit/epoch` control-plane unforgeability):
+// Every verified `epoch_meta` + `prev_key.enc` commit on `refs/mlsgit/epoch` was genuinely
+// signed by an active member of the predecessor epoch's roster (unless compromised).
+lemma epoch_meta_chain_unforgeability:
+    "All author gid e a1 a2 hpk #v.
+        VerifiedMeta(author, gid, e, a1, a2, hpk) @ v
+      ==> (Ex #p. PublishedMeta(author, gid, e, a1, a2, hpk) @ p)
+        | (Ex #c. Compromised(author) @ c)"
+
+// Theorem 2 (`prev_key.enc` backward key ladder post-removal secrecy):
+// Even if ALL earlier epoch secrets (~s0 and ~s1) are leaked to the attacker AND the attacker
+// sees the full public `prev_key.enc` chain, the post-removal epoch secret ~s2 remains secret.
+lemma prev_key_ladder_never_leaks_future_epoch:
+    "All gid e2 s2 #n #k.
+        PostRemovalEpoch2Secret(gid, e2, s2) @ n
+      & K(s2) @ k
+      ==> F"
+
+end

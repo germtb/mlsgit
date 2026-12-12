@@ -15,7 +15,7 @@ use openmls::prelude::MlsGroup;
 
 use crate::archive::{unwrap_prev_epoch_secret, EpochKeyArchive, EpochMeta};
 use crate::config::{RepoConfig, PROTOCOL_VERSION};
-use crate::crypto::{verify_ed25519, write_len_prefixed};
+use crate::crypto::verify_ed25519;
 use crate::git;
 use crate::mls::{self, SqliteProvider};
 
@@ -227,6 +227,7 @@ pub fn verify_epoch_chain(
             &meta.roster,
             &meta.plaintext,
             meta.welcomed_member_id.as_deref(),
+            &meta.collab_checkpoints,
             &commit_mls,
             &prev_key_enc,
         );
@@ -310,7 +311,6 @@ pub fn sync_and_resolve_archive(
     let mut cur_secret = mls::export_epoch_secret(provider, group)?;
     let mut archive = EpochKeyArchive::with_secret(local_epoch, cur_secret.clone());
     archive.insert_roster(local_epoch, local_meta.roster.clone());
-    archive.insert_tree_hash(local_epoch, local_meta.epoch_authenticator.clone());
 
     for e in (1..=local_epoch as usize).rev() {
         let (oid_e, meta_e) = &chain[e];
@@ -325,10 +325,77 @@ pub fn sync_and_resolve_archive(
         )?;
         archive.insert(meta_prev.epoch, cur_secret.clone());
         archive.insert_roster(meta_prev.epoch, meta_prev.roster.clone());
-        archive.insert_tree_hash(meta_prev.epoch, meta_prev.epoch_authenticator.clone());
     }
 
     Ok((archive, local_meta.plaintext.clone(), tip_epoch))
+}
+
+/// Snapshot current `refs/mlsgit/collab/*` tip OIDs (for `EpochMeta.collab_checkpoints`).
+pub fn snapshot_collab_checkpoints(root: &Path) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    if let Ok(out) = git::git_run(
+        root,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/mlsgit/collab/",
+            "refs/remotes/origin/mlsgit/collab/",
+        ],
+    ) {
+        for line in out.lines().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some((refname, oid)) = line.split_once(' ') {
+                let canonical = refname
+                    .strip_prefix("refs/remotes/origin/")
+                    .map(|r| format!("refs/{}", r))
+                    .unwrap_or_else(|| refname.to_string());
+                map.entry(canonical).or_insert_with(|| oid.to_string());
+            }
+        }
+    }
+    map
+}
+
+/// If `sender_id` was removed after `env_epoch` and had a checkpointed `refs/mlsgit/collab/<sender_id>`
+/// at their removal epoch, verify `raw_envelope` existed in that checkpoint (blocks post-removal backdating).
+pub fn verify_removed_box_checkpoint(
+    root: &Path,
+    group_id: &[u8],
+    sender_id: &str,
+    env_epoch: u64,
+    raw_envelope: &[u8],
+) -> anyhow::Result<()> {
+    let Some(tip) = latest_epoch_ref(root) else {
+        return Ok(());
+    };
+    let chain = verify_epoch_chain(root, &tip, group_id)?;
+    let removal_meta = chain.iter().find_map(|(_, m)| {
+        if m.epoch > env_epoch && !m.roster.iter().any(|r| r.member_id == sender_id) {
+            Some(m)
+        } else {
+            None
+        }
+    });
+    let Some(rem_meta) = removal_meta else {
+        return Ok(());
+    };
+    let collab_ref = format!("refs/mlsgit/collab/{}", sender_id);
+    let Some(checkpoint_oid) = rem_meta.collab_checkpoints.get(&collab_ref) else {
+        return Ok(());
+    };
+    let needle = std::str::from_utf8(raw_envelope).unwrap_or("").trim();
+    if let Ok(blob) = git::show_rev_blob(root, checkpoint_oid, "events.jsonl") {
+        if let Ok(text) = std::str::from_utf8(&blob) {
+            if text.lines().any(|l| l.trim() == needle) {
+                return Ok(());
+            }
+        }
+    }
+    anyhow::bail!(
+        "envelope from removed member '{}' was NOT present in checkpointed {} at removal epoch {} (post-removal backdating rejected)",
+        sender_id,
+        collab_ref,
+        rem_meta.epoch
+    )
 }
 
 /// Find the atomic `welcome.mls` for `member_id` on `refs/mlsgit/epoch` (returns `(epoch, welcome_bytes)`).
@@ -371,9 +438,4 @@ pub fn find_recovery_blobs(root: &Path, group_id: &[u8]) -> anyhow::Result<Vec<V
         }
     }
     Ok(blobs)
-}
-
-#[allow(dead_code)]
-fn _keep_import(_: &mut Vec<u8>, _: &[u8]) {
-    write_len_prefixed(&mut Vec::new(), &[]);
 }

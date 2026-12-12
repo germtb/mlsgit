@@ -104,9 +104,6 @@ pub fn is_merkle_meta_file(path: &str) -> bool {
         || path == ".mlsgit/config.toml"
         || path == ".mlsgit/README.md"
         || path == ".mlsgit/.gitattributes"
-        || path == ".mlsgit/epoch_keys.enc"
-        || (path.starts_with(".mlsgit/commits/") && path.ends_with(".mls"))
-        || (path.starts_with(".mlsgit/recovery/") && path.ends_with(".enc"))
 }
 
 /// Run a git command with stdin bytes and return stdout as UTF-8.

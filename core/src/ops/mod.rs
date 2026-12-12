@@ -5,6 +5,7 @@ pub mod session;
 
 use std::path::Path;
 
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use openmls::prelude::MlsGroup;
 use openmls_basic_credential::SignatureKeyPair;
 
@@ -96,6 +97,8 @@ pub(crate) struct EpochMutation<T> {
     pub welcomed_member_id: Option<String>,
     pub plaintext_override: Option<Vec<String>>,
     pub recovery_entry: Option<(String, Vec<u8>)>,
+    /// Set when `self_update_with_new_signer` rotated the local member's Ed25519 signing keypair.
+    pub new_public_key: Option<Vec<u8>>,
     pub extra: T,
 }
 
@@ -120,7 +123,7 @@ where
         paths,
         config,
         group_id,
-        identity,
+        mut identity,
         provider,
         mut group,
     } = open_group_state(root)?;
@@ -163,6 +166,7 @@ where
         None => parent_meta.plaintext.clone(),
     };
 
+    let collab_checkpoints = epoch_log::snapshot_collab_checkpoints(root);
     let prev_key_enc = wrap_prev_epoch_secret(
         &group_id,
         new_epoch,
@@ -179,6 +183,7 @@ where
         &new_roster,
         &plaintext,
         mut_out.welcomed_member_id.as_deref(),
+        &collab_checkpoints,
         &mut_out.commit_mls,
         &prev_key_enc,
     );
@@ -193,6 +198,7 @@ where
         roster: new_roster,
         plaintext: plaintext.clone(),
         welcomed_member_id: mut_out.welcomed_member_id,
+        collab_checkpoints,
         sig,
     };
 
@@ -230,6 +236,10 @@ where
     }
 
     guard.commit();
+    if let Some(new_pk) = mut_out.new_public_key {
+        identity.public_key = B64.encode(&new_pk);
+        identity.write(&paths.identity_toml())?;
+    }
     filter::cache_invalidate_all(&paths)?;
 
     // Optional `--reencrypt`: re-encrypt all tracked content files under `new_epoch` and commit on current branch.

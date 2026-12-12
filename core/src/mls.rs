@@ -414,7 +414,38 @@ pub fn remove_member(
     Ok((commit_bytes, group.epoch().as_u64()))
 }
 
-/// Rotate caller's own leaf key (PCS). Returns (commit_tls_bytes, new_epoch).
+/// Rotate BOTH the caller's HPKE leaf encryption key AND Ed25519 signing keypair (full PCS).
+/// Returns `(commit_tls_bytes, new_epoch, new_signing_public_key_bytes)`.
+pub fn self_update_with_new_signer(
+    provider: &SqliteProvider,
+    group: &mut MlsGroup,
+    old_keys: &SignatureKeyPair,
+    cred: &MemberCredential,
+) -> anyhow::Result<(Vec<u8>, u64, Vec<u8>)> {
+    let new_keys = generate_signing_keys(provider)?;
+    let new_pub = new_keys.to_public_vec();
+    let new_cwk = CredentialWithKey {
+        credential: cred.to_basic_credential()?.into(),
+        signature_key: new_pub.clone().into(),
+    };
+    let bundle = NewSignerBundle {
+        signer: &new_keys,
+        credential_with_key: new_cwk,
+    };
+    let (commit_out, _welcome, _group_info) = group
+        .self_update_with_new_signer(provider, old_keys, bundle, LeafNodeParameters::default())
+        .map_err(|e| anyhow::anyhow!("MLS self_update_with_new_signer failed: {}", e))?
+        .into_contents();
+    group
+        .merge_pending_commit(provider)
+        .map_err(|e| anyhow::anyhow!("MLS merge_pending_commit failed: {}", e))?;
+    let commit_bytes = commit_out
+        .to_bytes()
+        .map_err(|e| anyhow::anyhow!("failed to serialize Commit: {}", e))?;
+    Ok((commit_bytes, group.epoch().as_u64(), new_pub))
+}
+
+/// Rotate caller's own HPKE leaf key (keeping signing key). Returns (commit_tls_bytes, new_epoch).
 pub fn self_update(
     provider: &SqliteProvider,
     group: &mut MlsGroup,

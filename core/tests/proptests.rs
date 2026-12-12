@@ -1,6 +1,5 @@
 use proptest::prelude::*;
 
-use mlsgit_core::archive::EpochKeyArchive;
 use mlsgit_core::config::DELTA_SEPARATOR;
 use mlsgit_core::crypto::{
     compute_leaf, compute_merkle_root, parse_git_commit, seal_payload, CommitSeal, LeafKind,
@@ -117,21 +116,37 @@ proptest! {
         prop_assert!(delta::decrypt_chain(reordered.as_bytes(), &lookup, gid, "f.txt").is_err());
     }
 
-    /// EpochKeyArchive rejects any single-bit tamper or wrong group/epoch.
+    /// Backward key ladder (`prev_key.enc`) rejects any single-bit tamper, wrong epoch, or wrong prev authenticator.
     #[test]
-    fn archive_rejects_bit_flip_and_wrong_epoch(
+    fn prev_key_ladder_roundtrip_and_tamper_resistance(
         gid in proptest::collection::vec(any::<u8>(), 16..=16),
-        secret in proptest::collection::vec(any::<u8>(), 32..=32),
-        epoch in 0u64..1000,
+        prev_auth in proptest::collection::vec(any::<u8>(), 32..=32),
+        prev_secret in proptest::collection::vec(any::<u8>(), 32..=32),
+        cur_secret in proptest::collection::vec(any::<u8>(), 32..=32),
+        epoch in 1u64..1000,
     ) {
-        let archive = EpochKeyArchive::with_secret(epoch, secret.clone());
-        let mut enc = archive.encrypt(&gid, epoch, &secret).unwrap();
-        prop_assert!(EpochKeyArchive::decrypt(&enc, &gid, epoch, &secret).is_ok());
-        prop_assert!(EpochKeyArchive::decrypt(&enc, &gid, epoch + 1, &secret).is_err());
+        let mut enc = mlsgit_core::archive::wrap_prev_epoch_secret(
+            &gid, epoch, &prev_auth, &cur_secret, &prev_secret,
+        ).unwrap();
+        let dec = mlsgit_core::archive::unwrap_prev_epoch_secret(
+            &enc, &gid, epoch, &prev_auth, &cur_secret,
+        ).unwrap();
+        prop_assert_eq!(dec, prev_secret);
+        prop_assert!(mlsgit_core::archive::unwrap_prev_epoch_secret(
+            &enc, &gid, epoch + 1, &prev_auth, &cur_secret,
+        ).is_err());
+
+        let mut bad_auth = prev_auth.clone();
+        bad_auth[0] ^= 0xff;
+        prop_assert!(mlsgit_core::archive::unwrap_prev_epoch_secret(
+            &enc, &gid, epoch, &bad_auth, &cur_secret,
+        ).is_err());
 
         let last = enc.len() - 1;
         enc[last] ^= 0x01;
-        prop_assert!(EpochKeyArchive::decrypt(&enc, &gid, epoch, &secret).is_err());
+        prop_assert!(mlsgit_core::archive::unwrap_prev_epoch_secret(
+            &enc, &gid, epoch, &prev_auth, &cur_secret,
+        ).is_err());
     }
 
     /// Length-prefixed `seal_payload` is collision-free across boundary shifts (e.g., group_id vs author_id).

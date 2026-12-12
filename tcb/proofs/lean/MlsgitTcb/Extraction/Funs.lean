@@ -29,11 +29,6 @@ noncomputable section
 
 namespace mlsgit_tcb
 
-/-- [mlsgit_tcb::aead::NONCE_SIZE]
-    Source: 'tcb/src/aead.rs', lines 8:0-8:33
-    Visibility: public -/
-@[global_simps, irreducible] def aead.NONCE_SIZE : Std.Usize := 12#usize
-
 /-- [mlsgit_tcb::aead::hex_nibble]:
     Source: 'tcb/src/aead.rs', lines 49:0-56:1 -/
 def aead.hex_nibble (b : Std.U8) : RustM (core.result.Result Std.U8 Str) := do
@@ -221,34 +216,6 @@ def aead.write_len_prefixed
   let i11 ← lift (UScalar.cast .U8 i10)
   let buf4 ← alloc.vec.Vec.push buf3 i11
   aead.write_len_prefixed_loop buf4 data n 0#usize
-
-/-- [mlsgit_tcb::archive::HEADER_SIZE]
-    Source: 'tcb/src/archive.rs', lines 13:0-13:42 -/
-@[global_simps, irreducible]
-def archive.HEADER_SIZE : RustM Std.Usize := 8#usize + aead.NONCE_SIZE
-
-/-- [mlsgit_tcb::archive::{mlsgit_tcb::archive::EpochKeyArchive}::header_epoch_checked]:
-    Source: 'tcb/src/archive.rs', lines 209:4-214:5
-    Visibility: public -/
-def archive.EpochKeyArchive.header_epoch_checked
-  (data : Slice Std.U8) : RustM (core.result.Result Std.U64 Str) := do
-  let i ← core.slice.Slice.len data
-  let i1 ← archive.HEADER_SIZE
-  if i < i1
-  then ok (core.result.Result.Err (toStr "epoch_keys.enc is too short"))
-  else
-    let s ←
-      core.Slice.Insts.CoreOpsIndexIndex.index
-        (core.ops.range.RangeToUsize.Insts.CoreSliceIndexSliceIndexSliceSlice
-        Std.U8) data { «end» := 8#usize }
-    let r ←
-      core.Array.Insts.CoreConvertTryFromShared0SliceTryFromSliceError.try_from
-        8#usize core.U8.Insts.CoreMarkerCopy s
-    let a ←
-      core.result.Result.unwrap core.array.TryFromSliceError.Insts.CoreFmtDebug
-        r
-    let i2 ← core.num.U64.from_be_bytes a
-    ok (core.result.Result.Ok i2)
 
 /-- [mlsgit_tcb::delta::MAX_RECONSTRUCTED_BYTES]
     Source: 'tcb/src/delta.rs', lines 9:0-9:56 -/

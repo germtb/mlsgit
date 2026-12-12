@@ -172,24 +172,52 @@ theorem parse_hex_32_rejects_wrong_length (hex : Slice Std.U8) (hlen : hex.lengt
   step*
 
 -- =========================================================================
--- 3. `archive::EpochKeyArchive::header_epoch_checked`
+-- 3. `delta::apply_ops_bytes` — Byte-Exact Functional Correctness + 64 MiB Anti-Zip-Bomb
 -- =========================================================================
 
-/-- Theorem 4 (extracted Rust `header_epoch_checked` short-buffer rejection):
-    For ANY slice shorter than 20 bytes (`8 + NONCE_SIZE`), `header_epoch_checked` returns `Err`. -/
+def strUtf8U8 (s : _root_.String) : List Std.U8 :=
+  (s.toUTF8.toList).map fun b => (⟨BitVec.ofNat 8 b.toNat⟩ : Std.U8)
+
+/-- Pure mathematical specification of `SGitChar` edit-script evaluation. -/
+def evalOneOp (src : List Std.U8) (acc : List Std.U8) (pos : Nat) :
+    delta.EditOp → Option (List Std.U8 × Nat)
+  | .Equal n =>
+      if pos + n.val ≤ src.length ∧ acc.length + n.val ≤ 64 * 1024 * 1024 then
+        some (acc ++ (src.drop pos).take n.val, pos + n.val)
+      else none
+  | .Delete n =>
+      if pos + n.val ≤ src.length then some (acc, pos + n.val) else none
+  | .Insert s =>
+      let bs := strUtf8U8 s
+      if acc.length + bs.length ≤ 64 * 1024 * 1024 then some (acc ++ bs, pos) else none
+
+def evalOps (src : List Std.U8) : List delta.EditOp → List Std.U8 → Nat → Option (List Std.U8 × Nat)
+  | [], acc, pos => some (acc, pos)
+  | op :: rest, acc, pos =>
+      match evalOneOp src acc pos op with
+      | some (acc', pos') => evalOps src rest acc' pos'
+      | none => none
+
 @[step]
-theorem header_epoch_checked_rejects_short (data : Slice Std.U8) (hlen : data.length < 20) :
-    archive.EpochKeyArchive.header_epoch_checked data ⦃ r =>
-      r = core.result.Result.Err (toStr "epoch_keys.enc is too short") ⦄ := by
-  unfold archive.EpochKeyArchive.header_epoch_checked archive.HEADER_SIZE aead.NONCE_SIZE
-  step*
+theorem string_as_bytes_val_spec (s : alloc.string.String)
+    (h : (_root_.String.toUTF8 s).size ≤ Std.Usize.max) :
+    alloc.string.String.as_bytes s ⦃ bytes =>
+      bytes.length = (_root_.String.toUTF8 s).size ∧ bytes.val = strUtf8U8 s ⦄ := by
+  unfold alloc.string.String.as_bytes strUtf8U8
+  have hlen : ((_root_.String.toUTF8 s).toList.map (fun b => (⟨BitVec.ofNat 8 b.toNat⟩ : Std.U8))).length
+      = (_root_.String.toUTF8 s).size := by
+    rw [List.length_map, ByteArray.length_toList]
+  have hle : ((_root_.String.toUTF8 s).toList.map (fun b => (⟨BitVec.ofNat 8 b.toNat⟩ : Std.U8))).length
+      ≤ Std.Usize.max := hlen ▸ h
+  simp only [hle, ↓reduceDIte, WP.spec_ok]
+  refine ⟨?_, ?_⟩
+  · change (listToListN _).toList.length = _
+    rw [listToListN_toList]
+    exact hlen
+  · change (listToListN _).toList = _
+    exact listToListN_toList _
 
--- =========================================================================
--- 4. `delta::apply_ops_bytes` (Full Unbounded Loop Invariants + Zip-Bomb Bound)
--- =========================================================================
-
-/-- Theorem 5 (`apply_one_op` Equal-copy loop invariant):
-    Copies `old_bytes[k..end]` into `out` with zero panics and exact output length bound. -/
+/-- Exact byte-for-byte spec of `apply_one_op` Equal-copy loop (`out ++ old_bytes[k..end]`). -/
 @[step]
 theorem apply_one_op_loop0_spec
     (old_bytes : Slice Std.U8) (out : alloc.vec.Vec Std.U8) («end» k : Std.Usize)
@@ -197,49 +225,89 @@ theorem apply_one_op_loop0_spec
     (hend : «end».val ≤ old_bytes.length)
     (hbound : out.length + («end».val - k.val) ≤ 64 * 1024 * 1024) :
     delta.apply_one_op_loop0 old_bytes out «end» k ⦃ out' =>
-      out'.length = out.length + («end».val - k.val) ∧ out'.length ≤ 64 * 1024 * 1024 ⦄ := by
+      out'.length = out.length + («end».val - k.val) ∧
+      out'.length ≤ 64 * 1024 * 1024 ∧
+      out'.val = out.val ++ (old_bytes.val.drop k.val).take («end».val - k.val) ⦄ := by
   have hmax := max_64m_lt_usize_max
   unfold delta.apply_one_op_loop0
   apply loop.spec_decr_nat
     (measure := fun (_, cur_k) => «end».val - cur_k.val)
     (inv := fun (cur_out, cur_k) =>
+      k.val ≤ cur_k.val ∧
       cur_k.val ≤ «end».val ∧
-      cur_out.length + («end».val - cur_k.val) = out.length + («end».val - k.val))
-  · intro ⟨cur_out, cur_k⟩ ⟨hcur_k, hcur_len⟩
+      cur_out.length + («end».val - cur_k.val) = out.length + («end».val - k.val) ∧
+      cur_out.val ++ (old_bytes.val.drop cur_k.val).take («end».val - cur_k.val) =
+        out.val ++ (old_bytes.val.drop k.val).take («end».val - k.val))
+  · intro ⟨cur_out, cur_k⟩ ⟨hge_k, hcur_k, hcur_len, hcur_val⟩
     unfold delta.apply_one_op_loop0.body
     by_cases hlt : cur_k < «end»
-    · simp only [hlt, ↓reduceIte]
+    · have hlt_nat : cur_k.val < «end».val := by scalar_tac
+      have hpush_ok : cur_out.length + 1 ≤ Std.Usize.max := by omega
+      simp only [hlt, ↓reduceIte]
       step*
-      scalar_tac
+      have hcur_lt : cur_k.val < old_bytes.val.length := by
+        have : old_bytes.val.length = old_bytes.length := rfl; omega
+      have hsub : «end».val - cur_k.val = («end».val - (cur_k.val + 1)) + 1 := by omega
+      have hdrop : old_bytes.val.drop cur_k.val =
+          old_bytes.val[cur_k.val]'hcur_lt :: old_bytes.val.drop (cur_k.val + 1) :=
+        List.drop_eq_getElem_cons hcur_lt
+      have htake : (old_bytes.val.drop cur_k.val).take («end».val - cur_k.val) =
+          old_bytes.val[cur_k.val]'hcur_lt ::
+          (old_bytes.val.drop (cur_k.val + 1)).take («end».val - (cur_k.val + 1)) := by
+        rw [hdrop, hsub, List.take_succ_cons]
+      rw [‹out1.val = _›, ‹k1.val = cur_k.val + 1›, List.append_assoc, List.singleton_append,
+        ‹i = _›, ← htake]
+      exact ⟨by omega, by omega, by omega, hcur_val, by omega⟩
     · simp only [hlt, ↓reduceIte]
+      have heq : cur_k.val = «end».val := by scalar_tac
       step*
-      scalar_tac
-  · exact ⟨hk, rfl⟩
+      refine ⟨by omega, by omega, ?_⟩
+      simpa [heq] using hcur_val
+  · exact ⟨le_rfl, hk, rfl, rfl⟩
 
-/-- Theorem 6 (`apply_one_op` Insert-copy loop invariant):
-    Copies `bytes[k..]` into `out` with zero panics and exact output length bound. -/
+/-- Exact byte-for-byte spec of `apply_one_op` Insert-copy loop (`out ++ bytes[k..]`). -/
 @[step]
 theorem apply_one_op_loop1_spec
     (out : alloc.vec.Vec Std.U8) (bytes : Slice Std.U8) (k : Std.Usize)
     (hk : k.val ≤ bytes.length)
     (hbound : out.length + (bytes.length - k.val) ≤ 64 * 1024 * 1024) :
     delta.apply_one_op_loop1 out bytes k ⦃ out' =>
-      out'.length = out.length + (bytes.length - k.val) ∧ out'.length ≤ 64 * 1024 * 1024 ⦄ := by
+      out'.length = out.length + (bytes.length - k.val) ∧
+      out'.length ≤ 64 * 1024 * 1024 ∧
+      out'.val = out.val ++ bytes.val.drop k.val ⦄ := by
   have hmax := max_64m_lt_usize_max
   unfold delta.apply_one_op_loop1
   apply loop.spec_decr_nat
     (measure := fun (_, cur_k) => bytes.length - cur_k.val)
     (inv := fun (cur_out, cur_k) =>
+      k.val ≤ cur_k.val ∧
       cur_k.val ≤ bytes.length ∧
-      cur_out.length + (bytes.length - cur_k.val) = out.length + (bytes.length - k.val))
-  · intro ⟨cur_out, cur_k⟩ ⟨hcur_k, hcur_len⟩
+      cur_out.length + (bytes.length - cur_k.val) = out.length + (bytes.length - k.val) ∧
+      cur_out.val ++ bytes.val.drop cur_k.val = out.val ++ bytes.val.drop k.val)
+  · intro ⟨cur_out, cur_k⟩ ⟨hge_k, hcur_k, hcur_len, hcur_val⟩
     unfold delta.apply_one_op_loop1.body
-    step*
-    all_goals scalar_tac
-  · exact ⟨hk, rfl⟩
+    step as ⟨blen, hblen⟩
+    by_cases hlt : cur_k < blen
+    · have hlt_nat : cur_k.val < bytes.length := by scalar_tac
+      have hpush_ok : cur_out.length + 1 ≤ Std.Usize.max := by omega
+      simp only [hlt, ↓reduceIte]
+      step*
+      have hcur_lt : cur_k.val < bytes.val.length := by
+        have : bytes.val.length = bytes.length := rfl; omega
+      have hdrop : bytes.val.drop cur_k.val =
+          bytes.val[cur_k.val]'hcur_lt :: bytes.val.drop (cur_k.val + 1) :=
+        List.drop_eq_getElem_cons hcur_lt
+      rw [‹out1.val = _›, ‹k1.val = cur_k.val + 1›, List.append_assoc, List.singleton_append,
+        ‹i1 = _›, ← hdrop]
+      exact ⟨by omega, by omega, by omega, hcur_val, by omega⟩
+    · simp only [hlt, ↓reduceIte]
+      have heq : cur_k.val = bytes.length := by scalar_tac
+      have hnil : bytes.val.drop cur_k.val = [] :=
+        List.drop_eq_nil_of_le (by simpa [Slice.length] using heq.ge)
+      step*
+  · exact ⟨le_rfl, hk, rfl, rfl⟩
 
-/-- Theorem 7 (`delta::apply_one_op` safety + anti-zip-bomb invariant):
-    Preserves `pos ≤ old_bytes.length` and `out.length ≤ 64 MiB` across all `EditOp` variants. -/
+/-- Exact byte-for-byte specification of `delta::apply_one_op` against pure `evalOneOp`. -/
 @[step]
 theorem apply_one_op_spec
     (old_bytes : Slice Std.U8) (op : delta.EditOp) (out : alloc.vec.Vec Std.U8) (pos : Std.Usize)
@@ -249,23 +317,107 @@ theorem apply_one_op_spec
       | delta.EditOp.Insert s => (_root_.String.toUTF8 s).size ≤ Std.Usize.max
       | _ => True) :
     delta.apply_one_op old_bytes op out pos ⦃ r =>
-      r.2.1.length ≤ 64 * 1024 * 1024 ∧ r.2.2.val ≤ old_bytes.length ⦄ := by
+      r.1.val ≤ 5 ∧
+      r.2.1.length ≤ 64 * 1024 * 1024 ∧
+      r.2.2.val ≤ old_bytes.length ∧
+      (r.1 = 0#u8 → evalOneOp old_bytes.val out.val pos.val op = some (r.2.1.val, r.2.2.val)) ∧
+      (r.1 ≠ 0#u8 → evalOneOp old_bytes.val out.val pos.val op = none) ⦄ := by
+  have hmax := max_64m_lt_usize_max
+  have hold_len : old_bytes.val.length = old_bytes.length := rfl
+  have hout_len : out.val.length = out.length := rfl
+  have hold_max : old_bytes.length ≤ Std.Usize.max := by scalar_tac
   unfold delta.apply_one_op
   cases op with
   | Equal n =>
-    step*
-    · rw [‹o1 = _›] at o1_post
-      simp only at o_post o1_post
-      scalar_tac
+    step as ⟨o, ho⟩
+    cases o with
+    | none =>
+      apply (WP.spec_ok _).mpr
+      have hbad : ¬(pos.val + n.val ≤ old_bytes.val.length) := by omega
+      exact ⟨by scalar_tac, hout, hpos, fun h => (by cases h), fun _ => (by unfold evalOneOp; simp [hbad])⟩
+    | some «end» =>
+      rcases ho with ⟨hend_val, _⟩
+      step as ⟨olen, holen⟩
+      by_cases hgt : «end» > olen
+      · simp only [hgt, ↓reduceIte]
+        apply (WP.spec_ok _).mpr
+        have hbad : ¬(pos.val + n.val ≤ old_bytes.val.length) := by scalar_tac
+        exact ⟨by scalar_tac, hout, hpos, fun h => (by cases h), fun _ => (by unfold evalOneOp; simp [hbad])⟩
+      · simp only [hgt, ↓reduceIte]
+        step as ⟨cur_len, hcur_len⟩
+        step as ⟨o1, ho1⟩
+        cases o1 with
+        | none =>
+          apply (WP.spec_ok _).mpr
+          have hbad : ¬(out.val.length + n.val ≤ 64 * 1024 * 1024) := by omega
+          exact ⟨by scalar_tac, hout, hpos, fun h => (by cases h), fun _ => (by unfold evalOneOp; simp [hbad])⟩
+        | some new_len =>
+          rcases ho1 with ⟨hnew_val, _⟩
+          step as ⟨cap64, hcap64⟩
+          by_cases hcap : new_len > cap64
+          · simp only [hcap, ↓reduceIte]
+            apply (WP.spec_ok _).mpr
+            have hbad : ¬(out.val.length + n.val ≤ 64 * 1024 * 1024) := by scalar_tac
+            exact ⟨by scalar_tac, hout, hpos, fun h => (by cases h), fun _ => (by unfold evalOneOp; simp [hbad])⟩
+          · simp only [hcap, ↓reduceIte]
+            have hloop_bound : out.length + («end».val - pos.val) ≤ 64 * 1024 * 1024 := by scalar_tac
+            step as ⟨out1, hout1_len, hout1_cap, hout1_val⟩
+            have h1 : pos.val + n.val ≤ old_bytes.val.length := by scalar_tac
+            have h2 : out.val.length + n.val ≤ 64 * 1024 * 1024 := by scalar_tac
+            have hsub : «end».val - pos.val = n.val := by omega
+            refine ⟨by scalar_tac, hout1_cap, by scalar_tac, fun _ => ?_, fun h => (h rfl).elim⟩
+            unfold evalOneOp
+            simp only [h1, h2, and_self, ↓reduceIte, Option.some.injEq, Prod.mk.injEq]
+            exact ⟨by rw [hout1_val, hsub], by omega⟩
   | Delete n =>
-    step*
+    step as ⟨o, ho⟩
+    cases o with
+    | none =>
+      apply (WP.spec_ok _).mpr
+      have hbad : ¬(pos.val + n.val ≤ old_bytes.val.length) := by omega
+      exact ⟨by scalar_tac, hout, hpos, fun h => (by cases h), fun _ => (by unfold evalOneOp; simp [hbad])⟩
+    | some «end» =>
+      rcases ho with ⟨hend_val, _⟩
+      step as ⟨olen, holen⟩
+      by_cases hgt : «end» > olen
+      · simp only [hgt, ↓reduceIte]
+        apply (WP.spec_ok _).mpr
+        have hbad : ¬(pos.val + n.val ≤ old_bytes.val.length) := by scalar_tac
+        exact ⟨by scalar_tac, hout, hpos, fun h => (by cases h), fun _ => (by unfold evalOneOp; simp [hbad])⟩
+      · simp only [hgt, ↓reduceIte]
+        apply (WP.spec_ok _).mpr
+        have h1 : pos.val + n.val ≤ old_bytes.val.length := by scalar_tac
+        exact ⟨by scalar_tac, hout, by scalar_tac, fun _ => (by unfold evalOneOp; simp [h1, hend_val]), fun h => (h rfl).elim⟩
   | Insert s =>
-    simp at hstr
-    step*
+    dsimp only at hstr
+    step as ⟨bytes, hblen, hbval⟩
+    step as ⟨cur_len, hcur_len⟩
+    step as ⟨blen, hblen2⟩
+    step as ⟨o, ho⟩
+    have hbslen : (strUtf8U8 s).length = bytes.length := by rw [← hbval]
+    cases o with
+    | none =>
+      apply (WP.spec_ok _).mpr
+      have hbad : ¬(out.val.length + (strUtf8U8 s).length ≤ 64 * 1024 * 1024) := by omega
+      exact ⟨by scalar_tac, hout, hpos, fun h => (by cases h), fun _ => (by unfold evalOneOp; simp [hbad])⟩
+    | some new_len =>
+      rcases ho with ⟨hnew_val, _⟩
+      step as ⟨cap64, hcap64⟩
+      by_cases hcap : new_len > cap64
+      · simp only [hcap, ↓reduceIte]
+        apply (WP.spec_ok _).mpr
+        have hbad : ¬(out.val.length + (strUtf8U8 s).length ≤ 64 * 1024 * 1024) := by scalar_tac
+        exact ⟨by scalar_tac, hout, hpos, fun h => (by cases h), fun _ => (by unfold evalOneOp; simp [hbad])⟩
+      · simp only [hcap, ↓reduceIte]
+        have hloop_bound : out.length + (bytes.length - 0) ≤ 64 * 1024 * 1024 := by scalar_tac
+        step as ⟨out1, hout1_len, hout1_cap, hout1_val⟩
+        have h2 : out.val.length + (strUtf8U8 s).length ≤ 64 * 1024 * 1024 := by scalar_tac
+        refine ⟨by scalar_tac, hout1_cap, hpos, fun _ => ?_, fun h => (h rfl).elim⟩
+        unfold evalOneOp
+        simp only [h2, ↓reduceIte, Option.some.injEq, Prod.mk.injEq, and_true]
+        rw [hout1_val, List.drop_zero, hbval]
 
-/-- Theorem 8 (`delta::apply_ops_bytes` outer loop invariant):
-    For ANY arbitrary-length sequence of edit ops, `apply_ops_bytes_loop` terminates cleanly
-    and maintains the 64 MiB output size cap and source position bounds. -/
+/-- Exact byte-level functional-correctness + anti-zip-bomb loop invariant for `apply_ops_bytes_loop`. -/
 @[step]
 theorem apply_ops_bytes_loop_spec
     (old_bytes : Slice Std.U8) (ops : Slice delta.EditOp)
@@ -273,43 +425,184 @@ theorem apply_ops_bytes_loop_spec
     (hidx : idx.val ≤ ops.length)
     (hpos : pos.val ≤ old_bytes.length)
     (hout : out.length ≤ 64 * 1024 * 1024)
+    (herr_le : err_code.val ≤ 5)
     (hstrs : ∀ (j : Nat) (hj : j < ops.length),
       match ops.val[j]'(by simpa [Slice.length] using hj) with
       | delta.EditOp.Insert s => (_root_.String.toUTF8 s).size ≤ Std.Usize.max
       | _ => True) :
     delta.apply_ops_bytes_loop old_bytes ops out pos err_code idx ⦃ r =>
-      r.1.length ≤ 64 * 1024 * 1024 ∧ r.2.1.val ≤ old_bytes.length ⦄ := by
+      r.2.2.val ≤ 5 ∧
+      r.1.length ≤ 64 * 1024 * 1024 ∧
+      r.2.1.val ≤ old_bytes.length ∧
+      (err_code = 0#u8 → r.2.2 = 0#u8 →
+        evalOps old_bytes.val (ops.val.drop idx.val) out.val pos.val = some (r.1.val, r.2.1.val)) ∧
+      (err_code = 0#u8 → r.2.2 ≠ 0#u8 →
+        evalOps old_bytes.val (ops.val.drop idx.val) out.val pos.val = none) ⦄ := by
   unfold delta.apply_ops_bytes_loop
   apply loop.spec_decr_nat
     (measure := fun (_, _, _, cur_idx) => ops.length - cur_idx.val)
-    (inv := fun (cur_out, cur_pos, _, cur_idx) =>
+    (inv := fun (cur_out, cur_pos, cur_err, cur_idx) =>
+      cur_err.val ≤ 5 ∧
       cur_idx.val ≤ ops.length ∧
       cur_pos.val ≤ old_bytes.length ∧
-      cur_out.length ≤ 64 * 1024 * 1024)
-  · intro ⟨cur_out, cur_pos, cur_err, cur_idx⟩ ⟨hcur_idx, hcur_pos, hcur_out⟩
+      cur_out.length ≤ 64 * 1024 * 1024 ∧
+      (err_code = 0#u8 →
+        if cur_err = 0#u8 then
+          evalOps old_bytes.val (ops.val.drop idx.val) out.val pos.val =
+            evalOps old_bytes.val (ops.val.drop cur_idx.val) cur_out.val cur_pos.val
+        else
+          evalOps old_bytes.val (ops.val.drop idx.val) out.val pos.val = none))
+  · intro ⟨cur_out, cur_pos, cur_err, cur_idx⟩ ⟨hcur_err, hcur_idx, hcur_pos, hcur_out, hcur_eval⟩
     unfold delta.apply_ops_bytes_loop.body
-    step*
-  · exact ⟨hidx, hpos, hout⟩
+    step as ⟨opslen, hopslen⟩
+    by_cases hlt : cur_idx < opslen
+    · have hlt_nat : cur_idx.val < ops.length := by scalar_tac
+      simp only [hlt, ↓reduceIte]
+      by_cases herr : cur_err = 0#u8
+      · simp only [herr, ↓reduceIte]
+        have hstr_cur := hstrs cur_idx.val hlt_nat
+        step as ⟨eo, _, heo⟩
+        step as ⟨err_code1, out1, pos1, hres_err, hres_out, hres_pos, hres_ok, hres_fail⟩
+        step as ⟨idx1, hidx1⟩
+        refine ⟨hres_err, by omega, hres_pos, hres_out, ?_, by omega⟩
+        intro he0
+        have heval := hcur_eval he0
+        simp only [herr, ↓reduceIte] at heval
+        have hcur_lt : cur_idx.val < ops.val.length := by
+          have : ops.val.length = ops.length := rfl; omega
+        have hdrop : ops.val.drop cur_idx.val =
+            ops.val[cur_idx.val]'hcur_lt :: ops.val.drop (cur_idx.val + 1) :=
+          List.drop_eq_getElem_cons hcur_lt
+        rw [heval, hdrop, ← heo]
+        by_cases herr1 : err_code1 = 0#u8
+        · simp only [herr1, ↓reduceIte]
+          rw [evalOps, hres_ok herr1, hidx1]
+        · simp only [herr1, ↓reduceIte]
+          rw [evalOps, hres_fail herr1]
+      · simp only [herr, ↓reduceIte]
+        apply (WP.spec_ok _).mpr
+        refine ⟨hcur_err, hcur_out, hcur_pos, fun _ h0 => (herr h0).elim, fun he0 _ => ?_⟩
+        have heval := hcur_eval he0
+        simp only [herr, ↓reduceIte] at heval
+        exact heval
+    · simp only [hlt, ↓reduceIte]
+      have heq : cur_idx.val = ops.length := by scalar_tac
+      have hnil : ops.val.drop cur_idx.val = [] :=
+        List.drop_eq_nil_of_le (by simpa [Slice.length] using heq.ge)
+      apply (WP.spec_ok _).mpr
+      refine ⟨hcur_err, hcur_out, hcur_pos, fun he0 h0 => ?_, fun he0 hne => ?_⟩
+      · have heval := hcur_eval he0
+        rw [if_pos h0, hnil, evalOps] at heval
+        exact heval
+      · have heval := hcur_eval he0
+        rw [if_neg hne] at heval
+        exact heval
+  · exact ⟨herr_le, hidx, hpos, hout, fun he0 => by simp [he0]⟩
 
-/-- Theorem 9 (extracted Rust `delta::apply_ops_bytes` end-to-end safety + anti-zip-bomb):
-    For ANY source bytes and ANY arbitrary-length `ops` slice (including adversarial `usize::MAX`
-    offsets), `apply_ops_bytes` NEVER panics, NEVER overflows, NEVER slices out of bounds,
-    and every `Ok out` satisfies `out.length ≤ 64 MiB`. -/
-theorem apply_ops_bytes_never_panics_and_bounded
+private theorem u8_eq_of_val_eq_early {x y : Std.U8} (h : x.val = y.val) : x = y := by
+  cases x; cases y; congr; apply BitVec.eq_of_toNat_eq; exact h
+
+/-- BIG THEOREM 1 (ACTUAL extracted Rust `delta::apply_ops_bytes` — End-to-End Byte-Exact Functional
+    Correctness + 64 MiB Anti-Zip-Bomb Security):
+    For ANY source bytes `old_bytes` and ANY arbitrary-length edit script `ops`:
+    1. `apply_ops_bytes` NEVER panics, NEVER overflows, and NEVER indexes out of bounds.
+    2. Every `Ok out` satisfies `out.length ≤ 64 MiB` AND `out.val` equals the exact mathematical
+       reconstruction `evalOps old_bytes ops [] 0` covering the entire source (`pos = old_bytes.length`).
+    3. Every `Err _` corresponds strictly to either an invalid/oversized op (`evalOps = none`) or
+       incomplete source coverage (`pos ≠ old_bytes.length`). -/
+theorem apply_ops_bytes_functional_correctness_and_bounded
     (old_bytes : Slice Std.U8) (ops : Slice delta.EditOp)
     (hstrs : ∀ (j : Nat) (hj : j < ops.length),
       match ops.val[j]'(by simpa [Slice.length] using hj) with
       | delta.EditOp.Insert s => (_root_.String.toUTF8 s).size ≤ Std.Usize.max
       | _ => True) :
     delta.apply_ops_bytes old_bytes ops ⦃ r =>
-      ∀ out, r = core.result.Result.Ok out → out.length ≤ 64 * 1024 * 1024 ⦄ := by
+      (∀ out, r = core.result.Result.Ok out →
+        out.length ≤ 64 * 1024 * 1024 ∧
+        evalOps old_bytes.val ops.val [] 0 = some (out.val, old_bytes.length)) ∧
+      (∀ msg, r = core.result.Result.Err msg →
+        ∀ out, evalOps old_bytes.val ops.val [] 0 ≠ some (out, old_bytes.length)) ⦄ := by
   unfold delta.apply_ops_bytes
-  step*
-  by_cases hcap : i < i1
-  · simp only [hcap, ↓reduceIte]
-    step*
-  · simp only [hcap, ↓reduceIte]
-    step*
+  step as ⟨olen, holen⟩
+  step as ⟨cap64, hcap64⟩
+  have hrun_after_cap : ∀ (cap : Std.Usize),
+      (do
+        let out ← alloc.vec.Vec.with_capacity Std.U8 cap
+        let (out1, pos, err_code) ← delta.apply_ops_bytes_loop old_bytes ops out 0#usize 0#u8 0#usize
+        if err_code = 1#u8 then ok (core.result.Result.Err (toStr "delta Equal offset overflow"))
+        else if err_code = 2#u8 then ok (core.result.Result.Err (toStr "delta Equal out of bounds"))
+        else if err_code = 3#u8 then ok (core.result.Result.Err (toStr "reconstructed file exceeds maximum allowed size"))
+        else if err_code = 4#u8 then ok (core.result.Result.Err (toStr "delta Delete offset overflow"))
+        else if err_code = 5#u8 then ok (core.result.Result.Err (toStr "delta Delete out of bounds"))
+        else
+          let i2 ← core.slice.Slice.len old_bytes
+          if pos != i2 then ok (core.result.Result.Err (toStr "delta did not cover full source"))
+          else ok (core.result.Result.Ok out1))
+      ⦃ r =>
+        (∀ out, r = core.result.Result.Ok out →
+          out.length ≤ 64 * 1024 * 1024 ∧
+          evalOps old_bytes.val ops.val [] 0 = some (out.val, old_bytes.length)) ∧
+        (∀ msg, r = core.result.Result.Err msg →
+          ∀ out, evalOps old_bytes.val ops.val [] 0 ≠ some (out, old_bytes.length)) ⦄ := by
+    intro cap
+    step as ⟨out0, hout0_len, hout0_val⟩
+    step as ⟨out1, pos, err_code, herr_le, hout1_cap, hpos_le, hloop_ok, hloop_fail⟩
+    have hfail_case : err_code ≠ 0#u8 →
+        ∀ out, evalOps old_bytes.val ops.val [] 0 ≠ some (out, old_bytes.length) := by
+      intro hne out hev
+      have hnone := hloop_fail hne
+      simp only [List.drop_zero, hout0_val] at hnone
+      rw [hnone] at hev; cases hev
+    by_cases h1 : err_code = 1#u8
+    · simp only [h1, ↓reduceIte]; apply (WP.spec_ok _).mpr; exact ⟨fun _ h => (by cases h), fun _ _ => hfail_case (by scalar_tac)⟩
+    · simp only [h1, ↓reduceIte]
+      by_cases h2 : err_code = 2#u8
+      · simp only [h2, ↓reduceIte]; apply (WP.spec_ok _).mpr; exact ⟨fun _ h => (by cases h), fun _ _ => hfail_case (by scalar_tac)⟩
+      · simp only [h2, ↓reduceIte]
+        by_cases h3 : err_code = 3#u8
+        · simp only [h3, ↓reduceIte]; apply (WP.spec_ok _).mpr; exact ⟨fun _ h => (by cases h), fun _ _ => hfail_case (by scalar_tac)⟩
+        · simp only [h3, ↓reduceIte]
+          by_cases h4 : err_code = 4#u8
+          · simp only [h4, ↓reduceIte]; apply (WP.spec_ok _).mpr; exact ⟨fun _ h => (by cases h), fun _ _ => hfail_case (by scalar_tac)⟩
+          · simp only [h4, ↓reduceIte]
+            by_cases h5 : err_code = 5#u8
+            · simp only [h5, ↓reduceIte]; apply (WP.spec_ok _).mpr; exact ⟨fun _ h => (by cases h), fun _ _ => hfail_case (by scalar_tac)⟩
+            · simp only [h5, ↓reduceIte]
+              have herr0 : err_code = 0#u8 := by
+                apply u8_eq_of_val_eq_early
+                have : err_code.val ≠ 1 ∧ err_code.val ≠ 2 ∧ err_code.val ≠ 3 ∧
+                       err_code.val ≠ 4 ∧ err_code.val ≠ 5 := by
+                  refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> intro hv
+                  · exact h1 (u8_eq_of_val_eq_early hv)
+                  · exact h2 (u8_eq_of_val_eq_early hv)
+                  · exact h3 (u8_eq_of_val_eq_early hv)
+                  · exact h4 (u8_eq_of_val_eq_early hv)
+                  · exact h5 (u8_eq_of_val_eq_early hv)
+                have h0v : (0#u8 : Std.U8).val = 0 := rfl
+                omega
+              have hsome := hloop_ok herr0
+              simp only [List.drop_zero, hout0_val] at hsome
+              step as ⟨olen2, holen2⟩
+              by_cases hpne : (pos != olen2) = true
+              · simp only [hpne, ↓reduceIte]
+                apply (WP.spec_ok _).mpr
+                refine ⟨fun _ h => (by cases h), fun _ _ out hev => ?_⟩
+                rw [hsome] at hev
+                have hpeq : pos.val = old_bytes.length := (Prod.mk.inj (Option.some.inj hev)).2
+                have hne : pos.val ≠ olen2.val := by simpa [bne_iff_ne] using hpne
+                omega
+              · simp only [hpne, Bool.false_eq_true, ↓reduceIte]
+                apply (WP.spec_ok _).mpr
+                refine ⟨fun out hok => ?_, fun _ h => (by cases h)⟩
+                have hout_eq : out1 = out := core.result.Result.Ok.inj hok
+                subst hout_eq
+                have hpeq : pos.val = old_bytes.length := by
+                  have : pos.val = olen2.val := by simpa [bne_iff_ne] using hpne
+                  omega
+                exact ⟨hout1_cap, by simpa [hpeq] using hsome⟩
+  by_cases hlt : olen < cap64
+  · simp only [hlt, ↓reduceIte, bind_ok]; exact hrun_after_cap olen
+  · simp only [hlt, ↓reduceIte, bind_ok]; exact hrun_after_cap cap64
 
 -- =========================================================================
 -- 5. ACTUAL Extracted Rust `aead::write_len_prefixed` — Exact Spec & Injectivity

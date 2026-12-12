@@ -6,11 +6,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 use crate::aead::{
-    aead_decrypt, aead_encrypt, derive_archive_key, hash_len_prefixed, write_len_prefixed,
-    AES_KEY_SIZE, NONCE_SIZE,
+    aead_decrypt, aead_encrypt, hash_len_prefixed, write_len_prefixed, AES_KEY_SIZE, NONCE_SIZE,
 };
-
-const HEADER_SIZE: usize = 8 + NONCE_SIZE;
 
 mod b64url {
     use super::*;
@@ -48,12 +45,16 @@ pub struct EpochMeta {
     pub plaintext: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub welcomed_member_id: Option<String>,
+    /// Snapshot of `refs/mlsgit/collab/*` tip OIDs at this epoch boundary (anchors pre-removal envelopes).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub collab_checkpoints: BTreeMap<String, String>,
     #[serde(with = "b64url")]
     pub sig: Vec<u8>,
 }
 
 impl EpochMeta {
-    /// Canonical SHA-256 signing payload binding epoch metadata, roster, policy, commit.mls, and prev_key.enc.
+    /// Canonical SHA-256 signing payload binding epoch metadata, roster, policy, collab checkpoints, commit.mls, and prev_key.enc.
+    #[allow(clippy::too_many_arguments)]
     pub fn signing_payload(
         group_id: &[u8],
         epoch: u64,
@@ -63,11 +64,12 @@ impl EpochMeta {
         roster: &[ArchivedMember],
         plaintext: &[String],
         welcomed_member_id: Option<&str>,
+        collab_checkpoints: &BTreeMap<String, String>,
         commit_mls: &[u8],
         prev_key_enc: &[u8],
     ) -> [u8; 32] {
         let mut h = Sha256::new();
-        h.update(b"mlsgit-epoch-meta-v1");
+        h.update(b"mlsgit-epoch-meta-v2");
         hash_len_prefixed(&mut h, group_id);
         h.update(epoch.to_be_bytes());
         hash_len_prefixed(&mut h, prev_auth);
@@ -86,6 +88,11 @@ impl EpochMeta {
             hash_len_prefixed(&mut h, p.as_bytes());
         }
         hash_len_prefixed(&mut h, welcomed_member_id.unwrap_or("").as_bytes());
+        h.update((collab_checkpoints.len() as u32).to_be_bytes());
+        for (ref_name, oid) in collab_checkpoints {
+            hash_len_prefixed(&mut h, ref_name.as_bytes());
+            hash_len_prefixed(&mut h, oid.as_bytes());
+        }
         h.update(Sha256::digest(commit_mls));
         h.update(Sha256::digest(prev_key_enc));
         h.finalize().into()
@@ -144,29 +151,12 @@ pub fn unwrap_prev_epoch_secret(
     aead_decrypt(&key, &data[..NONCE_SIZE], &data[NONCE_SIZE..], &aad)
 }
 
-/// Resolved in-memory archive of verified epoch secrets, authenticators, and per-epoch rosters.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Resolved in-memory table of verified epoch secrets and per-epoch authenticated rosters
+/// (reconstructed strictly from the immutable `refs/mlsgit/epoch` chain + `prev_key.enc` ladder).
+#[derive(Debug, Clone, Default)]
 pub struct EpochKeyArchive {
-    #[serde(with = "b64_map")]
     secrets: BTreeMap<u64, Vec<u8>>,
-    #[serde(default)]
     rosters: BTreeMap<u64, Vec<ArchivedMember>>,
-    #[serde(default, with = "b64_map")]
-    tree_hashes: BTreeMap<u64, Vec<u8>>,
-}
-
-mod b64_map {
-    use super::*;
-    pub fn serialize<S: Serializer>(m: &BTreeMap<u64, Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
-        let encoded: BTreeMap<u64, String> = m.iter().map(|(&k, v)| (k, B64URL.encode(v))).collect();
-        encoded.serialize(s)
-    }
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<u64, Vec<u8>>, D::Error> {
-        BTreeMap::<u64, String>::deserialize(d)?
-            .into_iter()
-            .map(|(k, v)| Ok((k, B64URL.decode(v).map_err(serde::de::Error::custom)?)))
-            .collect()
-    }
 }
 
 impl EpochKeyArchive {
@@ -185,85 +175,11 @@ impl EpochKeyArchive {
         self.rosters.insert(epoch, members);
     }
 
-    pub fn insert_tree_hash(&mut self, epoch: u64, tree_hash: Vec<u8>) {
-        self.tree_hashes.insert(epoch, tree_hash);
-    }
-
     pub fn get(&self, epoch: u64) -> Option<&[u8]> {
         self.secrets.get(&epoch).map(Vec::as_slice)
     }
 
-    pub fn has_roster(&self, epoch: u64) -> bool {
-        self.rosters.contains_key(&epoch)
-    }
-
     pub fn roster_member(&self, epoch: u64, member_id: &str) -> Option<&ArchivedMember> {
         self.rosters.get(&epoch)?.iter().find(|m| m.member_id == member_id)
-    }
-
-    pub fn epochs(&self) -> Vec<u64> {
-        self.secrets.keys().copied().collect()
-    }
-
-    /// Read the epoch number from the 8-byte header without decrypting (panic-free, Lean-verified).
-    pub fn header_epoch_checked(data: &[u8]) -> Result<u64, &'static str> {
-        if data.len() < HEADER_SIZE {
-            return Err("epoch_keys.enc is too short");
-        }
-        Ok(u64::from_be_bytes(data[..8].try_into().unwrap()))
-    }
-
-    pub fn header_epoch(data: &[u8]) -> anyhow::Result<u64> {
-        Self::header_epoch_checked(data).map_err(|e| anyhow::anyhow!(e))
-    }
-
-    fn aad(group_id: &[u8], current_epoch: u64) -> Vec<u8> {
-        let mut out = Vec::with_capacity(21 + group_id.len() + 8);
-        out.extend_from_slice(b"mlsgit-archive-v1");
-        write_len_prefixed(&mut out, group_id);
-        out.extend_from_slice(&current_epoch.to_be_bytes());
-        out
-    }
-
-    /// Encrypt as: current_epoch(u64 BE) || nonce(12B) || AES-256-GCM(key, AAD, JSON).
-    pub fn encrypt(
-        &self,
-        group_id: &[u8],
-        current_epoch: u64,
-        current_secret: &[u8],
-    ) -> anyhow::Result<Vec<u8>> {
-        let key = derive_archive_key(current_secret, group_id, current_epoch);
-        let (nonce, ct) =
-            aead_encrypt(&key, &serde_json::to_vec(self)?, &Self::aad(group_id, current_epoch))?;
-        let mut out = Vec::with_capacity(HEADER_SIZE + ct.len());
-        out.extend_from_slice(&current_epoch.to_be_bytes());
-        out.extend_from_slice(&nonce);
-        out.extend_from_slice(&ct);
-        Ok(out)
-    }
-
-    /// Decrypt an archive using the caller's epoch secret for `expected_epoch`.
-    pub fn decrypt(
-        data: &[u8],
-        group_id: &[u8],
-        expected_epoch: u64,
-        epoch_secret: &[u8],
-    ) -> anyhow::Result<Self> {
-        let header_epoch = Self::header_epoch(data)?;
-        if header_epoch != expected_epoch {
-            anyhow::bail!(
-                "epoch_keys.enc is at epoch {}, local MLS state is at epoch {} (run `mlsgit sync`)",
-                header_epoch,
-                expected_epoch
-            );
-        }
-        let key = derive_archive_key(epoch_secret, group_id, header_epoch);
-        let pt = aead_decrypt(
-            &key,
-            &data[8..HEADER_SIZE],
-            &data[HEADER_SIZE..],
-            &Self::aad(group_id, header_epoch),
-        )?;
-        Ok(serde_json::from_slice::<Self>(&pt)?)
     }
 }

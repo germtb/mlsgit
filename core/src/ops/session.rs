@@ -354,8 +354,6 @@ pub fn backup(root: &Path, show_key: bool) -> anyhow::Result<()> {
                 keychain_account: String::new(),
                 evicted_at_epoch: None,
                 max_verified_epoch: new_epoch,
-                verified_history_epoch: 0,
-                verified_history_hash: String::new(),
             },
             storage_key_hex: hex_encode(&rec_storage_key[..]),
             sqlite_b64: B64.encode(&sqlite_bytes),
@@ -373,6 +371,7 @@ pub fn backup(root: &Path, show_key: bool) -> anyhow::Result<()> {
             welcomed_member_id: None,
             plaintext_override: None,
             recovery_entry: Some((rec_id.clone(), blob)),
+            new_public_key: None,
             extra: (),
         })
     });
@@ -465,6 +464,8 @@ struct BoxEnvelope {
     sender_id: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pad: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prev: Option<String>,
     nonce: String,
     ct: String,
     sig: String,
@@ -477,6 +478,8 @@ pub struct UnboxedMessage {
     pub sender_active: bool,
     pub epoch: u64,
     pub context: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prev: Option<String>,
     pub plaintext_b64: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plaintext: Option<String>,
@@ -516,8 +519,15 @@ fn unpad_box_plaintext(padded: &[u8]) -> anyhow::Result<Vec<u8>> {
     Ok(padded[4..end].to_vec())
 }
 
-fn box_aad(group_id: &[u8], epoch: u64, context: &str, sender_id: &str, pad: bool) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(33 + group_id.len() + context.len() + sender_id.len());
+fn box_aad(
+    group_id: &[u8],
+    epoch: u64,
+    context: &str,
+    sender_id: &str,
+    pad: bool,
+    prev: Option<&str>,
+) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(48 + group_id.len() + context.len() + sender_id.len());
     aad.extend_from_slice(b"mlsgit-box-v1");
     write_len_prefixed(&mut aad, group_id);
     aad.extend_from_slice(&epoch.to_be_bytes());
@@ -525,6 +535,9 @@ fn box_aad(group_id: &[u8], epoch: u64, context: &str, sender_id: &str, pad: boo
     write_len_prefixed(&mut aad, sender_id.as_bytes());
     if pad {
         aad.push(1);
+    }
+    if let Some(p) = prev {
+        write_len_prefixed(&mut aad, p.as_bytes());
     }
     aad
 }
@@ -555,8 +568,17 @@ pub fn validate_box_envelope(bytes: &[u8], expected_group_id: &str) -> anyhow::R
 }
 
 /// Encrypt and sign arbitrary payload bytes with the current MLS epoch secret + member Ed25519 leaf key.
-/// Auto-syncs newer commits from `origin/<main>` / `<main>` via `filter::load_context` before sealing.
 pub fn box_message(root: &Path, context: &str, plaintext: &[u8]) -> anyhow::Result<String> {
+    box_message_chained(root, context, None, plaintext)
+}
+
+/// Encrypt and sign arbitrary payload bytes with optional `prev` stream-chaining hash (binds stream order in AAD+sig).
+pub fn box_message_chained(
+    root: &Path,
+    context: &str,
+    prev: Option<&str>,
+    plaintext: &[u8],
+) -> anyhow::Result<String> {
     let paths = MlsGitPaths::new(root);
     let ctx = crate::filter::load_context(&paths)?;
     if let Some(ev_ep) = ctx.evicted_at {
@@ -566,7 +588,7 @@ pub fn box_message(root: &Path, context: &str, plaintext: &[u8]) -> anyhow::Resu
     let keys = mls::load_signing_keys(&st.provider, &st.identity.public_key_bytes()?)?;
 
     let key = derive_box_key(&ctx.epoch_secret, &ctx.group_id, context, ctx.epoch);
-    let aad = box_aad(&ctx.group_id, ctx.epoch, context, &st.identity.member_id, true);
+    let aad = box_aad(&ctx.group_id, ctx.epoch, context, &st.identity.member_id, true, prev);
     let padded = Zeroizing::new(pad_box_plaintext(plaintext)?);
     let (nonce, ct) = aead_encrypt(&key, &padded, &aad)?;
     let sig = mls::sign_bytes(&keys, &box_sig_payload(&aad, &nonce, &ct))?;
@@ -578,6 +600,7 @@ pub fn box_message(root: &Path, context: &str, plaintext: &[u8]) -> anyhow::Resu
         context: context.to_string(),
         sender_id: st.identity.member_id,
         pad: true,
+        prev: prev.map(ToString::to_string),
         nonce: B64.encode(nonce),
         ct: B64.encode(&ct),
         sig: B64.encode(&sig),
@@ -624,18 +647,35 @@ pub fn unbox_message(
                     env.epoch
                 )
             })?;
-    if !sender_active && !allow_removed {
-        anyhow::bail!(
-            "sender '{}' ({}) was removed from the MLS group; pass --allow-removed to accept historical pre-removal envelopes",
-            sender_name,
-            env.sender_id
-        );
+    if !sender_active {
+        if !allow_removed {
+            anyhow::bail!(
+                "sender '{}' ({}) was removed from the MLS group; pass --allow-removed to accept historical pre-removal envelopes",
+                sender_name,
+                env.sender_id
+            );
+        }
+        // If `refs/mlsgit/collab/<sender_id>` was checkpointed at removal, require membership in that checkpoint.
+        epoch_log::verify_removed_box_checkpoint(
+            root,
+            &ctx.group_id,
+            &env.sender_id,
+            env.epoch,
+            envelope_bytes,
+        )?;
     }
 
     let nonce = B64.decode(&env.nonce)?;
     let ct = B64.decode(&env.ct)?;
     let sig = B64.decode(&env.sig)?;
-    let aad = box_aad(&ctx.group_id, env.epoch, &env.context, &env.sender_id, env.pad);
+    let aad = box_aad(
+        &ctx.group_id,
+        env.epoch,
+        &env.context,
+        &env.sender_id,
+        env.pad,
+        env.prev.as_deref(),
+    );
     if !verify_ed25519(&sender_sig_key, &box_sig_payload(&aad, &nonce, &ct), &sig)? {
         anyhow::bail!("envelope Ed25519 signature verification FAILED");
     }
@@ -663,6 +703,7 @@ pub fn unbox_message(
         sender_active,
         epoch: env.epoch,
         context: env.context,
+        prev: env.prev,
         plaintext_b64: B64.encode(&raw),
         plaintext,
         raw_plaintext: raw,

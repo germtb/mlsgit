@@ -568,10 +568,11 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
                 signature_key: m.signature_key,
             })
             .collect();
+        let empty_cp = std::collections::BTreeMap::new();
         let sig0 = mlsgit_core::mls::sign_bytes(
             &mal_keys,
             &mlsgit_core::archive::EpochMeta::signing_payload(
-                &gid, 0, &[], &auth0, &mal_id, &r0, &[], None, &[], &[],
+                &gid, 0, &[], &auth0, &mal_id, &r0, &[], None, &empty_cp, &[], &[],
             ),
         )
         .unwrap();
@@ -585,6 +586,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
             roster: r0,
             plaintext: vec![],
             welcomed_member_id: None,
+            collab_checkpoints: empty_cp.clone(),
             sig: sig0,
         };
         let c0 = mlsgit_core::epoch_log::write_epoch_commit(&carol, None, &m0, None, None, None, None).unwrap();
@@ -606,7 +608,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
         let sig1 = mlsgit_core::mls::sign_bytes(
             &mal_keys,
             &mlsgit_core::archive::EpochMeta::signing_payload(
-                &gid, 1, &auth0, &auth1, &mal_id, &r1, &[], None, &cm1, &pk1,
+                &gid, 1, &auth0, &auth1, &mal_id, &r1, &[], None, &empty_cp, &cm1, &pk1,
             ),
         )
         .unwrap();
@@ -620,6 +622,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
             roster: r1,
             plaintext: vec![],
             welcomed_member_id: None,
+            collab_checkpoints: empty_cp.clone(),
             sig: sig1,
         };
         let c1 = mlsgit_core::epoch_log::write_epoch_commit(&carol, Some(&c0), &m1, Some(&cm1), None, Some(&pk1), None).unwrap();
@@ -641,7 +644,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
         let sig2 = mlsgit_core::mls::sign_bytes(
             &mal_keys,
             &mlsgit_core::archive::EpochMeta::signing_payload(
-                &gid, 2, &auth1, &auth2, &mal_id, &r2, &[], Some(&carol_id), &cm2, &pk2,
+                &gid, 2, &auth1, &auth2, &mal_id, &r2, &[], Some(&carol_id), &empty_cp, &cm2, &pk2,
             ),
         )
         .unwrap();
@@ -655,6 +658,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
             roster: r2,
             plaintext: vec![],
             welcomed_member_id: Some(carol_id.clone()),
+            collab_checkpoints: empty_cp,
             sig: sig2,
         };
         let _c2 = mlsgit_core::epoch_log::write_epoch_commit(&carol, Some(&c1), &m2, Some(&cm2), Some(&rogue_welcome), Some(&pk2), None).unwrap();
@@ -760,14 +764,10 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
     git(&alice, &["reset", "--hard", "HEAD"]);
     let _ = std::fs::remove_file(alice.join(".mlsgit/secrets.txt"));
 
-    // 2. Overly broad `plaintext` globs (`src/*`, `*/*`) MUST be rejected!
-    let cfg_path = alice.join(".mlsgit/config.toml");
-    let orig_cfg = std::fs::read_to_string(&cfg_path).unwrap();
+    // 2. Overly broad `plaintext` globs (`src/*`, `*/*`) MUST be rejected on `mlsgit plaintext`!
     for bad in ["src/*", "*/*", "*/audit.yml"] {
-        std::fs::write(&cfg_path, format!("{orig_cfg}plaintext = [\"{bad}\"]\n")).unwrap();
-        assert!(mlsgit_try(&alice, &["verify"]).is_err(), "broad glob '{bad}' must be rejected");
+        assert!(mlsgit_try(&alice, &["plaintext", bad]).is_err(), "broad glob '{bad}' must be rejected");
     }
-    std::fs::write(&cfg_path, &orig_cfg).unwrap();
 
     // 3. Cross-branch SGitChar delta splicing MUST fail closed on delta hash chain!
     let sec = vec![0x42u8; 32];

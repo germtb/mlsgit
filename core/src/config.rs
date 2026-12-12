@@ -14,9 +14,6 @@ pub struct RepoConfig {
     pub group_id: String,
     pub cipher_suite: u16,
     pub compaction_threshold: usize,
-    /// Explicit opt-in plaintext path patterns (e.g. `[".github/workflows/*.yml"]`), Merkle-sealed in commits.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub plaintext: Vec<String>,
 }
 
 impl RepoConfig {
@@ -26,7 +23,6 @@ impl RepoConfig {
             group_id: B64.encode(group_id_bytes),
             cipher_suite: MLS_CIPHERSUITE_ID,
             compaction_threshold: DEFAULT_COMPACTION_THRESHOLD,
-            plaintext: Vec::new(),
         }
     }
 
@@ -35,26 +31,16 @@ impl RepoConfig {
     }
 
     pub fn read(path: &Path) -> anyhow::Result<Self> {
-        let cfg: Self = toml::from_str(&std::fs::read_to_string(path)?)?;
-        cfg.validate_plaintext_patterns()?;
-        Ok(cfg)
+        Ok(toml::from_str(&std::fs::read_to_string(path)?)?)
     }
 
     pub fn parse_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
-        let cfg: Self = toml::from_str(std::str::from_utf8(bytes)?)?;
-        cfg.validate_plaintext_patterns()?;
-        Ok(cfg)
+        Ok(toml::from_str(std::str::from_utf8(bytes)?)?)
     }
 
     pub fn write(&self, path: &Path) -> anyhow::Result<()> {
-        self.validate_plaintext_patterns()?;
         std::fs::write(path, toml::to_string_pretty(self)?)?;
         Ok(())
-    }
-
-    /// Reject unsafe catch-all or traversal patterns in `plaintext = [...]`.
-    pub fn validate_plaintext_patterns(&self) -> anyhow::Result<()> {
-        Self::validate_patterns(&self.plaintext)
     }
 
     pub fn validate_patterns(patterns: &[String]) -> anyhow::Result<()> {
@@ -89,11 +75,6 @@ impl RepoConfig {
     /// True if `path` matches any validated pattern in `patterns`.
     pub fn matches_any_pattern(patterns: &[String], path: &str) -> bool {
         patterns.iter().any(|pat| match_path_pattern(pat, path))
-    }
-
-    /// True if `path` matches an explicit entry in `.mlsgit/config.toml`'s `plaintext = [...]`.
-    pub fn is_plaintext_allowed(&self, path: &str) -> bool {
-        Self::matches_any_pattern(&self.plaintext, path)
     }
 }
 
@@ -142,10 +123,6 @@ pub struct LocalIdentity {
     pub evicted_at_epoch: Option<u64>,
     #[serde(default)]
     pub max_verified_epoch: u64,
-    #[serde(default)]
-    pub verified_history_epoch: u64,
-    #[serde(default)]
-    pub verified_history_hash: String,
 }
 
 impl LocalIdentity {

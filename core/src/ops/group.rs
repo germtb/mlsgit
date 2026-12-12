@@ -45,6 +45,7 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
     config.write(&paths.config_toml())?;
 
     // Write genesis control-plane commit C_0 on `refs/mlsgit/epoch`.
+    let empty_cp = std::collections::BTreeMap::new();
     let sig_payload = EpochMeta::signing_payload(
         &group_id,
         epoch,
@@ -54,6 +55,7 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
         &roster,
         &[],
         None,
+        &empty_cp,
         &[],
         &[],
     );
@@ -68,6 +70,7 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
         roster,
         plaintext: Vec::new(),
         welcomed_member_id: None,
+        collab_checkpoints: empty_cp,
         sig,
     };
     epoch_log::write_epoch_commit(root, None, &genesis_meta, None, None, None, None)?;
@@ -80,8 +83,6 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
         keychain_account,
         evicted_at_epoch: None,
         max_verified_epoch: epoch,
-        verified_history_epoch: epoch,
-        verified_history_hash: String::new(),
     }
     .write(&paths.identity_toml())?;
 
@@ -203,8 +204,6 @@ fn join_phase1(root: &Path, paths: &MlsGitPaths, name: &str) -> anyhow::Result<(
         keychain_account,
         evicted_at_epoch: None,
         max_verified_epoch: 0,
-        verified_history_epoch: 0,
-        verified_history_hash: String::new(),
     }
     .write(&paths.identity_toml())?;
 
@@ -369,6 +368,7 @@ pub fn welcome(root: &Path, member_id: &str, expect_fp: Option<&str>) -> anyhow:
                 welcomed_member_id: Some(mid),
                 plaintext_override: None,
                 recovery_entry: None,
+                new_public_key: None,
                 extra: (),
             })
         })?;
@@ -402,6 +402,7 @@ pub fn remove(root: &Path, member_id: &str, reencrypt: bool) -> anyhow::Result<(
                 welcomed_member_id: None,
                 plaintext_override: None,
                 recovery_entry: None,
+                new_public_key: None,
                 extra: target.name,
             })
         })?;
@@ -414,11 +415,19 @@ pub fn remove(root: &Path, member_id: &str, reencrypt: bool) -> anyhow::Result<(
     Ok(())
 }
 
-/// Rotate caller's own MLS leaf keypair (PCS) on `refs/mlsgit/epoch`.
+/// Rotate BOTH the caller's HPKE leaf encryption key AND Ed25519 signing keypair (full PCS) on `refs/mlsgit/epoch`.
 pub fn update(root: &Path) -> anyhow::Result<()> {
-    let (new_epoch, _, _, _, _) =
+    let paths = MlsGitPaths::new(root);
+    let identity = LocalIdentity::read(&paths.identity_toml())?;
+    let cred = MemberCredential {
+        member_id: identity.member_id,
+        name: identity.name,
+    };
+    let (new_epoch, _, _, _, new_fp) =
         super::advance_epoch(root, false, |provider, group, keys, _, _| {
-            let (commit_mls, new_epoch) = mls::self_update(provider, group, keys)?;
+            let (commit_mls, new_epoch, new_pub) =
+                mls::self_update_with_new_signer(provider, group, keys, &cred)?;
+            let fp = short_fingerprint(&new_pub);
             Ok(EpochMutation {
                 commit_mls,
                 new_epoch,
@@ -426,11 +435,13 @@ pub fn update(root: &Path) -> anyhow::Result<()> {
                 welcomed_member_id: None,
                 plaintext_override: None,
                 recovery_entry: None,
-                extra: (),
+                new_public_key: Some(new_pub),
+                extra: fp,
             })
         })?;
-    println!("Rotated leaf keypair");
-    println!("  New epoch: {}", new_epoch);
+    println!("Rotated HPKE leaf key and Ed25519 signing key (full PCS)");
+    println!("  New epoch:   {}", new_epoch);
+    println!("  New key fp:  {}", new_fp);
     Ok(())
 }
 
@@ -447,6 +458,7 @@ pub fn set_plaintext(root: &Path, patterns: Vec<String>) -> anyhow::Result<()> {
                 welcomed_member_id: None,
                 plaintext_override: Some(patterns.clone()),
                 recovery_entry: None,
+                new_public_key: None,
                 extra: (),
             })
         })?;

@@ -168,7 +168,6 @@ fn resolve_evicted_archive(
     let mut cur_secret = mls::export_epoch_secret(provider, group)?;
     let mut archive = EpochKeyArchive::with_secret(local_ep, cur_secret.clone());
     archive.insert_roster(local_ep, local_meta.roster.clone());
-    archive.insert_tree_hash(local_ep, local_meta.epoch_authenticator.clone());
 
     for e in (1..=local_ep as usize).rev() {
         let (oid_e, meta_e) = &chain[e];
@@ -183,7 +182,6 @@ fn resolve_evicted_archive(
         )?;
         archive.insert(meta_prev.epoch, cur_secret.clone());
         archive.insert_roster(meta_prev.epoch, meta_prev.roster.clone());
-        archive.insert_tree_hash(meta_prev.epoch, meta_prev.epoch_authenticator.clone());
     }
     Ok((archive, local_meta.plaintext.clone()))
 }

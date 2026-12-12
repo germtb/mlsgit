@@ -52,6 +52,9 @@ enum Commands {
         /// Domain separation context (e.g. `pr-comment-v1`)
         #[arg(long, default_value = "default")]
         context: String,
+        /// Optional previous envelope hash for ordered stream chaining
+        #[arg(long)]
+        prev: Option<String>,
     },
     /// Verify sender signature against the MLS roster and decrypt a `box` envelope from stdin
     Unbox {
@@ -183,10 +186,18 @@ fn main() -> anyhow::Result<()> {
         Commands::Restore { recovery_key } => {
             mlsgit_core::ops::session::restore(&root, recovery_key.as_deref())
         }
-        Commands::Box { context } => {
+        Commands::Box { context, prev } => {
             let mut buf = Vec::new();
             std::io::stdin().read_to_end(&mut buf)?;
-            println!("{}", mlsgit_core::ops::session::box_message(&root, &context, &buf)?);
+            println!(
+                "{}",
+                mlsgit_core::ops::session::box_message_chained(
+                    &root,
+                    &context,
+                    prev.as_deref(),
+                    &buf
+                )?
+            );
             Ok(())
         }
         Commands::Unbox {

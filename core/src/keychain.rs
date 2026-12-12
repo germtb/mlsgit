@@ -30,11 +30,13 @@ pub fn resolve_storage_key(identity: &LocalIdentity) -> anyhow::Result<StorageKe
 }
 
 pub fn load_from_keychain(account: &str) -> anyhow::Result<StorageKey> {
+    #[cfg(any(test, debug_assertions))]
     if let Ok(val) = std::env::var("MLSGIT_TEST_KEY_HEX") {
         if !val.is_empty() {
             return parse_key_hex(val.trim());
         }
     }
+    #[cfg(any(test, debug_assertions))]
     if let Ok(mock_dir) = std::env::var("MLSGIT_MOCK_KEYCHAIN_DIR") {
         let hex = std::fs::read_to_string(Path::new(&mock_dir).join(account))
             .map_err(|e| anyhow::anyhow!("key '{}' not found in mock keychain: {}", account, e))?;
@@ -57,10 +59,12 @@ pub fn load_from_keychain(account: &str) -> anyhow::Result<StorageKey> {
 }
 
 pub fn store_in_keychain(account: &str, key: &StorageKey) -> anyhow::Result<()> {
+    #[cfg(any(test, debug_assertions))]
     if std::env::var("MLSGIT_TEST_KEY_HEX").is_ok_and(|v| !v.is_empty()) {
         return Ok(());
     }
     let hex = Zeroizing::new(hex_encode(&key[..]));
+    #[cfg(any(test, debug_assertions))]
     if let Ok(mock_dir) = std::env::var("MLSGIT_MOCK_KEYCHAIN_DIR") {
         std::fs::create_dir_all(&mock_dir)?;
         let path = Path::new(&mock_dir).join(account);
