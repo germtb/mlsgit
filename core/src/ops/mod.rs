@@ -121,15 +121,60 @@ where
     let genesis = identity.verify_against_config(&config)?;
     let storage_key = crate::keychain::resolve_storage_key(&identity)?;
 
-    let (provider, mut group, mut identity, _) =
-        epoch_log::sync_locked(&paths, &storage_key, &group_id, genesis, false)?;
-    let old_epoch = group.epoch().as_u64();
+    // Fetch remote branches and `refs/mlsgit/collab/*` (NOT `refs/mlsgit/epoch`, preserving strict CAS
+    // rollback on concurrent control-plane advances!) so `main_checkpoint` and `collab_checkpoints` are fresh.
+    if has_origin(root) {
+        let _ = git::git_run(
+            root,
+            &[
+                "fetch",
+                "origin",
+                "refs/heads/*:refs/remotes/origin/*",
+                "refs/mlsgit/collab/*:refs/remotes/origin/mlsgit/collab/*",
+            ],
+        );
+    }
 
-    let parent_oid = epoch_log::resolve_ref(root, EPOCH_REF)
-        .or_else(|| epoch_log::resolve_ref(root, epoch_log::REMOTE_EPOCH_REF))
-        .ok_or_else(|| anyhow::anyhow!("missing control plane ref `{}`", EPOCH_REF))?;
+    // Hold `sync.lock` across BOTH sync and epoch mutation (closes concurrent filter.process lock gap!).
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(paths.sync_lock())?;
+    lock_file.lock()?;
+
+    let (old_epoch, parent_oid) = {
+        let sync_bak = paths.state_dir().join("mls.sqlite.sync.bak");
+        std::fs::copy(paths.mls_sqlite(), &sync_bak)?;
+        let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
+        let mut group = mls::load_group(&provider, &group_id)?;
+        if let Err(err) = epoch_log::sync_and_resolve_archive(
+            root,
+            &paths,
+            &storage_key,
+            &provider,
+            &mut group,
+            &group_id,
+            genesis,
+        ) {
+            drop(group);
+            drop(provider);
+            let _ = std::fs::copy(&sync_bak, paths.mls_sqlite());
+            let _ = std::fs::remove_file(&sync_bak);
+            let _ = lock_file.unlock();
+            return Err(err);
+        }
+        let _ = std::fs::remove_file(&sync_bak);
+        let ep = group.epoch().as_u64();
+        let p_oid = epoch_log::resolve_ref(root, EPOCH_REF)
+            .or_else(|| epoch_log::resolve_ref(root, epoch_log::REMOTE_EPOCH_REF))
+            .ok_or_else(|| anyhow::anyhow!("missing control plane ref `{}`", EPOCH_REF))?;
+        (ep, p_oid)
+    };
+
     let parent_meta = epoch_log::read_epoch_meta(root, &parent_oid)?;
     if parent_meta.epoch != old_epoch {
+        let _ = lock_file.unlock();
         anyhow::bail!(
             "control plane ref `{}` is at epoch {}, local MLS state is at epoch {} (run `mlsgit sync`)",
             EPOCH_REF,
@@ -138,50 +183,58 @@ where
         );
     }
 
-    let keys = mls::load_signing_keys(&provider, &identity.public_key_bytes()?)?;
-    let old_secret = mls::export_epoch_secret(&provider, &group)?;
-    let prev_auth = mls::tree_hash(&group);
-
+    // Declare `guard` BEFORE opening `provider` so Rust's drop order ALWAYS closes SQLite
+    // BEFORE `EpochRollbackGuard::drop` restores `mls.sqlite.bak` on any early `?` error!
     let guard = EpochRollbackGuard::begin(root, &paths, &parent_oid)?;
-    let mut_out = mutate(&provider, &mut group, &keys, &paths, &group_id)?;
-    let new_epoch = mut_out.new_epoch;
-    let new_secret = mls::export_epoch_secret(&provider, &group)?;
-    let new_auth = mls::tree_hash(&group);
-    let new_roster = snapshot_roster(&group)?;
-    let prev_key_enc = wrap_prev_epoch_secret(
-        &group_id,
-        new_epoch,
-        &prev_auth,
-        &new_secret,
-        &old_secret,
-    )?;
-    let welcome_pair = mut_out
-        .welcomed_member_id
-        .as_deref()
-        .zip(mut_out.welcome_mls.as_deref());
-    epoch_log::build_and_write_epoch_commit(
-        root,
-        Some(&parent_oid),
-        &group_id,
-        new_epoch,
-        &prev_auth,
-        &new_auth,
-        &new_secret,
-        &identity.member_id,
-        &keys,
-        new_roster,
-        Some(&mut_out.commit_mls),
-        welcome_pair,
-        Some(&prev_key_enc),
-    )?;
+    let mut identity = LocalIdentity::read(&paths.identity_toml())?;
+    let (new_epoch, new_secret, own_pk, new_public_key, extra) = {
+        let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
+        let mut group = mls::load_group(&provider, &group_id)?;
+        let keys = mls::load_signing_keys(&provider, &identity.public_key_bytes()?)?;
+        let old_secret = mls::export_epoch_secret(&provider, &group)?;
+        let prev_auth = mls::tree_hash(&group);
+
+        let mut_out = mutate(&provider, &mut group, &keys, &paths, &group_id)?;
+        let new_epoch = mut_out.new_epoch;
+        let new_secret = mls::export_epoch_secret(&provider, &group)?;
+        let new_auth = mls::tree_hash(&group);
+        let new_roster = snapshot_roster(&group)?;
+        let prev_key_enc = wrap_prev_epoch_secret(
+            &group_id,
+            new_epoch,
+            &prev_auth,
+            &new_secret,
+            &old_secret,
+        )?;
+        let welcome_pair = mut_out
+            .welcomed_member_id
+            .as_deref()
+            .zip(mut_out.welcome_mls.as_deref());
+        epoch_log::build_and_write_epoch_commit(
+            root,
+            Some(&parent_oid),
+            &group_id,
+            new_epoch,
+            &prev_auth,
+            &new_auth,
+            &new_secret,
+            &identity.member_id,
+            &keys,
+            new_roster,
+            Some(&mut_out.commit_mls),
+            welcome_pair,
+            Some(&prev_key_enc),
+        )?;
+        (new_epoch, new_secret, keys.to_public_vec(), mut_out.new_public_key, mut_out.extra)
+    }; // `provider` & `group` cleanly closed here BEFORE push or rollback!
 
     if has_origin(root) {
         if let Err(e) = git::git_run(
             root,
             &["push", "origin", &format!("{}:{}", EPOCH_REF, EPOCH_REF)],
         ) {
-            drop(provider);
             guard.rollback();
+            let _ = lock_file.unlock();
             anyhow::bail!(
                 "push to origin {} rejected (concurrent update?): {}\nRolled back local state; run `mlsgit sync` and retry.",
                 EPOCH_REF,
@@ -194,11 +247,13 @@ where
     }
 
     guard.commit();
-    if let Some(new_pk) = mut_out.new_public_key {
+    epoch_log::save_local_secret(&paths, &storage_key, &group_id, new_epoch, &new_secret);
+    if let Some(new_pk) = new_public_key {
         identity.public_key = B64.encode(&new_pk);
         identity.write(&paths.identity_toml())?;
     }
     filter::cache_invalidate_all(&paths)?;
+    let _ = lock_file.unlock();
 
     let mut reencrypted_count = 0usize;
     if reencrypt_all {
@@ -228,7 +283,7 @@ where
         }
     }
 
-    Ok((new_epoch, new_secret, keys.to_public_vec(), reencrypted_count, mut_out.extra))
+    Ok((new_epoch, new_secret, own_pk, reencrypted_count, extra))
 }
 
 struct EpochRollbackGuard {

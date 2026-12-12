@@ -206,6 +206,10 @@ impl EpochKeyArchive {
         self.secrets.get(&epoch).map(Vec::as_slice)
     }
 
+    pub fn iter_secrets(&self) -> impl Iterator<Item = (u64, &[u8])> {
+        self.secrets.iter().map(|(&e, v)| (e, v.as_slice()))
+    }
+
     pub fn roster_member(&self, epoch: u64, member_id: &str) -> Option<&ArchivedMember> {
         self.rosters.get(&epoch)?.iter().find(|m| m.member_id == member_id)
     }

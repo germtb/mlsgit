@@ -39,12 +39,23 @@ impl MlsGitPaths {
     pub fn state_dir(&self) -> PathBuf { self.state_dir.clone() }
     pub fn mls_sqlite(&self) -> PathBuf { self.state_dir.join("mls.sqlite") }
     pub fn identity_toml(&self) -> PathBuf { self.state_dir.join("identity.toml") }
+    pub fn secrets_cache(&self) -> PathBuf { self.state_dir.join("secrets_cache.enc") }
     pub fn sync_lock(&self) -> PathBuf { self.state_dir.join("sync.lock") }
 
     // Per-checkout untracked paths under <git_dir>/mlsgit/
     pub fn git_dir(&self) -> &Path { &self.git_dir }
     pub fn local_dir(&self) -> PathBuf { self.git_dir.join("mlsgit") }
+    pub fn local_group_id_pin(&self) -> PathBuf { self.local_dir().join("group_id") }
     pub fn tmp_dir(&self) -> PathBuf { self.local_dir().join("tmp") }
+
+    /// Pin this checkout's immutable `group_id` inside `.git/mlsgit/group_id` (outside working tree)
+    /// so a malicious server deleting `.mlsgit/config.toml` NEVER triggers fail-open plaintext checkout.
+    pub fn pin_local_group_id(&self, group_id_b64: &str) -> anyhow::Result<()> {
+        std::fs::create_dir_all(self.local_dir())?;
+        std::fs::write(self.local_group_id_pin(), group_id_b64)?;
+        set_mode_0600(&self.local_group_id_pin());
+        Ok(())
+    }
     pub fn gpg_wrapper(&self) -> PathBuf {
         #[cfg(windows)]
         { self.local_dir().join("gpg-sign.cmd") }
@@ -86,12 +97,33 @@ pub fn mlsgit_home_dir() -> PathBuf {
     PathBuf::from(".mlsgit-home")
 }
 
+/// Enforce `0600` owner-only permissions on sensitive local files (Unix).
+pub fn set_mode_0600(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 fn resolve_state_dir(root: &Path, git_dir: &Path, explicit_gid: Option<&[u8]>) -> PathBuf {
-    let gid_bytes = explicit_gid.map(|b| b.to_vec()).or_else(|| {
-        RepoConfig::read(&root.join(".mlsgit").join("config.toml"))
-            .ok()
-            .and_then(|c| c.group_id_bytes().ok())
-    });
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    // Prefer locally pinned `<git_dir>/mlsgit/group_id` (immune to working-tree `.mlsgit/config.toml` deletion!),
+    // falling back to `.mlsgit/config.toml` only on fresh unjoined checkouts.
+    let gid_bytes = explicit_gid
+        .map(|b| b.to_vec())
+        .or_else(|| {
+            std::fs::read_to_string(git_dir.join("mlsgit").join("group_id"))
+                .ok()
+                .and_then(|s| B64.decode(s.trim()).ok())
+        })
+        .or_else(|| {
+            RepoConfig::read(&root.join(".mlsgit").join("config.toml"))
+                .ok()
+                .and_then(|c| c.group_id_bytes().ok())
+        });
     match gid_bytes {
         Some(gid) => mlsgit_home_dir().join("groups").join(hex_encode(&gid)),
         None => git_dir.join("mlsgit"),

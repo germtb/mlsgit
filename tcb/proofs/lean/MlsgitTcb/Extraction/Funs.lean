@@ -646,6 +646,28 @@ def protocol.unwrap_ladder_decision
   (rungs : Slice protocol.LadderRungInput) : RustM Std.Usize := do
   protocol.unwrap_ladder_decision_loop rungs 0#usize
 
+/-- [mlsgit_tcb::protocol::verify_join_decision]:
+    Source: 'tcb/src/protocol.rs', lines 189:0-209:1
+    Visibility: public -/
+def protocol.verify_join_decision
+  (welcomed_epoch : Std.U64) (group_epoch : Std.U64)
+  (welcome_sender_signed_epoch_meta : Bool) (genesis_matches_config : Bool)
+  (accepted_rungs : Std.U64) :
+  RustM (core.result.Result Unit Std.U8)
+  := do
+  if welcomed_epoch != group_epoch
+  then ok (core.result.Result.Err 1#u8)
+  else
+    if welcome_sender_signed_epoch_meta
+    then
+      if genesis_matches_config
+      then
+        if accepted_rungs != welcomed_epoch
+        then ok (core.result.Result.Err 4#u8)
+        else ok (core.result.Result.Ok ())
+      else ok (core.result.Result.Err 3#u8)
+    else ok (core.result.Result.Err 2#u8)
+
 /-- [mlsgit_tcb::seal::{mlsgit_tcb::seal::LeafKind}::tag]:
     Source: 'tcb/src/seal.rs', lines 29:4-34:5 -/
 def seal.LeafKind.tag (self : seal.LeafKind) : RustM Std.U8 := do

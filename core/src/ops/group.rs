@@ -70,6 +70,8 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
         max_verified_epoch: epoch,
     }
     .write(&paths.identity_toml())?;
+    paths.pin_local_group_id(&config.group_id)?;
+    epoch_log::save_local_secret(&paths, &storage_key, &group_id, epoch, &epoch_secret);
 
     std::fs::write(
         paths.root_gitattributes(),
@@ -240,7 +242,7 @@ fn join_phase2(
     }
 
     let genesis = Some(config.genesis_oid.as_str()).filter(|s| !s.is_empty());
-    let (_welcomed_epoch, welcome_bytes) =
+    let (welcomed_epoch, welcome_bytes) =
         epoch_log::find_welcome_for_member(root, &config_gid, genesis, &member_id)?;
     let storage_key = keychain::resolve_storage_key(&identity)?;
 
@@ -274,20 +276,79 @@ fn join_phase2(
             );
         }
     }
-    let _ = std::fs::remove_file(&db_bak);
-
     if group.group_id().as_slice() != config_gid.as_slice() {
+        drop(group);
+        drop(provider);
+        let _ = std::fs::copy(&db_bak, paths.mls_sqlite());
+        let _ = std::fs::remove_file(&db_bak);
         anyhow::bail!("Welcome group_id does not match .mlsgit/config.toml");
     }
 
-    // Verify the ENTIRE `C_0 .. C_E` control-plane chain + pinned genesis_oid + backward key ladder!
-    let (_archive, _) =
-        epoch_log::sync_and_resolve_archive(root, &provider, &mut group, &config_gid, genesis)?;
+    // Break 1 defense (Lean-verified `verify_join_decision`): verify `chain[welcomed_epoch]` was
+    // ACTUALLY signed by `welcome_sender` (transitively authenticating `prev_meta_hash` back to `C_0`!),
+    // verify `C_0 == config.genesis_oid`, and require the full backward key ladder `0..welcomed_epoch` to unwrap!
+    let group_epoch_at_welcome = group.epoch().as_u64();
+    let tip = epoch_log::latest_epoch_ref(root)
+        .ok_or_else(|| anyhow::anyhow!("missing refs/mlsgit/epoch"))?;
+    let chain = epoch_log::verify_epoch_chain(root, &tip, &config_gid, genesis)?;
+    let welcome_sender_signed_meta = epoch_log::verify_epoch_signed_by_key(
+        root,
+        &chain,
+        welcomed_epoch,
+        &config_gid,
+        &welcome_sender.member_id,
+        &welcome_sender.signature_key,
+    )
+    .unwrap_or(false);
+    let genesis_matches_config =
+        !config.genesis_oid.is_empty() && chain.first().is_some_and(|(oid, _)| oid == &config.genesis_oid);
+    let live_secret = mls::export_epoch_secret(&provider, &group)?;
+    let (welcome_archive, accepted_rungs) = epoch_log::unwrap_key_ladder_counted(
+        root,
+        &chain,
+        group_epoch_at_welcome,
+        live_secret,
+        &config_gid,
+    )?;
+    if let Err(code) = crate::protocol::verify_join_decision(
+        welcomed_epoch,
+        group_epoch_at_welcome,
+        welcome_sender_signed_meta,
+        genesis_matches_config,
+        accepted_rungs as u64,
+    ) {
+        drop(group);
+        drop(provider);
+        let _ = std::fs::copy(&db_bak, paths.mls_sqlite());
+        let _ = std::fs::remove_file(&db_bak);
+        let reason = match code {
+            1 => "Welcome epoch does not match refs/mlsgit/epoch commit",
+            2 => "refs/mlsgit/epoch commit was NOT signed by the authenticated Welcome sender (possible server hijack!)",
+            3 => "refs/mlsgit/epoch genesis does not match .mlsgit/config.toml genesis_oid",
+            _ => "incomplete or poisoned prev_key.enc backward ladder during join",
+        };
+        anyhow::bail!("Join rejected: {}", reason);
+    }
+    let _ = std::fs::remove_file(&db_bak);
+    epoch_log::save_archive_secrets(paths, &storage_key, &config_gid, &welcome_archive);
+
+    // Advance along any subsequent epochs after `welcomed_epoch` and persist local secret cache!
+    let (full_archive, _) = epoch_log::sync_and_resolve_archive(
+        root,
+        paths,
+        &storage_key,
+        &provider,
+        &mut group,
+        &config_gid,
+        genesis,
+    )?;
+    epoch_log::save_archive_secrets(paths, &storage_key, &config_gid, &full_archive);
 
     let epoch = group.epoch().as_u64();
-    identity.group_id = config.group_id;
+    identity.group_id = config.group_id.clone();
     identity.genesis_oid = config.genesis_oid;
     identity.write(&paths.identity_toml())?;
+    paths.pin_local_group_id(&config.group_id)?;
 
     let main_branch = git::get_main_branch(root)?;
     if git::get_current_branch(root)? != main_branch {

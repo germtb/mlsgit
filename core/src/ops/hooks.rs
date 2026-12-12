@@ -88,17 +88,19 @@ pub fn rebase_todo(root: &Path, todo_file: &Path) -> anyhow::Result<()> {
 
 /// `post-checkout` / `post-rewrite` hook: enforces `mlsgit verify HEAD` on branch/commit checkouts.
 pub fn post_checkout(root: &Path, args: &[String]) -> anyhow::Result<()> {
-    // Git passes `<prev_head> <new_head> <branch_flag>` to post-checkout; flag "0" is file checkout.
     if args.get(2).map(String::as_str) == Some("0") {
         return Ok(());
     }
     let paths = MlsGitPaths::new(root);
-    if !paths.config_toml().exists() || !paths.identity_toml().exists() {
+    if !paths.identity_toml().exists() {
         return Ok(());
     }
     let identity = crate::config::LocalIdentity::read(&paths.identity_toml())?;
     if identity.group_id.is_empty() || git::head_commit(root).is_empty() {
         return Ok(());
+    }
+    if !paths.config_toml().exists() {
+        anyhow::bail!("mlsgit security alert: .mlsgit/config.toml was deleted on checked-out commit HEAD!");
     }
     if let Ok(branch) = git::get_current_branch(root) {
         if branch.starts_with("welcome/") {
@@ -111,8 +113,15 @@ pub fn post_checkout(root: &Path, args: &[String]) -> anyhow::Result<()> {
 /// Pre-commit hook: transparently re-encrypts staged `git mv` renamed content files under their new path.
 pub fn pre_commit(root: &Path) -> anyhow::Result<()> {
     let paths = MlsGitPaths::new(root);
-    if !paths.config_toml().exists() || !paths.identity_toml().exists() {
+    if !paths.identity_toml().exists() {
         return Ok(());
+    }
+    let identity = crate::config::LocalIdentity::read(&paths.identity_toml())?;
+    if identity.group_id.is_empty() {
+        return Ok(());
+    }
+    if !paths.config_toml().exists() {
+        anyhow::bail!("mlsgit blocked commit: .mlsgit/config.toml is missing");
     }
     let ctx = filter::load_context(&paths)?;
     let out = git::git_run(

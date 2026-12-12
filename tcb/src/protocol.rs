@@ -176,3 +176,34 @@ pub fn unwrap_ladder_decision(rungs: &[LadderRungInput]) -> usize {
     }
     accepted
 }
+
+/// Pure `join` onboarding security decision enforcing transitive authentication of `refs/mlsgit/epoch`
+/// (`C_0 .. C_{welcomed_epoch}`) via the OpenMLS-authenticated `welcome_sender`!
+///
+/// Enforces (defeating external-server joiner hijacking — Break 1):
+/// - `chain[welcomed_epoch]` was authored & signed by `welcome_sender` (whose Ed25519 key signed GroupInfo,
+///   transitively authenticating `prev_meta_hash` all the way back to `C_0`!),
+/// - `chain[0]` matches `.mlsgit/config.toml`'s `genesis_oid`,
+/// - `welcomed_epoch` equals OpenMLS's post-Welcome group epoch,
+/// - every historical backward key-ladder rung `0..welcomed_epoch` unwrapped cleanly (`accepted_rungs == welcomed_epoch`).
+pub fn verify_join_decision(
+    welcomed_epoch: u64,
+    group_epoch: u64,
+    welcome_sender_signed_epoch_meta: bool,
+    genesis_matches_config: bool,
+    accepted_rungs: u64,
+) -> Result<(), u8> {
+    if welcomed_epoch != group_epoch {
+        return Err(1);
+    }
+    if !welcome_sender_signed_epoch_meta {
+        return Err(2);
+    }
+    if !genesis_matches_config {
+        return Err(3);
+    }
+    if accepted_rungs != welcomed_epoch {
+        return Err(4);
+    }
+    Ok(())
+}

@@ -198,7 +198,14 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
 
     let parsed = parse_git_commit(commit_payload)?;
     for parent in &parsed.parents {
-        if git::show_rev_blob(root, parent, ".mlsgit/config.toml").is_ok() {
+        let parent_has_config = git::show_rev_blob(root, parent, ".mlsgit/config.toml").is_ok();
+        if parsed.parents.len() > 1 && !parent_has_config {
+            anyhow::bail!(
+                "refusing to sign merge with unsigned parent {} lacking .mlsgit/config.toml (C_bridge ciphertext laundering rejected)",
+                &parent[..8.min(parent.len())]
+            );
+        }
+        if parent_has_config {
             verify_revision(root, parent, false, false).map_err(|e| {
                 anyhow::anyhow!(
                     "refusing to sign commit on top of unverified parent {}: {}",
@@ -351,9 +358,9 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
                     );
                 }
             }
-            None if parent_has_mlsgit => {
+            None if parent_has_mlsgit || parsed.parents.len() > 1 => {
                 anyhow::bail!(
-                    "parent commit {} is an unsigned mlsgit commit (possible C_bridge ancestry bypass)",
+                    "parent commit {} is an unsigned commit (possible C_bridge ancestry/merge bypass)",
                     &parent_sha[..8.min(parent_sha.len())]
                 );
             }
@@ -464,12 +471,11 @@ pub fn audit(root: &Path, rev_or_range: &str, full_history: bool) -> anyhow::Res
     let genesis = Some(cfg.genesis_oid.as_str()).filter(|s| !s.is_empty());
     let epoch_chain = match epoch_log::latest_epoch_ref(root) {
         Some(tip) => epoch_log::verify_epoch_chain(root, &tip, &gid, genesis)?,
-        None if genesis.is_some() => {
+        None => {
             anyhow::bail!(
                 "audit failed: missing refs/mlsgit/epoch (fetch it in CI with: git fetch origin refs/mlsgit/epoch:refs/mlsgit/epoch)"
             );
         }
-        None => Vec::new(),
     };
     let latest_epoch = epoch_chain.last().map(|(_, m)| m.epoch).unwrap_or(0);
     let latest_roster = epoch_chain.last().map(|(_, m)| m.roster.as_slice()).unwrap_or(&[]);

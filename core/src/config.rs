@@ -82,6 +82,7 @@ impl LocalIdentity {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(path, toml::to_string_pretty(self)?)?;
+        crate::paths::set_mode_0600(path);
         Ok(())
     }
 

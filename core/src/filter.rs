@@ -37,7 +37,8 @@ pub fn cache_put(
     if let Some(parent) = p_plain.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(p_plain, plaintext)?;
+    std::fs::write(&p_plain, plaintext)?;
+    crate::paths::set_mode_0600(&p_plain);
     std::fs::write(paths.cache_ct(file_path), ciphertext)?;
     Ok(())
 }

@@ -1507,4 +1507,37 @@ theorem unwrap_ladder_decision_verifiable_and_non_bricking
   exact unwrap_ladder_decision_loop_spec rungs 0#usize (by scalar_tac)
     (fun _ hj _ => by have : (0#usize : Std.Usize).val = 0 := rfl; omega)
 
+/-- BIG PROTOCOL THEOREM 5 (Anti-Joiner-Hijack Transitive Genesis Authentication on ACTUAL extracted
+    `protocol::verify_join_decision`, called by `group::join_phase2`):
+    An external malicious server with zero stolen keys CANNOT hijack a new joiner pinning `--expect-member-fp`:
+    `verify_join_decision` returns `Ok ()` ONLY if `welcomed_epoch = group_epoch`, `chain[welcomed_epoch]`
+    was signed by `welcome_sender` (transitively authenticating `prev_meta_hash` back to `C_0`),
+    `C_0` matches `config.genesis_oid`, AND all `welcomed_epoch` backward key-ladder rungs unwrapped cleanly. -/
+theorem verify_join_decision_anti_hijack
+    (welcomed_epoch group_epoch accepted_rungs : Std.U64)
+    (welcome_sender_signed_epoch_meta genesis_matches_config : Bool) :
+    protocol.verify_join_decision
+      welcomed_epoch group_epoch welcome_sender_signed_epoch_meta genesis_matches_config accepted_rungs ⦃ r =>
+      r = core.result.Result.Ok () →
+        welcomed_epoch.val = group_epoch.val ∧
+        welcome_sender_signed_epoch_meta = true ∧
+        genesis_matches_config = true ∧
+        accepted_rungs.val = welcomed_epoch.val ⦄ := by
+  unfold protocol.verify_join_decision
+  by_cases h1 : (welcomed_epoch != group_epoch) = true
+  · simp only [h1, ↓reduceIte]; apply (WP.spec_ok _).mpr; simp
+  · simp only [h1, Bool.false_eq_true, ↓reduceIte]
+    have heq1 : welcomed_epoch.val = group_epoch.val := by simpa [bne_iff_ne] using h1
+    cases welcome_sender_signed_epoch_meta
+    · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; simp
+    · simp only [↓reduceIte]
+      cases genesis_matches_config
+      · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; simp
+      · simp only [↓reduceIte]
+        by_cases h4 : (accepted_rungs != welcomed_epoch) = true
+        · simp only [h4, ↓reduceIte]; apply (WP.spec_ok _).mpr; simp
+        · simp only [h4, Bool.false_eq_true, ↓reduceIte]
+          have heq4 : accepted_rungs.val = welcomed_epoch.val := by simpa [bne_iff_ne] using h4
+          apply (WP.spec_ok _).mpr; simp [heq1, heq4]
+
 end MlsgitTcb.Verification

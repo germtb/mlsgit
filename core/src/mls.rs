@@ -185,6 +185,7 @@ impl SqliteProvider {
         let crypto = LibcruxCrypto::new()
             .map_err(|e| anyhow::anyhow!("libcrux crypto init failed: {:?}", e))?;
         let conn = Connection::open(db_path)?;
+        crate::paths::set_mode_0600(db_path);
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA secure_delete = ON;")?;
         let mut storage = SqliteStorageProvider::<EncryptedJsonCodec, Connection>::new(conn);
@@ -526,8 +527,8 @@ pub fn process_commit(
             let msg = e.to_string();
             if msg.contains("OwnPrivateMessage") || msg.contains("own message") {
                 anyhow::anyhow!(
-                    "cannot replay an MLS Commit authored by this same device (stale backup?); \
-                     use a recovery backup created with `mlsgit backup`, or re-join via another member"
+                    "cannot replay an MLS Commit authored by this same device (stale local state?); \
+                     re-join via another active member or device"
                 )
             } else {
                 anyhow::anyhow!("MLS process_message failed: {}", msg)
@@ -545,7 +546,7 @@ pub fn process_commit(
             Ok(group.epoch().as_u64())
         }
         other => anyhow::bail!(
-            "expected MLS Commit message, got {:?} (if restoring an older backup, use a recovery backup created by `mlsgit backup`)",
+            "expected MLS Commit message, got {:?}",
             other
         ),
     }

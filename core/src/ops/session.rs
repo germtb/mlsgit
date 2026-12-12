@@ -131,7 +131,7 @@ pub fn status(root: &Path, json: bool) -> anyhow::Result<()> {
         } else {
             println!("Group ID: {}", config.group_id);
             println!("Status:   not a member on this machine");
-            println!("  Next:   run `mlsgit join --name <your-name>` (or `mlsgit restore` to recover from backup)");
+            println!("  Next:   run `mlsgit join --name <your-name>` to request access");
         }
         return Ok(());
     }
@@ -232,7 +232,7 @@ pub fn attach(root: &Path) -> anyhow::Result<()> {
     if !paths.mls_sqlite().exists() || !paths.identity_toml().exists() {
         anyhow::bail!(
             "no existing local MLS state for this group on this machine.\n\
-             Run `mlsgit join --name <name>` to join as a new device, or `mlsgit restore`."
+             Run `mlsgit join --name <name>` to join as a new device."
         );
     }
     let config = RepoConfig::read(&paths.config_toml())?;
@@ -242,6 +242,7 @@ pub fn attach(root: &Path) -> anyhow::Result<()> {
     }
 
     std::fs::create_dir_all(paths.cache_dir())?;
+    paths.pin_local_group_id(&config.group_id)?;
     let binary = git::resolve_binary()?;
     git::install_git_config(root, &binary)?;
     git::install_hooks(root, &binary)?;
@@ -490,6 +491,7 @@ pub fn unbox_message(
             &ctx.group_id,
             genesis,
             &env.sender_id,
+            &sender_sig_key,
             env.epoch,
             envelope_bytes,
         )
@@ -583,10 +585,13 @@ pub fn log(root: &Path, args: &[String]) -> anyhow::Result<()> {
                     .and_then(|a| mlsgit_tcb::seal::CommitSeal::from_pgp_armor(&a).ok());
                 match unbox_message(root, Some(super::hooks::COMMIT_MSG_CONTEXT), true, env.trim().as_bytes()) {
                     Ok(m) => {
-                        let author_matches = seal_meta
-                            .as_ref()
-                            .is_some_and(|s| s.author_id == m.sender_id && s.epoch == m.epoch);
-                        let badge = if author_matches { "" } else { " [SEAL MISMATCH]" };
+                        let seal_verified =
+                            super::integrity::verify_revision(root, sha, false, false).is_ok();
+                        let author_matches = seal_verified
+                            && seal_meta
+                                .as_ref()
+                                .is_some_and(|s| s.author_id == m.sender_id && s.epoch == m.epoch);
+                        let badge = if author_matches { "" } else { " [UNVERIFIED SEAL]" };
                         (
                             format!("{} ({}){}", m.sender_name, &m.sender_id[..8.min(m.sender_id.len())], badge),
                             m.plaintext.unwrap_or_else(|| "<binary commit message>".to_string()),

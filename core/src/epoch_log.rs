@@ -304,15 +304,137 @@ pub fn verify_epoch_chain(
     Ok(chain)
 }
 
+/// Verify that `chain[epoch]` on `refs/mlsgit/epoch` was genuinely authored & signed by `(sender_id, sender_sig_key)`.
+/// Used by `join_phase2` (Break 1 defense) so `welcome_sender`'s Ed25519 signature transitively authenticates
+/// `prev_meta_hash` all the way back to `C_0` (`genesis_oid`).
+pub fn verify_epoch_signed_by_key(
+    root: &Path,
+    chain: &[(String, EpochMeta)],
+    epoch: u64,
+    group_id: &[u8],
+    sender_id: &str,
+    sender_sig_key: &[u8],
+) -> anyhow::Result<bool> {
+    let Some((oid, meta)) = chain.get(epoch as usize) else {
+        return Ok(false);
+    };
+    if meta.epoch != epoch || meta.author_id != sender_id {
+        return Ok(false);
+    }
+    let commit_mls = if epoch == 0 { Vec::new() } else { git::show_rev_blob(root, oid, "commit.mls")? };
+    let prev_key_enc = if epoch == 0 { Vec::new() } else { git::show_rev_blob(root, oid, "prev_key.enc")? };
+    let welcome_mls = git::show_rev_blob(root, oid, "welcome.mls").unwrap_or_default();
+    let payload = EpochMeta::signing_payload(
+        group_id,
+        meta.epoch,
+        &meta.prev_meta_hash,
+        &meta.prev_epoch_authenticator,
+        &meta.epoch_authenticator,
+        &meta.secret_commitment,
+        &meta.author_id,
+        &meta.roster,
+        meta.welcomed_member_id.as_deref(),
+        &meta.collab_checkpoints,
+        meta.main_checkpoint.as_deref(),
+        &commit_mls,
+        &welcome_mls,
+        &prev_key_enc,
+    );
+    verify_ed25519(sender_sig_key, &payload, &meta.sig)
+}
+
+/// Encrypted local historical-secret cache (`~/.mlsgit/groups/<gid>/secrets_cache.enc`, mode `0600`)
+/// encrypted under the OS Keychain `storage_key` (AES-256-GCM). Defeats Break 3: even if a rogue insider
+/// pushes a poisoned `prev_key.enc`, existing members NEVER lose their own historical epoch secrets!
+fn secrets_cache_aad(group_id: &[u8]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(32 + group_id.len());
+    aad.extend_from_slice(b"mlsgit-secrets-cache-v1");
+    crate::crypto::write_len_prefixed(&mut aad, group_id);
+    aad
+}
+
+fn load_local_secrets(
+    paths: &MlsGitPaths,
+    storage_key: &crate::keychain::StorageKey,
+    group_id: &[u8],
+) -> BTreeMap<u64, Vec<u8>> {
+    let Ok(raw) = std::fs::read(paths.secrets_cache()) else {
+        return BTreeMap::new();
+    };
+    if raw.len() < crate::crypto::NONCE_SIZE + 16 {
+        return BTreeMap::new();
+    }
+    let (nonce, ct) = raw.split_at(crate::crypto::NONCE_SIZE);
+    let Ok(pt) = crate::crypto::aead_decrypt(storage_key, nonce, ct, &secrets_cache_aad(group_id)) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_slice(&pt).unwrap_or_default()
+}
+
+fn write_local_secrets(
+    paths: &MlsGitPaths,
+    storage_key: &crate::keychain::StorageKey,
+    group_id: &[u8],
+    map: &BTreeMap<u64, Vec<u8>>,
+) {
+    let Ok(pt) = serde_json::to_vec(map) else { return };
+    let Ok((nonce, ct)) = crate::crypto::aead_encrypt(storage_key, &pt, &secrets_cache_aad(group_id)) else {
+        return;
+    };
+    let mut out = Vec::with_capacity(nonce.len() + ct.len());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct);
+    if let Some(p) = paths.secrets_cache().parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    if std::fs::write(paths.secrets_cache(), out).is_ok() {
+        crate::paths::set_mode_0600(&paths.secrets_cache());
+    }
+}
+
+pub fn save_local_secret(
+    paths: &MlsGitPaths,
+    storage_key: &crate::keychain::StorageKey,
+    group_id: &[u8],
+    epoch: u64,
+    secret: &[u8],
+) {
+    let mut map = load_local_secrets(paths, storage_key, group_id);
+    if map.get(&epoch).is_some_and(|v| v.as_slice() == secret) {
+        return;
+    }
+    map.insert(epoch, secret.to_vec());
+    write_local_secrets(paths, storage_key, group_id, &map);
+}
+
+pub fn save_archive_secrets(
+    paths: &MlsGitPaths,
+    storage_key: &crate::keychain::StorageKey,
+    group_id: &[u8],
+    archive: &EpochKeyArchive,
+) {
+    let mut map = load_local_secrets(paths, storage_key, group_id);
+    let mut changed = false;
+    for (ep, secret) in archive.iter_secrets() {
+        if !secret.is_empty() && map.get(&ep).is_none_or(|v| v.as_slice() != secret) {
+            map.insert(ep, secret.to_vec());
+            changed = true;
+        }
+    }
+    if changed {
+        write_local_secrets(paths, storage_key, group_id, &map);
+    }
+}
+
 /// Unwrap the immutable `prev_key.enc` backward key ladder `local_epoch -> 0` using Lean-verified
-/// `unwrap_ladder_decision` (verifying `secret_commitment` and stopping gracefully without bricking live epoch).
-pub fn unwrap_key_ladder(
+/// `unwrap_ladder_decision`, returning `(archive, accepted_rung_count)`.
+pub fn unwrap_key_ladder_counted(
     root: &Path,
     chain: &[(String, EpochMeta)],
     local_epoch: u64,
     live_secret: Vec<u8>,
     group_id: &[u8],
-) -> anyhow::Result<EpochKeyArchive> {
+) -> anyhow::Result<(EpochKeyArchive, usize)> {
     let mut archive = EpochKeyArchive::with_secret(local_epoch, live_secret.clone());
     for (_, m) in chain.iter().take((local_epoch as usize) + 1) {
         archive.insert_roster(m.epoch, m.roster.clone());
@@ -367,12 +489,42 @@ pub fn unwrap_key_ladder(
             bad_epoch, local_epoch
         );
     }
+    Ok((archive, accepted))
+}
+
+/// Unwrap the backward key ladder and merge any verified local cached secrets from `secrets_cache.enc`
+/// (ensuring a poisoned `prev_key.enc` never erases existing members' historical decryption — Break 3!).
+pub fn unwrap_key_ladder(
+    root: &Path,
+    paths: &MlsGitPaths,
+    storage_key: &crate::keychain::StorageKey,
+    chain: &[(String, EpochMeta)],
+    local_epoch: u64,
+    live_secret: Vec<u8>,
+    group_id: &[u8],
+) -> anyhow::Result<EpochKeyArchive> {
+    let (mut archive, _) = unwrap_key_ladder_counted(root, chain, local_epoch, live_secret, group_id)?;
+    let cached = load_local_secrets(paths, storage_key, group_id);
+    for (ep, sec) in cached {
+        if ep <= local_epoch && archive.get(ep).is_none() {
+            let commit_ok = chain.get(ep as usize).is_some_and(|(_, m)| {
+                m.secret_commitment.is_empty()
+                    || compute_secret_commitment(&sec, group_id, ep) == m.secret_commitment
+            });
+            if commit_ok {
+                archive.insert(ep, sec);
+            }
+        }
+    }
+    save_archive_secrets(paths, storage_key, group_id, &archive);
     Ok(archive)
 }
 
 /// Sync OpenMLS `group` along the verified linear `refs/mlsgit/epoch` chain and unwrap `prev_key.enc`.
 pub fn sync_and_resolve_archive(
     root: &Path,
+    paths: &MlsGitPaths,
+    storage_key: &crate::keychain::StorageKey,
     provider: &SqliteProvider,
     group: &mut MlsGroup,
     group_id: &[u8],
@@ -404,6 +556,12 @@ pub fn sync_and_resolve_archive(
         );
     }
 
+    // Persist our current `epoch_secret` BEFORE advancing OpenMLS (so `max_past_epochs = 0` NEVER
+    // destroys our copy if the next commit has a poisoned `prev_key.enc` — Break 3!).
+    if let Ok(cur_sec) = mls::export_epoch_secret(provider, group) {
+        save_local_secret(paths, storage_key, group_id, cur, &cur_sec);
+    }
+
     for (oid, meta) in &chain {
         if meta.epoch <= cur {
             continue;
@@ -417,6 +575,9 @@ pub fn sync_and_resolve_archive(
         meta_roster.sort();
         if meta.epoch_authenticator != stepped_auth || meta_roster != stepped_roster {
             anyhow::bail!("OpenMLS state at epoch {} diverged from signed epoch_meta.json", meta.epoch);
+        }
+        if let Ok(sec) = mls::export_epoch_secret(provider, group) {
+            save_local_secret(paths, storage_key, group_id, meta.epoch, &sec);
         }
     }
 
@@ -434,11 +595,11 @@ pub fn sync_and_resolve_archive(
 
     let _ = git::git_run(root, &["update-ref", EPOCH_REF, local_oid]);
     let live_secret = mls::export_epoch_secret(provider, group)?;
-    let archive = unwrap_key_ladder(root, &chain, local_epoch, live_secret, group_id)?;
+    let archive = unwrap_key_ladder(root, paths, storage_key, &chain, local_epoch, live_secret, group_id)?;
     Ok((archive, tip_epoch))
 }
 
-/// Lock-protected, crash-safe `sync_and_resolve_archive` wrapper shared by `filter`, `sync`, and `advance_epoch`.
+/// Lock-protected, crash-safe `sync_and_resolve_archive` wrapper shared by `filter` and `sync`.
 /// Drops `SqliteProvider` cleanly before restoring `mls.sqlite.sync.bak` on error, and handles `EvictedError`.
 pub fn sync_locked(
     paths: &MlsGitPaths,
@@ -467,12 +628,12 @@ pub fn sync_locked(
             .ok_or_else(|| anyhow::anyhow!("missing refs/mlsgit/epoch"))?;
         let chain = verify_epoch_chain(&paths.root, &tip, group_id, genesis)?;
         let secret = mls::export_epoch_secret(&provider, &group)?;
-        let archive = unwrap_key_ladder(&paths.root, &chain, group.epoch().as_u64(), secret, group_id)?;
+        let archive = unwrap_key_ladder(&paths.root, paths, storage_key, &chain, group.epoch().as_u64(), secret, group_id)?;
         let _ = lock_file.unlock();
         return Ok((provider, group, identity, archive));
     }
 
-    match sync_and_resolve_archive(&paths.root, &provider, &mut group, group_id, genesis) {
+    match sync_and_resolve_archive(&paths.root, paths, storage_key, &provider, &mut group, group_id, genesis) {
         Ok((archive, _)) => {
             let _ = std::fs::remove_file(&sync_bak);
             let _ = lock_file.unlock();
@@ -489,7 +650,7 @@ pub fn sync_locked(
                         .ok_or_else(|| anyhow::anyhow!("missing refs/mlsgit/epoch"))?;
                     let chain = verify_epoch_chain(&paths.root, &tip, group_id, genesis)?;
                     let secret = mls::export_epoch_secret(&provider, &group)?;
-                    let archive = unwrap_key_ladder(&paths.root, &chain, group.epoch().as_u64(), secret, group_id)?;
+                    let archive = unwrap_key_ladder(&paths.root, paths, storage_key, &chain, group.epoch().as_u64(), secret, group_id)?;
                     let _ = lock_file.unlock();
                     return Ok((provider, group, identity, archive));
                 }
@@ -578,12 +739,14 @@ pub fn main_checkpoint_for_retired_key(
         .find_map(|(_, m)| (m.epoch > target_epoch).then_some(m.main_checkpoint.as_ref()).flatten().cloned())
 }
 
-/// Verify removed member's `box` envelope existed in `collab_checkpoints` at removal epoch.
+/// Verify removed or key-rotated member's `box` envelope existed in `collab_checkpoints` at the
+/// retirement/removal epoch (handles BOTH removed members AND rotated Ed25519 keys — Break 4!).
 pub fn verify_removed_box_checkpoint(
     root: &Path,
     group_id: &[u8],
     expected_genesis_oid: Option<&str>,
     sender_id: &str,
+    retired_sig_key: &[u8],
     env_epoch: u64,
     raw_envelope: &[u8],
 ) -> anyhow::Result<()> {
@@ -591,13 +754,19 @@ pub fn verify_removed_box_checkpoint(
         return Ok(());
     };
     let chain = verify_epoch_chain(root, &tip, group_id, expected_genesis_oid)?;
-    let Some(rem_meta) = chain.iter().find_map(|(_, m)| {
-        (m.epoch > env_epoch && !m.roster.iter().any(|r| r.member_id == sender_id)).then_some(m)
+    // Match the first epoch > env_epoch where `(sender_id, retired_sig_key)` left the live roster
+    // (either removed OR rotated via `mlsgit update`!).
+    let Some(ret_meta) = chain.iter().find_map(|(_, m)| {
+        let key_still_live = m
+            .roster
+            .iter()
+            .any(|r| r.member_id == sender_id && r.signature_key.as_slice() == retired_sig_key);
+        (m.epoch > env_epoch && !key_still_live).then_some(m)
     }) else {
         return Ok(());
     };
     let collab_ref = format!("refs/mlsgit/collab/{}", sender_id);
-    let Some(checkpoint_oid) = rem_meta.collab_checkpoints.get(&collab_ref) else {
+    let Some(checkpoint_oid) = ret_meta.collab_checkpoints.get(&collab_ref) else {
         return Ok(());
     };
     let needle = std::str::from_utf8(raw_envelope).unwrap_or("").trim();
@@ -607,10 +776,10 @@ pub fn verify_removed_box_checkpoint(
         }
     }
     anyhow::bail!(
-        "envelope from removed member '{}' was NOT present in checkpointed {} at removal epoch {} (post-removal backdating rejected)",
+        "envelope from removed/rotated member '{}' was NOT present in checkpointed {} at epoch {} (post-removal/post-PCS backdating rejected)",
         sender_id,
         collab_ref,
-        rem_meta.epoch
+        ret_meta.epoch
     )
 }
 
