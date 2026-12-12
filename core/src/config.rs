@@ -64,10 +64,22 @@ impl RepoConfig {
                     pat
                 );
             }
-            // Reject repo-root catch-alls like `*` or `*.*` (patterns without `/` must not contain `*`).
-            if !pat.contains('/') && pat.contains('*') {
+            let segs: Vec<&str> = pat.split('/').collect();
+            if segs.iter().any(|s| s.is_empty()) {
+                anyhow::bail!("empty path segment in plaintext pattern '{}'", pat);
+            }
+            // Reject wildcards in directory segments (e.g. `*/*` or `*/audit.yml`).
+            if segs[..segs.len() - 1].iter().any(|s| s.contains('*')) {
                 anyhow::bail!(
-                    "root-level wildcard '{}' is not allowed in .mlsgit/config.toml `plaintext` (specify an exact root filename or scoped directory path)",
+                    "wildcard directory segment in '{}' is not allowed in .mlsgit/config.toml `plaintext`",
+                    pat
+                );
+            }
+            let file_seg = segs[segs.len() - 1];
+            // Reject repo-root wildcards (`*`, `*.yml`) and bare directory catch-alls (`src/*`).
+            if file_seg.contains('*') && (segs.len() == 1 || file_seg.trim_matches('*').is_empty()) {
+                anyhow::bail!(
+                    "overly broad wildcard '{}' is not allowed in .mlsgit/config.toml `plaintext` (use an exact filename or scoped extension glob like `.github/workflows/*.yml`)",
                     pat
                 );
             }
@@ -126,6 +138,10 @@ pub struct LocalIdentity {
     pub evicted_at_epoch: Option<u64>,
     #[serde(default)]
     pub max_verified_epoch: u64,
+    #[serde(default)]
+    pub verified_history_epoch: u64,
+    #[serde(default)]
+    pub verified_history_hash: String,
 }
 
 impl LocalIdentity {

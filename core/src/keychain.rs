@@ -57,7 +57,7 @@ pub fn load_from_keychain(account: &str) -> anyhow::Result<StorageKey> {
 }
 
 pub fn store_in_keychain(account: &str, key: &StorageKey) -> anyhow::Result<()> {
-    if std::env::var("MLSGIT_TEST_KEY_HEX").is_ok() {
+    if std::env::var("MLSGIT_TEST_KEY_HEX").is_ok_and(|v| !v.is_empty()) {
         return Ok(());
     }
     let hex = Zeroizing::new(hex_encode(&key[..]));

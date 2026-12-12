@@ -58,6 +58,9 @@ enum Commands {
         /// Require the envelope's context to match this exact domain
         #[arg(long)]
         context: Option<String>,
+        /// Accept historical pre-removal envelopes from members who have since been removed
+        #[arg(long)]
+        allow_removed: bool,
         /// Output verified metadata and plaintext as JSON instead of raw plaintext bytes
         #[arg(long)]
         json: bool,
@@ -72,6 +75,9 @@ enum Commands {
     Welcome {
         /// Member ID from `mlsgit review`
         member_id: String,
+        /// Expected KeyPackage fingerprint from `mlsgit review` (blocks server substitution TOCTOU)
+        #[arg(long)]
+        expect_fp: Option<String>,
     },
     /// Remove a member from the MLS group
     Remove {
@@ -160,10 +166,19 @@ fn main() -> anyhow::Result<()> {
             println!("{}", mlsgit_core::ops::session::box_message(&root, &context, &buf)?);
             Ok(())
         }
-        Commands::Unbox { context, json } => {
+        Commands::Unbox {
+            context,
+            allow_removed,
+            json,
+        } => {
             let mut buf = Vec::new();
             std::io::stdin().read_to_end(&mut buf)?;
-            let msg = mlsgit_core::ops::session::unbox_message(&root, context.as_deref(), &buf)?;
+            let msg = mlsgit_core::ops::session::unbox_message(
+                &root,
+                context.as_deref(),
+                allow_removed,
+                &buf,
+            )?;
             if json {
                 println!("{}", serde_json::to_string(&msg)?);
             } else {
@@ -172,7 +187,10 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Commands::Review { json } => mlsgit_core::ops::group::review(&root, json),
-        Commands::Welcome { member_id } => mlsgit_core::ops::group::welcome(&root, &member_id),
+        Commands::Welcome {
+            member_id,
+            expect_fp,
+        } => mlsgit_core::ops::group::welcome(&root, &member_id, expect_fp.as_deref()),
         Commands::Remove {
             member_id,
             reencrypt,

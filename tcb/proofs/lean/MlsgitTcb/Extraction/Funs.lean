@@ -183,12 +183,12 @@ def aead.write_len_prefixed
   alloc.vec.Vec.extend_from_slice core.U8.Insts.CoreCloneClone buf1 data
 
 /-- [mlsgit_tcb::archive::HEADER_SIZE]
-    Source: 'tcb/src/archive.rs', lines 8:0-8:42 -/
+    Source: 'tcb/src/archive.rs', lines 12:0-12:42 -/
 @[global_simps, irreducible]
 def archive.HEADER_SIZE : RustM Std.Usize := 8#usize + aead.NONCE_SIZE
 
 /-- [mlsgit_tcb::archive::{mlsgit_tcb::archive::EpochKeyArchive}::header_epoch_checked]:
-    Source: 'tcb/src/archive.rs', lines 77:4-82:5
+    Source: 'tcb/src/archive.rs', lines 147:4-152:5
     Visibility: public -/
 def archive.EpochKeyArchive.header_epoch_checked
   (data : Slice Std.U8) : RustM (core.result.Result Std.U64 Str) := do
@@ -211,14 +211,14 @@ def archive.EpochKeyArchive.header_epoch_checked
     ok (core.result.Result.Ok i2)
 
 /-- [mlsgit_tcb::delta::MAX_RECONSTRUCTED_BYTES]
-    Source: 'tcb/src/delta.rs', lines 8:0-8:56 -/
+    Source: 'tcb/src/delta.rs', lines 9:0-9:56 -/
 @[global_simps, irreducible]
 def delta.MAX_RECONSTRUCTED_BYTES : RustM Std.Usize := do
   let i ← 64#usize * 1024#usize
   i * 1024#usize
 
 /-- [mlsgit_tcb::delta::apply_one_op]: loop body 0:
-    Source: 'tcb/src/delta.rs', lines 113:32-116:33 -/
+    Source: 'tcb/src/delta.rs', lines 124:32-127:33 -/
 @[rust_loop_body]
 def delta.apply_one_op_loop0.body
   (old_bytes : Slice Std.U8) («end» : Std.Usize) (out : alloc.vec.Vec Std.U8)
@@ -235,7 +235,7 @@ def delta.apply_one_op_loop0.body
   else ok (done out)
 
 /-- [mlsgit_tcb::delta::apply_one_op]: loop 0:
-    Source: 'tcb/src/delta.rs', lines 113:32-116:33 -/
+    Source: 'tcb/src/delta.rs', lines 124:32-127:33 -/
 @[rust_loop]
 def delta.apply_one_op_loop0
   (old_bytes : Slice Std.U8) (out : alloc.vec.Vec Std.U8) («end» : Std.Usize)
@@ -247,7 +247,7 @@ def delta.apply_one_op_loop0
     (out, k)
 
 /-- [mlsgit_tcb::delta::apply_one_op]: loop body 1:
-    Source: 'tcb/src/delta.rs', lines 145:24-148:25 -/
+    Source: 'tcb/src/delta.rs', lines 156:24-159:25 -/
 @[rust_loop_body]
 def delta.apply_one_op_loop1.body
   (bytes : Slice Std.U8) (out : alloc.vec.Vec Std.U8) (k : Std.Usize) :
@@ -264,7 +264,7 @@ def delta.apply_one_op_loop1.body
   else ok (done out)
 
 /-- [mlsgit_tcb::delta::apply_one_op]: loop 1:
-    Source: 'tcb/src/delta.rs', lines 145:24-148:25 -/
+    Source: 'tcb/src/delta.rs', lines 156:24-159:25 -/
 @[rust_loop]
 def delta.apply_one_op_loop1
   (out : alloc.vec.Vec Std.U8) (bytes : Slice Std.U8) (k : Std.Usize) :
@@ -275,7 +275,7 @@ def delta.apply_one_op_loop1
     (out, k)
 
 /-- [mlsgit_tcb::delta::apply_one_op]:
-    Source: 'tcb/src/delta.rs', lines 93:0-155:1 -/
+    Source: 'tcb/src/delta.rs', lines 104:0-166:1 -/
 def delta.apply_one_op
   (old_bytes : Slice Std.U8) (op : delta.EditOp) (out : alloc.vec.Vec Std.U8)
   (pos : Std.Usize) :
@@ -327,7 +327,7 @@ def delta.apply_one_op
         ok (0#u8, out1, pos)
 
 /-- [mlsgit_tcb::delta::apply_ops_bytes]: loop body 0:
-    Source: 'tcb/src/delta.rs', lines 169:4-172:5
+    Source: 'tcb/src/delta.rs', lines 180:4-183:5
     Visibility: public -/
 @[rust_loop_body]
 def delta.apply_ops_bytes_loop.body
@@ -350,7 +350,7 @@ def delta.apply_ops_bytes_loop.body
   else ok (done (out, pos, err_code))
 
 /-- [mlsgit_tcb::delta::apply_ops_bytes]: loop 0:
-    Source: 'tcb/src/delta.rs', lines 169:4-172:5
+    Source: 'tcb/src/delta.rs', lines 180:4-183:5
     Visibility: public -/
 @[rust_loop]
 def delta.apply_ops_bytes_loop
@@ -365,7 +365,7 @@ def delta.apply_ops_bytes_loop
     (out, pos, err_code, idx)
 
 /-- [mlsgit_tcb::delta::apply_ops_bytes]:
-    Source: 'tcb/src/delta.rs', lines 158:0-189:1
+    Source: 'tcb/src/delta.rs', lines 169:0-200:1
     Visibility: public -/
 def delta.apply_ops_bytes
   (old_bytes : Slice Std.U8) (ops : Slice delta.EditOp) :

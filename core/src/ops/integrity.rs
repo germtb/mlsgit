@@ -2,6 +2,7 @@ use std::path::Path;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 
+use crate::archive::EpochKeyArchive;
 use crate::config::{LocalIdentity, RepoConfig, PROTOCOL_VERSION};
 use crate::crypto::{
     compute_leaf, compute_merkle_root, parse_git_commit, seal_payload, verify_ed25519, CommitSeal,
@@ -44,6 +45,12 @@ fn inspect_tree(
         }
         if is_forbidden_private_path(path) {
             anyhow::bail!("forbidden private mlsgit file '{}'", path);
+        }
+        if path.starts_with(".mlsgit/") && !is_allowed_mlsgit_path(path) {
+            anyhow::bail!(
+                "forbidden unencrypted file '{}' inside .mlsgit/ (only tracked mlsgit metadata is permitted)",
+                path
+            );
         }
         if git::is_content_file(path) && !tree_config.as_ref().is_some_and(|c| c.is_plaintext_allowed(path)) {
             let blob = git::show_rev_blob(root, tree_oid, path)?;
@@ -107,7 +114,45 @@ fn is_forbidden_private_path(path: &str) -> bool {
         || path == ".mlsgit/group/state.b64"
 }
 
-/// Sign a Git commit payload (invoked via `gpg.program`), blocking plaintext/symlinks/private files.
+/// Strict whitelist for tracked paths under `.mlsgit/` (blocks plaintext smuggling like `.mlsgit/secrets.txt`).
+fn is_allowed_mlsgit_path(path: &str) -> bool {
+    matches!(
+        path,
+        ".mlsgit/.gitattributes"
+            | ".mlsgit/README.md"
+            | ".mlsgit/config.toml"
+            | ".mlsgit/epoch_keys.enc"
+    ) || path
+        .strip_prefix(".mlsgit/commits/")
+        .and_then(|s| s.strip_suffix(".mls"))
+        .is_some_and(|stem| !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()))
+        || path
+            .strip_prefix(".mlsgit/recovery/")
+            .and_then(|s| s.strip_suffix(".enc"))
+            .is_some_and(|stem| !stem.is_empty() && !stem.contains('/'))
+}
+
+/// Determine the minimum valid seal epoch from a commit tree's `.mlsgit/epoch_keys.enc` and `.mlsgit/commits/`.
+fn tree_min_epoch(root: &Path, tree_oid: &str) -> anyhow::Result<u64> {
+    let mut min_ep = 0u64;
+    if let Ok(arch_blob) = git::show_rev_blob(root, tree_oid, ".mlsgit/epoch_keys.enc") {
+        min_ep = min_ep.max(EpochKeyArchive::header_epoch(&arch_blob)?);
+    }
+    for (_, path) in git::ls_tree_entries(root, tree_oid)? {
+        if let Some(stem) = path
+            .strip_prefix(".mlsgit/commits/")
+            .and_then(|s| s.strip_suffix(".mls"))
+        {
+            if let Ok(ep) = stem.parse::<u64>() {
+                min_ep = min_ep.max(ep);
+            }
+        }
+    }
+    Ok(min_ep)
+}
+
+/// Sign a Git commit payload (invoked via `gpg.program`), blocking plaintext/symlinks/private files
+/// and verifying sealed parent commits so forged server branches cannot be laundered.
 pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String> {
     let paths = MlsGitPaths::new(root);
     let config = RepoConfig::read(&paths.config_toml())?;
@@ -118,7 +163,28 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
     }
 
     let parsed = parse_git_commit(commit_payload)?;
+    for parent in &parsed.parents {
+        // Verify every mlsgit-initialized parent commit before building/merging on top of it.
+        if git::show_rev_blob(root, parent, ".mlsgit/config.toml").is_ok() {
+            verify_revision(root, parent, false, false).map_err(|e| {
+                anyhow::anyhow!(
+                    "refusing to sign commit on top of unverified parent {}: {}",
+                    &parent[..8.min(parent.len())],
+                    e
+                )
+            })?;
+        }
+    }
+
     let ctx = filter::load_context(&paths)?;
+    let min_ep = tree_min_epoch(root, &parsed.tree)?;
+    if ctx.epoch < min_ep {
+        anyhow::bail!(
+            "local MLS epoch {} is behind commit tree epoch {} (run `mlsgit sync`)",
+            ctx.epoch,
+            min_ep
+        );
+    }
     let (root_hash, content_count) = inspect_tree(root, &parsed.tree, TreeValidation::Full(&ctx))?;
 
     let storage_key = crate::keychain::resolve_storage_key(&identity)?;
@@ -206,11 +272,20 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
         anyhow::bail!("seal parents mismatch on {}", rev);
     }
 
+    let tree_ep = tree_min_epoch(root, &parsed.tree)?;
+    if seal.epoch < tree_ep {
+        anyhow::bail!(
+            "commit {} claims stale epoch {} behind its own tree epoch {} (possible backdated forgery)",
+            rev,
+            seal.epoch,
+            tree_ep
+        );
+    }
+
     // Look up signer strictly in the authenticated OpenMLS roster:
-    // - Tip / unmerged commits (main HEAD, FETCH_HEAD, unmerged PR branches) MUST be signed by a CURRENT active member.
-    // - Historical commits already in the ancestry of HEAD, `<main>`, or `origin/<main>` from earlier epochs
-    //   verify against the archived roster at `seal.epoch` (supports `verify <old-sha>` and detached HEAD checkouts
-    //   while still blocking removed members from forging new backdated side-branch commits).
+    // - Tip / unmerged commits (main HEAD, origin/main, FETCH_HEAD, PR branches) MUST be signed by a CURRENT active member.
+    // - Only genuine historical commits strictly inside verified local ancestry (HEAD or local <main>)
+    //   may verify against the archived roster at `seal.epoch` (never trusts remote `origin/<main>`).
     let storage_key = crate::keychain::resolve_storage_key(&identity)?;
     let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
     let group = mls::load_group(&provider, &local_group_id)?;
@@ -218,9 +293,7 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
         git::git_run(root, &["merge-base", "--is-ancestor", rev, tip]).is_ok()
     };
     let in_trusted_history = (rev != "HEAD" && is_ancestor_of("HEAD"))
-        || main_branch.as_deref().is_some_and(|m| {
-            (!on_main && is_ancestor_of(m)) || is_ancestor_of(&format!("origin/{}", m))
-        });
+        || (!on_main && main_branch.as_deref().is_some_and(is_ancestor_of));
     let is_historical_ancestor = seal.epoch < group.epoch().as_u64() && in_trusted_history;
     let (signer_name, signer_sig_key) = if is_historical_ancestor {
         super::lookup_member_at_epoch(&group, &ctx.archive, seal.epoch, &seal.author_id)?

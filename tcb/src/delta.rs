@@ -1,5 +1,6 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use similar::{ChangeTag, TextDiff};
 
 use crate::aead::{aead_decrypt, aead_encrypt, derive_file_key, write_len_prefixed, NONCE_SIZE};
@@ -46,6 +47,12 @@ struct RecordWire {
     seq: u64,
     iv: String,
     ct: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prev: Option<String>,
+}
+
+fn block_digest(block_b64: &str) -> String {
+    B64URL.encode(Sha256::digest(block_b64.trim().as_bytes()))
 }
 
 fn block_aad(
@@ -55,8 +62,9 @@ fn block_aad(
     file_path: &str,
     epoch: u64,
     seq: u64,
+    prev: Option<&str>,
 ) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(48 + group_id.len() + file_path.len());
+    let mut aad = Vec::with_capacity(48 + group_id.len() + file_path.len() + 48);
     aad.extend_from_slice(b"mlsgit-block-v1");
     aad.extend_from_slice(&version.to_be_bytes());
     write_len_prefixed(&mut aad, kind.as_str().as_bytes());
@@ -64,6 +72,9 @@ fn block_aad(
     write_len_prefixed(&mut aad, file_path.as_bytes());
     aad.extend_from_slice(&epoch.to_be_bytes());
     aad.extend_from_slice(&seq.to_be_bytes());
+    if let Some(p) = prev {
+        write_len_prefixed(&mut aad, p.as_bytes());
+    }
     aad
 }
 
@@ -209,9 +220,10 @@ fn encode_block(
     file_path: &str,
     epoch: u64,
     seq: u64,
+    prev: Option<String>,
 ) -> anyhow::Result<String> {
     let key = derive_file_key(epoch_secret, group_id, file_path, epoch);
-    let aad = block_aad(PROTOCOL_VERSION, kind, group_id, file_path, epoch, seq);
+    let aad = block_aad(PROTOCOL_VERSION, kind, group_id, file_path, epoch, seq, prev.as_deref());
     let (nonce, ct) = aead_encrypt(&key, plaintext, &aad)?;
     let wire = RecordWire {
         v: PROTOCOL_VERSION,
@@ -221,6 +233,7 @@ fn encode_block(
         seq,
         iv: B64URL.encode(nonce),
         ct: B64URL.encode(ct),
+        prev,
     };
     Ok(B64URL.encode(serde_json::to_vec(&wire)?))
 }
@@ -243,6 +256,7 @@ fn decode_block(
     group_id: &[u8],
     file_path: &str,
     expected_seq: u64,
+    expected_prev: Option<&str>,
 ) -> anyhow::Result<(BlockKind, Vec<u8>)> {
     let wire = parse_wire(b64)?;
     if wire.path != file_path {
@@ -255,11 +269,27 @@ fn decode_block(
     if wire.seq != expected_seq {
         anyhow::bail!("ciphertext seq mismatch: expected {}, got {}", expected_seq, wire.seq);
     }
+    if expected_seq == 0 && wire.prev.is_some() {
+        anyhow::bail!("base block cannot carry prev hash");
+    }
+    if let (Some(actual), Some(exp)) = (wire.prev.as_deref(), expected_prev) {
+        if actual != exp {
+            anyhow::bail!("delta chain hash link mismatch at seq {} (spliced chain)", expected_seq);
+        }
+    }
     let iv = B64URL.decode(&wire.iv)?;
     let ct = B64URL.decode(&wire.ct)?;
     let secret = get_epoch_secret(wire.epoch)?;
     let key = derive_file_key(&secret, group_id, file_path, wire.epoch);
-    let aad = block_aad(wire.v, wire.kind, group_id, file_path, wire.epoch, wire.seq);
+    let aad = block_aad(
+        wire.v,
+        wire.kind,
+        group_id,
+        file_path,
+        wire.epoch,
+        wire.seq,
+        wire.prev.as_deref(),
+    );
     Ok((wire.kind, aead_decrypt(&key, &iv, &ct, &aad)?))
 }
 
@@ -272,7 +302,7 @@ pub fn validate_ciphertext_structure(ciphertext: &[u8], expected_path: &str) -> 
         anyhow::bail!("empty ciphertext for '{}'", expected_path);
     }
     let first = parse_wire(blocks[0])?;
-    validate_wire_fields(&first, expected_path, 0)?;
+    validate_wire_fields(&first, expected_path, 0, None)?;
     match first.kind {
         BlockKind::Delta => anyhow::bail!("chain for '{}' cannot start with delta", expected_path),
         BlockKind::Binary if blocks.len() != 1 => {
@@ -282,7 +312,8 @@ pub fn validate_ciphertext_structure(ciphertext: &[u8], expected_path: &str) -> 
         BlockKind::Base => {
             for (i, block) in blocks.iter().enumerate().skip(1) {
                 let w = parse_wire(block)?;
-                validate_wire_fields(&w, expected_path, i as u64)?;
+                let exp_prev = block_digest(blocks[i - 1]);
+                validate_wire_fields(&w, expected_path, i as u64, Some(&exp_prev))?;
                 if w.kind != BlockKind::Delta {
                     anyhow::bail!("expected delta block at seq {} for '{}'", i, expected_path);
                 }
@@ -292,7 +323,12 @@ pub fn validate_ciphertext_structure(ciphertext: &[u8], expected_path: &str) -> 
     }
 }
 
-fn validate_wire_fields(wire: &RecordWire, expected_path: &str, expected_seq: u64) -> anyhow::Result<()> {
+fn validate_wire_fields(
+    wire: &RecordWire,
+    expected_path: &str,
+    expected_seq: u64,
+    expected_prev: Option<&str>,
+) -> anyhow::Result<()> {
     if wire.path != expected_path {
         anyhow::bail!(
             "ciphertext path mismatch: block claims '{}', expected '{}'",
@@ -302,6 +338,14 @@ fn validate_wire_fields(wire: &RecordWire, expected_path: &str, expected_seq: u6
     }
     if wire.seq != expected_seq {
         anyhow::bail!("ciphertext seq mismatch: expected {}, got {}", expected_seq, wire.seq);
+    }
+    if expected_seq == 0 && wire.prev.is_some() {
+        anyhow::bail!("base block cannot carry prev hash");
+    }
+    if let (Some(actual), Some(exp)) = (wire.prev.as_deref(), expected_prev) {
+        if actual != exp {
+            anyhow::bail!("delta chain hash link mismatch at seq {} (spliced chain)", expected_seq);
+        }
     }
     let iv = B64URL.decode(&wire.iv).map_err(|_| anyhow::anyhow!("invalid IV base64"))?;
     if iv.len() != NONCE_SIZE {
@@ -333,10 +377,10 @@ pub fn encrypt_full(
     } else {
         BlockKind::Binary
     };
-    encode_block(kind, plaintext, epoch_secret, group_id, file_path, epoch, 0)
+    encode_block(kind, plaintext, epoch_secret, group_id, file_path, epoch, 0, None)
 }
 
-/// Append an exact encrypted char-level delta onto an existing ciphertext chain.
+/// Append an exact encrypted char-level delta onto an existing ciphertext chain (hash-chained to previous block).
 pub fn encrypt_delta(
     old_text: &str,
     new_text: &str,
@@ -347,6 +391,11 @@ pub fn encrypt_delta(
     epoch: u64,
     seq: u64,
 ) -> anyhow::Result<String> {
+    let prev_last = prev_ciphertext
+        .rsplit(DELTA_SEPARATOR)
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("empty prev_ciphertext"))?;
+    let prev_hash = block_digest(prev_last);
     let delta_bytes = serde_json::to_vec(&compute_ops(old_text, new_text))?;
     let block = encode_block(
         BlockKind::Delta,
@@ -356,6 +405,7 @@ pub fn encrypt_delta(
         file_path,
         epoch,
         seq,
+        Some(prev_hash),
     )?;
     Ok(format!("{}{}{}", prev_ciphertext, DELTA_SEPARATOR, block))
 }
@@ -375,7 +425,7 @@ pub fn decrypt_chain(
     }
 
     let (first_kind, first_plain) =
-        decode_block(blocks[0], get_epoch_secret, group_id, file_path, 0)?;
+        decode_block(blocks[0], get_epoch_secret, group_id, file_path, 0, None)?;
 
     match first_kind {
         BlockKind::Binary if blocks.len() != 1 => {
@@ -387,8 +437,15 @@ pub fn decrypt_chain(
             std::str::from_utf8(&first_plain)?;
             let mut cur = first_plain;
             for (i, block) in blocks.iter().enumerate().skip(1) {
-                let (kind, delta_bytes) =
-                    decode_block(block, get_epoch_secret, group_id, file_path, i as u64)?;
+                let exp_prev = block_digest(blocks[i - 1]);
+                let (kind, delta_bytes) = decode_block(
+                    block,
+                    get_epoch_secret,
+                    group_id,
+                    file_path,
+                    i as u64,
+                    Some(&exp_prev),
+                )?;
                 if kind != BlockKind::Delta {
                     anyhow::bail!("expected delta at seq {} for '{}'", i, file_path);
                 }

@@ -49,6 +49,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "aes-gcm-siv"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae0784134ba9375416d469ec31e7c5f9fa94405049cf08c5ce5b4698be673e0d"
+dependencies = [
+ "aead",
+ "aes 0.8.4",
+ "cipher 0.4.4",
+ "ctr",
+ "polyval",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1973,11 +1988,13 @@ name = "mlsgit"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "clap",
  "mlsgit-core",
  "serde_json",
  "tempfile",
  "toml 0.8.23",
+ "zeroize",
 ]
 
 [[package]]
@@ -1985,6 +2002,7 @@ name = "mlsgit-core"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "aes-gcm-siv",
  "anyhow",
  "base64",
  "hkdf 0.12.4",

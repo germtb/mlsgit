@@ -2,7 +2,8 @@ use std::cell::RefCell;
 use std::path::Path;
 
 use aes_gcm::aead::{Aead, Payload};
-use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+use aes_gcm::{Aes256Gcm, KeyInit, Nonce as GcmNonce};
+use aes_gcm_siv::{Aes256GcmSiv, Nonce as SivNonce};
 use hkdf::Hkdf;
 use openmls::prelude::tls_codec::{Deserialize, Serialize as TlsSerialize};
 use openmls::prelude::*;
@@ -19,8 +20,10 @@ use crate::keychain::StorageKey;
 
 pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
 pub const EPOCH_SECRET_LABEL: &str = "mlsgit-epoch-secret";
-const SQLITE_MAGIC: &[u8; 5] = b"MLSE1";
-const SQLITE_AAD: &[u8] = b"mlsgit-sqlite-v1";
+const SQLITE_MAGIC_V1: &[u8; 5] = b"MLSE1";
+const SQLITE_MAGIC_V2: &[u8; 5] = b"MLSE2";
+const SQLITE_AAD_V1: &[u8] = b"mlsgit-sqlite-v1";
+const SQLITE_AAD_V2: &[u8] = b"mlsgit-sqlite-v2";
 
 thread_local! {
     static ACTIVE_STORAGE_KEY: RefCell<Option<StorageKey>> = const { RefCell::new(None) };
@@ -37,20 +40,26 @@ impl std::fmt::Display for CodecError {
 
 impl std::error::Error for CodecError {}
 
-/// AES-256-GCM-SIV encrypted JSON codec for OpenMLS SQLite storage.
-/// Deterministic synthetic nonce preserves SQLite primary-key equality lookups while encrypting
-/// every key and value at rest under the OS Keychain storage key.
+/// RFC 8452 AES-256-GCM-SIV encrypted JSON codec for OpenMLS SQLite storage with HKDF key separation.
+/// Uses distinct HKDF-derived subkeys for deterministic lookup nonces vs. AES-256-GCM-SIV encryption,
+/// and remains backwards-compatible with legacy `MLSE1` databases.
 #[derive(Default)]
 pub struct EncryptedJsonCodec;
 
 impl EncryptedJsonCodec {
-    fn derive_siv_nonce(key: &[u8; 32], plaintext: &[u8]) -> [u8; 12] {
-        let hk = Hkdf::<Sha256>::new(Some(b"mlsgit-sqlite-siv-v1"), key);
+    fn derive_subkey(master: &[u8; 32], info: &[u8]) -> Zeroizing<[u8; 32]> {
+        let hk = Hkdf::<Sha256>::new(Some(b"mlsgit-sqlite-kdf-v2"), master);
+        let mut out = Zeroizing::new([0u8; 32]);
+        hk.expand(info, &mut out[..]).expect("HKDF 32B expand");
+        out
+    }
+
+    fn derive_siv_nonce_v2(master: &[u8; 32], plaintext: &[u8]) -> [u8; 12] {
+        let nonce_key = Self::derive_subkey(master, b"nonce-key");
+        let hk = Hkdf::<Sha256>::new(Some(b"mlsgit-sqlite-nonce-v2"), &nonce_key[..]);
         let mut nonce = [0u8; 12];
-        // Hash plaintext first so arbitrarily large blobs stay within HKDF info limits.
         let pt_hash = <Sha256 as sha2::Digest>::digest(plaintext);
-        hk.expand(&pt_hash, &mut nonce)
-            .expect("HKDF expand for 12-byte SIV nonce cannot fail");
+        hk.expand(&pt_hash, &mut nonce).expect("HKDF 12B expand");
         nonce
     }
 }
@@ -62,23 +71,24 @@ impl Codec for EncryptedJsonCodec {
         let json = serde_json::to_vec(value).map_err(|e| CodecError(e.to_string()))?;
         ACTIVE_STORAGE_KEY.with(|slot| {
             let guard = slot.borrow();
-            let key = guard
+            let master = guard
                 .as_ref()
                 .ok_or_else(|| CodecError("MLS SQLite store is locked".into()))?;
-            let nonce_bytes = Self::derive_siv_nonce(key, &json);
-            let cipher = Aes256Gcm::new_from_slice(&key[..])
-                .map_err(|e| CodecError(format!("AES key error: {}", e)))?;
+            let aead_key = Self::derive_subkey(master, b"aead-key");
+            let nonce_bytes = Self::derive_siv_nonce_v2(master, &json);
+            let cipher = Aes256GcmSiv::new_from_slice(&aead_key[..])
+                .map_err(|e| CodecError(format!("AES-GCM-SIV key error: {}", e)))?;
             let ct = cipher
                 .encrypt(
-                    Nonce::from_slice(&nonce_bytes),
+                    SivNonce::from_slice(&nonce_bytes),
                     Payload {
                         msg: &json,
-                        aad: SQLITE_AAD,
+                        aad: SQLITE_AAD_V2,
                     },
                 )
                 .map_err(|e| CodecError(format!("SQLite encrypt error: {}", e)))?;
-            let mut out = Vec::with_capacity(SQLITE_MAGIC.len() + 12 + ct.len());
-            out.extend_from_slice(SQLITE_MAGIC);
+            let mut out = Vec::with_capacity(SQLITE_MAGIC_V2.len() + 12 + ct.len());
+            out.extend_from_slice(SQLITE_MAGIC_V2);
             out.extend_from_slice(&nonce_bytes);
             out.extend_from_slice(&ct);
             Ok(out)
@@ -86,29 +96,53 @@ impl Codec for EncryptedJsonCodec {
     }
 
     fn from_slice<T: DeserializeOwned>(slice: &[u8]) -> Result<T, Self::Error> {
-        if slice.len() < SQLITE_MAGIC.len() + 12 + 16 || &slice[..5] != SQLITE_MAGIC {
+        if slice.len() < 5 + 12 + 16 {
             return Err(CodecError(
                 "unencrypted or corrupted MLS SQLite entry (wrong storage key?)".into(),
             ));
         }
+        let magic = &slice[..5];
         let nonce = &slice[5..17];
         let ct = &slice[17..];
         let json = ACTIVE_STORAGE_KEY.with(|slot| {
             let guard = slot.borrow();
-            let key = guard
+            let master = guard
                 .as_ref()
                 .ok_or_else(|| CodecError("MLS SQLite store is locked".into()))?;
-            let cipher = Aes256Gcm::new_from_slice(&key[..])
-                .map_err(|e| CodecError(format!("AES key error: {}", e)))?;
-            cipher
-                .decrypt(
-                    Nonce::from_slice(nonce),
-                    Payload {
-                        msg: ct,
-                        aad: SQLITE_AAD,
-                    },
-                )
-                .map_err(|_| CodecError("failed to decrypt MLS SQLite entry (wrong keychain key)".into()))
+            if magic == SQLITE_MAGIC_V2 {
+                let aead_key = Self::derive_subkey(master, b"aead-key");
+                let cipher = Aes256GcmSiv::new_from_slice(&aead_key[..])
+                    .map_err(|e| CodecError(format!("AES-GCM-SIV key error: {}", e)))?;
+                cipher
+                    .decrypt(
+                        SivNonce::from_slice(nonce),
+                        Payload {
+                            msg: ct,
+                            aad: SQLITE_AAD_V2,
+                        },
+                    )
+                    .map_err(|_| {
+                        CodecError("failed to decrypt MLS SQLite entry (wrong keychain key)".into())
+                    })
+            } else if magic == SQLITE_MAGIC_V1 {
+                let cipher = Aes256Gcm::new_from_slice(&master[..])
+                    .map_err(|e| CodecError(format!("AES key error: {}", e)))?;
+                cipher
+                    .decrypt(
+                        GcmNonce::from_slice(nonce),
+                        Payload {
+                            msg: ct,
+                            aad: SQLITE_AAD_V1,
+                        },
+                    )
+                    .map_err(|_| {
+                        CodecError("failed to decrypt MLS SQLite entry (wrong keychain key)".into())
+                    })
+            } else {
+                Err(CodecError(
+                    "unencrypted or corrupted MLS SQLite entry (wrong storage key?)".into(),
+                ))
+            }
         })?;
         serde_json::from_slice(&json).map_err(|e| CodecError(e.to_string()))
     }
@@ -334,13 +368,17 @@ pub fn inspect_key_package(kp_bytes: &[u8]) -> anyhow::Result<MemberCredential> 
     MemberCredential::from_credential(kp.leaf_node().credential())
 }
 
-/// Add a member to the group. Returns (commit_tls_bytes, welcome_tls_bytes, new_epoch).
+/// Add a member to the group (rejects duplicate member_ids). Returns (commit_tls_bytes, welcome_tls_bytes, new_epoch).
 pub fn add_member(
     provider: &SqliteProvider,
     group: &mut MlsGroup,
     keys: &SignatureKeyPair,
     kp: KeyPackage,
 ) -> anyhow::Result<(Vec<u8>, Vec<u8>, u64)> {
+    let new_cred = MemberCredential::from_credential(kp.leaf_node().credential())?;
+    if roster(group)?.iter().any(|m| m.member_id == new_cred.member_id) {
+        anyhow::bail!("member_id '{}' is already present in the MLS roster", new_cred.member_id);
+    }
     let (commit_out, welcome_out, _group_info) = group
         .add_members(provider, keys, &[kp])
         .map_err(|e| anyhow::anyhow!("MLS add_members failed: {}", e))?;
@@ -395,11 +433,20 @@ pub fn self_update(
     Ok((commit_bytes, group.epoch().as_u64()))
 }
 
-/// Join a group from TLS-encoded Welcome bytes.
+/// Authenticated identity of the MLS member who signed the Welcome's GroupInfo.
+#[derive(Debug, Clone)]
+pub struct WelcomeSender {
+    pub member_id: String,
+    pub name: String,
+    pub signature_key: Vec<u8>,
+}
+
+/// Join a group from TLS-encoded Welcome bytes, returning both the joined group and the
+/// authenticated `welcome_sender` who actually signed `GroupInfo` (prevents KeyPackage replay).
 pub fn join_from_welcome(
     provider: &SqliteProvider,
     welcome_bytes: &[u8],
-) -> anyhow::Result<MlsGroup> {
+) -> anyhow::Result<(MlsGroup, WelcomeSender)> {
     let msg_in = MlsMessageIn::tls_deserialize_exact(welcome_bytes)
         .map_err(|e| anyhow::anyhow!("invalid Welcome message: {}", e))?;
     let welcome = match msg_in.extract() {
@@ -408,10 +455,19 @@ pub fn join_from_welcome(
     };
     let staged = StagedWelcome::new_from_welcome(provider, &group_join_config(), welcome, None)
         .map_err(|e| anyhow::anyhow!("failed to stage Welcome: {}", e))?;
+    let sender_leaf = staged
+        .welcome_sender()
+        .map_err(|e| anyhow::anyhow!("failed to identify Welcome sender: {}", e))?;
+    let sender_cred = MemberCredential::from_credential(sender_leaf.credential())?;
+    let sender = WelcomeSender {
+        member_id: sender_cred.member_id,
+        name: sender_cred.name,
+        signature_key: sender_leaf.signature_key().as_slice().to_vec(),
+    };
     let group = staged
         .into_group(provider)
         .map_err(|e| anyhow::anyhow!("failed to join group from Welcome: {}", e))?;
-    Ok(group)
+    Ok((group, sender))
 }
 
 /// Process and merge an incoming TLS-encoded MLS Commit. Returns the new epoch.
@@ -454,6 +510,11 @@ pub fn process_commit(
             other
         ),
     }
+}
+
+/// Export the RFC 9420 §8.7 epoch authenticator (cryptographically binds tree_hash + transcript_hash).
+pub fn tree_hash(group: &MlsGroup) -> Vec<u8> {
+    group.epoch_authenticator().as_slice().to_vec()
 }
 
 /// Export the 32-byte epoch secret for the group's current epoch.
@@ -542,7 +603,8 @@ mod tests {
         // Bob joins from Welcome and exports matching epoch secret
         {
             let bp = SqliteProvider::open(&bob_db, &bob_key).unwrap();
-            let bg = join_from_welcome(&bp, &w1).unwrap();
+            let (bg, sender) = join_from_welcome(&bp, &w1).unwrap();
+            assert_eq!(sender.member_id, "m-alice");
             let bob_secret = export_epoch_secret(&bp, &bg).unwrap();
             drop(bp);
             let ap = SqliteProvider::open(&alice_db, &alice_key).unwrap();
@@ -580,7 +642,8 @@ mod tests {
         };
         {
             let cp = SqliteProvider::open(&carol_db, &carol_key).unwrap();
-            let cg = join_from_welcome(&cp, &w3).unwrap();
+            let (cg, sender) = join_from_welcome(&cp, &w3).unwrap();
+            assert_eq!(sender.member_id, "m-alice");
             assert_eq!(cg.epoch().as_u64(), 3);
             drop(cp);
             let bp = SqliteProvider::open(&bob_db, &bob_key).unwrap();

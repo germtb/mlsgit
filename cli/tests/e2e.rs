@@ -693,15 +693,21 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
     mlsgit(&alice, &["remove", &bob_id]);
     git(&carol, &["pull", "--ff-only"]);
 
-    // Carol unboxes Bob's historical PR envelope -> succeeds with sender_active == false!
+    // Removed member Bob's historical envelope is REJECTED by default (Break 1.5),
+    // and succeeds with sender_active == false only when `--allow-removed` is passed.
+    assert!(
+        !mlsgit_stdin(&carol, &["unbox", "--context", "mlsgit-collab-v1"], &bob_pr_env.stdout)
+            .status
+            .success()
+    );
     let carol_unbox = mlsgit_stdin(
         &carol,
-        &["unbox", "--context", "mlsgit-collab-v1", "--json"],
+        &["unbox", "--context", "mlsgit-collab-v1", "--allow-removed", "--json"],
         &bob_pr_env.stdout,
     );
     assert!(
         carol_unbox.status.success(),
-        "Carol must unbox removed member Bob's historical PR: {}",
+        "Carol must unbox removed member Bob's historical PR with --allow-removed: {}",
         String::from_utf8_lossy(&carol_unbox.stderr)
     );
     let cu: serde_json::Value = serde_json::from_slice(&carol_unbox.stdout).unwrap();
@@ -723,7 +729,7 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
     assert!(
         !mlsgit_stdin(
             &carol,
-            &["unbox", "--context", "mlsgit-collab-v1"],
+            &["unbox", "--context", "mlsgit-collab-v1", "--allow-removed"],
             &serde_json::to_vec(&forged_post_rem).unwrap(),
         )
         .status
@@ -737,7 +743,7 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
     mlsgit(&carol, &["sync"]);
     let feat_unbox = mlsgit_stdin(
         &carol,
-        &["unbox", "--context", "mlsgit-collab-v1", "--json"],
+        &["unbox", "--context", "mlsgit-collab-v1", "--allow-removed", "--json"],
         &bob_pr_env.stdout,
     );
     assert!(

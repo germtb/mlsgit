@@ -64,20 +64,46 @@ pub fn pre_push(root: &Path, stdin_lines: &str) -> anyhow::Result<()> {
         let (local_sha, remote_ref, remote_sha) = (parts[1], parts[2], parts[3]);
 
         if remote_ref.starts_with("refs/heads/welcome/") {
-            let base = if remote_sha == ZERO_SHA {
-                format!("{}^", local_sha)
+            // Inspect EVERY commit being pushed on welcome/* (prevents multi-commit plaintext smuggling).
+            let range = if remote_sha == ZERO_SHA {
+                let main_ref = git::get_main_branch(root)
+                    .ok()
+                    .and_then(|m| {
+                        let origin_m = format!("origin/{}", m);
+                        if git::git_run(root, &["rev-parse", "--verify", &origin_m]).is_ok() {
+                            Some(origin_m)
+                        } else if git::git_run(root, &["rev-parse", "--verify", &m]).is_ok() {
+                            Some(m)
+                        } else {
+                            None
+                        }
+                    });
+                match main_ref {
+                    Some(m) => format!("{}..{}", m, local_sha),
+                    None => local_sha.to_string(),
+                }
             } else {
-                remote_sha.to_string()
+                format!("{}..{}", remote_sha, local_sha)
             };
-            let changed = git::git_run(root, &["diff", "--name-only", &base, local_sha])?;
-            for path in changed.lines().map(str::trim).filter(|s| !s.is_empty()) {
-                let allowed = (path.starts_with(".mlsgit/pending/") && path.ends_with(".kp"))
-                    || (path.starts_with(".mlsgit/welcome/") && path.ends_with(".mls"));
-                if !allowed {
-                    anyhow::bail!(
-                        "pre-push blocked: welcome branch may only modify pending/*.kp or welcome/*.mls, found '{}'",
-                        path
-                    );
+            for sha in git::git_run(root, &["rev-list", &range])?
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let changed = git::git_run(
+                    root,
+                    &["diff-tree", "--no-commit-id", "--name-only", "-r", "--root", sha],
+                )?;
+                for path in changed.lines().map(str::trim).filter(|s| !s.is_empty()) {
+                    let allowed = (path.starts_with(".mlsgit/pending/") && path.ends_with(".kp"))
+                        || (path.starts_with(".mlsgit/welcome/") && path.ends_with(".mls"));
+                    if !allowed {
+                        anyhow::bail!(
+                            "pre-push blocked: welcome branch may only modify pending/*.kp or welcome/*.mls, found '{}' in {}",
+                            path,
+                            &sha[..8.min(sha.len())]
+                        );
+                    }
                 }
             }
             continue;

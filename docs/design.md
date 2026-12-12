@@ -66,10 +66,12 @@ End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://epri
 - **Post-compromise security (PCS):** Members rotate leaf keys via `mlsgit update` (MLS `SelfUpdate`).
 
 **Explicit boundaries:**
-- **First-join MITM / rogue-Welcome:** Mitigated via mutual out-of-band fingerprint verification (`review`/`welcome` + `mlsgit join --expect-member-fp <fp>`).
-- **Equivocation (split-view):** A malicious server can serve divergent linear histories to different members until they compare commit/epoch hashes. Local `max_verified_epoch` detects monotonic epoch rollbacks on `HEAD`.
-- **Metadata:** File paths, sizes, commit timestamps, and member counts remain visible.
-- **History access:** New members receive past epoch secrets via `epoch_keys.enc` to read Git history; removed members retain access to pre-removal epochs.
+- **First-join MITM / rogue-Welcome:** Mitigated via mutual out-of-band fingerprint verification: `mlsgit welcome <id> --expect-fp <kp-fp>` prevents `review`→`welcome` KeyPackage substitution, and `mlsgit join --expect-member-fp <welcomer-fp>` checks `staged.welcome_sender()` (the actual `GroupInfo` signer, blocking RFC 9420 §7.2 KeyPackage replay).
+- **Equivocation (split-view) & branch protection:** A malicious server can serve divergent linear histories until members compare commit hashes or epoch authenticators; local `max_verified_epoch` detects rollbacks on `main`, and pre-sync `mls.sqlite` snapshots prevent an invalid/tampered remote commit from bricking local state. Linear MLS commits currently live on `main` (incompatible with strict no-direct-push branch protection until moved to a dedicated ref).
+- **Governance:** RFC 9420 membership is flat/egalitarian (no admin/writer/reader roles or quorum approvals yet).
+- **PCS & Recovery scope:** `mlsgit update` rotates HPKE leaf encryption keys (not the Ed25519 signing key — use `mlsgit remove` to revoke a compromised signer). An active Cold Recovery leaf (`mlsgit backup`) has a static HPKE key until revoked via `mlsgit remove <recovery-id>`, so store recovery keys separately from the live device when containment matters.
+- **History access & forward secrecy:** New members receive past epoch secrets via `epoch_keys.enc` to read Git history (so leaking a future epoch secret exposes historical epochs, while post-removal confidentiality holds for future epochs against removed members).
+- **Metadata:** File paths, directory structure, commit messages, branch names, author identities, timestamps, and approximate sizes remain visible to the Git host (`mlsgit box` uses >=256B power-of-two bucket padding; `SGitChar` file deltas are unpadded).
 - **Fresh unjoined clones:** Plaintext airlocks activate once `mlsgit init`, `join`, `attach`, or `restore` configures `.git/config` and hooks in a checkout.
 
 ---
@@ -189,9 +191,9 @@ Mirrors `sgit`'s `MerkleDAG(f_ct, f_acs)` embedded in every commit's `gpgsig` he
 
 ## 9. Formal Verification & Assurance Stack
 
-Three orthogonal, non-overlapping layers enforced in `.github/workflows/verify.yml` (Ubuntu, macOS, Windows):
+Three orthogonal layers enforced in `.github/workflows/verify.yml` (Ubuntu, macOS, Windows), with explicit model boundaries:
 
-1. **Formally verified primitives (`openmls_libcrux_crypto`):** HACL*/F*-extracted Curve25519, Ed25519, SHA-256, HKDF, and AES-GCM inside OpenMLS.
-2. **Protocol security — Tamarin Prover (`formal/mlsgit.spthy` 10/10 + `formal/mlsgit_box.spthy` 5/5 = 15/15 verified):** Unbounded inductive epoch chains (`Add`, `Remove`, `Update`), delta chains, locked-disk theft safety without OS Keychain, post-removal forward secrecy, PCS, commit/delta unforgeability, `box`/`unbox` context binding & historical verification, and `.mlsgit/recovery/` key secrecy.
-3. **TCB code correctness — hax (Charon + Aeneas) → Lean 4 (`tcb/proofs/lean/`, `make lean`):** Extracts `mlsgit-tcb` Rust functions into Lean 4.35 with **10 zero-`sorry` unbounded theorems** (total `hex_nibble`, full `parse_hex_32` loop invariant, short-buffer `header_epoch_checked`, full `apply_one_op` + `apply_ops_bytes` loop invariants + 64 MiB anti-zip-bomb cap, and unbounded `< 2^32` length-prefixed framing injectivity).
-4. **Concurrency & adversarial testing (`cargo test --all-targets`):** Stateright exhaustive BFS model checks (Git CAS epoch races, `filter.process` deadlock-freedom, and `clean` idempotency under branch switches & racy-git), `proptest` suites, 7 malicious-Git-server attacks (`cli/tests/adversarial.rs`), edge-case matrix (`cli/tests/edge_matrix.rs`), and full multi-device/recovery E2E suites (`cli/tests/e2e.rs`, `cli/tests/user_workflows.rs`).
+1. **Formally verified primitives (`openmls_libcrux_crypto`):** HACL*/F*-extracted Curve25519, Ed25519, SHA-256, HKDF, and AES-GCM inside OpenMLS, plus RFC 8452 `aes-gcm-siv` for local `mls.sqlite` storage.
+2. **Protocol security — Tamarin Prover (`formal/mlsgit.spthy` 10/10 + `formal/mlsgit_box.spthy` 5/5 = 15/15 verified):** Models abstracted linear epoch chains (honest CAS, single founder, abstracted TreeKEM), locked-disk theft safety without OS Keychain, post-removal confidentiality for future epochs, PCS, commit/delta unforgeability, `box`/`unbox` context binding, and isolated `.mlsgit/recovery/` secrecy. *(Does not model Byzantine server equivocation, insider archive rewriting, or OpenMLS internal TreeKEM wire parsing.)*
+3. **TCB code safety — hax (Charon + Aeneas) → Lean 4 (`tcb/proofs/lean/`, `make lean`):** Extracts 5 core `mlsgit-tcb` functions (`parse_hex_32`, `write_len_prefixed`, `header_epoch_checked`, `is_valid_git_oid_bytes`, `apply_ops_bytes`) into Lean 4.35 with **10 zero-`sorry` unbounded theorems** proving panic-freedom, bounds safety, termination, and the 64 MiB anti-zip-bomb cap. *(Does not prove delta roundtrip functional equivalence or extract `compute_merkle_root`, `parse_git_commit`, or `EpochKeyArchive::decrypt`.)*
+4. **Concurrency & adversarial testing (`cargo test --all-targets`):** Stateright exhaustive BFS models (honest-CAS epoch linearizability, `filter.process` deadlock-freedom, index-first `clean` idempotency), `proptest` suites, malicious-server & insider adversarial PoCs (`cli/tests/adversarial.rs`), edge-case matrix (`cli/tests/edge_matrix.rs`), and multi-device/recovery E2E suites (`cli/tests/e2e.rs`, `cli/tests/user_workflows.rs`).

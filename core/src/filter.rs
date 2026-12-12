@@ -81,6 +81,11 @@ pub fn load_context(paths: &MlsGitPaths) -> anyhow::Result<FilterContext> {
         evicted_at = identity.evicted_at_epoch;
         group = mls::load_group(&provider, &group_id)?;
 
+        // Snapshot mls.sqlite before applying remote MLS commits so a tampered archive or
+        // server-injected split-brain commit can never permanently brick local MLS state.
+        let sync_bak = paths.state_dir().join("mls.sqlite.sync.bak");
+        std::fs::copy(paths.mls_sqlite(), &sync_bak)?;
+
         let sync_res = if evicted_at.is_none() {
             (|| -> anyhow::Result<()> {
                 session::apply_commits_from_disk(paths, &provider, &mut group)?;
@@ -94,6 +99,15 @@ pub fn load_context(paths: &MlsGitPaths) -> anyhow::Result<FilterContext> {
                 if git::git_run(&paths.root, &["rev-parse", "--verify", "FETCH_HEAD"]).is_ok() {
                     session::apply_commits_from_ref(&paths.root, &provider, &mut group, "FETCH_HEAD")?;
                 }
+                let ep = group.epoch().as_u64();
+                let sec = mls::export_epoch_secret(&provider, &group)?;
+                let arch = load_archive_for_epoch(paths, &group_id, ep, &sec)?;
+                crate::ops::verify_and_pin_archive_continuity(
+                    &mut identity,
+                    &paths.identity_toml(),
+                    &group,
+                    &arch,
+                )?;
                 Ok(())
             })()
         } else {
@@ -102,13 +116,18 @@ pub fn load_context(paths: &MlsGitPaths) -> anyhow::Result<FilterContext> {
 
         if let Err(err) = sync_res {
             if let Some(ev) = err.downcast_ref::<mls::EvictedError>() {
+                let _ = std::fs::remove_file(&sync_bak);
                 evicted_at = Some(ev.0);
                 identity.evicted_at_epoch = Some(ev.0);
                 let _ = identity.write(&paths.identity_toml());
             } else {
+                let _ = std::fs::copy(&sync_bak, paths.mls_sqlite());
+                let _ = std::fs::remove_file(&sync_bak);
                 lock_file.unlock()?;
                 return Err(err);
             }
+        } else {
+            let _ = std::fs::remove_file(&sync_bak);
         }
         lock_file.unlock()?;
     }
@@ -116,6 +135,14 @@ pub fn load_context(paths: &MlsGitPaths) -> anyhow::Result<FilterContext> {
     let local_epoch = group.epoch().as_u64();
     let epoch_secret = mls::export_epoch_secret(&provider, &group)?;
     let archive = load_archive_for_epoch(paths, &group_id, local_epoch, &epoch_secret)?;
+    if evicted_at.is_none() {
+        crate::ops::verify_and_pin_archive_continuity(
+            &mut identity,
+            &paths.identity_toml(),
+            &group,
+            &archive,
+        )?;
+    }
 
     Ok(FilterContext {
         group_id,

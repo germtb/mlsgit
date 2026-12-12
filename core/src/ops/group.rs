@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use crate::archive::EpochKeyArchive;
 use crate::config::{LocalIdentity, RepoConfig};
-use crate::crypto::{generate_member_id, random_bytes, short_fingerprint};
+use crate::crypto::{generate_member_id, hex_encode, random_bytes, short_fingerprint};
 use crate::delta;
 use crate::filter;
 use crate::git;
@@ -37,6 +37,19 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
     let epoch_secret = mls::export_epoch_secret(&provider, &group)?;
 
     let config = RepoConfig::new(&group_id);
+    config.write(&paths.config_toml())?;
+    let mut archive = EpochKeyArchive::with_secret(epoch, epoch_secret.clone());
+    archive.insert_roster(epoch, super::snapshot_roster(&group)?);
+    archive.insert_tree_hash(epoch, mls::tree_hash(&group));
+    let history_hash = archive
+        .history_chain_hash(epoch)
+        .map(|h| hex_encode(&h))
+        .unwrap_or_default();
+    std::fs::write(
+        paths.epoch_keys(),
+        archive.encrypt(&group_id, epoch, &epoch_secret)?,
+    )?;
+
     LocalIdentity {
         member_id: member_id.clone(),
         name: name.to_string(),
@@ -45,16 +58,10 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
         keychain_account,
         evicted_at_epoch: None,
         max_verified_epoch: epoch,
+        verified_history_epoch: epoch,
+        verified_history_hash: history_hash,
     }
     .write(&paths.identity_toml())?;
-
-    config.write(&paths.config_toml())?;
-    let mut archive = EpochKeyArchive::with_secret(epoch, epoch_secret.clone());
-    archive.insert_roster(epoch, super::snapshot_roster(&group)?);
-    std::fs::write(
-        paths.epoch_keys(),
-        archive.encrypt(&group_id, epoch, &epoch_secret)?,
-    )?;
 
     std::fs::write(
         paths.root_gitattributes(),
@@ -175,6 +182,8 @@ fn join_phase1(root: &Path, paths: &MlsGitPaths, name: &str) -> anyhow::Result<(
         keychain_account,
         evicted_at_epoch: None,
         max_verified_epoch: 0,
+        verified_history_epoch: 0,
+        verified_history_hash: String::new(),
     }
     .write(&paths.identity_toml())?;
 
@@ -226,8 +235,8 @@ fn join_phase2(
     let db_bak = paths.state_dir().join("mls.sqlite.join.bak");
     std::fs::copy(paths.mls_sqlite(), &db_bak)?;
     let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
-    let mut group = match mls::join_from_welcome(&provider, &welcome_bytes) {
-        Ok(g) => g,
+    let (mut group, welcome_sender) = match mls::join_from_welcome(&provider, &welcome_bytes) {
+        Ok(v) => v,
         Err(e) => {
             let _ = std::fs::copy(&db_bak, paths.mls_sqlite());
             let _ = std::fs::remove_file(&db_bak);
@@ -235,15 +244,20 @@ fn join_phase2(
         }
     };
 
+    // Verify `--expect-member-fp` strictly against the authenticated `welcome_sender` who signed
+    // GroupInfo (blocks RFC 9420 §7.2 KeyPackage replay into a rogue server-created group).
     if let Some(expected_fp) = expect_member_fp {
-        let matched = mls::roster(&group)?.iter().any(|m| {
-            m.member_id != member_id
-                && short_fingerprint(&m.signature_key).eq_ignore_ascii_case(expected_fp.trim())
-        });
-        if !matched {
+        let sender_fp = short_fingerprint(&welcome_sender.signature_key);
+        if !sender_fp.eq_ignore_ascii_case(expected_fp.trim()) {
             let _ = std::fs::copy(&db_bak, paths.mls_sqlite());
             let _ = std::fs::remove_file(&db_bak);
-            anyhow::bail!("Welcome rejected: no existing member matches expected fingerprint '{}'", expected_fp);
+            anyhow::bail!(
+                "Welcome rejected: GroupInfo was signed by '{}' ({}, fp {}), expected welcomer fp '{}'",
+                welcome_sender.name,
+                welcome_sender.member_id,
+                sender_fp,
+                expected_fp
+            );
         }
     }
     let _ = std::fs::remove_file(&db_bak);
@@ -267,12 +281,18 @@ fn join_phase2(
         anyhow::bail!("Welcome group_id does not match .mlsgit/config.toml");
     }
     identity.group_id = config.group_id;
-    identity.write(&paths.identity_toml())?;
 
-    // Verify access to existing epoch_keys.enc (never overwrite history!).
+    // Verify access and binding to existing epoch_keys.enc (never overwrite history!).
     let epoch = group.epoch().as_u64();
     let epoch_secret = mls::export_epoch_secret(&provider, &group)?;
-    let _ = EpochKeyArchive::decrypt(&std::fs::read(paths.epoch_keys())?, &config_gid, epoch, &epoch_secret)?;
+    let archive = EpochKeyArchive::decrypt(
+        &std::fs::read(paths.epoch_keys())?,
+        &config_gid,
+        epoch,
+        &epoch_secret,
+    )?;
+    super::verify_and_pin_archive_continuity(&mut identity, &paths.identity_toml(), &group, &archive)?;
+    identity.write(&paths.identity_toml())?;
 
     let binary = git::resolve_binary()?;
     git::install_git_config(root, &binary)?;
@@ -295,10 +315,20 @@ fn join_phase2(
 }
 
 /// Approve a pending member's KeyPackage, advance epoch via shared CAS engine, and deliver Welcome.
-pub fn welcome(root: &Path, member_id: &str) -> anyhow::Result<()> {
+pub fn welcome(root: &Path, member_id: &str, expect_fp: Option<&str>) -> anyhow::Result<()> {
     let paths = MlsGitPaths::new(root);
     let (kp_bytes, remote_branch) = fetch_pending_kp(root, &paths, member_id)?;
     let kp_fp = short_fingerprint(&kp_bytes);
+    if let Some(expected) = expect_fp {
+        if !kp_fp.eq_ignore_ascii_case(expected.trim()) {
+            anyhow::bail!(
+                "KeyPackage fingerprint mismatch for '{}': fetched '{}', expected '{}' (possible server substitution between review and welcome)",
+                member_id,
+                kp_fp,
+                expected.trim()
+            );
+        }
+    }
     let preview = mls::inspect_key_package(&kp_bytes)?;
     if preview.member_id != member_id {
         anyhow::bail!("KeyPackage member_id '{}' does not match '{}'", preview.member_id, member_id);

@@ -34,21 +34,39 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
     }
 
     let before_epoch = st.group.epoch().as_u64();
+    let sync_bak = st.paths.state_dir().join("mls.sqlite.sync.bak");
+    std::fs::copy(st.paths.mls_sqlite(), &sync_bak)?;
+
     let remote_main = format!("origin/{}", main_branch);
-    let apply_res = if has_remote
-        && git::git_run(root, &["rev-parse", "--verify", &remote_main]).is_ok()
-    {
-        apply_commits_from_ref(root, &st.provider, &mut st.group, &remote_main)
-    } else {
-        apply_commits_from_disk(&st.paths, &st.provider, &mut st.group)
-    };
+    let apply_res = (|| -> anyhow::Result<()> {
+        if has_remote && git::git_run(root, &["rev-parse", "--verify", &remote_main]).is_ok() {
+            apply_commits_from_ref(root, &st.provider, &mut st.group, &remote_main)?;
+        } else {
+            apply_commits_from_disk(&st.paths, &st.provider, &mut st.group)?;
+        }
+        let ep = st.group.epoch().as_u64();
+        let sec = mls::export_epoch_secret(&st.provider, &st.group)?;
+        let arch = crate::filter::load_archive_for_epoch(&st.paths, &st.group_id, ep, &sec)?;
+        super::verify_and_pin_archive_continuity(
+            &mut st.identity,
+            &st.paths.identity_toml(),
+            &st.group,
+            &arch,
+        )?;
+        Ok(())
+    })();
     if let Err(err) = apply_res {
         if let Some(ev) = err.downcast_ref::<mls::EvictedError>() {
+            let _ = std::fs::remove_file(&sync_bak);
             st.identity.evicted_at_epoch = Some(ev.0);
             let _ = st.identity.write(&st.paths.identity_toml());
+        } else {
+            let _ = std::fs::copy(&sync_bak, st.paths.mls_sqlite());
+            let _ = std::fs::remove_file(&sync_bak);
         }
         return Err(err);
     }
+    let _ = std::fs::remove_file(&sync_bak);
 
     let after_epoch = st.group.epoch().as_u64();
     if after_epoch > before_epoch {
@@ -404,6 +422,8 @@ pub fn backup(root: &Path, show_key: bool) -> anyhow::Result<()> {
                 keychain_account: String::new(),
                 evicted_at_epoch: None,
                 max_verified_epoch: new_epoch,
+                verified_history_epoch: 0,
+                verified_history_hash: String::new(),
             },
             storage_key_hex: hex_encode(&rec_storage_key[..]),
             sqlite_b64: B64.encode(&sqlite_bytes),
@@ -630,10 +650,11 @@ pub fn box_message(root: &Path, context: &str, plaintext: &[u8]) -> anyhow::Resu
 }
 
 /// Verify Ed25519 sender signature against the MLS roster (live or archived) and decrypt a `box` envelope.
-/// Auto-syncs newer commits and resolves `epoch_keys.enc` across feature branches via `filter::load_context`.
+/// Rejects envelopes from removed members unless `allow_removed` is explicitly true.
 pub fn unbox_message(
     root: &Path,
     expected_context: Option<&str>,
+    allow_removed: bool,
     envelope_bytes: &[u8],
 ) -> anyhow::Result<UnboxedMessage> {
     let paths = MlsGitPaths::new(root);
@@ -668,6 +689,13 @@ pub fn unbox_message(
                     env.epoch
                 )
             })?;
+    if !sender_active && !allow_removed {
+        anyhow::bail!(
+            "sender '{}' ({}) was removed from the MLS group; pass --allow-removed to accept historical pre-removal envelopes",
+            sender_name,
+            env.sender_id
+        );
+    }
 
     let nonce = B64.decode(&env.nonce)?;
     let ct = B64.decode(&env.ct)?;

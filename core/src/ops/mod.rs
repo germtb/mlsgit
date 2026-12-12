@@ -10,6 +10,7 @@ use openmls_basic_credential::SignatureKeyPair;
 
 use crate::archive::{ArchivedMember, EpochKeyArchive};
 use crate::config::{LocalIdentity, RepoConfig};
+use crate::crypto::hex_encode;
 use crate::filter;
 use crate::git;
 use crate::mls::{self, SqliteProvider};
@@ -92,6 +93,44 @@ pub(crate) fn lookup_member_at_epoch(
     Ok(live_match.map(|m| (m.name.clone(), m.signature_key.clone(), true)))
 }
 
+/// Verify that `archive` binds to the live OpenMLS group at `epoch` AND preserves the previously
+/// verified append-only history chain (blocks insiders from rewriting past rosters or wiping secrets).
+pub(crate) fn verify_and_pin_archive_continuity(
+    identity: &mut LocalIdentity,
+    identity_path: &Path,
+    group: &MlsGroup,
+    archive: &EpochKeyArchive,
+) -> anyhow::Result<()> {
+    let cur_ep = group.epoch().as_u64();
+    let live_roster = snapshot_roster(group)?;
+    archive.verify_epoch_binding(cur_ep, &mls::tree_hash(group), &live_roster)?;
+
+    if !identity.verified_history_hash.is_empty() && identity.verified_history_epoch <= cur_ep {
+        let actual = archive
+            .history_chain_hash(identity.verified_history_epoch)
+            .map(|h| hex_encode(&h))
+            .unwrap_or_default();
+        if actual != identity.verified_history_hash {
+            anyhow::bail!(
+                "epoch_keys.enc history tampering detected: archived secrets/rosters through epoch {} were modified or deleted",
+                identity.verified_history_epoch
+            );
+        }
+    }
+
+    if cur_ep >= identity.verified_history_epoch {
+        if let Some(chain) = archive.history_chain_hash(cur_ep) {
+            let hex = hex_encode(&chain);
+            if cur_ep > identity.verified_history_epoch || identity.verified_history_hash.is_empty() {
+                identity.verified_history_epoch = cur_ep;
+                identity.verified_history_hash = hex;
+                let _ = identity.write(identity_path);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Shared atomic CAS epoch-advancement engine for `welcome`, `remove`, `update`, and `backup`.
 pub(crate) fn advance_epoch<T, F>(
     root: &Path,
@@ -112,7 +151,7 @@ where
         paths,
         config,
         group_id,
-        identity,
+        mut identity,
         provider,
         mut group,
     } = open_group_state(root)?;
@@ -149,6 +188,7 @@ where
     if !archive.has_roster(old_epoch) {
         archive.insert_roster(old_epoch, snapshot_roster(&group)?);
     }
+    archive.insert_tree_hash(old_epoch, mls::tree_hash(&group));
 
     let guard = EpochRollbackGuard::begin(root, &paths)?;
     let (commit_bytes, new_epoch, extra) = mutate(&provider, &mut group, &keys, &paths, &group_id)?;
@@ -157,6 +197,7 @@ where
     // Write Commit + EpochKeyArchive BEFORE touching index/files so git filters see the new epoch.
     archive.insert(new_epoch, new_secret.clone());
     archive.insert_roster(new_epoch, snapshot_roster(&group)?);
+    archive.insert_tree_hash(new_epoch, mls::tree_hash(&group));
     std::fs::create_dir_all(paths.commits_dir())?;
     std::fs::write(paths.commit_file(new_epoch), &commit_bytes)?;
     std::fs::write(
@@ -205,6 +246,15 @@ where
         }
     }
     guard.commit();
+    // Advance monotonic verified epoch & pinned history hash so subsequent sync/verify catches rollbacks & tampering.
+    if new_epoch > identity.max_verified_epoch {
+        identity.max_verified_epoch = new_epoch;
+    }
+    if let Some(chain) = archive.history_chain_hash(new_epoch) {
+        identity.verified_history_epoch = new_epoch;
+        identity.verified_history_hash = hex_encode(&chain);
+    }
+    let _ = identity.write(&paths.identity_toml());
     Ok((new_epoch, new_secret, keys.to_public_vec(), reencrypted_count, extra))
 }
 
@@ -212,6 +262,8 @@ struct EpochRollbackGuard {
     root: std::path::PathBuf,
     db_path: std::path::PathBuf,
     bak_path: std::path::PathBuf,
+    id_path: std::path::PathBuf,
+    id_bak_path: std::path::PathBuf,
     old_head: String,
     committed: bool,
 }
@@ -220,11 +272,16 @@ impl EpochRollbackGuard {
     fn begin(root: &Path, paths: &MlsGitPaths) -> anyhow::Result<Self> {
         let db_path = paths.mls_sqlite();
         let bak_path = paths.state_dir().join("mls.sqlite.bak");
+        let id_path = paths.identity_toml();
+        let id_bak_path = paths.state_dir().join("identity.toml.bak");
         std::fs::copy(&db_path, &bak_path)?;
+        std::fs::copy(&id_path, &id_bak_path)?;
         Ok(Self {
             root: root.to_path_buf(),
             db_path,
             bak_path,
+            id_path,
+            id_bak_path,
             old_head: git::head_commit(root),
             committed: false,
         })
@@ -233,12 +290,15 @@ impl EpochRollbackGuard {
     fn commit(mut self) {
         self.committed = true;
         let _ = std::fs::remove_file(&self.bak_path);
+        let _ = std::fs::remove_file(&self.id_bak_path);
     }
 
     fn rollback(mut self) {
         self.committed = true;
         let _ = std::fs::copy(&self.bak_path, &self.db_path);
         let _ = std::fs::remove_file(&self.bak_path);
+        let _ = std::fs::copy(&self.id_bak_path, &self.id_path);
+        let _ = std::fs::remove_file(&self.id_bak_path);
         if !self.old_head.is_empty() {
             let _ = git::git_run(&self.root, &["reset", "--hard", &self.old_head]);
         }
@@ -250,6 +310,8 @@ impl Drop for EpochRollbackGuard {
         if !self.committed {
             let _ = std::fs::copy(&self.bak_path, &self.db_path);
             let _ = std::fs::remove_file(&self.bak_path);
+            let _ = std::fs::copy(&self.id_bak_path, &self.id_path);
+            let _ = std::fs::remove_file(&self.id_bak_path);
             if !self.old_head.is_empty() {
                 let _ = git::git_run(&self.root, &["reset", "--hard", &self.old_head]);
             }

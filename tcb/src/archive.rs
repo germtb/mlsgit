@@ -2,8 +2,12 @@ use std::collections::BTreeMap;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use sha2::{Digest, Sha256};
 
-use crate::aead::{aead_decrypt, aead_encrypt, derive_archive_key, write_len_prefixed, NONCE_SIZE};
+use crate::aead::{
+    aead_decrypt, aead_encrypt, derive_archive_key, hash_len_prefixed, write_len_prefixed,
+    NONCE_SIZE,
+};
 
 const HEADER_SIZE: usize = 8 + NONCE_SIZE;
 
@@ -17,7 +21,7 @@ mod b64url {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ArchivedMember {
     pub member_id: String,
     pub name: String,
@@ -25,13 +29,15 @@ pub struct ArchivedMember {
     pub signature_key: Vec<u8>,
 }
 
-/// Archive of MLS epoch secrets and per-epoch authenticated rosters, encrypted under the current epoch secret.
+/// Archive of MLS epoch secrets, tree hashes, and per-epoch authenticated rosters.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EpochKeyArchive {
     #[serde(with = "b64_map")]
     secrets: BTreeMap<u64, Vec<u8>>,
     #[serde(default)]
     rosters: BTreeMap<u64, Vec<ArchivedMember>>,
+    #[serde(default, with = "b64_map")]
+    tree_hashes: BTreeMap<u64, Vec<u8>>,
 }
 
 mod b64_map {
@@ -59,8 +65,13 @@ impl EpochKeyArchive {
         self.secrets.insert(epoch, secret);
     }
 
-    pub fn insert_roster(&mut self, epoch: u64, members: Vec<ArchivedMember>) {
+    pub fn insert_roster(&mut self, epoch: u64, mut members: Vec<ArchivedMember>) {
+        members.sort();
         self.rosters.insert(epoch, members);
+    }
+
+    pub fn insert_tree_hash(&mut self, epoch: u64, tree_hash: Vec<u8>) {
+        self.tree_hashes.insert(epoch, tree_hash);
     }
 
     pub fn get(&self, epoch: u64) -> Option<&[u8]> {
@@ -77,6 +88,59 @@ impl EpochKeyArchive {
 
     pub fn epochs(&self) -> Vec<u64> {
         self.secrets.keys().copied().collect()
+    }
+
+    /// Deterministic SHA-256 hash chain over `(epoch, secret, tree_hash, canonical_roster)` for `0..=up_to_epoch`.
+    /// Used to enforce strict append-only continuity (blocks insider roster rewriting or secret wiping).
+    pub fn history_chain_hash(&self, up_to_epoch: u64) -> Option<[u8; 32]> {
+        let mut chain = [0u8; 32];
+        let mut saw_any = false;
+        for (&ep, secret) in self.secrets.range(..=up_to_epoch) {
+            saw_any = true;
+            let mut h = Sha256::new();
+            h.update(b"mlsgit-history-chain-v1");
+            h.update(chain);
+            h.update(ep.to_be_bytes());
+            hash_len_prefixed(&mut h, secret);
+            hash_len_prefixed(&mut h, self.tree_hashes.get(&ep).map(Vec::as_slice).unwrap_or(&[]));
+            let mut members = self.rosters.get(&ep).cloned().unwrap_or_default();
+            members.sort();
+            h.update((members.len() as u32).to_be_bytes());
+            for m in &members {
+                hash_len_prefixed(&mut h, m.member_id.as_bytes());
+                hash_len_prefixed(&mut h, m.name.as_bytes());
+                hash_len_prefixed(&mut h, &m.signature_key);
+            }
+            chain = h.finalize().into();
+        }
+        saw_any.then_some(chain)
+    }
+
+    /// Verify that `self` matches the live OpenMLS `tree_hash` and `roster` at `epoch`.
+    pub fn verify_epoch_binding(
+        &self,
+        epoch: u64,
+        live_tree_hash: &[u8],
+        live_roster: &[ArchivedMember],
+    ) -> anyhow::Result<()> {
+        if let Some(archived_th) = self.tree_hashes.get(&epoch) {
+            if archived_th.as_slice() != live_tree_hash {
+                anyhow::bail!("epoch_keys.enc tree_hash mismatch at epoch {}", epoch);
+            }
+        }
+        if let Some(archived_roster) = self.rosters.get(&epoch) {
+            let mut expected = live_roster.to_vec();
+            expected.sort();
+            let mut actual = archived_roster.clone();
+            actual.sort();
+            if actual != expected {
+                anyhow::bail!(
+                    "epoch_keys.enc roster at epoch {} does not match authenticated MLS ratchet tree",
+                    epoch
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Read the epoch number from the 8-byte header without decrypting (panic-free, Lean-verified).
@@ -107,7 +171,8 @@ impl EpochKeyArchive {
         current_secret: &[u8],
     ) -> anyhow::Result<Vec<u8>> {
         let key = derive_archive_key(current_secret, group_id, current_epoch);
-        let (nonce, ct) = aead_encrypt(&key, &serde_json::to_vec(self)?, &Self::aad(group_id, current_epoch))?;
+        let (nonce, ct) =
+            aead_encrypt(&key, &serde_json::to_vec(self)?, &Self::aad(group_id, current_epoch))?;
         let mut out = Vec::with_capacity(HEADER_SIZE + ct.len());
         out.extend_from_slice(&current_epoch.to_be_bytes());
         out.extend_from_slice(&nonce);
@@ -131,11 +196,15 @@ impl EpochKeyArchive {
             );
         }
         let key = derive_archive_key(epoch_secret, group_id, header_epoch);
-        let pt = aead_decrypt(&key, &data[8..HEADER_SIZE], &data[HEADER_SIZE..], &Self::aad(group_id, header_epoch))?;
+        let pt = aead_decrypt(
+            &key,
+            &data[8..HEADER_SIZE],
+            &data[HEADER_SIZE..],
+            &Self::aad(group_id, header_epoch),
+        )?;
         if let Ok(archive) = serde_json::from_slice::<Self>(&pt) {
             return Ok(archive);
         }
-        // Backwards-compatible decode for legacy `{ "<epoch>": "<b64>" }` archives.
         let legacy: BTreeMap<u64, String> = serde_json::from_slice(&pt)?;
         let secrets = legacy
             .into_iter()
@@ -144,6 +213,7 @@ impl EpochKeyArchive {
         Ok(Self {
             secrets,
             rosters: BTreeMap::new(),
+            tree_hashes: BTreeMap::new(),
         })
     }
 }

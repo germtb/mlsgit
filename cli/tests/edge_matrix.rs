@@ -219,8 +219,13 @@ fn detached_head_and_late_joiner_full_history_verification_across_removal() {
     assert_eq!(u_a1["plaintext"], "alice ep1");
     assert_eq!(u_a1["sender_active"], true);
 
+    assert!(
+        !mlsgit_stdin(&dave, &["unbox", "--context", "pr-v1", "--json"], &bob_ep1_env)
+            .status
+            .success()
+    );
     let u_b1: serde_json::Value = serde_json::from_slice(
-        &mlsgit_stdin(&dave, &["unbox", "--context", "pr-v1", "--json"], &bob_ep1_env).stdout,
+        &mlsgit_stdin(&dave, &["unbox", "--context", "pr-v1", "--allow-removed", "--json"], &bob_ep1_env).stdout,
     )
     .unwrap();
     assert_eq!(u_b1["plaintext"], "bob ep1 PR");

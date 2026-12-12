@@ -492,3 +492,239 @@ fn stateless_server_audit_catches_unjoined_clone_plaintext_push() {
         audit_err
     );
 }
+
+fn read_member_id(dir: &Path) -> String {
+    let gid = mlsgit_core::config::RepoConfig::read(&dir.join(".mlsgit/config.toml"))
+        .unwrap()
+        .group_id_bytes()
+        .unwrap();
+    let id_path = user_home(dir)
+        .join("groups")
+        .join(mlsgit_core::crypto::hex_encode(&gid))
+        .join("identity.toml");
+    mlsgit_core::config::LocalIdentity::read(&id_path).unwrap().member_id
+}
+
+#[test]
+fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
+    let tmp = TempDir::new().unwrap();
+    let (bare, alice) = setup_repo(tmp.path());
+
+    // Onboard Bob (epoch 1) — save Bob's raw KeyPackage bytes before welcome branch deletion (for Break 1.2).
+    let bob = tmp.path().join("bob");
+    git(tmp.path(), &["clone", &bare.to_string_lossy(), "bob"]);
+    git(&bob, &["config", "user.name", "Bob"]);
+    git(&bob, &["config", "user.email", "bob@test.local"]);
+    mlsgit(&bob, &["join", "--name", "bob"]);
+    let bob_id = read_member_id(&bob);
+    let bob_kp_bytes = std::fs::read(bob.join(format!(".mlsgit/pending/{bob_id}.kp"))).unwrap();
+    let bob_kp_fp = mlsgit_core::crypto::short_fingerprint(&bob_kp_bytes);
+    git(&bob, &["push", "-u", "origin", &format!("welcome/{bob_id}")]);
+
+    // --- Break 1.3: review -> welcome TOCTOU KeyPackage substitution blocked by `--expect-fp` ---
+    let bad_fp_err = mlsgit_try(&alice, &["welcome", &bob_id, "--expect-fp", "0000:0000:0000:0000:0000:0000:0000:0000"])
+        .unwrap_err();
+    assert!(bad_fp_err.contains("fingerprint mismatch"), "got: {bad_fp_err}");
+
+    // Legit welcome with exact `--expect-fp` succeeds (epoch 1).
+    mlsgit(&alice, &["welcome", &bob_id, "--expect-fp", &bob_kp_fp]);
+    mlsgit(&bob, &["join"]);
+    let bob_id_toml = mlsgit_core::config::LocalIdentity::read(
+        &user_home(&bob)
+            .join("groups")
+            .join(mlsgit_core::crypto::hex_encode(
+                &mlsgit_core::config::RepoConfig::read(&bob.join(".mlsgit/config.toml"))
+                    .unwrap()
+                    .group_id_bytes()
+                    .unwrap(),
+            ))
+            .join("identity.toml"),
+    )
+    .unwrap();
+    let bob_sig_fp = mlsgit_core::crypto::short_fingerprint(&bob_id_toml.public_key_bytes().unwrap());
+
+    // --- Break 1.2: RFC 9420 KeyPackage replay into rogue group blocked by `welcome_sender` check ---
+    {
+        let carol = tmp.path().join("carol");
+        git(tmp.path(), &["clone", &bare.to_string_lossy(), "carol"]);
+        git(&carol, &["config", "user.name", "Carol"]);
+        git(&carol, &["config", "user.email", "carol@test.local"]);
+        mlsgit(&carol, &["join", "--name", "carol"]);
+        let carol_id = read_member_id(&carol);
+        let carol_kp_bytes = std::fs::read(carol.join(format!(".mlsgit/pending/{carol_id}.kp"))).unwrap();
+
+        // Mallory creates a rogue group with the SAME group_id, replays Bob's public KeyPackage,
+        // adds Carol, and writes the rogue Welcome into Carol's welcome file!
+        let gid = mlsgit_core::config::RepoConfig::read(&alice.join(".mlsgit/config.toml"))
+            .unwrap()
+            .group_id_bytes()
+            .unwrap();
+        let mal_db = tmp.path().join("mallory.sqlite");
+        let mal_key = zeroize::Zeroizing::new(mlsgit_core::crypto::random_bytes::<32>());
+        let mal_p = mlsgit_core::mls::SqliteProvider::open(&mal_db, &mal_key).unwrap();
+        let mal_keys = mlsgit_core::mls::generate_signing_keys(&mal_p).unwrap();
+        let mal_cred = mlsgit_core::mls::MemberCredential {
+            member_id: "mallory0000000000000000000000000".into(),
+            name: "mallory".into(),
+        };
+        let mut rogue = mlsgit_core::mls::create_group(&mal_p, &mal_keys, &gid, &mal_cred).unwrap();
+        let (replayed_bob_kp, _) = mlsgit_core::mls::parse_key_package(&mal_p, &bob_kp_bytes).unwrap();
+        let _ = mlsgit_core::mls::add_member(&mal_p, &mut rogue, &mal_keys, replayed_bob_kp).unwrap();
+        let (carol_kp, _) = mlsgit_core::mls::parse_key_package(&mal_p, &carol_kp_bytes).unwrap();
+        let (_c, rogue_welcome, _) = mlsgit_core::mls::add_member(&mal_p, &mut rogue, &mal_keys, carol_kp).unwrap();
+
+        std::fs::create_dir_all(carol.join(".mlsgit/welcome")).unwrap();
+        std::fs::write(carol.join(format!(".mlsgit/welcome/{carol_id}.mls")), &rogue_welcome).unwrap();
+
+        // Carol pins Bob's signing-key fingerprint; MUST reject because GroupInfo was signed by Mallory!
+        let err = mlsgit_try(&carol, &["join", "--expect-member-fp", &bob_sig_fp]).unwrap_err();
+        assert!(err.contains("GroupInfo was signed by"), "expected welcome_sender rejection, got: {err}");
+    }
+
+    // --- Break 1.1: Removed Bob cannot forge a fast-forward child on `origin/main` claiming epoch 1 ---
+    mlsgit(&alice, &["remove", &bob_id]); // epoch 2 on main (note: Alice does NOT run `verify` after `remove`!)
+    let c2_sha = git(&alice, &["rev-parse", "HEAD"]);
+    let c2_tree_spec = git(&alice, &["ls-tree", "HEAD"]);
+
+    // Bob creates a valid epoch-1 encrypted blob on his stale epoch-1 checkout, then colludes with
+    // the server to attach it as a fast-forward child of C2 (keeping C2's epoch-2 `.mlsgit/`!).
+    std::fs::write(bob.join("evil.txt"), "injected by removed bob\n").unwrap();
+    git(&bob, &["add", "evil.txt"]);
+    git(&bob, &["commit", "-m", "bob ep1"]);
+    let evil_blob_oid = git(&bob, &["rev-parse", "HEAD:evil.txt"]);
+    let bob_evil_blob = run_cmd(&bob, "git", &["cat-file", "blob", &evil_blob_oid]).stdout;
+    let imported_oid = git_stdin(&alice, &["hash-object", "-w", "--stdin"], &bob_evil_blob);
+    let evil_tree_spec = format!("{c2_tree_spec}\n100644 blob {imported_oid}\tevil.txt\n");
+    let evil_tree = git_stdin(&alice, &["mktree"], evil_tree_spec.as_bytes());
+    // Bob genuinely signs a fast-forward child commit with parent = C2, tree = evil_tree (epoch 2 .mlsgit/),
+    // claiming seal.epoch = 1 with Bob's real Ed25519 key (reproducing Audit Break 1.1 verbatim!).
+    let bob_gid = mlsgit_core::config::RepoConfig::read(&bob.join(".mlsgit/config.toml"))
+        .unwrap()
+        .group_id_bytes()
+        .unwrap();
+    let bob_state = user_home(&bob)
+        .join("groups")
+        .join(mlsgit_core::crypto::hex_encode(&bob_gid));
+    let bob_id_rec = mlsgit_core::config::LocalIdentity::read(&bob_state.join("identity.toml")).unwrap();
+    let bob_kc_hex = std::fs::read_to_string(
+        tmp.path().join(".mock-keychain").join(&bob_id_rec.keychain_account),
+    )
+    .unwrap();
+    let bob_sk = mlsgit_core::keychain::parse_key_hex(bob_kc_hex.trim()).unwrap();
+    let bob_provider = mlsgit_core::mls::SqliteProvider::open(&bob_state.join("mls.sqlite"), &bob_sk).unwrap();
+    let bob_keys = mlsgit_core::mls::load_signing_keys(
+        &bob_provider,
+        &bob_id_rec.public_key_bytes().unwrap(),
+    )
+    .unwrap();
+    let unsigned_c_evil = format!(
+        "tree {evil_tree}\nparent {c2_sha}\nauthor Bob <bob@test.local> 1700000000 +0000\ncommitter Bob <bob@test.local> 1700000000 +0000\n\nevil ff child\n"
+    );
+    let sig = mlsgit_core::mls::sign_bytes(
+        &bob_keys,
+        &mlsgit_core::crypto::seal_payload(
+            &bob_gid,
+            1,
+            &bob_id,
+            &[c2_sha.clone()],
+            &"00".repeat(32),
+            unsigned_c_evil.as_bytes(),
+        ),
+    )
+    .unwrap();
+    let armor = mlsgit_core::crypto::CommitSeal {
+        v: mlsgit_core::config::PROTOCOL_VERSION,
+        group_id: bob_id_rec.group_id.clone(),
+        epoch: 1,
+        author_id: bob_id.clone(),
+        parents: vec![c2_sha.clone()],
+        file_count: 1,
+        root_hash: "00".repeat(32),
+        sig: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &sig),
+    }
+    .to_pgp_armor()
+    .unwrap();
+    let mut gpg_header = String::from("gpgsig ");
+    for (idx, line) in armor.lines().enumerate() {
+        if idx > 0 {
+            gpg_header.push_str("\n ");
+        }
+        gpg_header.push_str(line);
+    }
+    let forged_commit = format!(
+        "tree {evil_tree}\nparent {c2_sha}\nauthor Bob <bob@test.local> 1700000000 +0000\ncommitter Bob <bob@test.local> 1700000000 +0000\n{gpg_header}\n\nevil ff child\n"
+    );
+    let c_evil = git_stdin(&alice, &["hash-object", "-t", "commit", "-w", "--stdin"], forged_commit.as_bytes());
+    git(&alice, &["update-ref", "refs/remotes/origin/main", &c_evil]);
+
+    // `verify origin/main` MUST reject C_evil (tree epoch 2 > seal epoch 1 + origin/main untrusted)!
+    let err = mlsgit_try(&alice, &["verify", "origin/main"]).unwrap_err();
+    assert!(
+        err.contains("behind its own tree epoch"),
+        "expected Break 1.1 tree-epoch rejection, got: {err}"
+    );
+
+    // --- Section 2.4 airlock bypasses ---
+    // 1. Plaintext smuggling inside `.mlsgit/secrets.txt` MUST be blocked by strict whitelist!
+    std::fs::write(alice.join(".mlsgit/secrets.txt"), "LEAKED_INSIDE_DOT_MLSGIT=1\n").unwrap();
+    git(&alice, &["add", ".mlsgit/secrets.txt"]);
+    assert!(git_try(&alice, &["commit", "-m", "smuggle under .mlsgit"]).is_err());
+    git(&alice, &["reset", "--hard", "HEAD"]);
+    let _ = std::fs::remove_file(alice.join(".mlsgit/secrets.txt"));
+
+    // 2. Overly broad `plaintext` globs (`src/*`, `*/*`) MUST be rejected!
+    let cfg_path = alice.join(".mlsgit/config.toml");
+    let orig_cfg = std::fs::read_to_string(&cfg_path).unwrap();
+    for bad in ["src/*", "*/*", "*/audit.yml"] {
+        std::fs::write(&cfg_path, format!("{orig_cfg}plaintext = [\"{bad}\"]\n")).unwrap();
+        assert!(mlsgit_try(&alice, &["verify"]).is_err(), "broad glob '{bad}' must be rejected");
+    }
+    std::fs::write(&cfg_path, &orig_cfg).unwrap();
+
+    // 3. Cross-branch SGitChar delta splicing MUST fail closed on delta hash chain!
+    let sec = vec![0x42u8; 32];
+    let gid = b"0123456789abcdef";
+    let base_a = mlsgit_core::delta::encrypt_full(b"branch A\n", &sec, gid, "f.txt", 0).unwrap();
+    let base_b = mlsgit_core::delta::encrypt_full(b"branch B\n", &sec, gid, "f.txt", 0).unwrap();
+    let chain_a = mlsgit_core::delta::encrypt_delta("branch A\n", "branch A!\n", &base_a, &sec, gid, "f.txt", 0, 1).unwrap();
+    let delta_a = chain_a.split(mlsgit_core::config::DELTA_SEPARATOR).nth(1).unwrap();
+    let spliced = format!("{}{}{}", base_b, mlsgit_core::config::DELTA_SEPARATOR, delta_a);
+    let splice_err = mlsgit_core::delta::decrypt_chain(spliced.as_bytes(), &|_| Ok(sec.clone()), gid, "f.txt")
+        .unwrap_err()
+        .to_string();
+    assert!(splice_err.contains("hash link mismatch"), "expected delta splice rejection, got: {splice_err}");
+
+    // --- Break 1.4: Insider tampering with archived roster/secrets in `epoch_keys.enc` is rejected ---
+    let mut arch = mlsgit_core::archive::EpochKeyArchive::with_secret(0, vec![1u8; 32]);
+    arch.insert_roster(
+        0,
+        vec![mlsgit_core::archive::ArchivedMember {
+            member_id: "alice".into(),
+            name: "Alice".into(),
+            signature_key: vec![0xAA; 32],
+        }],
+    );
+    arch.insert_tree_hash(0, vec![0x11; 32]);
+    let orig_chain = arch.history_chain_hash(0).unwrap();
+
+    // Insider swaps Alice's epoch-0 signature_key with attacker's key at epoch 1!
+    let mut tampered = arch.clone();
+    tampered.insert(1, vec![2u8; 32]);
+    tampered.insert_roster(
+        0,
+        vec![mlsgit_core::archive::ArchivedMember {
+            member_id: "alice".into(),
+            name: "Alice".into(),
+            signature_key: vec![0xBB; 32],
+        }],
+    );
+    assert_ne!(tampered.history_chain_hash(0).unwrap(), orig_chain);
+    // Live epoch binding also rejects tampered current roster or tree_hash.
+    assert!(tampered
+        .verify_epoch_binding(0, &[0x11; 32], &[mlsgit_core::archive::ArchivedMember {
+            member_id: "alice".into(),
+            name: "Alice".into(),
+            signature_key: vec![0xAA; 32],
+        }])
+        .is_err());
+}
