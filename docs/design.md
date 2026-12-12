@@ -55,17 +55,23 @@ End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://epri
 
 ---
 
-## 2. Threat Model & Boundaries
+## 2. Threat Model, Deliberate Design Decisions, & Non-Goals
 
 **Adversary:** Controls the Git server (read, inject, delete, reorder objects and refs) and may compromise or be a revoked member.
 
-**Security guarantees:**
-- **Confidentiality:** IND-CPA file encryption; `SGitChar` append-only encrypted deltas hide edit positions and operations.
-- **Repository unforgeability & integrity:** Only current authenticated MLS group members can produce valid signed commits or `box` envelopes; file deletion, modification, path swapping, or history rewriting is detected.
-- **Forward secrecy (post-removal):** Removed members cannot derive future epoch secrets or decrypt new epochs.
-- **Post-compromise security (PCS):** Members rotate leaf keys via `mlsgit update` (MLS `SelfUpdate`).
+### Deliberate Design Decisions & Non-Goals
 
-**Explicit boundaries:**
+These are intentional protocol choices (not accidental gaps):
+- **New members can decrypt past history (intentional):** Unlike ephemeral chat (Signal/WhatsApp), Git users need commit history from epoch 0. `.mlsgit/epoch_keys.enc` intentionally preserves historical epoch secrets so new joiners can read the repo; consequently, backward secrecy of past commits against new joiners or future epoch-secret compromise is relaxed by design.
+- **No cryptographic Admin / Writer / Reader roles (intentional non-goal):** Any authorized member with read access can already copy and leak plaintext code out-of-band (inherently unsolvable by cryptography), and forge-level branch protection / PR reviews already handle workflow governance. `mlsgit` is strictly an end-to-end encrypted Git transport over an untrusted public Git backend, not an organizational governance layer.
+
+### Security Guarantees
+- **Confidentiality:** IND-CPA file encryption; `SGitChar` append-only hash-chained encrypted deltas hide edit positions and operations.
+- **Repository unforgeability & integrity:** Only authenticated MLS group members can produce valid signed commits or `box` envelopes; file deletion, modification, path swapping, delta splicing, or history rewriting is detected.
+- **Post-removal confidentiality for future epochs:** Removed members cannot derive future epoch secrets or decrypt new epochs.
+- **Post-compromise security (PCS):** Members rotate HPKE leaf encryption keys via `mlsgit update` (MLS `SelfUpdate`).
+
+### Explicit Boundaries
 - **First-join MITM / rogue-Welcome:** Mitigated via mutual out-of-band fingerprint verification: `mlsgit welcome <id> --expect-fp <kp-fp>` prevents `review`→`welcome` KeyPackage substitution, and `mlsgit join --expect-member-fp <welcomer-fp>` checks `staged.welcome_sender()` (the actual `GroupInfo` signer, blocking RFC 9420 §7.2 KeyPackage replay).
 - **Equivocation (split-view) & branch protection:** A malicious server can serve divergent linear histories until members compare commit hashes or epoch authenticators; local `max_verified_epoch` detects rollbacks on `main`, and pre-sync `mls.sqlite` snapshots prevent an invalid/tampered remote commit from bricking local state. Linear MLS commits currently live on `main` (incompatible with strict no-direct-push branch protection until moved to a dedicated ref).
 - **Governance:** RFC 9420 membership is flat/egalitarian (no admin/writer/reader roles or quorum approvals yet).
@@ -194,6 +200,10 @@ Mirrors `sgit`'s `MerkleDAG(f_ct, f_acs)` embedded in every commit's `gpgsig` he
 Three orthogonal layers enforced in `.github/workflows/verify.yml` (Ubuntu, macOS, Windows), with explicit model boundaries:
 
 1. **Formally verified primitives (`openmls_libcrux_crypto`):** HACL*/F*-extracted Curve25519, Ed25519, SHA-256, HKDF, and AES-GCM inside OpenMLS, plus RFC 8452 `aes-gcm-siv` for local `mls.sqlite` storage.
-2. **Protocol security — Tamarin Prover (`formal/mlsgit.spthy` 10/10 + `formal/mlsgit_box.spthy` 5/5 = 15/15 verified):** Models abstracted linear epoch chains (honest CAS, single founder, abstracted TreeKEM), locked-disk theft safety without OS Keychain, post-removal confidentiality for future epochs, PCS, commit/delta unforgeability, `box`/`unbox` context binding, and isolated `.mlsgit/recovery/` secrecy. *(Does not model Byzantine server equivocation, insider archive rewriting, or OpenMLS internal TreeKEM wire parsing.)*
-3. **TCB code safety — hax (Charon + Aeneas) → Lean 4 (`tcb/proofs/lean/`, `make lean`):** Extracts 5 core `mlsgit-tcb` functions (`parse_hex_32`, `write_len_prefixed`, `header_epoch_checked`, `is_valid_git_oid_bytes`, `apply_ops_bytes`) into Lean 4.35 with **10 zero-`sorry` unbounded theorems** proving panic-freedom, bounds safety, termination, and the 64 MiB anti-zip-bomb cap. *(Does not prove delta roundtrip functional equivalence or extract `compute_merkle_root`, `parse_git_commit`, or `EpochKeyArchive::decrypt`.)*
+2. **Protocol security — Tamarin Prover (`formal/mlsgit.spthy` 10/10 + `formal/mlsgit_box.spthy` 7/7 = 17/17 verified):** Models abstracted linear epoch chains (honest CAS, single founder, abstracted TreeKEM), locked-disk theft safety without OS Keychain, post-removal confidentiality for future epochs, PCS, commit/delta unforgeability, `box`/`unbox` context binding, isolated `.mlsgit/recovery/` secrecy, `welcome_sender` defense against public KeyPackage replay, and pinned `history_chain_hash` defense against insider archive rewriting. *(Does not model Byzantine server equivocation or OpenMLS internal TreeKEM wire parsing.)*
+3. **TCB security proofs — hax (Charon + Aeneas) → Lean 4 (`tcb/proofs/lean/`, `make lean`, zero `sorry`):** Directly on **extracted production Rust code** (no hand-copied models):
+   - **Extracted `aead::write_len_prefixed`:** exact byte-for-byte specification and unbounded pair injectivity (`< 2^32`) proving zero AAD/HKDF/Merkle framing collisions.
+   - **Extracted `seal::merkle_leaf_preimage` & `seal::merkle_node_preimage`:** exact byte specs, Leaf (`0x00`) vs. Internal (`0x01`) domain separation, `File` (`0x01`) vs. `Meta` (`0x02`) domain separation, and full tuple injectivity.
+   - **Extracted `seal::find_commit_body_split`:** overflow-free, panic-free first-`\n\n` boundary proof and **commit-body header-spoofing impossibility** for arbitrary byte slices.
+   - **Extracted `delta::apply_ops_bytes`:** full nested loop invariants proving panic-freedom and the 64 MiB anti-zip-bomb cap for arbitrary-length edit scripts (plus `parse_hex_32` and `header_epoch_checked`).
 4. **Concurrency & adversarial testing (`cargo test --all-targets`):** Stateright exhaustive BFS models (honest-CAS epoch linearizability, `filter.process` deadlock-freedom, index-first `clean` idempotency), `proptest` suites, malicious-server & insider adversarial PoCs (`cli/tests/adversarial.rs`), edge-case matrix (`cli/tests/edge_matrix.rs`), and multi-device/recovery E2E suites (`cli/tests/e2e.rs`, `cli/tests/user_workflows.rs`).

@@ -37,10 +37,10 @@ theorem vec_len_spec {T : Type _} (v : alloc.vec.Vec T) :
 
 @[step]
 theorem vec_with_capacity_spec (T : Type _) (cap : Std.Usize) :
-    alloc.vec.Vec.with_capacity T cap ⦃ v => v.length = 0 ⦄ := by
+    alloc.vec.Vec.with_capacity T cap ⦃ v => v.length = 0 ∧ v.val = [] ⦄ := by
   unfold alloc.vec.Vec.with_capacity alloc.vec.Vec.new rust_primitives.sequence.seq_empty
-  apply WP.spec_bind (Pₘ := fun s => s.length = 0)
-  · exact (WP.spec_ok (Slice.new T)).mpr (by simp)
+  apply WP.spec_bind (Pₘ := fun s => s.length = 0 ∧ s.val = [])
+  · exact (WP.spec_ok (Slice.new T)).mpr (by simp [Slice.new, Slice.val, Aeneas.Data.ListN.ListN.toList])
   · intro s hs; exact (WP.spec_ok s).mpr hs
 
 private theorem listN_toList_length {α : Type _} {n : Nat} :
@@ -48,16 +48,23 @@ private theorem listN_toList_length {α : Type _} {n : Nat} :
   | .nil => rfl
   | .cons _ xs => by simp [Aeneas.Data.ListN.ListN.toList, listN_toList_length xs]
 
+private theorem listN_fromList_toList {α : Type _} :
+    ∀ (l : List α), (Aeneas.Data.ListN.ListN.fromList l).toList = l
+  | [] => rfl
+  | x :: xs => by
+    simp [Aeneas.Data.ListN.ListN.fromList, Aeneas.Data.ListN.ListN.toList, listN_fromList_toList xs]
+
 @[step]
 theorem vec_push_spec {T : Type _} (v : alloc.vec.Vec T) (x : T)
     (h : v.length + 1 ≤ Std.Usize.max) :
-    alloc.vec.Vec.push v x ⦃ v' => v'.length = v.length + 1 ⦄ := by
+    alloc.vec.Vec.push v x ⦃ v' => v'.length = v.length + 1 ∧ v'.val = v.val ++ [x] ⦄ := by
   unfold alloc.vec.Vec.push rust_primitives.sequence.seq_push
   have hlen : (v.val ++ [x]).length ≤ Std.Usize.max := by simpa using h
   simp only [hlen, ↓reduceDIte]
-  apply WP.spec_bind (Pₘ := fun s => s.length = v.length + 1)
+  apply WP.spec_bind (Pₘ := fun s => s.length = v.length + 1 ∧ s.val = v.val ++ [x])
   · exact (WP.spec_ok (Slice.from (v.val ++ [x]) hlen)).mpr (by
-      simp [Slice.from, Slice.val, listN_toList_length])
+      refine ⟨by simp [Slice.from, Slice.val, listN_toList_length], ?_⟩
+      simp [Slice.from, Slice.val, listN_fromList_toList])
   · intro s hs; exact (WP.spec_ok s).mpr hs
 
 @[step]
@@ -305,42 +312,532 @@ theorem apply_ops_bytes_never_panics_and_bounded
     step*
 
 -- =========================================================================
--- 5. Unbounded Canonical Length-Prefixed Framing Injectivity (< 2^32)
+-- 5. ACTUAL Extracted Rust `aead::write_len_prefixed` — Exact Spec & Injectivity
 -- =========================================================================
 
-def lpEncode (xs : List UInt8) : List UInt8 :=
-  let n := xs.length
-  [ UInt8.ofNat (n / 16777216 % 256)
-  , UInt8.ofNat (n / 65536 % 256)
-  , UInt8.ofNat (n / 256 % 256)
-  , UInt8.ofNat (n % 256) ] ++ xs
+def be32U8 (n : Nat) : List Std.U8 :=
+  [ ⟨BitVec.ofNat 8 (n / 16777216 % 256)⟩
+  , ⟨BitVec.ofNat 8 (n / 65536 % 256)⟩
+  , ⟨BitVec.ofNat 8 (n / 256 % 256)⟩
+  , ⟨BitVec.ofNat 8 (n % 256)⟩ ]
 
-private theorem u32_be_inj {m n : Nat} (hm : m < 2 ^ 32) (hn : n < 2 ^ 32)
-    (h0 : UInt8.ofNat (m / 16777216 % 256) = UInt8.ofNat (n / 16777216 % 256))
-    (h1 : UInt8.ofNat (m / 65536 % 256) = UInt8.ofNat (n / 65536 % 256))
-    (h2 : UInt8.ofNat (m / 256 % 256) = UInt8.ofNat (n / 256 % 256))
-    (h3 : UInt8.ofNat (m % 256) = UInt8.ofNat (n % 256)) : m = n := by
-  have h0' := congrArg UInt8.toNat h0
-  have h1' := congrArg UInt8.toNat h1
-  have h2' := congrArg UInt8.toNat h2
-  have h3' := congrArg UInt8.toNat h3
-  simp at h0' h1' h2' h3'
+private theorem u8_val_ofNat (k : Nat) : ((⟨BitVec.ofNat 8 k⟩ : Std.U8)).val = k % 256 := by
+  change (BitVec.ofNat 8 k).toNat = k % 256
+  simp
+
+private theorem be32U8_inj {m n : Nat} (hm : m < 2 ^ 32) (hn : n < 2 ^ 32)
+    (heq : be32U8 m = be32U8 n) : m = n := by
+  unfold be32U8 at heq
+  simp only [List.cons.injEq, and_true] at heq
+  rcases heq with ⟨h0, h1, h2, h3⟩
+  have c0 := congrArg UScalar.val h0
+  have c1 := congrArg UScalar.val h1
+  have c2 := congrArg UScalar.val h2
+  have c3 := congrArg UScalar.val h3
+  simp only [u8_val_ofNat] at c0 c1 c2 c3
   omega
 
-/-- Theorem 10 (unbounded framing injectivity):
-    `lp(a1) ++ lp(b1) = lp(a2) ++ lp(b2)` implies `a1 = a2 ∧ b1 = b2` for ALL byte lists < 2^32. -/
-theorem lpEncode_pair_injective (a1 b1 a2 b2 : List UInt8)
-    (ha1 : a1.length < 2 ^ 32) (ha2 : a2.length < 2 ^ 32)
-    (heq : lpEncode a1 ++ lpEncode b1 = lpEncode a2 ++ lpEncode b2) :
-    a1 = a2 ∧ b1 = b2 := by
-  unfold lpEncode at heq
-  simp only [List.cons_append, List.nil_append, List.cons.injEq] at heq
-  rcases heq with ⟨h0, h1, h2, h3, hrest⟩
-  have hlen : a1.length = a2.length := u32_be_inj ha1 ha2 h0 h1 h2 h3
-  have hsplit := List.append_inj hrest hlen
+private theorem u8_eq_of_val_eq {x y : Std.U8} (h : x.val = y.val) : x = y := by
+  cases x; cases y; congr; apply BitVec.eq_of_toNat_eq; exact h
+
+private theorem u32_max_val : core.num.U32.MAX.val = 2 ^ 32 - 1 := by
+  unfold core.num.U32.MAX
+  native_decide
+
+@[step]
+theorem write_len_prefixed_loop_spec
+    (buf : alloc.vec.Vec Std.U8) (data : Slice Std.U8) (n i : Std.Usize)
+    (hn : n.val = data.length)
+    (hi : i.val ≤ data.length)
+    (hcap : buf.length + (data.length - i.val) ≤ Std.Usize.max) :
+    aead.write_len_prefixed_loop buf data n i ⦃ out =>
+      out.val = buf.val ++ data.val.drop i.val ∧
+      out.length = buf.length + (data.length - i.val) ⦄ := by
+  unfold aead.write_len_prefixed_loop
+  apply loop.spec_decr_nat
+    (measure := fun (_, cur_i) => data.length - cur_i.val)
+    (inv := fun (cur_buf, cur_i) =>
+      i.val ≤ cur_i.val ∧
+      cur_i.val ≤ data.length ∧
+      cur_buf.val ++ data.val.drop cur_i.val = buf.val ++ data.val.drop i.val ∧
+      cur_buf.length + (data.length - cur_i.val) ≤ Std.Usize.max ∧
+      cur_buf.length = buf.length + (cur_i.val - i.val))
+  · intro ⟨cur_buf, cur_i⟩ ⟨hge_i, hci, hinv, hccap, hclen⟩
+    unfold aead.write_len_prefixed_loop.body
+    by_cases hlt : cur_i < n
+    · have hlt_nat : cur_i.val < data.length := by scalar_tac
+      have hpush_ok : cur_buf.length + 1 ≤ Std.Usize.max := by omega
+      simp only [hlt, ↓reduceIte]
+      step*
+      have hdrop : data.val.drop cur_i.val = data.val[cur_i.val] :: data.val.drop (cur_i.val + 1) :=
+        List.drop_eq_getElem_cons (by simpa [Slice.length] using hlt_nat)
+      rw [‹buf1.val = _›, ‹i2.val = cur_i.val + 1›, List.append_assoc, List.singleton_append,
+        ‹i1 = data.val[cur_i.val]›, ← hdrop]
+      exact ⟨by omega, by omega, hinv, by omega, by omega, by omega⟩
+    · simp only [hlt, ↓reduceIte]
+      have heq : cur_i.val = data.length := by scalar_tac
+      have hdrop_nil : data.val.drop cur_i.val = [] :=
+        List.drop_eq_nil_of_le (by simpa [Slice.length] using heq.ge)
+      step*
+  · exact ⟨le_rfl, hi, rfl, hcap, by omega⟩
+
+private theorem mask255_val {x y : Std.Usize} (h : y.val = (x &&& 255#usize).val) :
+    y.val = x.val % 256 := by
+  have h2 : (x &&& 255#usize).val = x.val &&& (255#usize : Std.Usize).val := by
+    simp [UScalar.val_and]
+  have h255 : (255#usize : Std.Usize).val = 2 ^ 8 - 1 := by scalar_tac
+  rw [h, h2, h255, Nat.and_two_pow_sub_one_eq_mod]
+
+/-- Theorem 10 (ACTUAL extracted Rust `aead::write_len_prefixed` exact specification):
+    For any buffer and slice with `data.length < 2^32` and total length `≤ usize::MAX`,
+    `write_len_prefixed` never panics and produces the exact byte list `buf ++ be32(data.len) ++ data`. -/
+@[step]
+theorem write_len_prefixed_spec
+    (buf : alloc.vec.Vec Std.U8) (data : Slice Std.U8)
+    (h32 : data.length < 2 ^ 32)
+    (hcap : buf.length + 4 + data.length ≤ Std.Usize.max) :
+    aead.write_len_prefixed buf data ⦃ out =>
+      out.val = buf.val ++ be32U8 data.length ++ data.val ∧
+      out.length = buf.length + 4 + data.length ⦄ := by
+  have hu32 : core.num.U32.MAX.val = 2 ^ 32 - 1 := u32_max_val
+  have hbits : 32 ≤ System.Platform.numBits := by
+    rcases System.Platform.numBits_eq with h | h <;> omega
+  unfold aead.write_len_prefixed
+  step as ⟨n, hn⟩
+  step as ⟨imax, himax⟩
+  have hle_max : n ≤ imax := by scalar_tac
+  simp only [massert, hle_max, ↓reduceIte, bind_ok]
+  step*
+  have hb0 : i3 = ⟨BitVec.ofNat 8 (data.length / 16777216 % 256)⟩ := by
+    apply u8_eq_of_val_eq; rw [u8_val_ofNat]
+    have hm := mask255_val ‹i2.val = (i1 &&& 255#usize).val›
+    have hc : i3.val = i2.val % 256 := by scalar_tac
+    have hs : i1.val = n.val / 16777216 := by scalar_tac
+    omega
+  have hb1 : i6 = ⟨BitVec.ofNat 8 (data.length / 65536 % 256)⟩ := by
+    apply u8_eq_of_val_eq; rw [u8_val_ofNat]
+    have hm := mask255_val ‹i5.val = (i4 &&& 255#usize).val›
+    have hc : i6.val = i5.val % 256 := by scalar_tac
+    have hs : i4.val = n.val / 65536 := by scalar_tac
+    omega
+  have hb2 : i9 = ⟨BitVec.ofNat 8 (data.length / 256 % 256)⟩ := by
+    apply u8_eq_of_val_eq; rw [u8_val_ofNat]
+    have hm := mask255_val ‹i8.val = (i7 &&& 255#usize).val›
+    have hc : i9.val = i8.val % 256 := by scalar_tac
+    have hs : i7.val = n.val / 256 := by scalar_tac
+    omega
+  have hb3 : i11 = ⟨BitVec.ofNat 8 (data.length % 256)⟩ := by
+    apply u8_eq_of_val_eq; rw [u8_val_ofNat]
+    have hm := mask255_val ‹i10.val = (n &&& 255#usize).val›
+    have hc : i11.val = i10.val % 256 := by scalar_tac
+    omega
+  simp_all [be32U8, List.append_assoc]
+
+/-- Theorem 11 (ACTUAL extracted Rust `aead::write_len_prefixed` pair injectivity):
+    Running extracted Rust `write_len_prefixed` on `(a1, b1)` and `(a2, b2)` yields equal output
+    buffers ONLY when `a1 = a2` and `b1 = b2`. No two distinct field pairs can ever collide in
+    HKDF info, AAD, or Merkle preimages. -/
+theorem write_len_prefixed_pair_injective
+    (a1 b1 a2 b2 : Slice Std.U8)
+    (out1 out2 : alloc.vec.Vec Std.U8)
+    (ha1 : a1.length < 2 ^ 32) (hb1 : b1.length < 2 ^ 32)
+    (ha2 : a2.length < 2 ^ 32) (hb2 : b2.length < 2 ^ 32)
+    (hcap1 : 4 + a1.length + 4 + b1.length ≤ Std.Usize.max)
+    (hcap2 : 4 + a2.length + 4 + b2.length ≤ Std.Usize.max)
+    (hrun1 : (do let v ← alloc.vec.Vec.new Std.U8; let v1 ← aead.write_len_prefixed v a1; aead.write_len_prefixed v1 b1) = ok out1)
+    (hrun2 : (do let v ← alloc.vec.Vec.new Std.U8; let v1 ← aead.write_len_prefixed v a2; aead.write_len_prefixed v1 b2) = ok out2)
+    (heq : out1.val = out2.val) :
+    a1.val = a2.val ∧ b1.val = b2.val := by
+  have hspec : ∀ (a b : Slice Std.U8) (out : alloc.vec.Vec Std.U8),
+      a.length < 2 ^ 32 → b.length < 2 ^ 32 → 4 + a.length + 4 + b.length ≤ Std.Usize.max →
+      (do let v ← alloc.vec.Vec.new Std.U8; let v1 ← aead.write_len_prefixed v a; aead.write_len_prefixed v1 b) = ok out →
+      out.val = be32U8 a.length ++ a.val ++ be32U8 b.length ++ b.val := by
+    intro a b out ha hb hcap hrun
+    have hwp : (do let v ← alloc.vec.Vec.new Std.U8; let v1 ← aead.write_len_prefixed v a; aead.write_len_prefixed v1 b)
+        ⦃ r => r.val = be32U8 a.length ++ a.val ++ be32U8 b.length ++ b.val ⦄ := by
+      have hv0 : alloc.vec.Vec.new Std.U8 ⦃ v => v.length = 0 ∧ v.val = [] ⦄ := by
+        simpa [alloc.vec.Vec.with_capacity] using vec_with_capacity_spec Std.U8 0#usize
+      apply WP.spec_bind hv0
+      intro v ⟨hvlen, hvval⟩
+      apply WP.spec_bind (write_len_prefixed_spec v a ha (by omega))
+      intro v1 ⟨hv1val, hv1len⟩
+      apply WP.spec_mono (write_len_prefixed_spec v1 b hb (by omega))
+      intro r ⟨hrval, _⟩
+      simp [hrval, hv1val, hvval, List.append_assoc]
+    rw [hrun] at hwp
+    exact (WP.spec_ok out).mp hwp
+  have h1 := hspec a1 b1 out1 ha1 hb1 hcap1 hrun1
+  have h2 := hspec a2 b2 out2 ha2 hb2 hcap2 hrun2
+  rw [h1, h2] at heq
+  have htake4 : be32U8 a1.length = be32U8 a2.length := by
+    have := congrArg (List.take 4) heq
+    simpa [be32U8, List.append_assoc] using this
+  have hal : a1.length = a2.length := be32U8_inj ha1 ha2 htake4
+  have hrest : a1.val ++ (be32U8 b1.length ++ b1.val) = a2.val ++ (be32U8 b2.length ++ b2.val) := by
+    have := congrArg (List.drop 4) heq
+    simpa [be32U8, List.append_assoc] using this
+  have hsplit := List.append_inj hrest (by simpa [Slice.length] using hal)
   refine ⟨hsplit.1, ?_⟩
-  have hb := hsplit.2
-  simp only [List.cons.injEq] at hb
-  exact hb.2.2.2.2
+  have hb := congrArg (List.drop 4) hsplit.2
+  simpa [be32U8] using hb
+
+-- =========================================================================
+-- 6. ACTUAL Extracted Rust `seal::merkle_leaf_preimage` & `merkle_node_preimage`
+--    (Domain Separation & Full Preimage Injectivity)
+-- =========================================================================
+
+def leafKindTag : seal.LeafKind → Std.U8
+  | .File => 1#u8
+  | .Meta => 2#u8
+
+@[step]
+theorem leaf_kind_tag_spec (k : seal.LeafKind) :
+    seal.LeafKind.tag k ⦃ b => b = leafKindTag k ⦄ := by
+  cases k <;> unfold seal.LeafKind.tag leafKindTag <;> step*
+
+@[step]
+theorem merkle_leaf_preimage_loop_spec
+    (content_hash : Array Std.U8 32#usize) (out : alloc.vec.Vec Std.U8) (i : Std.Usize)
+    (hi : i.val ≤ 32)
+    (hcap : out.length + (32 - i.val) ≤ Std.Usize.max) :
+    seal.merkle_leaf_preimage_loop content_hash out i ⦃ r =>
+      r.val = out.val ++ content_hash.val.drop i.val ∧
+      r.length = out.length + (32 - i.val) ⦄ := by
+  unfold seal.merkle_leaf_preimage_loop
+  apply loop.spec_decr_nat
+    (measure := fun (_, cur_i) => 32 - cur_i.val)
+    (inv := fun (cur_out, cur_i) =>
+      i.val ≤ cur_i.val ∧
+      cur_i.val ≤ 32 ∧
+      cur_out.val ++ content_hash.val.drop cur_i.val = out.val ++ content_hash.val.drop i.val ∧
+      cur_out.length + (32 - cur_i.val) ≤ Std.Usize.max ∧
+      cur_out.length = out.length + (cur_i.val - i.val))
+  · intro ⟨cur_out, cur_i⟩ ⟨hge_i, hci, hinv, hccap, hclen⟩
+    unfold seal.merkle_leaf_preimage_loop.body
+    by_cases hlt : cur_i < 32#usize
+    · have hlt_nat : cur_i.val < 32 := by scalar_tac
+      have hpush_ok : cur_out.length + 1 ≤ Std.Usize.max := by omega
+      simp only [hlt, ↓reduceIte]
+      step*
+      have hcl : content_hash.val.length = 32 := by simp
+      have hdrop : content_hash.val.drop cur_i.val =
+          content_hash.val[cur_i.val] :: content_hash.val.drop (cur_i.val + 1) :=
+        List.drop_eq_getElem_cons (by omega)
+      rw [‹out1.val = _›, ‹i2.val = cur_i.val + 1›, List.append_assoc, List.singleton_append,
+        ‹i1 = content_hash.val[cur_i.val]›, ← hdrop]
+      exact ⟨by omega, by omega, hinv, by omega, by omega, by omega⟩
+    · simp only [hlt, ↓reduceIte]
+      have heq : cur_i.val = 32 := by scalar_tac
+      have hcl : content_hash.val.length = 32 := by simp
+      have hdrop_nil : content_hash.val.drop cur_i.val = [] := List.drop_eq_nil_of_le (by omega)
+      step*
+  · exact ⟨le_rfl, hi, rfl, hcap, by omega⟩
+
+/-- Theorem 12 (ACTUAL extracted Rust `seal::merkle_leaf_preimage` exact specification):
+    `merkle_leaf_preimage(kind, path, h)` produces exact bytes `[0x00, kind_tag] ++ be32(path.len) ++ path ++ h`. -/
+@[step]
+theorem merkle_leaf_preimage_spec
+    (kind : seal.LeafKind) (path : Slice Std.U8) (content_hash : Array Std.U8 32#usize)
+    (h32 : path.length < 2 ^ 32)
+    (hcap : 2 + 4 + path.length + 32 ≤ Std.Usize.max) :
+    seal.merkle_leaf_preimage kind path content_hash ⦃ out =>
+      out.val = [0#u8, leafKindTag kind] ++ be32U8 path.length ++ path.val ++ content_hash.val ⦄ := by
+  unfold seal.merkle_leaf_preimage
+  step*
+  simp_all [List.append_assoc]
+
+@[step]
+theorem merkle_node_preimage_loop0_spec
+    (left : Array Std.U8 32#usize) (out : alloc.vec.Vec Std.U8) (i : Std.Usize)
+    (hi : i.val ≤ 32)
+    (hcap : out.length + (32 - i.val) ≤ Std.Usize.max) :
+    seal.merkle_node_preimage_loop0 left out i ⦃ r =>
+      r.val = out.val ++ left.val.drop i.val ∧
+      r.length = out.length + (32 - i.val) ⦄ := by
+  unfold seal.merkle_node_preimage_loop0
+  apply loop.spec_decr_nat
+    (measure := fun (_, cur_i) => 32 - cur_i.val)
+    (inv := fun (cur_out, cur_i) =>
+      i.val ≤ cur_i.val ∧
+      cur_i.val ≤ 32 ∧
+      cur_out.val ++ left.val.drop cur_i.val = out.val ++ left.val.drop i.val ∧
+      cur_out.length + (32 - cur_i.val) ≤ Std.Usize.max ∧
+      cur_out.length = out.length + (cur_i.val - i.val))
+  · intro ⟨cur_out, cur_i⟩ ⟨hge_i, hci, hinv, hccap, hclen⟩
+    unfold seal.merkle_node_preimage_loop0.body
+    by_cases hlt : cur_i < 32#usize
+    · have hlt_nat : cur_i.val < 32 := by scalar_tac
+      have hpush_ok : cur_out.length + 1 ≤ Std.Usize.max := by omega
+      simp only [hlt, ↓reduceIte]
+      step*
+      have hcl : left.val.length = 32 := by simp
+      have hdrop : left.val.drop cur_i.val = left.val[cur_i.val] :: left.val.drop (cur_i.val + 1) :=
+        List.drop_eq_getElem_cons (by omega)
+      rw [‹out1.val = _›, ‹i2.val = cur_i.val + 1›, List.append_assoc, List.singleton_append,
+        ‹i1 = left.val[cur_i.val]›, ← hdrop]
+      exact ⟨by omega, by omega, hinv, by omega, by omega, by omega⟩
+    · simp only [hlt, ↓reduceIte]
+      have heq : cur_i.val = 32 := by scalar_tac
+      have hcl : left.val.length = 32 := by simp
+      have hdrop_nil : left.val.drop cur_i.val = [] := List.drop_eq_nil_of_le (by omega)
+      step*
+  · exact ⟨le_rfl, hi, rfl, hcap, by omega⟩
+
+@[step]
+theorem merkle_node_preimage_loop1_spec
+    (right : Array Std.U8 32#usize) (out : alloc.vec.Vec Std.U8) (j : Std.Usize)
+    (hj : j.val ≤ 32)
+    (hcap : out.length + (32 - j.val) ≤ Std.Usize.max) :
+    seal.merkle_node_preimage_loop1 right out j ⦃ r =>
+      r.val = out.val ++ right.val.drop j.val ∧
+      r.length = out.length + (32 - j.val) ⦄ := by
+  unfold seal.merkle_node_preimage_loop1
+  apply loop.spec_decr_nat
+    (measure := fun (_, cur_j) => 32 - cur_j.val)
+    (inv := fun (cur_out, cur_j) =>
+      j.val ≤ cur_j.val ∧
+      cur_j.val ≤ 32 ∧
+      cur_out.val ++ right.val.drop cur_j.val = out.val ++ right.val.drop j.val ∧
+      cur_out.length + (32 - cur_j.val) ≤ Std.Usize.max ∧
+      cur_out.length = out.length + (cur_j.val - j.val))
+  · intro ⟨cur_out, cur_j⟩ ⟨hge_j, hcj, hinv, hccap, hclen⟩
+    unfold seal.merkle_node_preimage_loop1.body
+    by_cases hlt : cur_j < 32#usize
+    · have hlt_nat : cur_j.val < 32 := by scalar_tac
+      have hpush_ok : cur_out.length + 1 ≤ Std.Usize.max := by omega
+      simp only [hlt, ↓reduceIte]
+      step*
+      have hcl : right.val.length = 32 := by simp
+      have hdrop : right.val.drop cur_j.val = right.val[cur_j.val] :: right.val.drop (cur_j.val + 1) :=
+        List.drop_eq_getElem_cons (by omega)
+      rw [‹out1.val = _›, ‹j1.val = cur_j.val + 1›, List.append_assoc, List.singleton_append,
+        ‹i = right.val[cur_j.val]›, ← hdrop]
+      exact ⟨by omega, by omega, hinv, by omega, by omega, by omega⟩
+    · simp only [hlt, ↓reduceIte]
+      have heq : cur_j.val = 32 := by scalar_tac
+      have hcl : right.val.length = 32 := by simp
+      have hdrop_nil : right.val.drop cur_j.val = [] := List.drop_eq_nil_of_le (by omega)
+      step*
+  · exact ⟨le_rfl, hj, rfl, hcap, by omega⟩
+
+/-- Theorem 13 (ACTUAL extracted Rust `seal::merkle_node_preimage` exact specification):
+    `merkle_node_preimage(left, right)` ALWAYS produces exact bytes `[0x01] ++ left ++ right`. -/
+@[step]
+theorem merkle_node_preimage_spec (left right : Array Std.U8 32#usize) :
+    seal.merkle_node_preimage left right ⦃ r =>
+      r.val = [1#u8] ++ left.val ++ right.val ⦄ := by
+  have hmax : 65 ≤ Std.Usize.max := by have := max_64m_lt_usize_max; omega
+  unfold seal.merkle_node_preimage
+  step*
+  simp_all
+
+/-- Theorem 14 (MerkleDAG Leaf vs. Internal Node & File vs. Meta Domain Separation + Full Injectivity):
+    Directly on extracted production Rust `seal::merkle_leaf_preimage` and `seal::merkle_node_preimage`:
+    1. A leaf preimage can NEVER equal an internal node preimage (`0x00 ≠ 0x01`).
+    2. A `File` leaf preimage can NEVER equal a `Meta` leaf preimage (`0x01 ≠ 0x02`).
+    3. Two leaf preimages are equal ONLY when `(kind, path, content_hash)` are identical.
+    4. Two internal node preimages are equal ONLY when `(left, right)` are identical. -/
+theorem merkle_preimages_domain_separated_and_injective
+    (k1 k2 : seal.LeafKind) (p1 p2 : Slice Std.U8) (h1 h2 l1 r1 l2 r2 : Array Std.U8 32#usize)
+    (leaf1 leaf2 node1 node2 : alloc.vec.Vec Std.U8)
+    (hp1 : p1.length < 2 ^ 32) (hcap1 : 2 + 4 + p1.length + 32 ≤ Std.Usize.max)
+    (hp2 : p2.length < 2 ^ 32) (hcap2 : 2 + 4 + p2.length + 32 ≤ Std.Usize.max)
+    (hl1 : seal.merkle_leaf_preimage k1 p1 h1 = ok leaf1)
+    (hl2 : seal.merkle_leaf_preimage k2 p2 h2 = ok leaf2)
+    (hn1 : seal.merkle_node_preimage l1 r1 = ok node1)
+    (hn2 : seal.merkle_node_preimage l2 r2 = ok node2) :
+    (leaf1.val ≠ node1.val) ∧
+    (leaf1.val = leaf2.val → k1 = k2 ∧ p1.val = p2.val ∧ h1.val = h2.val) ∧
+    (node1.val = node2.val → l1.val = l2.val ∧ r1.val = r2.val) := by
+  have sl1 := (WP.spec_ok leaf1).mp (hl1 ▸ merkle_leaf_preimage_spec k1 p1 h1 hp1 hcap1)
+  have sl2 := (WP.spec_ok leaf2).mp (hl2 ▸ merkle_leaf_preimage_spec k2 p2 h2 hp2 hcap2)
+  have sn1 := (WP.spec_ok node1).mp (hn1 ▸ merkle_node_preimage_spec l1 r1)
+  have sn2 := (WP.spec_ok node2).mp (hn2 ▸ merkle_node_preimage_spec l2 r2)
+  refine ⟨?_, ?_, ?_⟩
+  · intro heq
+    rw [sl1, sn1] at heq
+    have h0 := congrArg (fun xs => xs[0]?) heq
+    simp at h0
+  · intro heq
+    rw [sl1, sl2] at heq
+    have htag : leafKindTag k1 = leafKindTag k2 := by
+      have := congrArg (fun xs => xs[1]?) heq
+      simpa using this
+    have hk : k1 = k2 := by cases k1 <;> cases k2 <;> simp [leafKindTag] at htag ⊢
+    have htail : be32U8 p1.length ++ p1.val ++ h1.val = be32U8 p2.length ++ p2.val ++ h2.val := by
+      have := congrArg (List.drop 2) heq
+      simpa [List.append_assoc] using this
+    have hlen4 : be32U8 p1.length = be32U8 p2.length := by
+      have := congrArg (List.take 4) htail
+      simpa [be32U8, List.append_assoc] using this
+    have hplen : p1.length = p2.length := be32U8_inj hp1 hp2 hlen4
+    have hph : p1.val ++ h1.val = p2.val ++ h2.val := by
+      have := congrArg (List.drop 4) htail
+      simpa [be32U8, List.append_assoc] using this
+    have hsplit := List.append_inj hph (by simpa [Slice.length] using hplen)
+    exact ⟨hk, hsplit.1, hsplit.2⟩
+  · intro heq
+    rw [sn1, sn2] at heq
+    have hrest : l1.val ++ r1.val = l2.val ++ r2.val := by
+      have := congrArg (List.drop 1) heq
+      simpa [List.append_assoc] using this
+    have hllen : l1.val.length = l2.val.length := by simp
+    exact List.append_inj hrest hllen
+
+-- =========================================================================
+-- 7. ACTUAL Extracted Rust `seal::find_commit_body_split`
+--    (Overflow-Free First `\n\n` Split & Body-Injection Impossibility)
+-- =========================================================================
+
+def isDoubleNewlineAt (xs : List Std.U8) (k : Nat) : Prop :=
+  xs[k]? = some 10#u8 ∧ xs[k + 1]? = some 10#u8
+
+@[step]
+theorem find_commit_body_split_loop_spec
+    (raw : Slice Std.U8) (limit i found : Std.Usize) (seen : Bool)
+    (hlim : limit.val = if raw.length > 0 then raw.length - 1 else 0)
+    (hi : i.val ≤ limit.val)
+    (hinv :
+      if seen then
+        found.val < i.val ∧ isDoubleNewlineAt raw.val found.val ∧
+        (∀ k < found.val, ¬ isDoubleNewlineAt raw.val k)
+      else
+        found.val = raw.length ∧ (∀ k < i.val, ¬ isDoubleNewlineAt raw.val k)) :
+    seal.find_commit_body_split_loop raw limit i found seen ⦃ res =>
+      res.val ≤ raw.length ∧
+      (∀ k < res.val, ¬ isDoubleNewlineAt raw.val k) ∧
+      (res.val < raw.length → isDoubleNewlineAt raw.val res.val) ⦄ := by
+  unfold seal.find_commit_body_split_loop
+  apply loop.spec_decr_nat
+    (measure := fun (cur_i, _, _) => limit.val - cur_i.val)
+    (inv := fun (cur_i, cur_found, cur_seen) =>
+      cur_i.val ≤ limit.val ∧
+      if cur_seen then
+        cur_found.val < cur_i.val ∧ isDoubleNewlineAt raw.val cur_found.val ∧
+        (∀ k < cur_found.val, ¬ isDoubleNewlineAt raw.val k)
+      else
+        cur_found.val = raw.length ∧ (∀ k < cur_i.val, ¬ isDoubleNewlineAt raw.val k))
+  · intro ⟨cur_i, cur_found, cur_seen⟩ ⟨hci, hstate⟩
+    unfold seal.find_commit_body_split_loop.body
+    by_cases hlt : cur_i < limit
+    · have hlt_nat : cur_i.val < limit.val := by scalar_tac
+      have hpos : raw.length > 0 := by
+        by_contra h0
+        have : raw.length = 0 := by omega
+        simp [this] at hlim
+        omega
+      have hlim_eq : limit.val = raw.length - 1 := by simp [hpos] at hlim; exact hlim
+      have hcur_lt : cur_i.val < raw.length := by omega
+      have hnext_lt : cur_i.val + 1 < raw.length := by omega
+      simp only [hlt, ↓reduceIte]
+      cases cur_seen
+      · simp only [Bool.false_eq_true, ↓reduceIte] at hstate ⊢
+        rcases hstate with ⟨hf_eq, hno⟩
+        step as ⟨b1, _, hb1_eq⟩
+        by_cases hb1 : b1 = 10#u8
+        · simp only [hb1, ↓reduceIte]
+          step as ⟨next_i, hnext_i⟩
+          step as ⟨b2, _, hb2_eq⟩
+          by_cases hb2 : b2 = 10#u8
+          · simp only [hb2, ↓reduceIte]
+            step*
+            simp only [↓reduceIte]
+            have he1 : raw.val[cur_i.val]? = some 10#u8 := by
+              rw [List.getElem?_eq_getElem (by simpa [Slice.length] using hcur_lt)]
+              exact congrArg some (hb1_eq.symm.trans hb1)
+            have he2 : raw.val[cur_i.val + 1]? = some 10#u8 := by
+              rw [List.getElem?_eq_getElem (by simpa [Slice.length] using hnext_lt)]
+              exact congrArg some (by simpa [hnext_i] using hb2_eq.symm.trans hb2)
+            exact ⟨by omega, ⟨by omega, ⟨he1, he2⟩, hno⟩, by omega⟩
+          · simp only [hb2, ↓reduceIte]
+            step*
+            simp only [Bool.false_eq_true, ↓reduceIte]
+            refine ⟨by omega, ⟨hf_eq, ?_⟩, by omega⟩
+            intro k hk
+            by_cases hkeq : k = cur_i.val
+            · subst hkeq
+              intro ⟨_, h2⟩
+              rw [List.getElem?_eq_getElem (by simpa [Slice.length] using hnext_lt)] at h2
+              have hb2' : b2 = raw.val[cur_i.val + 1]'(by simpa [Slice.length] using hnext_lt) := by
+                simpa [hnext_i] using hb2_eq
+              exact hb2 (hb2'.trans (Option.some.inj h2))
+            · exact hno k (by omega)
+        · simp only [hb1, ↓reduceIte]
+          step*
+          simp only [Bool.false_eq_true, ↓reduceIte]
+          refine ⟨by omega, ⟨hf_eq, ?_⟩, by omega⟩
+          intro k hk
+          by_cases hkeq : k = cur_i.val
+          · subst hkeq
+            intro ⟨h1, _⟩
+            rw [List.getElem?_eq_getElem (by simpa [Slice.length] using hcur_lt)] at h1
+            exact hb1 (hb1_eq.trans (Option.some.inj h1))
+          · exact hno k (by omega)
+      · simp only [↓reduceIte] at hstate ⊢
+        rcases hstate with ⟨hfl, hmatch, hno⟩
+        step*
+    · simp only [hlt, ↓reduceIte]
+      have heq : cur_i.val = limit.val := by scalar_tac
+      step*
+      cases cur_seen
+      · simp only [Bool.false_eq_true, ↓reduceIte] at hstate
+        rcases hstate with ⟨hf_eq, hno⟩
+        refine ⟨by omega, ?_, fun hlt' => by omega⟩
+        intro k hk
+        by_cases hkl : k < limit.val
+        · exact hno k (by omega)
+        · intro ⟨_, h2⟩
+          have hge : k + 1 ≥ raw.length := by split_ifs at hlim <;> omega
+          rw [List.getElem?_eq_none (by simpa [Slice.length] using hge)] at h2
+          cases h2
+      · simp only [↓reduceIte] at hstate
+        rcases hstate with ⟨hfl, hmatch, hno⟩
+        have hlt_raw : cur_found.val < raw.length := by split_ifs at hlim <;> omega
+        exact ⟨by omega, hno, fun _ => hmatch⟩
+  · exact ⟨hi, hinv⟩
+
+/-- Theorem 15 (ACTUAL extracted Rust `seal::find_commit_body_split` — Commit-Body Header Injection Impossibility):
+    For EVERY arbitrary byte slice `raw`, `find_commit_body_split` never panics, never overflows,
+    and returns the EXACT index of the first `\n\n` (or `raw.length` if none). -/
+theorem find_commit_body_split_spec (raw : Slice Std.U8) :
+    seal.find_commit_body_split raw ⦃ res =>
+      res.val ≤ raw.length ∧
+      (∀ k < res.val, ¬ isDoubleNewlineAt raw.val k) ∧
+      (res.val < raw.length → isDoubleNewlineAt raw.val res.val) ⦄ := by
+  unfold seal.find_commit_body_split
+  step*
+  by_cases hpos : 0#usize < n
+  · simp only [hpos, ↓reduceIte]
+    step*
+  · simp only [hpos, ↓reduceIte, bind_ok]
+    apply find_commit_body_split_loop_spec raw 0#usize 0#usize n false
+    · have : raw.length = 0 := by scalar_tac
+      simp [this]
+    · scalar_tac
+    · simp [‹n.val = raw.length›]
+
+/-- Corollary (Body-Spoofing Impossibility):
+    For any valid Git commit header `headers` containing no `\n\n`, and ANY arbitrary attacker-controlled
+    commit body `evil_body` (even full of fake `tree `, `parent `, or `gpgsig ` lines),
+    `find_commit_body_split` on `headers ++ "\n\n" ++ evil_body` ALWAYS returns `headers.length`. -/
+theorem find_commit_body_split_immune_to_body_spoofing
+    (raw : Slice Std.U8) (headers evil_body : List Std.U8) (res : Std.Usize)
+    (hraw : raw.val = headers ++ [10#u8, 10#u8] ++ evil_body)
+    (hno_nn : ∀ k < headers.length, ¬ isDoubleNewlineAt raw.val k)
+    (hrun : seal.find_commit_body_split raw = ok res) :
+    res.val = headers.length := by
+  have hsp := (WP.spec_ok res).mp (hrun ▸ find_commit_body_split_spec raw)
+  rcases hsp with ⟨hle, hno_before, hfound⟩
+  have hat : isDoubleNewlineAt raw.val headers.length := by
+    rw [hraw]
+    constructor <;> simp [List.append_assoc]
+  by_contra hne
+  rcases Nat.lt_or_gt_of_ne hne with hlt | hgt
+  · have hlt_raw : res.val < raw.length := by
+      have : raw.length = headers.length + 2 + evil_body.length := by
+        simp [Slice.length, hraw, List.append_assoc]; omega
+      omega
+    exact hno_nn res.val hlt (hfound hlt_raw)
+  · exact hno_before headers.length hgt hat
 
 end MlsgitTcb.Verification

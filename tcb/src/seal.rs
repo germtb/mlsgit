@@ -3,7 +3,7 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::aead::{hash_len_prefixed, hex_encode};
+use crate::aead::{hash_len_prefixed, hex_encode, write_len_prefixed};
 
 /// Verify an Ed25519 signature against a raw 32-byte public key.
 pub fn verify_ed25519(public_key: &[u8], payload: &[u8], signature: &[u8]) -> anyhow::Result<bool> {
@@ -40,17 +40,45 @@ pub struct MerkleLeaf {
     pub hash: [u8; 32],
 }
 
-/// Compute domain-separated leaf hash: SHA256(0x00 || kind_byte || lp(path) || SHA256(blob)).
+/// Canonical domain-separated Merkle leaf preimage: `0x00 || kind_tag || lp(path) || content_hash`.
+pub fn merkle_leaf_preimage(kind: LeafKind, path: &[u8], content_hash: &[u8; 32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + 4 + path.len() + 32);
+    out.push(0x00);
+    out.push(kind.tag());
+    write_len_prefixed(&mut out, path);
+    let mut i = 0;
+    while i < 32 {
+        out.push(content_hash[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Canonical domain-separated Merkle internal node preimage: `0x01 || left || right`.
+pub fn merkle_node_preimage(left: &[u8; 32], right: &[u8; 32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(65);
+    out.push(0x01);
+    let mut i = 0;
+    while i < 32 {
+        out.push(left[i]);
+        i += 1;
+    }
+    let mut j = 0;
+    while j < 32 {
+        out.push(right[j]);
+        j += 1;
+    }
+    out
+}
+
+/// Compute domain-separated leaf hash: SHA256(merkle_leaf_preimage(kind, path, SHA256(blob))).
 pub fn compute_leaf(kind: LeafKind, path: &str, blob: &[u8]) -> MerkleLeaf {
-    let content_hash = Sha256::digest(blob);
-    let mut h = Sha256::new();
-    h.update([0x00, kind.tag()]);
-    hash_len_prefixed(&mut h, path.as_bytes());
-    h.update(content_hash);
+    let content_hash: [u8; 32] = Sha256::digest(blob).into();
+    let preimage = merkle_leaf_preimage(kind, path.as_bytes(), &content_hash);
     MerkleLeaf {
         kind,
         path: path.to_string(),
-        hash: h.finalize().into(),
+        hash: Sha256::digest(&preimage).into(),
     }
 }
 
@@ -68,13 +96,7 @@ pub fn compute_merkle_root(mut leaves: Vec<MerkleLeaf>) -> String {
         }
         level = level
             .chunks_exact(2)
-            .map(|pair| {
-                let mut h = Sha256::new();
-                h.update([0x01]);
-                h.update(pair[0]);
-                h.update(pair[1]);
-                h.finalize().into()
-            })
+            .map(|pair| Sha256::digest(merkle_node_preimage(&pair[0], &pair[1])).into())
             .collect();
     }
     hex_encode(&level[0])
@@ -148,14 +170,31 @@ pub struct ParsedCommit {
     pub unsigned_payload: Vec<u8>,
 }
 
-/// Strictly parse a raw Git commit object (rejects duplicate `tree`/`gpgsig` or malformed OIDs).
+/// Find the exact index of the first `\n\n` separating Git commit headers from the commit body
+/// (returns `raw.len()` if absent). Overflow-free, panic-free, and Lean-verified against body spoofing.
+pub fn find_commit_body_split(raw: &[u8]) -> usize {
+    let n = raw.len();
+    let limit = if n > 0 { n - 1 } else { 0 };
+    let mut i: usize = 0;
+    let mut found: usize = n;
+    let mut seen = false;
+    while i < limit {
+        if !seen && raw[i] == b'\n' && raw[i + 1] == b'\n' {
+            found = i;
+            seen = true;
+        }
+        i += 1;
+    }
+    found
+}
+
+/// Strictly parse a raw Git commit object (rejects duplicate `tree`/`gpgsig`, `gpgsig-sha256`,
+/// non-canonical whitespace on OIDs, or malformed OIDs).
 pub fn parse_git_commit(raw: &[u8]) -> anyhow::Result<ParsedCommit> {
     let text = std::str::from_utf8(raw)
         .map_err(|_| anyhow::anyhow!("git commit object is not valid UTF-8"))?;
-    let (headers_str, body_with_sep) = match text.find("\n\n") {
-        Some(idx) => (&text[..idx], &text[idx..]),
-        None => (text, ""),
-    };
+    let split_idx = find_commit_body_split(raw);
+    let (headers_str, body_with_sep) = (&text[..split_idx], &text[split_idx..]);
 
     let mut tree: Option<String> = None;
     let mut parents = Vec::new();
@@ -171,6 +210,9 @@ pub fn parse_git_commit(raw: &[u8]) -> anyhow::Result<ParsedCommit> {
             }
             in_gpgsig = false;
         }
+        if line.starts_with("gpgsig-sha256 ") {
+            anyhow::bail!("commit contains unsupported `gpgsig-sha256` header");
+        }
         if let Some(rest) = line.strip_prefix("gpgsig ") {
             if gpgsig_lines.is_some() {
                 anyhow::bail!("commit contains duplicate `gpgsig` headers");
@@ -183,13 +225,11 @@ pub fn parse_git_commit(raw: &[u8]) -> anyhow::Result<ParsedCommit> {
             if tree.is_some() {
                 anyhow::bail!("commit contains duplicate `tree` headers");
             }
-            let oid = oid.trim();
             if !is_valid_git_oid_bytes(oid.as_bytes()) {
                 anyhow::bail!("commit has invalid `tree` OID");
             }
             tree = Some(oid.to_string());
         } else if let Some(oid) = line.strip_prefix("parent ") {
-            let oid = oid.trim();
             if !is_valid_git_oid_bytes(oid.as_bytes()) {
                 anyhow::bail!("commit has invalid `parent` OID");
             }

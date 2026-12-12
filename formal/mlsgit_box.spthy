@@ -184,4 +184,67 @@ lemma removed_member_cannot_forge_post_removal_box:
       & Unboxed(V, gid, e2, ctx, B, msg) @ u
       ==> F"
 
+// =========================================================================
+// 5. Public KeyPackage Replay Defense (`welcome_sender`) & History Chain Pinning
+// =========================================================================
+
+// Honest member $A publishes a public KeyPackage on untrusted Git (welcome/<A>).
+rule Publish_Public_KP:
+    [ !Ltk($A, ~skA), Fr(~kp_id) ]
+  --[ PublishedKP($A, ~kp_id) ]->
+    [ !PublicKP($A, ~kp_id, pk(~skA)), Out(<'kp', $A, ~kp_id, pk(~skA)>) ]
+
+// Honest member $A signs GroupInfo directly as `welcome_sender`.
+rule Honest_Welcome_Send:
+    [ !GroupEpoch(gid, e, s), !Ltk($A, ~skA), !Pk($J, pkJ) ]
+  --[ HonestWelcomed($A, $J, gid, e) ]->
+    [ Out(<'welcome_gi', gid, e, $A, $J, sign(<'gi', gid, e, $A, $J>, ~skA)>) ]
+
+// Malicious server/attacker $M creates a rogue group replaying $A's public KeyPackage in the tree,
+// but MUST sign GroupInfo as $M (cannot forge $A's signature on GroupInfo).
+rule Rogue_Welcome_Replaying_A_KP:
+    [ !PublicKP($A, ~kp_id, pkA), !Ltk($M, ~skM), !Pk($J, pkJ), Fr(~fake_e) ]
+  --[ RogueWelcomeSent($M, $A, $J, ~fake_e) ]->
+    [ Out(<'welcome_gi', 'gid', ~fake_e, $M, $J, sign(<'gi', 'gid', ~fake_e, $M, $J>, ~skM)>) ]
+
+// Joiner $J verifies `--expect-member-fp` strictly against `welcome_sender` ($expected = GroupInfo signer).
+rule Join_Pinning_Welcome_Sender:
+    [ !Pk($expected, pkExp)
+    , In(<'welcome_gi', gid, e, $sender, $J, sig>)
+    ]
+  --[ Eq($sender, $expected)
+    , Eq(verify(sig, <'gi', gid, e, $sender, $J>, pkExp), true)
+    , JoinAccepted($J, $expected, gid, e)
+    ]->
+    [ ]
+
+// Insider attempts to tamper with archived history; honest verifier checks pinned `history_chain_hash`.
+rule Pin_Epoch1_History:
+    [ !GroupEpoch(gid, e1, s1), !Roster(gid, e1, $A, pkA), !Roster(gid, e1, $B, pkB) ]
+  --[ PinnedHistory(gid, e1, s1, pkA, pkB) ]->
+    [ !PinnedHash(gid, e1, h(<'hist_chain', e1, s1, pkA, pkB>)) ]
+
+rule Verify_Archive_Continuity:
+    [ !PinnedHash(gid, e1, expected_h)
+    , In(<'archive_claim', gid, e1, s_claim, pkA_claim, pkB_claim>)
+    ]
+  --[ Eq(h(<'hist_chain', e1, s_claim, pkA_claim, pkB_claim>), expected_h)
+    , AcceptedArchivedHistory(gid, e1, s_claim, pkA_claim, pkB_claim)
+    ]->
+    [ ]
+
+// Theorem 5 (Break 1.2 defense): Pinning `welcome_sender` defeats KeyPackage replay into rogue groups.
+lemma welcome_sender_defeats_kp_replay:
+    "All J A gid e #j.
+        JoinAccepted(J, A, gid, e) @ j
+      ==> (Ex #w. HonestWelcomed(A, J, gid, e) @ w)
+        | (Ex #c. CompromisedMember(A) @ c)"
+
+// Theorem 6 (Break 1.4 defense): Pinned `history_chain_hash` prevents insiders from rewriting
+// archived historical rosters or secrets.
+lemma pinned_history_chain_defeats_insider_tampering:
+    "All gid e1 s pkA pkB #a.
+        AcceptedArchivedHistory(gid, e1, s, pkA, pkB) @ a
+      ==> (Ex #p. PinnedHistory(gid, e1, s, pkA, pkB) @ p)"
+
 end

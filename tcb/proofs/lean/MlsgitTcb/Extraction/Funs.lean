@@ -164,23 +164,63 @@ def aead.parse_hex_32
     then ok (core.result.Result.Ok out1)
     else ok (core.result.Result.Err (toStr "invalid hex character"))
 
+/-- [mlsgit_tcb::aead::write_len_prefixed]: loop body 0:
+    Source: 'tcb/src/aead.rs', lines 78:4-81:5
+    Visibility: public -/
+@[rust_loop_body]
+def aead.write_len_prefixed_loop.body
+  (data : Slice Std.U8) (n : Std.Usize) (buf : alloc.vec.Vec Std.U8)
+  (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec Std.U8) × Std.Usize) (alloc.vec.Vec
+    Std.U8))
+  := do
+  if i < n
+  then
+    let i1 ← Slice.index_usize data i
+    let buf1 ← alloc.vec.Vec.push buf i1
+    let i2 ← i + 1#usize
+    ok (cont (buf1, i2))
+  else ok (done buf)
+
+/-- [mlsgit_tcb::aead::write_len_prefixed]: loop 0:
+    Source: 'tcb/src/aead.rs', lines 78:4-81:5
+    Visibility: public -/
+@[rust_loop]
+def aead.write_len_prefixed_loop
+  (buf : alloc.vec.Vec Std.U8) (data : Slice Std.U8) (n : Std.Usize)
+  (i : Std.Usize) :
+  RustM (alloc.vec.Vec Std.U8)
+  := do
+  loop
+    (fun (buf1, i1) => aead.write_len_prefixed_loop.body data n buf1 i1)
+    (buf, i)
+
 /-- [mlsgit_tcb::aead::write_len_prefixed]:
-    Source: 'tcb/src/aead.rs', lines 70:0-74:1
+    Source: 'tcb/src/aead.rs', lines 70:0-82:1
     Visibility: public -/
 def aead.write_len_prefixed
   (buf : alloc.vec.Vec Std.U8) (data : Slice Std.U8) :
   RustM (alloc.vec.Vec Std.U8)
   := do
-  let i ← core.slice.Slice.len data
-  let r ← core.U32.Insts.CoreConvertTryFromUsizeTryFromIntError.try_from i
-  let len ←
-    core.result.Result.expect core.num.error.TryFromIntError.Insts.CoreFmtDebug
-      r (toStr "field exceeds u32::MAX")
-  let a ← core.num.U32.to_be_bytes len
-  let s ← core.array.Array.as_slice a
-  let buf1 ←
-    alloc.vec.Vec.extend_from_slice core.U8.Insts.CoreCloneClone buf s
-  alloc.vec.Vec.extend_from_slice core.U8.Insts.CoreCloneClone buf1 data
+  let n ← core.slice.Slice.len data
+  let i ← lift (UScalar.cast .Usize core.num.U32.MAX)
+  massert (n <= i)
+  let i1 ← n >>> 24#i32
+  let i2 ← lift (i1 &&& 255#usize)
+  let i3 ← lift (UScalar.cast .U8 i2)
+  let buf1 ← alloc.vec.Vec.push buf i3
+  let i4 ← n >>> 16#i32
+  let i5 ← lift (i4 &&& 255#usize)
+  let i6 ← lift (UScalar.cast .U8 i5)
+  let buf2 ← alloc.vec.Vec.push buf1 i6
+  let i7 ← n >>> 8#i32
+  let i8 ← lift (i7 &&& 255#usize)
+  let i9 ← lift (UScalar.cast .U8 i8)
+  let buf3 ← alloc.vec.Vec.push buf2 i9
+  let i10 ← lift (n &&& 255#usize)
+  let i11 ← lift (UScalar.cast .U8 i10)
+  let buf4 ← alloc.vec.Vec.push buf3 i11
+  aead.write_len_prefixed_loop buf4 data n 0#usize
 
 /-- [mlsgit_tcb::archive::HEADER_SIZE]
     Source: 'tcb/src/archive.rs', lines 12:0-12:42 -/
@@ -403,8 +443,138 @@ def delta.apply_ops_bytes
                 "delta did not cover full source"))
             else ok (core.result.Result.Ok out1)
 
+/-- [mlsgit_tcb::seal::{mlsgit_tcb::seal::LeafKind}::tag]:
+    Source: 'tcb/src/seal.rs', lines 29:4-34:5 -/
+def seal.LeafKind.tag (self : seal.LeafKind) : RustM Std.U8 := do
+  match self with
+  | seal.LeafKind.File => ok 1#u8
+  | seal.LeafKind.Meta => ok 2#u8
+
+/-- [mlsgit_tcb::seal::merkle_leaf_preimage]: loop body 0:
+    Source: 'tcb/src/seal.rs', lines 50:4-53:5
+    Visibility: public -/
+@[rust_loop_body]
+def seal.merkle_leaf_preimage_loop.body
+  (content_hash : Array Std.U8 32#usize) (out : alloc.vec.Vec Std.U8)
+  (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec Std.U8) × Std.Usize) (alloc.vec.Vec
+    Std.U8))
+  := do
+  if i < 32#usize
+  then
+    let i1 ← Array.index_usize content_hash i
+    let out1 ← alloc.vec.Vec.push out i1
+    let i2 ← i + 1#usize
+    ok (cont (out1, i2))
+  else ok (done out)
+
+/-- [mlsgit_tcb::seal::merkle_leaf_preimage]: loop 0:
+    Source: 'tcb/src/seal.rs', lines 50:4-53:5
+    Visibility: public -/
+@[rust_loop]
+def seal.merkle_leaf_preimage_loop
+  (content_hash : Array Std.U8 32#usize) (out : alloc.vec.Vec Std.U8)
+  (i : Std.Usize) :
+  RustM (alloc.vec.Vec Std.U8)
+  := do
+  loop
+    (fun (out1, i1) => seal.merkle_leaf_preimage_loop.body content_hash out1
+      i1)
+    (out, i)
+
+/-- [mlsgit_tcb::seal::merkle_leaf_preimage]:
+    Source: 'tcb/src/seal.rs', lines 44:0-55:1
+    Visibility: public -/
+def seal.merkle_leaf_preimage
+  (kind : seal.LeafKind) (path : Slice Std.U8)
+  (content_hash : Array Std.U8 32#usize) :
+  RustM (alloc.vec.Vec Std.U8)
+  := do
+  let i ← 2#usize + 4#usize
+  let i1 ← core.slice.Slice.len path
+  let i2 ← i + i1
+  let i3 ← i2 + 32#usize
+  let out ← alloc.vec.Vec.with_capacity Std.U8 i3
+  let out1 ← alloc.vec.Vec.push out 0#u8
+  let i4 ← seal.LeafKind.tag kind
+  let out2 ← alloc.vec.Vec.push out1 i4
+  let out3 ← aead.write_len_prefixed out2 path
+  seal.merkle_leaf_preimage_loop content_hash out3 0#usize
+
+/-- [mlsgit_tcb::seal::merkle_node_preimage]: loop body 0:
+    Source: 'tcb/src/seal.rs', lines 62:4-65:5
+    Visibility: public -/
+@[rust_loop_body]
+def seal.merkle_node_preimage_loop0.body
+  (left : Array Std.U8 32#usize) (out : alloc.vec.Vec Std.U8) (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec Std.U8) × Std.Usize) (alloc.vec.Vec
+    Std.U8))
+  := do
+  if i < 32#usize
+  then
+    let i1 ← Array.index_usize left i
+    let out1 ← alloc.vec.Vec.push out i1
+    let i2 ← i + 1#usize
+    ok (cont (out1, i2))
+  else ok (done out)
+
+/-- [mlsgit_tcb::seal::merkle_node_preimage]: loop 0:
+    Source: 'tcb/src/seal.rs', lines 62:4-65:5
+    Visibility: public -/
+@[rust_loop]
+def seal.merkle_node_preimage_loop0
+  (left : Array Std.U8 32#usize) (out : alloc.vec.Vec Std.U8) (i : Std.Usize) :
+  RustM (alloc.vec.Vec Std.U8)
+  := do
+  loop
+    (fun (out1, i1) => seal.merkle_node_preimage_loop0.body left out1 i1)
+    (out, i)
+
+/-- [mlsgit_tcb::seal::merkle_node_preimage]: loop body 1:
+    Source: 'tcb/src/seal.rs', lines 67:4-70:5
+    Visibility: public -/
+@[rust_loop_body]
+def seal.merkle_node_preimage_loop1.body
+  (right : Array Std.U8 32#usize) (out : alloc.vec.Vec Std.U8) (j : Std.Usize)
+  :
+  RustM (ControlFlow ((alloc.vec.Vec Std.U8) × Std.Usize) (alloc.vec.Vec
+    Std.U8))
+  := do
+  if j < 32#usize
+  then
+    let i ← Array.index_usize right j
+    let out1 ← alloc.vec.Vec.push out i
+    let j1 ← j + 1#usize
+    ok (cont (out1, j1))
+  else ok (done out)
+
+/-- [mlsgit_tcb::seal::merkle_node_preimage]: loop 1:
+    Source: 'tcb/src/seal.rs', lines 67:4-70:5
+    Visibility: public -/
+@[rust_loop]
+def seal.merkle_node_preimage_loop1
+  (right : Array Std.U8 32#usize) (out : alloc.vec.Vec Std.U8) (j : Std.Usize)
+  :
+  RustM (alloc.vec.Vec Std.U8)
+  := do
+  loop
+    (fun (out1, j1) => seal.merkle_node_preimage_loop1.body right out1 j1)
+    (out, j)
+
+/-- [mlsgit_tcb::seal::merkle_node_preimage]:
+    Source: 'tcb/src/seal.rs', lines 58:0-72:1
+    Visibility: public -/
+def seal.merkle_node_preimage
+  (left : Array Std.U8 32#usize) (right : Array Std.U8 32#usize) :
+  RustM (alloc.vec.Vec Std.U8)
+  := do
+  let out ← alloc.vec.Vec.with_capacity Std.U8 65#usize
+  let out1 ← alloc.vec.Vec.push out 1#u8
+  let out2 ← seal.merkle_node_preimage_loop0 left out1 0#usize
+  seal.merkle_node_preimage_loop1 right out2 0#usize
+
 /-- [mlsgit_tcb::seal::is_valid_git_oid_bytes::{impl core::ops::function::FnMut<(&'_0 u8,), bool> for mlsgit_tcb::seal::is_valid_git_oid_bytes::{closure}<'_0>}::call_mut]:
-    Source: 'tcb/src/seal.rs', lines 141:17-141:60 -/
+    Source: 'tcb/src/seal.rs', lines 163:17-163:60 -/
 def
   seal.is_valid_git_oid_bytes.closure.Insts.CoreOpsFunctionFnMutTupleShared0U8Bool.call_mut
   (c : seal.is_valid_git_oid_bytes.closure) (tupled_args : Std.U8) :
@@ -428,7 +598,7 @@ def
     else ok (false, ())
 
 /-- [mlsgit_tcb::seal::is_valid_git_oid_bytes::{impl core::ops::function::FnOnce<(&'_0 u8,), bool> for mlsgit_tcb::seal::is_valid_git_oid_bytes::{closure}<'_0>}::call_once]:
-    Source: 'tcb/src/seal.rs', lines 141:17-141:60 -/
+    Source: 'tcb/src/seal.rs', lines 163:17-163:60 -/
 def
   seal.is_valid_git_oid_bytes.closure.Insts.CoreOpsFunctionFnOnceTupleShared0U8Bool.call_once
   (c : seal.is_valid_git_oid_bytes.closure) (i : Std.U8) : RustM Bool := do
@@ -438,7 +608,7 @@ def
   ok b
 
 /-- Trait implementation: [mlsgit_tcb::seal::is_valid_git_oid_bytes::{impl core::ops::function::FnOnce<(&'_0 u8,), bool> for mlsgit_tcb::seal::is_valid_git_oid_bytes::{closure}<'_0>}]
-    Source: 'tcb/src/seal.rs', lines 141:17-141:60 -/
+    Source: 'tcb/src/seal.rs', lines 163:17-163:60 -/
 @[reducible]
 def
   seal.is_valid_git_oid_bytes.closure.Insts.CoreOpsFunctionFnOnceTupleShared0U8Bool
@@ -449,7 +619,7 @@ def
 }
 
 /-- Trait implementation: [mlsgit_tcb::seal::is_valid_git_oid_bytes::{impl core::ops::function::FnMut<(&'_0 u8,), bool> for mlsgit_tcb::seal::is_valid_git_oid_bytes::{closure}<'_0>}]
-    Source: 'tcb/src/seal.rs', lines 141:17-141:60 -/
+    Source: 'tcb/src/seal.rs', lines 163:17-163:60 -/
 @[reducible]
 def
   seal.is_valid_git_oid_bytes.closure.Insts.CoreOpsFunctionFnMutTupleShared0U8Bool
@@ -462,7 +632,7 @@ def
 }
 
 /-- [mlsgit_tcb::seal::is_valid_git_oid_bytes]:
-    Source: 'tcb/src/seal.rs', lines 137:0-142:1
+    Source: 'tcb/src/seal.rs', lines 159:0-164:1
     Visibility: public -/
 def seal.is_valid_git_oid_bytes (oid : Slice Std.U8) : RustM Bool := do
   let i ← core.slice.Slice.len oid
@@ -484,5 +654,58 @@ def seal.is_valid_git_oid_bytes (oid : Slice Std.U8) : RustM Bool := do
           i1 ()
       ok b
     else ok false
+
+/-- [mlsgit_tcb::seal::find_commit_body_split]: loop body 0:
+    Source: 'tcb/src/seal.rs', lines 181:4-187:5
+    Visibility: public -/
+@[rust_loop_body]
+def seal.find_commit_body_split_loop.body
+  (raw : Slice Std.U8) (limit : Std.Usize) (i : Std.Usize) (found : Std.Usize)
+  (seen : Bool) :
+  RustM (ControlFlow (Std.Usize × Std.Usize × Bool) Std.Usize)
+  := do
+  if i < limit
+  then
+    let (found1, seen1) ←
+      if seen
+      then ok (found, seen)
+      else
+        do
+        let i1 ← Slice.index_usize raw i
+        if i1 = 10#u8
+        then
+          let i2 ← i + 1#usize
+          let i3 ← Slice.index_usize raw i2
+          if i3 = 10#u8
+          then ok (i, true)
+          else ok (found, seen)
+        else ok (found, seen)
+    let i1 ← i + 1#usize
+    ok (cont (i1, found1, seen1))
+  else ok (done found)
+
+/-- [mlsgit_tcb::seal::find_commit_body_split]: loop 0:
+    Source: 'tcb/src/seal.rs', lines 181:4-187:5
+    Visibility: public -/
+@[rust_loop]
+def seal.find_commit_body_split_loop
+  (raw : Slice Std.U8) (limit : Std.Usize) (i : Std.Usize) (found : Std.Usize)
+  (seen : Bool) :
+  RustM Std.Usize
+  := do
+  loop
+    (fun (i1, found1, seen1) => seal.find_commit_body_split_loop.body raw limit
+      i1 found1 seen1)
+    (i, found, seen)
+
+/-- [mlsgit_tcb::seal::find_commit_body_split]:
+    Source: 'tcb/src/seal.rs', lines 175:0-189:1
+    Visibility: public -/
+def seal.find_commit_body_split (raw : Slice Std.U8) : RustM Std.Usize := do
+  let n ← core.slice.Slice.len raw
+  let limit ← if n > 0#usize
+                then n - 1#usize
+                else ok 0#usize
+  seal.find_commit_body_split_loop raw limit 0#usize n false
 
 end mlsgit_tcb

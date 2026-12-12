@@ -34,8 +34,16 @@ inductive delta.EditOp where
 | Delete : Std.Usize → delta.EditOp
 | Insert : alloc.string.String → delta.EditOp
 
+/-- [mlsgit_tcb::seal::LeafKind]
+    Source: 'tcb/src/seal.rs', lines 23:0-26:1
+    Visibility: public -/
+@[discriminant isize]
+inductive seal.LeafKind where
+| File : seal.LeafKind
+| Meta : seal.LeafKind
+
 /-- [mlsgit_tcb::seal::is_valid_git_oid_bytes::{closure}]
-    Source: 'tcb/src/seal.rs', lines 141:17-141:60 -/
+    Source: 'tcb/src/seal.rs', lines 163:17-163:60 -/
 @[reducible]
 def seal.is_valid_git_oid_bytes.closure := Unit
 

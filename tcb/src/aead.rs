@@ -66,11 +66,19 @@ pub fn short_fingerprint(bytes: &[u8]) -> String {
         .join(":")
 }
 
-/// Append a u32-BE length-prefixed byte slice for injective canonical framing.
+/// Append a u32-BE length-prefixed byte slice for injective canonical framing (Lean-verified).
 pub fn write_len_prefixed(buf: &mut Vec<u8>, data: &[u8]) {
-    let len: u32 = data.len().try_into().expect("field exceeds u32::MAX");
-    buf.extend_from_slice(&len.to_be_bytes());
-    buf.extend_from_slice(data);
+    let n = data.len();
+    assert!(n <= u32::MAX as usize, "field exceeds u32::MAX");
+    buf.push(((n >> 24) & 0xff) as u8);
+    buf.push(((n >> 16) & 0xff) as u8);
+    buf.push(((n >> 8) & 0xff) as u8);
+    buf.push((n & 0xff) as u8);
+    let mut i: usize = 0;
+    while i < n {
+        buf.push(data[i]);
+        i += 1;
+    }
 }
 
 /// Hash a u32-BE length-prefixed byte slice into SHA-256.
