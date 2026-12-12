@@ -54,6 +54,9 @@ pub struct LocalIdentity {
     pub member_id: String,
     pub name: String,
     pub group_id: String,
+    /// Immutable locally pinned genesis OID (`C_0`) of `refs/mlsgit/epoch` (blocks `.mlsgit/config.toml` tampering).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub genesis_oid: String,
     pub public_key: String,
     #[serde(default)]
     pub keychain_account: String,
@@ -80,6 +83,25 @@ impl LocalIdentity {
         }
         std::fs::write(path, toml::to_string_pretty(self)?)?;
         Ok(())
+    }
+
+    /// Verify `.mlsgit/config.toml` matches this local identity's immutable `group_id` and pinned `genesis_oid`.
+    /// Returns the trusted `genesis_oid` (rejecting any tampering that strips or alters `genesis_oid` in `config.toml`).
+    pub fn verify_against_config<'a>(&'a self, config: &'a RepoConfig) -> anyhow::Result<Option<&'a str>> {
+        if self.group_id != config.group_id {
+            anyhow::bail!("local identity group_id does not match .mlsgit/config.toml");
+        }
+        if !self.genesis_oid.is_empty() {
+            if config.genesis_oid != self.genesis_oid {
+                anyhow::bail!(
+                    ".mlsgit/config.toml genesis_oid ('{}') was tampered with (locally pinned: '{}')",
+                    config.genesis_oid,
+                    self.genesis_oid
+                );
+            }
+            return Ok(Some(self.genesis_oid.as_str()));
+        }
+        Ok((!config.genesis_oid.is_empty()).then_some(config.genesis_oid.as_str()))
     }
 
     pub fn public_key_bytes(&self) -> anyhow::Result<Vec<u8>> {

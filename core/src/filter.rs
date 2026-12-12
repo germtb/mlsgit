@@ -60,11 +60,8 @@ pub fn load_context(paths: &MlsGitPaths) -> anyhow::Result<FilterContext> {
     let config = RepoConfig::read(&paths.config_toml())?;
     let group_id = config.group_id_bytes()?;
     let identity = LocalIdentity::read(&paths.identity_toml())?;
-    if identity.group_id != config.group_id {
-        anyhow::bail!("local identity group_id does not match .mlsgit/config.toml");
-    }
+    let genesis = identity.verify_against_config(&config)?;
     let storage_key = crate::keychain::resolve_storage_key(&identity)?;
-    let genesis = Some(config.genesis_oid.as_str()).filter(|s| !s.is_empty());
 
     let (provider, group, identity, archive) =
         epoch_log::sync_locked(paths, &storage_key, &group_id, genesis, true)?;

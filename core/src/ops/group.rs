@@ -63,6 +63,7 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
         member_id: member_id.clone(),
         name: name.to_string(),
         group_id: config.group_id.clone(),
+        genesis_oid: config.genesis_oid.clone(),
         public_key: B64.encode(keys.public()),
         keychain_account,
         evicted_at_epoch: None,
@@ -184,6 +185,7 @@ fn join_phase1(root: &Path, paths: &MlsGitPaths, name: &str) -> anyhow::Result<(
         member_id: member_id.clone(),
         name: name.to_string(),
         group_id: String::new(),
+        genesis_oid: String::new(),
         public_key: B64.encode(keys.public()),
         keychain_account,
         evicted_at_epoch: None,
@@ -284,6 +286,7 @@ fn join_phase2(
 
     let epoch = group.epoch().as_u64();
     identity.group_id = config.group_id;
+    identity.genesis_oid = config.genesis_oid;
     identity.write(&paths.identity_toml())?;
 
     let main_branch = git::get_main_branch(root)?;

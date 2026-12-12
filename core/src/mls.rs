@@ -186,6 +186,7 @@ impl SqliteProvider {
             .map_err(|e| anyhow::anyhow!("libcrux crypto init failed: {:?}", e))?;
         let conn = Connection::open(db_path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch("PRAGMA secure_delete = ON;")?;
         let mut storage = SqliteStorageProvider::<EncryptedJsonCodec, Connection>::new(conn);
         if let Err(e) = storage.run_migrations() {
             ACTIVE_STORAGE_KEY.with(|slot| *slot.borrow_mut() = prev_key);
@@ -439,6 +440,13 @@ pub fn self_update_with_new_signer(
     group
         .merge_pending_commit(provider)
         .map_err(|e| anyhow::anyhow!("MLS merge_pending_commit failed: {}", e))?;
+    // Delete the retired Ed25519 signing keypair from SQLite immediately for true PCS at rest
+    // (PRAGMA secure_delete = ON overwrites freed pages; CAS rollback restores mls.sqlite.bak on push race).
+    let _ = SignatureKeyPair::delete(
+        provider.storage(),
+        old_keys.public(),
+        old_keys.signature_scheme(),
+    );
     let commit_bytes = commit_out
         .to_bytes()
         .map_err(|e| anyhow::anyhow!("failed to serialize Commit: {}", e))?;

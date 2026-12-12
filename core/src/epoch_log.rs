@@ -480,19 +480,25 @@ pub fn sync_locked(
     }
 }
 
-/// Snapshot the current main/HEAD commit OID to cryptographically anchor historical epochs.
+/// Snapshot the most advanced main commit OID (preferring `origin/<main>` if it fast-forwards local `<main>`)
+/// so a stale local checkout never records an outdated `main_checkpoint`.
 pub fn snapshot_main_checkpoint(root: &Path) -> Option<String> {
     if let Ok(branch) = git::get_main_branch(root) {
-        if let Ok(oid) = git::git_run(root, &["rev-parse", "--verify", &branch]) {
-            if !oid.trim().is_empty() {
-                return Some(oid.trim().to_string());
+        let local = resolve_ref(root, &branch);
+        let remote = resolve_ref(root, &format!("origin/{}", branch));
+        match (local, remote) {
+            (Some(l), Some(r)) => {
+                if git::git_run(root, &["merge-base", "--is-ancestor", &l, &r]).is_ok() {
+                    return Some(r);
+                }
+                return Some(l);
             }
+            (Some(l), None) => return Some(l),
+            (None, Some(r)) => return Some(r),
+            (None, None) => {}
         }
     }
-    git::git_run(root, &["rev-parse", "--verify", "HEAD"])
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    resolve_ref(root, "HEAD")
 }
 
 /// Snapshot current `refs/mlsgit/collab/*` tip OIDs (for `EpochMeta.collab_checkpoints`).
@@ -520,14 +526,23 @@ pub fn snapshot_collab_checkpoints(root: &Path) -> BTreeMap<String, String> {
     map
 }
 
-/// Return the signed `main_checkpoint` OID bounding historical commits signed at `target_epoch`.
-pub fn main_checkpoint_for_historical_epoch(
+/// Return the signed `main_checkpoint` OID recorded when `(author_id, sig_key)` was removed OR rotated
+/// (bounding historical commits signed with any retired/removed key!).
+pub fn main_checkpoint_for_retired_key(
     chain: &[(String, EpochMeta)],
     target_epoch: u64,
     author_id: &str,
+    retired_sig_key: Option<&[u8]>,
 ) -> Option<String> {
     for (_, meta) in chain {
-        if meta.epoch > target_epoch && !meta.roster.iter().any(|r| r.member_id == author_id) {
+        if meta.epoch <= target_epoch {
+            continue;
+        }
+        let still_same_key = meta.roster.iter().any(|r| {
+            r.member_id == author_id
+                && retired_sig_key.is_none_or(|k| r.signature_key.as_slice() == k)
+        });
+        if !still_same_key {
             if let Some(ref cp) = meta.main_checkpoint {
                 return Some(cp.clone());
             }

@@ -212,12 +212,19 @@ fn detached_head_and_late_joiner_full_history_verification_across_removal() {
     }
 
     // 2. Late joiner Dave unboxes ALL historical envelopes across epochs 1 and 2.
+    // Alice rotated her Ed25519 key at epoch 2 (`mlsgit update`), so her retired epoch-1 key
+    // MUST be rejected without `--allow-removed` (true signing-key PCS!) and accepted with `--allow-removed`.
+    assert!(
+        !mlsgit_stdin(&dave, &["unbox", "--context", "pr-v1", "--json"], &alice_ep1_env)
+            .status
+            .success()
+    );
     let u_a1: serde_json::Value = serde_json::from_slice(
-        &mlsgit_stdin(&dave, &["unbox", "--context", "pr-v1", "--json"], &alice_ep1_env).stdout,
+        &mlsgit_stdin(&dave, &["unbox", "--context", "pr-v1", "--allow-removed", "--json"], &alice_ep1_env).stdout,
     )
     .unwrap();
     assert_eq!(u_a1["plaintext"], "alice ep1");
-    assert_eq!(u_a1["sender_active"], true);
+    assert_eq!(u_a1["sender_active"], false);
 
     assert!(
         !mlsgit_stdin(&dave, &["unbox", "--context", "pr-v1", "--json"], &bob_ep1_env)

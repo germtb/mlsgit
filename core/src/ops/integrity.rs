@@ -122,14 +122,30 @@ fn verify_commit_seal_sig(
         .find(|(_, m)| m.epoch == seal.epoch)
         .and_then(|(_, m)| m.roster.iter().find(|r| r.member_id == seal.author_id));
 
+    let is_checkpointed_for = |retired_key: Option<&[u8]>| {
+        epoch_log::main_checkpoint_for_retired_key(epoch_chain, seal.epoch, &seal.author_id, retired_key)
+            .is_some_and(|cp| git::git_run(root, &["merge-base", "--is-ancestor", rev, &cp]).is_ok())
+    };
+
     if let Some(m) = live_roster.iter().find(|m| m.member_id == seal.author_id) {
         if verify_ed25519(&m.signature_key, &payload, &sig_bytes)? {
             return Ok(m.name.clone());
         }
+        // Retired Ed25519 key (after `mlsgit update` PCS rotation): ONLY accept if `rev` is an
+        // ancestor of the signed `main_checkpoint` recorded at the key-rotation epoch!
         if seal.epoch < live_epoch {
             if let Some(hm) = hist_member {
-                if verify_ed25519(&hm.signature_key, &payload, &sig_bytes)? {
-                    return Ok(hm.name.clone());
+                if hm.signature_key != m.signature_key
+                    && verify_ed25519(&hm.signature_key, &payload, &sig_bytes)?
+                {
+                    if is_checkpointed_for(Some(&hm.signature_key)) {
+                        return Ok(hm.name.clone());
+                    }
+                    anyhow::bail!(
+                        "commit {} was signed with a retired Ed25519 key for '{}' (rotated via `mlsgit update`) and is NOT an ancestor of the signed main_checkpoint — rejecting potential post-PCS forgery!",
+                        rev,
+                        seal.author_id
+                    );
                 }
             }
         }
@@ -137,10 +153,7 @@ fn verify_commit_seal_sig(
     }
 
     if seal.epoch < live_epoch {
-        let is_checkpointed =
-            epoch_log::main_checkpoint_for_historical_epoch(epoch_chain, seal.epoch, &seal.author_id)
-                .is_some_and(|cp| git::git_run(root, &["merge-base", "--is-ancestor", rev, &cp]).is_ok());
-        if !is_checkpointed {
+        if !is_checkpointed_for(None) {
             anyhow::bail!(
                 "commit {} author '{}' was removed and commit is NOT an ancestor of the signed main_checkpoint on refs/mlsgit/epoch (epoch {}) — rejecting potential post-removal forgery!",
                 rev,
@@ -210,10 +223,11 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
         let msg = std::str::from_utf8(&parsed.unsigned_payload[msg_pos + 2..])
             .unwrap_or("")
             .trim();
-        let is_git_auto_merge = msg.starts_with("Merge branch '")
-            || msg.starts_with("Merge remote-tracking branch '")
-            || msg.starts_with("Merge pull request #")
-            || msg.starts_with("Merge tag '");
+        let is_git_auto_merge = !msg.contains('\n')
+            && (msg.starts_with("Merge branch '")
+                || msg.starts_with("Merge remote-tracking branch '")
+                || msg.starts_with("Merge pull request #")
+                || msg.starts_with("Merge tag '"));
         if let Some(env) = msg.strip_prefix(super::hooks::COMMIT_MSG_PREFIX) {
             super::session::validate_box_envelope_for_sender(
                 env.trim().as_bytes(),
@@ -358,7 +372,7 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
     let storage_key = crate::keychain::resolve_storage_key(&identity)?;
     let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
     let group = mls::load_group(&provider, &local_group_id)?;
-    let genesis = Some(config.genesis_oid.as_str()).filter(|s| !s.is_empty());
+    let genesis = identity.verify_against_config(&config)?;
     let epoch_chain = epoch_log::latest_epoch_ref(root)
         .and_then(|tip| epoch_log::verify_epoch_chain(root, &tip, &local_group_id, genesis).ok())
         .unwrap_or_default();

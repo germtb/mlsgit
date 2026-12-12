@@ -40,7 +40,7 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
         epoch_log::fetch_epoch_ref(root);
     }
 
-    let genesis = Some(config.genesis_oid.as_str()).filter(|s| !s.is_empty());
+    let genesis = identity.verify_against_config(&config)?;
     let (provider, group, _, _) =
         epoch_log::sync_locked(&paths, &storage_key, &group_id, genesis, false)?;
     let after_epoch = group.epoch().as_u64();
@@ -462,7 +462,7 @@ pub fn unbox_message(
         }
     }
 
-    let (sender_name, sender_sig_key, sender_active) =
+    let (sender_name, sender_sig_key, member_still_in_group) =
         super::lookup_member_at_epoch(&st.group, &ctx.archive, env.epoch, &env.sender_id)?
             .ok_or_else(|| {
                 anyhow::anyhow!(
@@ -471,25 +471,36 @@ pub fn unbox_message(
                     env.epoch
                 )
             })?;
-    if !sender_active {
+    // True signing-key PCS: a key is "active" ONLY if the member is still in the group AND their
+    // CURRENT live Ed25519 signing key still equals `sender_sig_key` (retired keys from before
+    // `mlsgit update` require `--allow-removed` just like removed members!).
+    let key_is_live = member_still_in_group
+        && mls::roster(&st.group)?
+            .iter()
+            .any(|m| m.member_id == env.sender_id && m.signature_key == sender_sig_key);
+    if !key_is_live {
         if !allow_removed {
             anyhow::bail!(
-                "sender '{}' ({}) was removed from the MLS group; pass --allow-removed to accept historical pre-removal envelopes",
+                "envelope key for '{}' ({}) was removed or rotated via `mlsgit update`; pass --allow-removed to accept historical pre-rotation/pre-removal envelopes",
                 sender_name,
                 env.sender_id
             );
         }
-        // If `refs/mlsgit/collab/<sender_id>` was checkpointed at removal, require membership in that checkpoint.
-        let genesis = Some(st.config.genesis_oid.as_str()).filter(|s| !s.is_empty());
-        epoch_log::verify_removed_box_checkpoint(
-            root,
-            &ctx.group_id,
-            genesis,
-            &env.sender_id,
-            env.epoch,
-            envelope_bytes,
-        )?;
+        // Only check `refs/mlsgit/collab/<sender_id>` checkpoints for non-commit-message contexts
+        // (commit messages live in Git commit objects verified via CommitSeal + main_checkpoint, not events.jsonl!).
+        if env.context != super::hooks::COMMIT_MSG_CONTEXT {
+            let genesis = st.identity.verify_against_config(&st.config)?;
+            epoch_log::verify_removed_box_checkpoint(
+                root,
+                &ctx.group_id,
+                genesis,
+                &env.sender_id,
+                env.epoch,
+                envelope_bytes,
+            )?;
+        }
     }
+    let sender_active = key_is_live;
 
     let nonce = B64.decode(&env.nonce)?;
     let ct = B64.decode(&env.ct)?;
