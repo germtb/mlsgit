@@ -41,11 +41,11 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
     let auth = mls::tree_hash(&group);
     let roster = super::snapshot_roster(&group)?;
 
-    let config = RepoConfig::new(&group_id);
-    config.write(&paths.config_toml())?;
+    let mut config = RepoConfig::new(&group_id);
 
-    // Write genesis control-plane commit C_0 on `refs/mlsgit/epoch`.
+    // Write genesis control-plane commit C_0 on `refs/mlsgit/epoch` and pin its OID in `.mlsgit/config.toml`!
     let empty_cp = std::collections::BTreeMap::new();
+    let main_cp = epoch_log::snapshot_main_checkpoint(root);
     let sig_payload = EpochMeta::signing_payload(
         &group_id,
         epoch,
@@ -56,6 +56,9 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
         &[],
         None,
         &empty_cp,
+        main_cp.as_deref(),
+        &[],
+        &[],
         &[],
         &[],
     );
@@ -71,9 +74,12 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
         plaintext: Vec::new(),
         welcomed_member_id: None,
         collab_checkpoints: empty_cp,
+        main_checkpoint: main_cp,
         sig,
     };
-    epoch_log::write_epoch_commit(root, None, &genesis_meta, None, None, None, None)?;
+    let genesis_oid = epoch_log::write_epoch_commit(root, None, &genesis_meta, None, None, None, None)?;
+    config.genesis_oid = genesis_oid;
+    config.write(&paths.config_toml())?;
 
     LocalIdentity {
         member_id: member_id.clone(),
@@ -253,8 +259,9 @@ fn join_phase2(
         epoch_log::fetch_epoch_ref(root);
     }
 
+    let genesis = Some(config.genesis_oid.as_str()).filter(|s| !s.is_empty());
     let (_welcomed_epoch, welcome_bytes) =
-        epoch_log::find_welcome_for_member(root, &config_gid, &member_id)?;
+        epoch_log::find_welcome_for_member(root, &config_gid, genesis, &member_id)?;
     let storage_key = keychain::resolve_storage_key(&identity)?;
 
     let db_bak = paths.state_dir().join("mls.sqlite.join.bak");
@@ -263,6 +270,7 @@ fn join_phase2(
     let (mut group, welcome_sender) = match mls::join_from_welcome(&provider, &welcome_bytes) {
         Ok(v) => v,
         Err(e) => {
+            drop(provider);
             let _ = std::fs::copy(&db_bak, paths.mls_sqlite());
             let _ = std::fs::remove_file(&db_bak);
             return Err(e);
@@ -273,6 +281,8 @@ fn join_phase2(
     if let Some(expected_fp) = expect_member_fp {
         let sender_fp = short_fingerprint(&welcome_sender.signature_key);
         if !sender_fp.eq_ignore_ascii_case(expected_fp.trim()) {
+            drop(group);
+            drop(provider);
             let _ = std::fs::copy(&db_bak, paths.mls_sqlite());
             let _ = std::fs::remove_file(&db_bak);
             anyhow::bail!(
@@ -290,9 +300,9 @@ fn join_phase2(
         anyhow::bail!("Welcome group_id does not match .mlsgit/config.toml");
     }
 
-    // Verify the ENTIRE `C_0 .. C_E` control-plane chain + backward key ladder and advance to tip!
+    // Verify the ENTIRE `C_0 .. C_E` control-plane chain + pinned genesis_oid + backward key ladder!
     let (_archive, _plaintext, _) =
-        epoch_log::sync_and_resolve_archive(root, &provider, &mut group, &config_gid)?;
+        epoch_log::sync_and_resolve_archive(root, &provider, &mut group, &config_gid, genesis)?;
 
     let epoch = group.epoch().as_u64();
     identity.group_id = config.group_id;

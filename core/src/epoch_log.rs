@@ -22,7 +22,7 @@ use crate::mls::{self, SqliteProvider};
 pub const EPOCH_REF: &str = "refs/mlsgit/epoch";
 pub const REMOTE_EPOCH_REF: &str = "refs/remotes/origin/mlsgit/epoch";
 
-/// Fetch `refs/mlsgit/epoch` from `origin` into `refs/remotes/origin/mlsgit/epoch` (if origin exists).
+/// Fetch `refs/mlsgit/epoch` from `origin` (strictly fast-forward — NO `+` force-fetch, blocking history rewrites).
 pub fn fetch_epoch_ref(root: &Path) {
     if crate::ops::has_origin(root) {
         let _ = git::git_run(
@@ -31,7 +31,7 @@ pub fn fetch_epoch_ref(root: &Path) {
                 "fetch",
                 "--prune",
                 "origin",
-                &format!("+{}:{}", EPOCH_REF, REMOTE_EPOCH_REF),
+                &format!("{}:{}", EPOCH_REF, REMOTE_EPOCH_REF),
             ],
         );
     }
@@ -145,12 +145,14 @@ pub fn write_epoch_commit(
 }
 
 /// Walk and cryptographically verify the entire linear control-plane chain `C_0 .. C_E` at `tip_rev`.
-/// Verifies sequential epochs, single-parent linearity, `prev_epoch_authenticator` chaining,
-/// `plaintext` pattern safety, and Ed25519 signatures against each predecessor epoch's authenticated roster.
+/// Verifies pinned `genesis_oid` (`C_0`), sequential epochs, single-parent linearity, strict tree whitelist,
+/// `prev_epoch_authenticator` chaining, `plaintext` pattern safety, and Ed25519 signatures covering
+/// every file in each commit (`epoch_meta.json`, `commit.mls`, `welcome.mls`, `prev_key.enc`, `recovery/*.enc`).
 pub fn verify_epoch_chain(
     root: &Path,
     tip_rev: &str,
     expected_group_id: &[u8],
+    expected_genesis_oid: Option<&str>,
 ) -> anyhow::Result<Vec<(String, EpochMeta)>> {
     let expected_gid_b64 = B64.encode(expected_group_id);
     let oids: Vec<String> = git::git_run(root, &["rev-list", "--reverse", tip_rev])?
@@ -162,9 +164,43 @@ pub fn verify_epoch_chain(
     if oids.is_empty() {
         anyhow::bail!("refs/mlsgit/epoch is empty");
     }
+    if let Some(gen_oid) = expected_genesis_oid.filter(|s| !s.is_empty()) {
+        if oids[0] != gen_oid {
+            anyhow::bail!(
+                "refs/mlsgit/epoch genesis mismatch: chain starts at {}, pinned genesis_oid is {} (possible control-plane history rewrite!)",
+                &oids[0][..8.min(oids[0].len())],
+                &gen_oid[..8.min(gen_oid.len())]
+            );
+        }
+    }
 
     let mut chain: Vec<(String, EpochMeta)> = Vec::with_capacity(oids.len());
     for (idx, oid) in oids.iter().enumerate() {
+        // Strict tree whitelist: reject any unexpected/injected files on `refs/mlsgit/epoch`.
+        let entries = git::ls_tree_entries(root, oid)?;
+        let mut recovery_path: Option<String> = None;
+        for (mode, path) in &entries {
+            if !git::is_regular_file_mode(mode) {
+                anyhow::bail!("non-regular entry '{}' on refs/mlsgit/epoch commit {}", path, &oid[..8]);
+            }
+            let allowed = matches!(
+                path.as_str(),
+                "epoch_meta.json" | "commit.mls" | "welcome.mls" | "prev_key.enc"
+            ) || path
+                .strip_prefix("recovery/")
+                .and_then(|s| s.strip_suffix(".enc"))
+                .is_some_and(|stem| !stem.is_empty() && !stem.contains('/'));
+            if !allowed {
+                anyhow::bail!("unexpected file '{}' inside refs/mlsgit/epoch commit {}", path, &oid[..8]);
+            }
+            if path.starts_with("recovery/") {
+                if recovery_path.is_some() {
+                    anyhow::bail!("multiple recovery files in single refs/mlsgit/epoch commit {}", &oid[..8]);
+                }
+                recovery_path = Some(path.clone());
+            }
+        }
+
         let meta = read_epoch_meta(root, oid)?;
         if meta.v != PROTOCOL_VERSION || meta.group_id != expected_gid_b64 {
             anyhow::bail!("epoch_meta.json version or group_id mismatch on {}", &oid[..8]);
@@ -184,6 +220,11 @@ pub fn verify_epoch_chain(
         } else {
             git::show_rev_blob(root, oid, "prev_key.enc")?
         };
+        let welcome_mls = git::show_rev_blob(root, oid, "welcome.mls").unwrap_or_default();
+        let recovery_blob = match recovery_path {
+            Some(ref p) => git::show_rev_blob(root, oid, p)?,
+            None => Vec::new(),
+        };
 
         let signer_key = if idx == 0 {
             if !meta.prev_epoch_authenticator.is_empty() {
@@ -193,7 +234,9 @@ pub fn verify_epoch_chain(
                 .iter()
                 .find(|m| m.member_id == meta.author_id)
                 .map(|m| m.signature_key.clone())
-                .ok_or_else(|| anyhow::anyhow!("genesis epoch 0 author '{}' missing from roster", meta.author_id))?
+                .ok_or_else(|| {
+                    anyhow::anyhow!("genesis epoch 0 author '{}' missing from roster", meta.author_id)
+                })?
         } else {
             let (prev_oid, prev_meta) = &chain[idx - 1];
             let parents = git::commit_parents(root, oid)?;
@@ -228,8 +271,11 @@ pub fn verify_epoch_chain(
             &meta.plaintext,
             meta.welcomed_member_id.as_deref(),
             &meta.collab_checkpoints,
+            meta.main_checkpoint.as_deref(),
             &commit_mls,
+            &welcome_mls,
             &prev_key_enc,
+            &recovery_blob,
         );
         if !verify_ed25519(&signer_key, &payload, &meta.sig)? {
             anyhow::bail!("epoch {} signature verification FAILED on refs/mlsgit/epoch", idx);
@@ -240,19 +286,33 @@ pub fn verify_epoch_chain(
     Ok(chain)
 }
 
-/// Sync OpenMLS `group` along the verified linear `refs/mlsgit/epoch` chain (checking `epoch_authenticator`
-/// and `roster` against OpenMLS at EVERY intermediate step!) and unwrap the immutable `prev_key.enc`
-/// backward key ladder from `local_epoch` down to epoch 0.
+/// Sync OpenMLS `group` along the verified linear `refs/mlsgit/epoch` chain (enforcing strict
+/// fast-forward ancestry from local `refs/mlsgit/epoch` + pinned `genesis_oid`!) and unwrap
+/// the immutable `prev_key.enc` backward key ladder from `local_epoch` down to epoch 0.
 pub fn sync_and_resolve_archive(
     root: &Path,
     provider: &SqliteProvider,
     group: &mut MlsGroup,
     group_id: &[u8],
+    expected_genesis_oid: Option<&str>,
 ) -> anyhow::Result<(EpochKeyArchive, Vec<String>, u64)> {
     let tip = latest_epoch_ref(root).ok_or_else(|| {
         anyhow::anyhow!("missing control plane ref `{}` (run `mlsgit sync` or `mlsgit init`)", EPOCH_REF)
     })?;
-    let chain = verify_epoch_chain(root, &tip, group_id)?;
+    // Enforce strict fast-forward ancestry from our already-verified local `refs/mlsgit/epoch`
+    // (blocks an insider + server force-pushing a rewritten control-plane history!).
+    if let Some(local_oid) = resolve_ref(root, EPOCH_REF) {
+        if local_oid != tip
+            && git::git_run(root, &["merge-base", "--is-ancestor", &local_oid, &tip]).is_err()
+        {
+            anyhow::bail!(
+                "refs/mlsgit/epoch history rewrite detected: remote tip {} is NOT a fast-forward descendant of local verified {}",
+                &tip[..8.min(tip.len())],
+                &local_oid[..8.min(local_oid.len())]
+            );
+        }
+    }
+    let chain = verify_epoch_chain(root, &tip, group_id, expected_genesis_oid)?;
     let tip_epoch = chain.last().map(|(_, m)| m.epoch).unwrap_or(0);
 
     // Advance OpenMLS sequentially and cross-check every intermediate epoch against OpenMLS live state.
@@ -330,6 +390,22 @@ pub fn sync_and_resolve_archive(
     Ok((archive, local_meta.plaintext.clone(), tip_epoch))
 }
 
+/// Snapshot the current main/HEAD commit OID (if any) to cryptographically anchor historical epochs.
+pub fn snapshot_main_checkpoint(root: &Path) -> Option<String> {
+    if let Ok(branch) = git::get_main_branch(root) {
+        if let Ok(oid) = git::git_run(root, &["rev-parse", "--verify", &branch]) {
+            let s = oid.trim();
+            if !s.is_empty() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    git::git_run(root, &["rev-parse", "--verify", "HEAD"])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 /// Snapshot current `refs/mlsgit/collab/*` tip OIDs (for `EpochMeta.collab_checkpoints`).
 pub fn snapshot_collab_checkpoints(root: &Path) -> std::collections::BTreeMap<String, String> {
     let mut map = std::collections::BTreeMap::new();
@@ -355,11 +431,38 @@ pub fn snapshot_collab_checkpoints(root: &Path) -> std::collections::BTreeMap<St
     map
 }
 
+/// Return the signed `main_checkpoint` OID recorded when `author_id` was removed (or at `target_epoch + 1`),
+/// bounding which historical commits may verify against `target_epoch`'s roster.
+pub fn main_checkpoint_for_historical_epoch(
+    chain: &[(String, EpochMeta)],
+    target_epoch: u64,
+    author_id: &str,
+) -> Option<String> {
+    // Prefer the exact removal epoch checkpoint where `author_id` disappears from the roster;
+    // otherwise use the earliest signed `main_checkpoint` at any epoch > target_epoch.
+    for (_, meta) in chain {
+        if meta.epoch > target_epoch && !meta.roster.iter().any(|r| r.member_id == author_id) {
+            if let Some(ref cp) = meta.main_checkpoint {
+                return Some(cp.clone());
+            }
+        }
+    }
+    for (_, meta) in chain {
+        if meta.epoch > target_epoch {
+            if let Some(ref cp) = meta.main_checkpoint {
+                return Some(cp.clone());
+            }
+        }
+    }
+    None
+}
+
 /// If `sender_id` was removed after `env_epoch` and had a checkpointed `refs/mlsgit/collab/<sender_id>`
 /// at their removal epoch, verify `raw_envelope` existed in that checkpoint (blocks post-removal backdating).
 pub fn verify_removed_box_checkpoint(
     root: &Path,
     group_id: &[u8],
+    expected_genesis_oid: Option<&str>,
     sender_id: &str,
     env_epoch: u64,
     raw_envelope: &[u8],
@@ -367,7 +470,7 @@ pub fn verify_removed_box_checkpoint(
     let Some(tip) = latest_epoch_ref(root) else {
         return Ok(());
     };
-    let chain = verify_epoch_chain(root, &tip, group_id)?;
+    let chain = verify_epoch_chain(root, &tip, group_id, expected_genesis_oid)?;
     let removal_meta = chain.iter().find_map(|(_, m)| {
         if m.epoch > env_epoch && !m.roster.iter().any(|r| r.member_id == sender_id) {
             Some(m)
@@ -402,12 +505,13 @@ pub fn verify_removed_box_checkpoint(
 pub fn find_welcome_for_member(
     root: &Path,
     group_id: &[u8],
+    expected_genesis_oid: Option<&str>,
     member_id: &str,
 ) -> anyhow::Result<(u64, Vec<u8>)> {
     let tip = latest_epoch_ref(root).ok_or_else(|| {
         anyhow::anyhow!("no refs/mlsgit/epoch found (has an existing member welcomed you?)")
     })?;
-    let chain = verify_epoch_chain(root, &tip, group_id)?;
+    let chain = verify_epoch_chain(root, &tip, group_id, expected_genesis_oid)?;
     for (oid, meta) in chain.into_iter().rev() {
         if meta.welcomed_member_id.as_deref() == Some(member_id) {
             let bytes = git::show_rev_blob(root, &oid, "welcome.mls")?;
@@ -422,11 +526,15 @@ pub fn find_welcome_for_member(
 }
 
 /// Collect all encrypted `recovery/*.enc` blobs recorded along `refs/mlsgit/epoch`.
-pub fn find_recovery_blobs(root: &Path, group_id: &[u8]) -> anyhow::Result<Vec<Vec<u8>>> {
+pub fn find_recovery_blobs(
+    root: &Path,
+    group_id: &[u8],
+    expected_genesis_oid: Option<&str>,
+) -> anyhow::Result<Vec<Vec<u8>>> {
     let tip = latest_epoch_ref(root).ok_or_else(|| {
         anyhow::anyhow!("no refs/mlsgit/epoch found (run `git fetch` first)")
     })?;
-    let chain = verify_epoch_chain(root, &tip, group_id)?;
+    let chain = verify_epoch_chain(root, &tip, group_id, expected_genesis_oid)?;
     let mut blobs = Vec::new();
     for (oid, _) in chain.into_iter().rev() {
         if let Ok(listing) = git::git_run(root, &["ls-tree", "-r", "-z", "--name-only", &oid, "--", "recovery"]) {

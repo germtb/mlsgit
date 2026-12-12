@@ -14,6 +14,9 @@ pub struct RepoConfig {
     pub group_id: String,
     pub cipher_suite: u16,
     pub compaction_threshold: usize,
+    /// Pinned genesis commit OID `C_0` of `refs/mlsgit/epoch` (blocks full history rewrites).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub genesis_oid: String,
 }
 
 impl RepoConfig {
@@ -23,6 +26,7 @@ impl RepoConfig {
             group_id: B64.encode(group_id_bytes),
             cipher_suite: MLS_CIPHERSUITE_ID,
             compaction_threshold: DEFAULT_COMPACTION_THRESHOLD,
+            genesis_oid: String::new(),
         }
     }
 

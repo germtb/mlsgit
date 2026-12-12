@@ -152,11 +152,15 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
         let msg = std::str::from_utf8(&parsed.unsigned_payload[msg_pos + 2..])
             .unwrap_or("")
             .trim();
+        let is_git_auto_merge = msg.starts_with("Merge branch '")
+            || msg.starts_with("Merge remote-tracking branch '")
+            || msg.starts_with("Merge pull request #")
+            || msg.starts_with("Merge tag '");
         if let Some(env) = msg.strip_prefix(super::hooks::COMMIT_MSG_PREFIX) {
             super::session::validate_box_envelope(env.trim().as_bytes(), &config.group_id).map_err(|e| {
                 anyhow::anyhow!("mlsgit blocked commit with invalid encrypted commit message: {}", e)
             })?;
-        } else if !msg.starts_with("Merge ")
+        } else if !is_git_auto_merge
             && !msg.starts_with(&format!("Revert \"{}", super::hooks::COMMIT_MSG_PREFIX))
         {
             anyhow::bail!(
@@ -275,34 +279,56 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
     }
 
     // Look up signer strictly in the authenticated OpenMLS roster:
-    // - Unmerged remote tips (`origin/main`, `FETCH_HEAD`, PR branches) MUST be signed by a CURRENT active member.
-    // - Historical commits strictly inside local `HEAD` / `<main>` ancestry (including `main` HEAD when
-    //   a subsequent `remove` advanced `refs/mlsgit/epoch` without a new code commit on `main`) verify
-    //   against the immutable verified roster from `refs/mlsgit/epoch` at `seal.epoch`.
+    // - Current-epoch commits MUST be signed by a CURRENT active member.
+    // - Historical commits (`seal.epoch < current_epoch`) may ONLY verify against `seal.epoch`'s archived
+    //   roster if `rev` is an ancestor of the signed `main_checkpoint` recorded on `refs/mlsgit/epoch`
+    //   (blocks removed members forging fast-forward commits onto `main` right after `mlsgit remove`!).
     let storage_key = crate::keychain::resolve_storage_key(&identity)?;
     let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
     let group = mls::load_group(&provider, &local_group_id)?;
+    let genesis = Some(config.genesis_oid.as_str()).filter(|s| !s.is_empty());
+    let epoch_chain = epoch_log::latest_epoch_ref(root)
+        .and_then(|tip| epoch_log::verify_epoch_chain(root, &tip, &local_group_id, genesis).ok())
+        .unwrap_or_default();
     let is_ancestor_of = |tip: &str| git::git_run(root, &["merge-base", "--is-ancestor", rev, tip]).is_ok();
-    let in_trusted_history = (rev == "HEAD" && on_main)
-        || (rev != "HEAD" && is_ancestor_of("HEAD"))
-        || (!on_main && main_branch.as_deref().is_some_and(is_ancestor_of));
-    let is_historical_ancestor = seal.epoch < group.epoch().as_u64() && in_trusted_history;
-    let (signer_name, signer_sig_key) = if is_historical_ancestor {
+    let is_checkpointed_historical = seal.epoch < group.epoch().as_u64()
+        && epoch_log::main_checkpoint_for_historical_epoch(&epoch_chain, seal.epoch, &seal.author_id)
+            .is_some_and(|cp| is_ancestor_of(&cp));
+    // Also allow active members who rotated keys via `mlsgit update` to verify their own older commits
+    // on branches/history, while strictly blocking REMOVED members outside `main_checkpoint`.
+    let active_roster = mls::roster(&group)?;
+    let is_active = active_roster.iter().any(|m| m.member_id == seal.author_id);
+    let (signer_name, signer_sig_key) = if let Some(m) = active_roster.iter().find(|m| m.member_id == seal.author_id) {
+        // Active member: prefer archived key at `seal.epoch` if they rotated since then, else current key.
+        if seal.epoch < group.epoch().as_u64() {
+            super::lookup_member_at_epoch(&group, &ctx.archive, seal.epoch, &seal.author_id)?
+                .map(|(n, k, _)| (n, k))
+                .or_else(|| Some((m.name.clone(), m.signature_key.clone())))
+        } else {
+            Some((m.name.clone(), m.signature_key.clone()))
+        }
+    } else if is_checkpointed_historical {
         super::lookup_member_at_epoch(&group, &ctx.archive, seal.epoch, &seal.author_id)?
             .map(|(n, k, _)| (n, k))
     } else {
-        mls::roster(&group)?
-            .into_iter()
-            .find(|m| m.member_id == seal.author_id)
-            .map(|m| (m.name, m.signature_key))
+        None
     }
     .ok_or_else(|| {
-        anyhow::anyhow!(
-            "commit {} author '{}' is not an active member in the MLS roster (epoch {})",
-            rev,
-            seal.author_id,
-            seal.epoch
-        )
+        if !is_active && seal.epoch < group.epoch().as_u64() {
+            anyhow::anyhow!(
+                "commit {} author '{}' was removed and commit is NOT an ancestor of the signed main_checkpoint on refs/mlsgit/epoch (epoch {}) — rejecting potential post-removal forgery!",
+                rev,
+                seal.author_id,
+                seal.epoch
+            )
+        } else {
+            anyhow::anyhow!(
+                "commit {} author '{}' is not an active member in the MLS roster (epoch {})",
+                rev,
+                seal.author_id,
+                seal.epoch
+            )
+        }
     })?;
 
     let (computed_root, content_count) =
@@ -392,17 +418,23 @@ pub fn audit(root: &Path, rev_or_range: &str, full_history: bool) -> anyhow::Res
         return Ok(0);
     }
 
-    // Verify `refs/mlsgit/epoch` control-plane signature chain if present, and read verified plaintext allowlist.
-    let plaintext = epoch_log::latest_plaintext_allowlist(root)?;
-    if let Some(tip) = epoch_log::latest_epoch_ref(root) {
-        if let Ok(cfg_blob) = git::show_rev_blob(root, &shas[0], ".mlsgit/config.toml") {
-            if let Ok(cfg) = RepoConfig::parse_bytes(&cfg_blob) {
-                if let Ok(gid) = cfg.group_id_bytes() {
-                    epoch_log::verify_epoch_chain(root, &tip, &gid)?;
-                }
-            }
-        }
-    }
+    // Verify `refs/mlsgit/epoch` control-plane signature chain + pinned `genesis_oid` and extract
+    // authenticated public Ed25519 rosters + plaintext allowlist (zero private keys needed!).
+    let cfg_blob = git::show_rev_blob(root, &shas[0], ".mlsgit/config.toml")
+        .map_err(|_| anyhow::anyhow!("audit failed: missing .mlsgit/config.toml on {}", &shas[0][..8.min(shas[0].len())]))?;
+    let cfg = RepoConfig::parse_bytes(&cfg_blob)?;
+    let gid = cfg.group_id_bytes()?;
+    let genesis = Some(cfg.genesis_oid.as_str()).filter(|s| !s.is_empty());
+    let epoch_chain = match epoch_log::latest_epoch_ref(root) {
+        Some(tip) => epoch_log::verify_epoch_chain(root, &tip, &gid, genesis)?,
+        None => Vec::new(),
+    };
+    let plaintext = epoch_chain
+        .last()
+        .map(|(_, m)| m.plaintext.clone())
+        .unwrap_or_default();
+    let latest_epoch = epoch_chain.last().map(|(_, m)| m.epoch).unwrap_or(0);
+    let latest_roster = epoch_chain.last().map(|(_, m)| m.roster.as_slice()).unwrap_or(&[]);
 
     for sha in &shas {
         let short = &sha[..8.min(sha.len())];
@@ -416,11 +448,68 @@ pub fn audit(root: &Path, rev_or_range: &str, full_history: bool) -> anyhow::Res
         if seal.v != PROTOCOL_VERSION {
             anyhow::bail!("audit failed on {}: unsupported seal version {}", short, seal.v);
         }
+        if seal.group_id != cfg.group_id {
+            anyhow::bail!(
+                "audit failed on {}: seal group_id mismatch (commit={}, repo={})",
+                short,
+                seal.group_id,
+                cfg.group_id
+            );
+        }
         if seal.parents != parsed.parents {
             anyhow::bail!("audit failed on {}: seal parents mismatch", short);
         }
-        if seal.signature_bytes()?.len() != 64 {
+        let sig_bytes = seal.signature_bytes()?;
+        if sig_bytes.len() != 64 {
             anyhow::bail!("audit failed on {}: invalid Ed25519 signature length", short);
+        }
+        // Stateless real Ed25519 CommitSeal verification against authenticated `refs/mlsgit/epoch` roster!
+        if !epoch_chain.is_empty() {
+            let payload = seal_payload_v2(
+                seal.v,
+                &gid,
+                seal.epoch,
+                &seal.author_id,
+                &seal.parents,
+                seal.file_count,
+                &seal.root_hash,
+                &parsed.unsigned_payload,
+            );
+            let mut sig_ok = false;
+            if let Some(m) = latest_roster.iter().find(|m| m.member_id == seal.author_id) {
+                sig_ok = verify_ed25519(&m.signature_key, &payload, &sig_bytes)?;
+                if !sig_ok && seal.epoch < latest_epoch {
+                    if let Some((_, em)) = epoch_chain.iter().find(|(_, m)| m.epoch == seal.epoch) {
+                        if let Some(hm) = em.roster.iter().find(|m| m.member_id == seal.author_id) {
+                            sig_ok = verify_ed25519(&hm.signature_key, &payload, &sig_bytes)?;
+                        }
+                    }
+                }
+            } else if seal.epoch < latest_epoch {
+                let is_checkpointed = epoch_log::main_checkpoint_for_historical_epoch(
+                    &epoch_chain,
+                    seal.epoch,
+                    &seal.author_id,
+                )
+                .is_some_and(|cp| {
+                    git::git_run(root, &["merge-base", "--is-ancestor", sha, &cp]).is_ok()
+                });
+                if is_checkpointed {
+                    if let Some((_, em)) = epoch_chain.iter().find(|(_, m)| m.epoch == seal.epoch) {
+                        if let Some(hm) = em.roster.iter().find(|m| m.member_id == seal.author_id) {
+                            sig_ok = verify_ed25519(&hm.signature_key, &payload, &sig_bytes)?;
+                        }
+                    }
+                }
+            }
+            if !sig_ok {
+                anyhow::bail!(
+                    "audit failed on {}: CommitSeal Ed25519 signature invalid or uncheckpointed historical signer '{}' at epoch {}",
+                    short,
+                    seal.author_id,
+                    seal.epoch
+                );
+            }
         }
         let (computed_root, content_count) =
             inspect_tree(root, &parsed.tree, TreeValidation::Stateless(&plaintext))
@@ -438,7 +527,7 @@ pub fn audit(root: &Path, rev_or_range: &str, full_history: bool) -> anyhow::Res
     }
 
     println!(
-        "Audit OK ({} commit(s) in range checked — all content encrypted, valid seals & Merkle roots; control plane verified)",
+        "Audit OK ({} commit(s) in range checked — all content encrypted, valid Ed25519 seals & Merkle roots; control plane verified)",
         shas.len()
     );
     Ok(shas.len())

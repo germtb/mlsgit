@@ -78,6 +78,7 @@ pub fn load_context(paths: &MlsGitPaths) -> anyhow::Result<FilterContext> {
     let mut group = mls::load_group(&provider, &group_id)?;
     let mut evicted_at = identity.evicted_at_epoch;
 
+    let genesis = Some(config.genesis_oid.as_str()).filter(|s| !s.is_empty());
     let (archive, plaintext) = if evicted_at.is_none()
         && epoch_log::latest_epoch_number(&paths.root) > group.epoch().as_u64()
     {
@@ -94,13 +95,14 @@ pub fn load_context(paths: &MlsGitPaths) -> anyhow::Result<FilterContext> {
         let sync_bak = paths.state_dir().join("mls.sqlite.sync.bak");
         std::fs::copy(paths.mls_sqlite(), &sync_bak)?;
 
-        let res = if evicted_at.is_none() {
-            epoch_log::sync_and_resolve_archive(&paths.root, &provider, &mut group, &group_id)
-                .map(|(a, pt, _)| (a, pt))
-        } else {
-            epoch_log::sync_and_resolve_archive(&paths.root, &provider, &mut group, &group_id)
-                .map(|(a, pt, _)| (a, pt))
-        };
+        let res = epoch_log::sync_and_resolve_archive(
+            &paths.root,
+            &provider,
+            &mut group,
+            &group_id,
+            genesis,
+        )
+        .map(|(a, pt, _)| (a, pt));
 
         match res {
             Ok((arch, pt)) => {
@@ -116,10 +118,14 @@ pub fn load_context(paths: &MlsGitPaths) -> anyhow::Result<FilterContext> {
                     let _ = identity.write(&paths.identity_toml());
                     // Reopen at last authorized epoch and resolve archive up to that epoch.
                     group = mls::load_group(&provider, &group_id)?;
-                    let (arch, pt) = resolve_evicted_archive(paths, &provider, &group, &group_id)?;
+                    let (arch, pt) =
+                        resolve_evicted_archive(paths, &provider, &group, &group_id, genesis)?;
                     lock_file.unlock()?;
                     (arch, pt)
                 } else {
+                    // Drop SQLite connection BEFORE restoring backup over mls.sqlite!
+                    drop(group);
+                    drop(provider);
                     let _ = std::fs::copy(&sync_bak, paths.mls_sqlite());
                     let _ = std::fs::remove_file(&sync_bak);
                     lock_file.unlock()?;
@@ -128,10 +134,15 @@ pub fn load_context(paths: &MlsGitPaths) -> anyhow::Result<FilterContext> {
             }
         }
     } else if evicted_at.is_some() {
-        resolve_evicted_archive(paths, &provider, &group, &group_id)?
+        resolve_evicted_archive(paths, &provider, &group, &group_id, genesis)?
     } else {
-        let (arch, pt, _) =
-            epoch_log::sync_and_resolve_archive(&paths.root, &provider, &mut group, &group_id)?;
+        let (arch, pt, _) = epoch_log::sync_and_resolve_archive(
+            &paths.root,
+            &provider,
+            &mut group,
+            &group_id,
+            genesis,
+        )?;
         (arch, pt)
     };
 
@@ -156,10 +167,11 @@ fn resolve_evicted_archive(
     provider: &mls::SqliteProvider,
     group: &openmls::prelude::MlsGroup,
     group_id: &[u8],
+    genesis: Option<&str>,
 ) -> anyhow::Result<(EpochKeyArchive, Vec<String>)> {
     let tip = epoch_log::latest_epoch_ref(&paths.root)
         .ok_or_else(|| anyhow::anyhow!("missing refs/mlsgit/epoch"))?;
-    let chain = epoch_log::verify_epoch_chain(&paths.root, &tip, group_id)?;
+    let chain = epoch_log::verify_epoch_chain(&paths.root, &tip, group_id, genesis)?;
     let local_ep = group.epoch().as_u64();
     let (_, local_meta) = chain
         .get(local_ep as usize)

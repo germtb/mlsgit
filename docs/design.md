@@ -8,10 +8,15 @@ End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://epri
 2. **Zero external infrastructure (Git as Delivery Service):** MLS `KeyPackage`s, `Welcome`s, and `Commit`s travel as ordinary files/branches over standard `git push`/`git pull`.
 3. **Silent & agent-proof Git integration:** Standard `git` commands (`add`, `commit`, `commit --no-verify`, `diff`, `pull`, `merge`, `rebase`, `cherry-pick`, `push`) work natively while `gpg.program` and `pre-push` airlocks prevent plaintext leaks.
 
+**Three-layer decoupled architecture:**
+1. **Layer 1 — Group Key Agreement (`openmls` over dumb queue `refs/mlsgit/epoch`):** All MLS state stays locally in `~/.mlsgit/groups/<gid>/mls.sqlite` (encrypted at rest with RFC 8452 `aes-gcm-siv`, like WhatsApp's local DB). Exports `(E, epoch_secret[E], live_roster)`.
+2. **Layer 2 — History Ladder (`prev_key.enc` + signed `epoch_meta.json` on `refs/mlsgit/epoch`):** Independent of MLS internals — linearly chains `prev_epoch_authenticator`, pins `genesis_oid` (`C_0`) in `.mlsgit/config.toml`, signs `main_checkpoint` + `collab_checkpoints`, and wraps `epoch_secret[E-1]` under `epoch_secret[E]`. Exports `(secrets[0..E], verified_rosters[0..E])`.
+3. **Layer 3 — SGitChar Data Plane (`mlsgit-tcb`, 1,124 LOC, Lean 4 verified):** Pure zero-I/O TCB (`HKDF`/`AEAD` framing, `SGitChar` hash-chained exact deltas, SHA-256 `MerkleDAG` with file modes, non-malleable `CommitSeal` v2, padded `box`/`unbox` envelopes) — completely ignorant of MLS.
+
 **Crate split:**
-- **`tcb/` (`mlsgit-tcb`, 959 lines):** Pure, zero-I/O Trusted Computing Base (HKDF/AEAD framing, `SGitChar` exact delta codec, `EpochKeyArchive` with per-epoch rosters, SHA-256 `MerkleDAG`, strict `CommitSeal` parser). Zero Git, filesystem, SQLite, or OS Keychain dependencies.
-- **`core/` (`mlsgit-core`):** OpenMLS + `libcrux` SQLite adapter, Git filter/merge/hook plumbing, OS Keychain + optional `~/.mlsgit/agent.sock` lookup, and ops (`group`, `integrity`, `session`, `hooks`). Biometrics and vault UX are decoupled into external clients.
-- **`cli/` (`mlsgit`):** Thin Clap CLI entrypoint (with `--json` on read commands and `box`/`unbox` envelopes for out-of-band client payloads).
+- **`tcb/` (`mlsgit-tcb`, 1,124 LOC):** Pure, zero-I/O Trusted Computing Base. Zero Git, filesystem, SQLite, or OS Keychain dependencies.
+- **`core/` (`mlsgit-core`):** OpenMLS + `libcrux` SQLite adapter, pure Git plumbing for `refs/mlsgit/epoch`, Git filter/merge/hook plumbing (`$GIT_DIR/info/attributes`), OS Keychain + optional `~/.mlsgit/agent.sock` lookup, and ops (`group`, `integrity`, `session`, `hooks`). Biometrics and vault UX are decoupled into external clients.
+- **`cli/` (`mlsgit`, 320 LOC):** Thin Clap CLI entrypoint (`--json`, `box`/`unbox`, `mlsgit log`, `mlsgit rebase`, `mlsgit plaintext`, stateless Ed25519 `mlsgit audit`).
 
 ### System Architecture
 
@@ -19,37 +24,42 @@ End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://epri
   CLIENT (optional: desktop / mobile / IDE)           CLI / PROTOCOL (mlsgit)
   ┌────────────────────────────────────────┐          ┌────────────────────────────────────────┐
   │ Biometrics / Passkey / OS Vault        │          │  git add / commit / pull / push        │
-  │   └─► RAM key cache (TTL, zeroized     │          │  mlsgit box / unbox / verify / sync    │
+  │   └─► RAM key cache (TTL, zeroized     │          │  mlsgit box / unbox / verify / log     │
   │       on Lock / Quit)                  │          │                                        │
   │   └─► 0600 UNIX socket ────────────────┼── GET ──►│  1. Resolve 32B storage_key for SQLite │
   │       ~/.mlsgit/agent.sock             │◄─ OK / ──│     ├─► query ~/.mlsgit/agent.sock     │
   │                                        │   LOCKED │     │     OK <hex> ──► use RAM key     │
   │ Review / Collaboration UI              │          │     │     LOCKED   ──► fail closed!    │
   │   └─► encrypted events on              │          │     │     absent/NOTFOUND ──► fallback │
-  │       refs/mlsgit/* (`box` / `unbox`)  │          │     └─► OS Keychain (standalone CLI)   │
+  │       refs/mlsgit/collab/*             │          │     └─► OS Keychain (standalone CLI)   │
   └────────────────────────────────────────┘          │                                        │
                                                       │  2. Decrypt ~/.mlsgit/groups/<gid>/    │
-                                                      │     mls.sqlite (AES-GCM-SIV rows)      │
+                                                      │     mls.sqlite (AES-256-GCM-SIV rows)  │
                                                       └───────────────────┬────────────────────┘
                                                                           │
-                                                      epoch_secret[E] = export_secret("mlsgit-epoch-secret")
+                                                      Layer 1+2: (secrets[0..E], rosters[0..E],
+                                                                  main_checkpoint, plaintext[])
                                                                           │
                                                                           ▼
                                                       ┌────────────────────────────────────────┐
-                                                      │ CRYPTO TCB (mlsgit-tcb, 959 LOC, Lean) │
-                                                      │  ├─ SGitChar deltas (HKDF file_key)    │
-                                                      │  ├─ EpochKeyArchive (secrets+rosters)  │
-                                                      │  ├─ CommitSeal + MerkleDAG (gpgsig)    │
-                                                      │  └─ box/unbox envelopes (HKDF box_key) │
+                                                      │ LAYER 3 TCB (mlsgit-tcb, 1124 LOC)     │
+                                                      │  ├─ SGitChar hash-chained deltas       │
+                                                      │  ├─ CommitSeal v2 + MerkleDAG (gpgsig) │
+                                                      │  ├─ Encrypted commit msgs (`mlsgit:box`)│
+                                                      │  └─ Padded `box`/`unbox` envelopes     │
                                                       └───────────────────┬────────────────────┘
                                                                           │
                                                                           ▼
                                                       ┌────────────────────────────────────────┐
                                                       │ UNTRUSTED GIT HOST (GitHub / GitLab)   │
-                                                      │  ├─ main: encrypted files, .mlsgit/*,  │
-                                                      │  │        opt-in `plaintext = [...]`   │
-                                                      │  ├─ welcome/<id>: KP + HPKE Welcome    │
-                                                      │  └─ refs/mlsgit/*: signed box JSONL    │
+                                                      │  ├─ main: pure encrypted code +        │
+                                                      │  │        .mlsgit/{config.toml,README} │
+                                                      │  ├─ refs/mlsgit/epoch: linear signed   │
+                                                      │  │        epoch_meta, commit.mls,      │
+                                                      │  │        welcome.mls, prev_key.enc,   │
+                                                      │  │        recovery/<id>.enc            │
+                                                      │  ├─ welcome/<id>: joiner KeyPackage    │
+                                                      │  └─ refs/mlsgit/collab/*: box JSONL    │
                                                       └────────────────────────────────────────┘
 ```
 
@@ -62,23 +72,21 @@ End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://epri
 ### Deliberate Design Decisions & Non-Goals
 
 These are intentional protocol choices (not accidental gaps):
-- **New members can decrypt past history (intentional):** Unlike ephemeral chat (Signal/WhatsApp), Git users need commit history from epoch 0. `.mlsgit/epoch_keys.enc` intentionally preserves historical epoch secrets so new joiners can read the repo; consequently, backward secrecy of past commits against new joiners or future epoch-secret compromise is relaxed by design.
+- **New members can decrypt past history (intentional):** Unlike ephemeral chat (Signal/WhatsApp), Git users need commit history from epoch 0. The immutable `prev_key.enc` backward key ladder on `refs/mlsgit/epoch` intentionally preserves historical epoch secrets so new joiners can read the repo; consequently, backward secrecy of past commits against new joiners or future epoch-secret compromise is relaxed by design.
 - **No cryptographic Admin / Writer / Reader roles (intentional non-goal):** Any authorized member with read access can already copy and leak plaintext code out-of-band (inherently unsolvable by cryptography), and forge-level branch protection / PR reviews already handle workflow governance. `mlsgit` is strictly an end-to-end encrypted Git transport over an untrusted public Git backend, not an organizational governance layer.
 
 ### Security Guarantees
-- **Confidentiality:** IND-CPA file encryption; `SGitChar` append-only hash-chained encrypted deltas hide edit positions and operations.
-- **Repository unforgeability & integrity:** Only authenticated MLS group members can produce valid signed commits or `box` envelopes; file deletion, modification, path swapping, delta splicing, or history rewriting is detected.
+- **Confidentiality:** IND-CPA file encryption + mandatory encrypted commit messages (`mlsgit:box:` via `commit-msg` + `gpg.program` airlock); `SGitChar` append-only hash-chained (`prev` SHA-256) encrypted deltas hide edit positions and operations.
+- **Repository unforgeability & integrity:** Only authenticated MLS group members can produce valid signed commits or `box` envelopes; signed `main_checkpoint` and `collab_checkpoints` in `EpochMeta` prevent removed members from forging fast-forward commits or backdating `box` envelopes; pinned `genesis_oid` + fast-forward `refs/mlsgit/epoch` checks block insider+server history rewrites; stateless `mlsgit audit` verifies real Ed25519 signatures without private keys.
 - **Post-removal confidentiality for future epochs:** Removed members cannot derive future epoch secrets or decrypt new epochs.
-- **Post-compromise security (PCS):** Members rotate HPKE leaf encryption keys via `mlsgit update` (MLS `SelfUpdate`).
+- **Full post-compromise security (PCS):** `mlsgit update` rotates **both** HPKE leaf encryption keys AND Ed25519 signing keys atomically (`self_update_with_new_signer`).
 
 ### Explicit Boundaries
 - **First-join MITM / rogue-Welcome:** Mitigated via mutual out-of-band fingerprint verification: `mlsgit welcome <id> --expect-fp <kp-fp>` prevents `review`→`welcome` KeyPackage substitution, and `mlsgit join --expect-member-fp <welcomer-fp>` checks `staged.welcome_sender()` (the actual `GroupInfo` signer, blocking RFC 9420 §7.2 KeyPackage replay).
-- **Equivocation (split-view) & branch protection:** A malicious server can serve divergent linear histories until members compare commit hashes or epoch authenticators; local `max_verified_epoch` detects rollbacks on `main`, and pre-sync `mls.sqlite` snapshots prevent an invalid/tampered remote commit from bricking local state. Linear MLS commits currently live on `main` (incompatible with strict no-direct-push branch protection until moved to a dedicated ref).
-- **Governance:** RFC 9420 membership is flat/egalitarian (no admin/writer/reader roles or quorum approvals yet).
-- **PCS & Recovery scope:** `mlsgit update` rotates HPKE leaf encryption keys (not the Ed25519 signing key — use `mlsgit remove` to revoke a compromised signer). An active Cold Recovery leaf (`mlsgit backup`) has a static HPKE key until revoked via `mlsgit remove <recovery-id>`, so store recovery keys separately from the live device when containment matters.
-- **History access & forward secrecy:** New members receive past epoch secrets via `epoch_keys.enc` to read Git history (so leaking a future epoch secret exposes historical epochs, while post-removal confidentiality holds for future epochs against removed members).
-- **Metadata:** File paths, directory structure, commit messages, branch names, author identities, timestamps, and approximate sizes remain visible to the Git host (`mlsgit box` uses >=256B power-of-two bucket padding; `SGitChar` file deltas are unpadded).
-- **Fresh unjoined clones:** Plaintext airlocks activate once `mlsgit init`, `join`, `attach`, or `restore` configures `.git/config` and hooks in a checkout.
+- **Equivocation (split-view):** A malicious server can serve divergent linear histories to partitioned members until they compare commit hashes or `epoch_authenticator`s out-of-band. Decoupling the control plane onto `refs/mlsgit/epoch` makes `main` fully compatible with strict GitHub/GitLab branch protection and eliminates code-vs-MLS push races.
+- **Cold Recovery:** An active Cold Recovery leaf (`mlsgit backup`) has a static HPKE key until revoked via `mlsgit remove <recovery-id>`, so store recovery keys separately from the live device when containment matters.
+- **Metadata:** File paths, directory structure, branch names, Git author headers, timestamps, and approximate sizes remain visible to the Git host (commit messages and `mlsgit box` payloads are encrypted with `>=256B` power-of-two bucket padding; `SGitChar` file deltas are unpadded).
+- **Fresh unjoined clones:** Plaintext airlocks (`$GIT_DIR/info/attributes`, hooks, `gpg.program`) activate once `mlsgit init`, `join`, `attach`, or `restore` initializes a checkout.
 
 ---
 
@@ -108,25 +116,28 @@ Unmodified upstream primitives only:
 
 Private keys and MLS `GroupState` are **never** committed to Git.
 
-### Tracked in Git (`.mlsgit/`)
+### Tracked on `main` (`.mlsgit/`)
 
 ```text
 .mlsgit/
   .gitattributes            # "* -filter !diff !merge"
   README.md                 # plaintext onboarding instructions for unjoined clones
-  config.toml               # version, group_id, cipher_suite, compaction_threshold
-  epoch_keys.enc            # encrypted archive of epoch secrets {0..E}
-  commits/
-    00000001.mls            # MLS Commit (TLS bytes) transitioning epoch 0 -> 1
-  recovery/
-    <recovery_id>.enc       # optional AES-256-GCM Cold Recovery MLS device blob (MLSGK)
+  config.toml               # version, group_id, cipher_suite, compaction_threshold, genesis_oid
   pending/                  # transient, lives on welcome/<member_id> branch only
     <member_id>.kp          # TLS-encoded MLS KeyPackage
-  welcome/                  # transient, lives on welcome/<member_id> branch only
-    <member_id>.mls         # TLS-encoded MLS Welcome (HPKE-encrypted to joiner)
 ```
 
-Root `.gitattributes` sets `* -text filter=mlsgit diff=mlsgit merge=mlsgit` (and repo-local `core.autocrlf = false`) so Windows Git never mangles `\n` delta separators.
+### Dedicated Control-Plane Ref (`refs/mlsgit/epoch`, linear orphan chain `C_0 → C_1 → … → C_E`)
+
+```text
+epoch_meta.json             # signed epoch, prev_auth, auth, roster, plaintext[], main_checkpoint, collab_checkpoints
+commit.mls                  # RFC 9420 MLS Commit transitioning E-1 -> E (for E >= 1)
+prev_key.enc                # AEAD(HKDF(secret[E], gid, E), secret[E-1]) backward key ladder (for E >= 1)
+welcome.mls                 # atomic HPKE Welcome for new member (when epoch adds a member)
+recovery/<id>.enc           # optional AES-256-GCM Cold Recovery MLS leaf state (MLSGK)
+```
+
+Local `$GIT_DIR/info/attributes` (non-overridable by tracked `.gitattributes`) locks `* -text filter=mlsgit diff=mlsgit merge=mlsgit` (and repo-local `core.autocrlf = false`) so Windows Git never mangles `\n` delta separators and attackers cannot inject plaintext exemptions via tracked `.gitattributes`.
 
 ### Local Only (never tracked)
 

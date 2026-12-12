@@ -168,7 +168,8 @@ pub fn pre_push(root: &Path, stdin_lines: &str) -> anyhow::Result<()> {
             pushed_epoch_ref = true;
             let config = RepoConfig::read(&MlsGitPaths::new(root).config_toml())?;
             let gid = config.group_id_bytes()?;
-            epoch_log::verify_epoch_chain(root, local_sha, &gid)?;
+            let genesis = Some(config.genesis_oid.as_str()).filter(|s| !s.is_empty());
+            epoch_log::verify_epoch_chain(root, local_sha, &gid, genesis)?;
             continue;
         }
 

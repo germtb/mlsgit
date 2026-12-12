@@ -127,11 +127,30 @@ where
         provider,
         mut group,
     } = open_group_state(root)?;
+    let genesis = Some(config.genesis_oid.as_str()).filter(|s| !s.is_empty());
 
     // Auto-sync any already-fetched newer epochs from `refs/remotes/origin/mlsgit/epoch`
-    // (since `git pull` fetches `refs/mlsgit/epoch` even when `main` had no new code commits).
+    // under `sync.lock` + `sync_bak` (dropping `provider` cleanly before any rollback copy!).
     if epoch_log::latest_epoch_number(root) > group.epoch().as_u64() {
-        epoch_log::sync_and_resolve_archive(root, &provider, &mut group, &group_id)?;
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(paths.sync_lock())?;
+        lock_file.lock()?;
+        let sync_bak = paths.state_dir().join("mls.sqlite.sync.bak");
+        std::fs::copy(paths.mls_sqlite(), &sync_bak)?;
+        let res = epoch_log::sync_and_resolve_archive(root, &provider, &mut group, &group_id, genesis);
+        if let Err(err) = res {
+            drop(group);
+            drop(provider);
+            let _ = std::fs::copy(&sync_bak, paths.mls_sqlite());
+            let _ = std::fs::remove_file(&sync_bak);
+            let _ = lock_file.unlock();
+            return Err(err);
+        }
+        let _ = std::fs::remove_file(&sync_bak);
+        let _ = lock_file.unlock();
     }
     let old_epoch = group.epoch().as_u64();
 
@@ -167,6 +186,7 @@ where
     };
 
     let collab_checkpoints = epoch_log::snapshot_collab_checkpoints(root);
+    let main_checkpoint = epoch_log::snapshot_main_checkpoint(root);
     let prev_key_enc = wrap_prev_epoch_secret(
         &group_id,
         new_epoch,
@@ -174,6 +194,12 @@ where
         &new_secret,
         &old_secret,
     )?;
+    let welcome_bytes = mut_out.welcome_mls.as_deref().unwrap_or(&[]);
+    let recovery_bytes = mut_out
+        .recovery_entry
+        .as_ref()
+        .map(|(_, b)| b.as_slice())
+        .unwrap_or(&[]);
     let sig_payload = EpochMeta::signing_payload(
         &group_id,
         new_epoch,
@@ -184,8 +210,11 @@ where
         &plaintext,
         mut_out.welcomed_member_id.as_deref(),
         &collab_checkpoints,
+        main_checkpoint.as_deref(),
         &mut_out.commit_mls,
+        welcome_bytes,
         &prev_key_enc,
+        recovery_bytes,
     );
     let sig = mls::sign_bytes(&keys, &sig_payload)?;
     let meta = EpochMeta {
@@ -199,6 +228,7 @@ where
         plaintext: plaintext.clone(),
         welcomed_member_id: mut_out.welcomed_member_id,
         collab_checkpoints,
+        main_checkpoint,
         sig,
     };
 

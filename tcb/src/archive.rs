@@ -48,12 +48,16 @@ pub struct EpochMeta {
     /// Snapshot of `refs/mlsgit/collab/*` tip OIDs at this epoch boundary (anchors pre-removal envelopes).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub collab_checkpoints: BTreeMap<String, String>,
+    /// Signed snapshot of the `main` branch tip OID at this epoch transition (bounds historical roster lookup).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_checkpoint: Option<String>,
     #[serde(with = "b64url")]
     pub sig: Vec<u8>,
 }
 
 impl EpochMeta {
-    /// Canonical SHA-256 signing payload binding epoch metadata, roster, policy, collab checkpoints, commit.mls, and prev_key.enc.
+    /// Canonical SHA-256 signing payload binding every file in a `refs/mlsgit/epoch` commit tree
+    /// (metadata, roster, policy, main/collab checkpoints, commit.mls, welcome.mls, prev_key.enc, recovery).
     #[allow(clippy::too_many_arguments)]
     pub fn signing_payload(
         group_id: &[u8],
@@ -65,11 +69,14 @@ impl EpochMeta {
         plaintext: &[String],
         welcomed_member_id: Option<&str>,
         collab_checkpoints: &BTreeMap<String, String>,
+        main_checkpoint: Option<&str>,
         commit_mls: &[u8],
+        welcome_mls: &[u8],
         prev_key_enc: &[u8],
+        recovery_blob: &[u8],
     ) -> [u8; 32] {
         let mut h = Sha256::new();
-        h.update(b"mlsgit-epoch-meta-v2");
+        h.update(b"mlsgit-epoch-meta-v3");
         hash_len_prefixed(&mut h, group_id);
         h.update(epoch.to_be_bytes());
         hash_len_prefixed(&mut h, prev_auth);
@@ -93,8 +100,11 @@ impl EpochMeta {
             hash_len_prefixed(&mut h, ref_name.as_bytes());
             hash_len_prefixed(&mut h, oid.as_bytes());
         }
+        hash_len_prefixed(&mut h, main_checkpoint.unwrap_or("").as_bytes());
         h.update(Sha256::digest(commit_mls));
+        h.update(Sha256::digest(welcome_mls));
         h.update(Sha256::digest(prev_key_enc));
+        h.update(Sha256::digest(recovery_blob));
         h.finalize().into()
     }
 }

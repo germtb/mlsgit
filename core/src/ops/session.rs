@@ -40,16 +40,19 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
     let before_epoch = st.group.epoch().as_u64();
     let sync_bak = st.paths.state_dir().join("mls.sqlite.sync.bak");
     std::fs::copy(st.paths.mls_sqlite(), &sync_bak)?;
+    let genesis = Some(st.config.genesis_oid.as_str()).filter(|s| !s.is_empty());
 
     let apply_res =
-        epoch_log::sync_and_resolve_archive(root, &st.provider, &mut st.group, &st.group_id);
+        epoch_log::sync_and_resolve_archive(root, &st.provider, &mut st.group, &st.group_id, genesis);
     if let Err(err) = apply_res {
         if let Some(ev) = err.downcast_ref::<mls::EvictedError>() {
             let _ = std::fs::remove_file(&sync_bak);
             st.identity.evicted_at_epoch = Some(ev.0);
             let _ = st.identity.write(&st.paths.identity_toml());
         } else {
-            let _ = std::fs::copy(&sync_bak, st.paths.mls_sqlite());
+            let sqlite_path = st.paths.mls_sqlite();
+            drop(st); // Close SQLite connection cleanly BEFORE restoring backup!
+            let _ = std::fs::copy(&sync_bak, sqlite_path);
             let _ = std::fs::remove_file(&sync_bak);
         }
         return Err(err);
@@ -410,7 +413,8 @@ pub fn restore(root: &Path, recovery_key: Option<&str>) -> anyhow::Result<()> {
     let rk = resolve_recovery_key(recovery_key, &group_id)?;
 
     epoch_log::fetch_epoch_ref(root);
-    let blobs = epoch_log::find_recovery_blobs(root, &group_id)?;
+    let genesis = Some(config.genesis_oid.as_str()).filter(|s| !s.is_empty());
+    let blobs = epoch_log::find_recovery_blobs(root, &group_id, genesis)?;
     if blobs.is_empty() {
         anyhow::bail!("no encrypted recovery blobs found on {}", epoch_log::EPOCH_REF);
     }
@@ -656,9 +660,11 @@ pub fn unbox_message(
             );
         }
         // If `refs/mlsgit/collab/<sender_id>` was checkpointed at removal, require membership in that checkpoint.
+        let genesis = Some(st.config.genesis_oid.as_str()).filter(|s| !s.is_empty());
         epoch_log::verify_removed_box_checkpoint(
             root,
             &ctx.group_id,
+            genesis,
             &env.sender_id,
             env.epoch,
             envelope_bytes,
@@ -729,11 +735,23 @@ pub fn log(root: &Path, args: &[String]) -> anyhow::Result<()> {
 
         let (display_author, display_msg) =
             if let Some(env) = raw_msg.strip_prefix(super::hooks::COMMIT_MSG_PREFIX) {
+                // Cross-check commit's CommitSeal author & epoch so the server cannot swap messages across commits!
+                let seal_meta = git::cat_file_commit(root, sha)
+                    .ok()
+                    .and_then(|b| mlsgit_tcb::seal::parse_git_commit(&b).ok())
+                    .and_then(|p| p.gpgsig)
+                    .and_then(|a| mlsgit_tcb::seal::CommitSeal::from_pgp_armor(&a).ok());
                 match unbox_message(root, Some(super::hooks::COMMIT_MSG_CONTEXT), true, env.trim().as_bytes()) {
-                    Ok(m) => (
-                        format!("{} ({})", m.sender_name, &m.sender_id[..8.min(m.sender_id.len())]),
-                        m.plaintext.unwrap_or_else(|| "<binary commit message>".to_string()),
-                    ),
+                    Ok(m) => {
+                        let author_matches = seal_meta
+                            .as_ref()
+                            .is_some_and(|s| s.author_id == m.sender_id && s.epoch == m.epoch);
+                        let badge = if author_matches { "" } else { " [SEAL MISMATCH]" };
+                        (
+                            format!("{} ({}){}", m.sender_name, &m.sender_id[..8.min(m.sender_id.len())], badge),
+                            m.plaintext.unwrap_or_else(|| "<binary commit message>".to_string()),
+                        )
+                    }
                     Err(e) => (git_author.to_string(), format!("<unable to decrypt: {}>", e)),
                 }
             } else {

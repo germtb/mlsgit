@@ -444,8 +444,8 @@ fn attack_removed_member_forged_commit_rejected_by_roster() {
     git(&alice, &["fetch", "origin", "rogue-bob"]);
     let err = mlsgit_try(&alice, &["verify", "FETCH_HEAD"]).unwrap_err();
     assert!(
-        err.contains("not an active member in the MLS roster"),
-        "expected roster rejection for evicted Bob, got: {}",
+        err.contains("was removed and commit is NOT an ancestor") || err.contains("not an active member in the MLS roster"),
+        "expected roster/checkpoint rejection for evicted Bob, got: {}",
         err
     );
 }
@@ -572,7 +572,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
         let sig0 = mlsgit_core::mls::sign_bytes(
             &mal_keys,
             &mlsgit_core::archive::EpochMeta::signing_payload(
-                &gid, 0, &[], &auth0, &mal_id, &r0, &[], None, &empty_cp, &[], &[],
+                &gid, 0, &[], &auth0, &mal_id, &r0, &[], None, &empty_cp, None, &[], &[], &[], &[],
             ),
         )
         .unwrap();
@@ -587,6 +587,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
             plaintext: vec![],
             welcomed_member_id: None,
             collab_checkpoints: empty_cp.clone(),
+            main_checkpoint: None,
             sig: sig0,
         };
         let c0 = mlsgit_core::epoch_log::write_epoch_commit(&carol, None, &m0, None, None, None, None).unwrap();
@@ -608,7 +609,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
         let sig1 = mlsgit_core::mls::sign_bytes(
             &mal_keys,
             &mlsgit_core::archive::EpochMeta::signing_payload(
-                &gid, 1, &auth0, &auth1, &mal_id, &r1, &[], None, &empty_cp, &cm1, &pk1,
+                &gid, 1, &auth0, &auth1, &mal_id, &r1, &[], None, &empty_cp, None, &cm1, &[], &pk1, &[],
             ),
         )
         .unwrap();
@@ -623,6 +624,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
             plaintext: vec![],
             welcomed_member_id: None,
             collab_checkpoints: empty_cp.clone(),
+            main_checkpoint: None,
             sig: sig1,
         };
         let c1 = mlsgit_core::epoch_log::write_epoch_commit(&carol, Some(&c0), &m1, Some(&cm1), None, Some(&pk1), None).unwrap();
@@ -644,13 +646,13 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
         let sig2 = mlsgit_core::mls::sign_bytes(
             &mal_keys,
             &mlsgit_core::archive::EpochMeta::signing_payload(
-                &gid, 2, &auth1, &auth2, &mal_id, &r2, &[], Some(&carol_id), &empty_cp, &cm2, &pk2,
+                &gid, 2, &auth1, &auth2, &mal_id, &r2, &[], Some(&carol_id), &empty_cp, None, &cm2, &rogue_welcome, &pk2, &[],
             ),
         )
         .unwrap();
         let m2 = mlsgit_core::archive::EpochMeta {
             v: 1,
-            group_id: cfg.group_id,
+            group_id: cfg.group_id.clone(),
             epoch: 2,
             prev_epoch_authenticator: auth1,
             epoch_authenticator: auth2,
@@ -659,22 +661,30 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
             plaintext: vec![],
             welcomed_member_id: Some(carol_id.clone()),
             collab_checkpoints: empty_cp,
+            main_checkpoint: None,
             sig: sig2,
         };
         let _c2 = mlsgit_core::epoch_log::write_epoch_commit(&carol, Some(&c1), &m2, Some(&cm2), Some(&rogue_welcome), Some(&pk2), None).unwrap();
         // Remove origin on Carol so join reads the attacker's local spoofed `refs/mlsgit/epoch`.
         git(&carol, &["remote", "remove", "origin"]);
 
-        // Carol pins Bob's signing-key fingerprint; MUST reject because GroupInfo was signed by Mallory!
+        // First: pinned `genesis_oid` in `.mlsgit/config.toml` rejects Mallory's fabricated C'_0 chain!
+        let gen_err = mlsgit_try(&carol, &["join", "--expect-member-fp", &bob_sig_fp]).unwrap_err();
+        assert!(gen_err.contains("genesis mismatch"), "expected genesis_oid rejection, got: {gen_err}");
+
+        // Second: even if Mallory also forged `.mlsgit/config.toml`'s genesis_oid to match C'_0,
+        // Carol's `--expect-member-fp` pins the Welcome `welcome_sender` and STILL rejects Mallory!
+        let mut spoofed_cfg = cfg;
+        spoofed_cfg.genesis_oid = c0;
+        spoofed_cfg.write(&carol.join(".mlsgit/config.toml")).unwrap();
         let err = mlsgit_try(&carol, &["join", "--expect-member-fp", &bob_sig_fp]).unwrap_err();
         assert!(err.contains("GroupInfo was signed by"), "expected welcome_sender rejection, got: {err}");
     }
 
-    // --- Break 1.1: Removed Bob cannot forge a fast-forward child on `origin/main` claiming epoch 1 ---
-    mlsgit(&alice, &["remove", &bob_id]); // epoch 2 on refs/mlsgit/epoch
-    std::fs::write(alice.join("ep2.txt"), "epoch 2 commit by alice\n").unwrap();
-    git(&alice, &["add", "ep2.txt"]);
-    git(&alice, &["commit", "-m", "alice ep2"]);
+    // --- Break 1.1 (Regression 1): Removed Bob cannot forge a fast-forward child on `main` right after `remove` ---
+    // Note: Alice makes ZERO epoch-2 commits on `main` after `mlsgit remove bob`! `main` stays on C1 (epoch 1).
+    // Signed `main_checkpoint = Some(C1)` on `refs/mlsgit/epoch` C_2 MUST still reject Bob's fast-forward `C_evil`!
+    mlsgit(&alice, &["remove", &bob_id]); // epoch 2 on refs/mlsgit/epoch with main_checkpoint = C1
     let c2_sha = git(&alice, &["rev-parse", "HEAD"]);
     let c2_tree_spec = git(&alice, &["ls-tree", "HEAD"]);
 
@@ -749,12 +759,34 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
     let c_evil = git_stdin(&alice, &["hash-object", "-t", "commit", "-w", "--stdin"], forged_commit.as_bytes());
     git(&alice, &["update-ref", "refs/remotes/origin/main", &c_evil]);
 
-    // `verify origin/main` MUST reject C_evil (claims epoch 1 behind parent C2's epoch 2)!
+    // Regression 1: `verify origin/main`, `verify HEAD` after fast-forward pull, AND stateless `audit HEAD`
+    // MUST ALL reject removed Bob's fast-forward `C_evil` (even with ZERO epoch-2 commits on `main`!).
     let err = mlsgit_try(&alice, &["verify", "origin/main"]).unwrap_err();
     assert!(
-        err.contains("behind parent"),
-        "expected Break 1.1 parent-epoch rejection, got: {err}"
+        err.contains("main_checkpoint"),
+        "expected Regression 1 main_checkpoint rejection, got: {err}"
     );
+    git(&alice, &["update-ref", "refs/heads/main", &c_evil]);
+    let head_err = mlsgit_try(&alice, &["verify", "HEAD"]).unwrap_err();
+    assert!(head_err.contains("main_checkpoint"), "HEAD verify must reject C_evil, got: {head_err}");
+    let audit_err = mlsgit_try(&alice, &["audit", "HEAD"]).unwrap_err();
+    assert!(audit_err.contains("signature invalid or uncheckpointed"), "stateless audit must reject C_evil, got: {audit_err}");
+    // Restore Alice's main back to honest checkpointed C1: both `verify HEAD` and `audit HEAD` pass!
+    git(&alice, &["update-ref", "refs/heads/main", &c2_sha]);
+    mlsgit(&alice, &["verify", "HEAD"]);
+    mlsgit(&alice, &["audit", "HEAD"]);
+
+    // Regression 2: non-fast-forward rewritten `refs/remotes/origin/mlsgit/epoch` MUST be rejected!
+    let orig_ep = git(&alice, &["rev-parse", "refs/mlsgit/epoch"]);
+    let orig_tree = git(&alice, &["rev-parse", "refs/mlsgit/epoch^{tree}"]);
+    let forked_ep = git(&alice, &["-c", "commit.gpgsign=false", "commit-tree", &orig_tree, "-m", "forged rewrite"]);
+    git(&alice, &["update-ref", "refs/remotes/origin/mlsgit/epoch", &forked_ep]);
+    let rw_err = mlsgit_try(&alice, &["verify", "HEAD"]).unwrap_err();
+    assert!(
+        rw_err.contains("history rewrite detected") || rw_err.contains("genesis mismatch"),
+        "expected Regression 2 history-rewrite rejection, got: {rw_err}"
+    );
+    git(&alice, &["update-ref", "refs/remotes/origin/mlsgit/epoch", &orig_ep]);
 
     // --- Section 2.4 airlock bypasses ---
     // 1. Plaintext smuggling inside `.mlsgit/secrets.txt` MUST be blocked by strict whitelist!
