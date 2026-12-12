@@ -8,6 +8,14 @@ End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://epri
 - **Encrypted commit messages & OS Keychain at rest:** Commit messages are encrypted by default (`mlsgit log` / `mlsgit rebase`); local `mls.sqlite` rows are encrypted at rest with RFC 8452 AES-256-GCM-SIV under a 32-byte OS Keychain key (or optional `~/.mlsgit/agent.sock` client vault).
 - **Silent & agent-proof Git workflow:** Day-to-day `git add`, `git commit` (even `--no-verify`), `git diff`, `git pull`, `git merge`, `git rebase`, `git cherry-pick`, and `git push` work natively. `$GIT_DIR/info/attributes`, `gpg.program`, `pre-push`, and stateless Ed25519 `mlsgit audit` enforce zero plaintext leaks.
 
+## Explicit Trade-offs & Non-Goals
+
+These are deliberate design choices, not missing features:
+
+- **No historical forward secrecy:** New members *should* read full Git history from epoch 0 (`prev_key.enc` chains past secrets backward). Leaking a future epoch secret therefore reveals past epochs; post-removal confidentiality applies to *future* epochs against removed members.
+- **No admin / role / quorum model:** Like normal decentralized Git, every active member has equal membership rights (add/remove/rotate). Recovery from a rogue insider relies on decentralized local copies (existing members retain `secrets_cache.enc` and decrypted Git trees and can remove the insider or re-seed cleanly) rather than cryptographic admin tiers.
+- **No automatic defense against active first-join MITM or split-view equivocation:** Like Signal/WhatsApp without a trusted PKI, an active Git host can MITM onboarding or serve split views unless members verify fingerprints out-of-band (`mlsgit welcome --expect-fp`, `mlsgit join --expect-member-fp`, or comparing commit hashes / `epoch_authenticator`s).
+
 See [docs/design.md](docs/design.md) for the specification, threat model, and formal proofs.
 
 ## Install
