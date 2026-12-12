@@ -8,10 +8,50 @@ End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://epri
 2. **Zero external infrastructure (Git as Delivery Service):** MLS `KeyPackage`s, `Welcome`s, and `Commit`s travel as ordinary files/branches over standard `git push`/`git pull`.
 3. **Silent & agent-proof Git integration:** Standard `git` commands (`add`, `commit`, `commit --no-verify`, `diff`, `pull`, `merge`, `rebase`, `cherry-pick`, `push`) work natively while `gpg.program` and `pre-push` airlocks prevent plaintext leaks.
 
-**Crate split (~4,900 production lines total):**
-- **`tcb/` (`mlsgit-tcb`, ~915 lines):** Pure, zero-I/O Trusted Computing Base (HKDF/AEAD framing, `SGitChar` exact delta codec, `EpochKeyArchive`, SHA-256 `MerkleDAG`, strict `CommitSeal` parser). Zero Git, filesystem, SQLite, or OS Keychain dependencies.
-- **`core/` (`mlsgit-core`, ~3,730 lines):** OpenMLS + `libcrux` SQLite adapter, Git filter/merge/hook plumbing, OS Keychain at-rest storage key (`~80` lines), and ops (`group`, `integrity`, `session`, `hooks`). Biometric/Touch ID UX is decoupled into desktop/mobile clients (e.g. `mlsgit-client`).
-- **`cli/` (`mlsgit`, ~255 lines):** Thin Clap CLI entrypoint (with `--json` on read commands and `box`/`unbox` envelopes for out-of-band client metadata).
+**Crate split:**
+- **`tcb/` (`mlsgit-tcb`, 959 lines):** Pure, zero-I/O Trusted Computing Base (HKDF/AEAD framing, `SGitChar` exact delta codec, `EpochKeyArchive` with per-epoch rosters, SHA-256 `MerkleDAG`, strict `CommitSeal` parser). Zero Git, filesystem, SQLite, or OS Keychain dependencies.
+- **`core/` (`mlsgit-core`):** OpenMLS + `libcrux` SQLite adapter, Git filter/merge/hook plumbing, OS Keychain + optional `~/.mlsgit/agent.sock` lookup, and ops (`group`, `integrity`, `session`, `hooks`). Biometrics and vault UX are decoupled into external clients.
+- **`cli/` (`mlsgit`):** Thin Clap CLI entrypoint (with `--json` on read commands and `box`/`unbox` envelopes for out-of-band client payloads).
+
+### System Architecture
+
+```text
+  CLIENT (optional: desktop / mobile / IDE)           CLI / PROTOCOL (mlsgit)
+  ┌────────────────────────────────────────┐          ┌────────────────────────────────────────┐
+  │ Biometrics / Passkey / OS Vault        │          │  git add / commit / pull / push        │
+  │   └─► RAM key cache (TTL, zeroized     │          │  mlsgit box / unbox / verify / sync    │
+  │       on Lock / Quit)                  │          │                                        │
+  │   └─► 0600 UNIX socket ────────────────┼── GET ──►│  1. Resolve 32B storage_key for SQLite │
+  │       ~/.mlsgit/agent.sock             │◄─ OK / ──│     ├─► query ~/.mlsgit/agent.sock     │
+  │                                        │   LOCKED │     │     OK <hex> ──► use RAM key     │
+  │ Review / Collaboration UI              │          │     │     LOCKED   ──► fail closed!    │
+  │   └─► encrypted events on              │          │     │     absent/NOTFOUND ──► fallback │
+  │       refs/mlsgit/* (`box` / `unbox`)  │          │     └─► OS Keychain (standalone CLI)   │
+  └────────────────────────────────────────┘          │                                        │
+                                                      │  2. Decrypt ~/.mlsgit/groups/<gid>/    │
+                                                      │     mls.sqlite (AES-GCM-SIV rows)      │
+                                                      └───────────────────┬────────────────────┘
+                                                                          │
+                                                      epoch_secret[E] = export_secret("mlsgit-epoch-secret")
+                                                                          │
+                                                                          ▼
+                                                      ┌────────────────────────────────────────┐
+                                                      │ CRYPTO TCB (mlsgit-tcb, 959 LOC, Lean) │
+                                                      │  ├─ SGitChar deltas (HKDF file_key)    │
+                                                      │  ├─ EpochKeyArchive (secrets+rosters)  │
+                                                      │  ├─ CommitSeal + MerkleDAG (gpgsig)    │
+                                                      │  └─ box/unbox envelopes (HKDF box_key) │
+                                                      └───────────────────┬────────────────────┘
+                                                                          │
+                                                                          ▼
+                                                      ┌────────────────────────────────────────┐
+                                                      │ UNTRUSTED GIT HOST (GitHub / GitLab)   │
+                                                      │  ├─ main: encrypted files, .mlsgit/*,  │
+                                                      │  │        opt-in `plaintext = [...]`   │
+                                                      │  ├─ welcome/<id>: KP + HPKE Welcome    │
+                                                      │  └─ refs/mlsgit/*: signed box JSONL    │
+                                                      └────────────────────────────────────────┘
+```
 
 ---
 
@@ -93,7 +133,9 @@ Root `.gitattributes` sets `* -text filter=mlsgit diff=mlsgit merge=mlsgit` (and
   cache/                    # local (plaintext, ciphertext) cache for delta computation
 ```
 
-- **At-rest encryption (`core/src/keychain.rs`):** `EncryptedJsonCodec` encrypts every SQLite key and value as `MLSE1 || nonce(12B) || AES-256-GCM(storage_key, nonce, json, AAD="mlsgit-sqlite-v1")` using a deterministic HKDF-derived SIV nonce. The 32-byte `storage_key` lives in the OS Keychain (`keyring` v4: macOS Keychain, Linux Secret Service, Windows Credential Manager).
+- **At-rest encryption (`core/src/keychain.rs`):** `EncryptedJsonCodec` encrypts every SQLite key and value as `MLSE1 || nonce(12B) || AES-256-GCM(storage_key, nonce, json, AAD="mlsgit-sqlite-v1")` using a deterministic HKDF-derived SIV nonce. `mlsgit` checks an optional `0600` client key agent at `${MLSGIT_HOME:-~/.mlsgit}/agent.sock` (`GET <account>\n` → `OK <hex>` / `LOCKED` fail-closed / `NOTFOUND` fallback) before falling back to the OS Keychain (`keyring` v4).
+- **Opt-in plaintext allowlist (`.mlsgit/config.toml`):** `plaintext = [".github/workflows/*.yml"]` lets specific files remain plaintext for CI/forges while still hashing them (`LeafKind::Meta`) into every commit's signed `MerkleDAG` root and rejecting catch-all wildcards (`*`, `**`, root `*.ext`).
+- **Historical rosters (`EpochKeyArchive`):** `.mlsgit/epoch_keys.enc` stores both past epoch secrets and per-epoch authenticated MLS rosters so `unbox` and historical `verify` work after member removal while tip/unmerged commits still require the live roster.
 - **Multi-device:** Each active laptop/phone joins as its own MLS leaf (`mlsgit join` / `welcome`), enabling independent revocation (`mlsgit remove <device-id>`).
 - **Disaster recovery (`mlsgit backup` / `mlsgit restore`):** Enrolls a revocable passive Cold Recovery MLS device (`<name>-recovery`, durable across all future self-authored commits), commits its AES-256-GCM ciphertext (`MLSGK`) to `.mlsgit/recovery/<id>.enc` (covered by the `MerkleDAG` seal and validated by `mlsgit audit`), and stores only its 32-byte recovery key in the OS Keychain (`recovery-<gid_hex>`, or printed via `--show-key` for 1Password / Apple Passwords).
 
@@ -150,6 +192,6 @@ Mirrors `sgit`'s `MerkleDAG(f_ct, f_acs)` embedded in every commit's `gpgsig` he
 Three orthogonal, non-overlapping layers enforced in `.github/workflows/verify.yml` (Ubuntu, macOS, Windows):
 
 1. **Formally verified primitives (`openmls_libcrux_crypto`):** HACL*/F*-extracted Curve25519, Ed25519, SHA-256, HKDF, and AES-GCM inside OpenMLS.
-2. **Protocol security — Tamarin Prover (`formal/mlsgit.spthy`, 10/10 verified):** Unbounded inductive epoch chains (`Add`, `Remove`, `Update`), delta chains, locked-disk theft safety without OS Keychain, post-removal forward secrecy, PCS, and commit/delta unforgeability. Directly surfaced the rogue-Welcome attack (fixed via `--expect-member-fp`).
+2. **Protocol security — Tamarin Prover (`formal/mlsgit.spthy` 10/10 + `formal/mlsgit_box.spthy` 5/5 = 15/15 verified):** Unbounded inductive epoch chains (`Add`, `Remove`, `Update`), delta chains, locked-disk theft safety without OS Keychain, post-removal forward secrecy, PCS, commit/delta unforgeability, `box`/`unbox` context binding & historical verification, and `.mlsgit/recovery/` key secrecy.
 3. **TCB code correctness — hax (Charon + Aeneas) → Lean 4 (`tcb/proofs/lean/`, `make lean`):** Extracts `mlsgit-tcb` Rust functions into Lean 4.35 with **10 zero-`sorry` unbounded theorems** (total `hex_nibble`, full `parse_hex_32` loop invariant, short-buffer `header_epoch_checked`, full `apply_one_op` + `apply_ops_bytes` loop invariants + 64 MiB anti-zip-bomb cap, and unbounded `< 2^32` length-prefixed framing injectivity).
-4. **Concurrency & adversarial testing (`cargo test --all-targets`):** Stateright exhaustive BFS model checks (Git CAS epoch races + `filter.process` deadlock-freedom), `proptest` suites, 7 malicious-Git-server attacks (`cli/tests/adversarial.rs`), and full multi-device/recovery E2E suites (`cli/tests/e2e.rs`, `cli/tests/user_workflows.rs`).
+4. **Concurrency & adversarial testing (`cargo test --all-targets`):** Stateright exhaustive BFS model checks (Git CAS epoch races, `filter.process` deadlock-freedom, and `clean` idempotency under branch switches & racy-git), `proptest` suites, 7 malicious-Git-server attacks (`cli/tests/adversarial.rs`), edge-case matrix (`cli/tests/edge_matrix.rs`), and full multi-device/recovery E2E suites (`cli/tests/e2e.rs`, `cli/tests/user_workflows.rs`).
