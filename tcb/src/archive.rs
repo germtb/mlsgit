@@ -35,10 +35,16 @@ pub struct EpochMeta {
     pub v: u32,
     pub group_id: String,
     pub epoch: u64,
+    /// SHA-256 of the predecessor commit's raw `epoch_meta.json` bytes (empty on genesis epoch 0).
+    #[serde(default, with = "b64url")]
+    pub prev_meta_hash: Vec<u8>,
     #[serde(with = "b64url")]
     pub prev_epoch_authenticator: Vec<u8>,
     #[serde(with = "b64url")]
     pub epoch_authenticator: Vec<u8>,
+    /// One-way HKDF commitment to `epoch_secret[epoch]` so poisoned `prev_key.enc` is detected immediately.
+    #[serde(default, with = "b64url")]
+    pub secret_commitment: Vec<u8>,
     pub author_id: String,
     pub roster: Vec<ArchivedMember>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -55,15 +61,34 @@ pub struct EpochMeta {
     pub sig: Vec<u8>,
 }
 
+/// SHA-256 hash of raw `epoch_meta.json` bytes (chains `prev_meta_hash` along `refs/mlsgit/epoch`).
+pub fn hash_meta_bytes(raw: &[u8]) -> Vec<u8> {
+    Sha256::digest(raw).to_vec()
+}
+
+/// Derive a public one-way 32-byte commitment to `epoch_secret[epoch]` (domain-separated from all keys).
+pub fn compute_secret_commitment(epoch_secret: &[u8], group_id: &[u8], epoch: u64) -> Vec<u8> {
+    let hk = Hkdf::<Sha256>::new(Some(group_id), epoch_secret);
+    let mut info = Vec::with_capacity(48);
+    info.extend_from_slice(b"mlsgit-secret-commit-v1");
+    info.extend_from_slice(&epoch.to_be_bytes());
+    let mut out = [0u8; 32];
+    hk.expand(&info, &mut out).expect("32-byte HKDF output");
+    out.to_vec()
+}
+
 impl EpochMeta {
     /// Canonical SHA-256 signing payload binding every file in a `refs/mlsgit/epoch` commit tree
-    /// (metadata, roster, policy, main/collab checkpoints, commit.mls, welcome.mls, prev_key.enc, recovery).
+    /// (prev_meta_hash, metadata, secret_commitment, roster, policy, main/collab checkpoints,
+    /// commit.mls, welcome.mls, prev_key.enc, recovery).
     #[allow(clippy::too_many_arguments)]
     pub fn signing_payload(
         group_id: &[u8],
         epoch: u64,
+        prev_meta_hash: &[u8],
         prev_auth: &[u8],
         auth: &[u8],
+        secret_commitment: &[u8],
         author_id: &str,
         roster: &[ArchivedMember],
         plaintext: &[String],
@@ -76,11 +101,13 @@ impl EpochMeta {
         recovery_blob: &[u8],
     ) -> [u8; 32] {
         let mut h = Sha256::new();
-        h.update(b"mlsgit-epoch-meta-v3");
+        h.update(b"mlsgit-epoch-meta-v4");
         hash_len_prefixed(&mut h, group_id);
         h.update(epoch.to_be_bytes());
+        hash_len_prefixed(&mut h, prev_meta_hash);
         hash_len_prefixed(&mut h, prev_auth);
         hash_len_prefixed(&mut h, auth);
+        hash_len_prefixed(&mut h, secret_commitment);
         hash_len_prefixed(&mut h, author_id.as_bytes());
         let mut sorted = roster.to_vec();
         sorted.sort();

@@ -12,6 +12,7 @@ use std::path::Path;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use openmls::prelude::MlsGroup;
+use sha2::Digest;
 
 use crate::archive::{unwrap_prev_epoch_secret, EpochKeyArchive, EpochMeta};
 use crate::config::{RepoConfig, PROTOCOL_VERSION};
@@ -201,7 +202,8 @@ pub fn verify_epoch_chain(
             }
         }
 
-        let meta = read_epoch_meta(root, oid)?;
+        let meta_raw = git::show_rev_blob(root, oid, "epoch_meta.json")?;
+        let meta: EpochMeta = serde_json::from_slice(&meta_raw)?;
         if meta.v != PROTOCOL_VERSION || meta.group_id != expected_gid_b64 {
             anyhow::bail!("epoch_meta.json version or group_id mismatch on {}", &oid[..8]);
         }
@@ -227,8 +229,8 @@ pub fn verify_epoch_chain(
         };
 
         let signer_key = if idx == 0 {
-            if !meta.prev_epoch_authenticator.is_empty() {
-                anyhow::bail!("genesis epoch 0 must have empty prev_epoch_authenticator");
+            if !meta.prev_epoch_authenticator.is_empty() || !meta.prev_meta_hash.is_empty() {
+                anyhow::bail!("genesis epoch 0 must have empty prev_epoch_authenticator and prev_meta_hash");
             }
             meta.roster
                 .iter()
@@ -242,6 +244,11 @@ pub fn verify_epoch_chain(
             let parents = git::commit_parents(root, oid)?;
             if parents.as_slice() != [prev_oid.as_str()] {
                 anyhow::bail!("non-linear parent on refs/mlsgit/epoch at epoch {}", idx);
+            }
+            let prev_raw = git::show_rev_blob(root, prev_oid, "epoch_meta.json")?;
+            let expected_prev_hash = sha2::Sha256::digest(&prev_raw);
+            if meta.prev_meta_hash != expected_prev_hash.as_slice() {
+                anyhow::bail!("prev_meta_hash chain break at epoch {}", idx);
             }
             if meta.prev_epoch_authenticator != prev_meta.epoch_authenticator {
                 anyhow::bail!("prev_epoch_authenticator chain break at epoch {}", idx);
@@ -264,8 +271,10 @@ pub fn verify_epoch_chain(
         let payload = EpochMeta::signing_payload(
             expected_group_id,
             meta.epoch,
+            &meta.prev_meta_hash,
             &meta.prev_epoch_authenticator,
             &meta.epoch_authenticator,
+            &meta.secret_commitment,
             &meta.author_id,
             &meta.roster,
             &meta.plaintext,
@@ -368,23 +377,63 @@ pub fn sync_and_resolve_archive(
     let _ = git::git_run(root, &["update-ref", EPOCH_REF, local_oid]);
 
     // Unwrap the immutable backward key ladder `C_{local_epoch} -> C_0`.
+    // Verify each unwrapped secret against `meta_prev.secret_commitment` AND fail gracefully
+    // (warn + stop backward unwrap without bricking live epoch `local_epoch` or `mlsgit remove`!)
+    // if a malicious insider poisoned a historical `prev_key.enc` rung.
     let mut cur_secret = mls::export_epoch_secret(provider, group)?;
     let mut archive = EpochKeyArchive::with_secret(local_epoch, cur_secret.clone());
     archive.insert_roster(local_epoch, local_meta.roster.clone());
 
+    // Always populate verified historical rosters even if a historical key rung was poisoned.
+    for (_, m) in chain.iter().take(local_epoch as usize) {
+        archive.insert_roster(m.epoch, m.roster.clone());
+    }
+
     for e in (1..=local_epoch as usize).rev() {
         let (oid_e, meta_e) = &chain[e];
         let (_, meta_prev) = &chain[e - 1];
-        let prev_key_enc = git::show_rev_blob(root, oid_e, "prev_key.enc")?;
-        cur_secret = unwrap_prev_epoch_secret(
+        let prev_key_enc = match git::show_rev_blob(root, oid_e, "prev_key.enc") {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!(
+                    "mlsgit warning: missing prev_key.enc at epoch {} ({}); stopping historical key unwrap (live epoch {} remains operational)",
+                    meta_e.epoch, err, local_epoch
+                );
+                break;
+            }
+        };
+        let unwrapped = match unwrap_prev_epoch_secret(
             &prev_key_enc,
             group_id,
             meta_e.epoch,
             &meta_prev.epoch_authenticator,
             &cur_secret,
-        )?;
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!(
+                    "mlsgit warning: poisoned/corrupt prev_key.enc at epoch {} by '{}' ({}); stopping historical key unwrap (live epoch {} remains operational — run `mlsgit remove {}` if malicious)",
+                    meta_e.epoch, meta_e.author_id, err, local_epoch, meta_e.author_id
+                );
+                break;
+            }
+        };
+        if !meta_prev.secret_commitment.is_empty() {
+            let expected = mlsgit_tcb::archive::compute_secret_commitment(
+                &unwrapped,
+                group_id,
+                meta_prev.epoch,
+            );
+            if expected != meta_prev.secret_commitment {
+                eprintln!(
+                    "mlsgit warning: prev_key.enc at epoch {} by '{}' failed secret_commitment check for epoch {}; stopping historical key unwrap (live epoch {} remains operational)",
+                    meta_e.epoch, meta_e.author_id, meta_prev.epoch, local_epoch
+                );
+                break;
+            }
+        }
+        cur_secret = unwrapped;
         archive.insert(meta_prev.epoch, cur_secret.clone());
-        archive.insert_roster(meta_prev.epoch, meta_prev.roster.clone());
     }
 
     Ok((archive, local_meta.plaintext.clone(), tip_epoch))

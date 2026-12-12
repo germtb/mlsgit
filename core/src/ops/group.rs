@@ -46,11 +46,14 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
     // Write genesis control-plane commit C_0 on `refs/mlsgit/epoch` and pin its OID in `.mlsgit/config.toml`!
     let empty_cp = std::collections::BTreeMap::new();
     let main_cp = epoch_log::snapshot_main_checkpoint(root);
+    let secret_commit = mlsgit_tcb::archive::compute_secret_commitment(&epoch_secret, &group_id, epoch);
     let sig_payload = EpochMeta::signing_payload(
         &group_id,
         epoch,
         &[],
+        &[],
         &auth,
+        &secret_commit,
         &member_id,
         &roster,
         &[],
@@ -67,8 +70,10 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
         v: PROTOCOL_VERSION,
         group_id: config.group_id.clone(),
         epoch,
+        prev_meta_hash: Vec::new(),
         prev_epoch_authenticator: Vec::new(),
         epoch_authenticator: auth,
+        secret_commitment: secret_commit,
         author_id: member_id.clone(),
         roster,
         plaintext: Vec::new(),
@@ -433,11 +438,16 @@ pub fn update(root: &Path) -> anyhow::Result<()> {
         member_id: identity.member_id,
         name: identity.name,
     };
-    let (new_epoch, _, _, _, new_fp) =
+    let (new_epoch, _, _, _, (new_fp, recovery_leaves)) =
         super::advance_epoch(root, false, |provider, group, keys, _, _| {
             let (commit_mls, new_epoch, new_pub) =
                 mls::self_update_with_new_signer(provider, group, keys, &cred)?;
             let fp = short_fingerprint(&new_pub);
+            let rec_leaves: Vec<(String, String)> = mls::roster(group)?
+                .into_iter()
+                .filter(|m| m.name.ends_with("-recovery"))
+                .map(|m| (m.name, m.member_id))
+                .collect();
             Ok(EpochMutation {
                 commit_mls,
                 new_epoch,
@@ -446,12 +456,18 @@ pub fn update(root: &Path) -> anyhow::Result<()> {
                 plaintext_override: None,
                 recovery_entry: None,
                 new_public_key: Some(new_pub),
-                extra: fp,
+                extra: (fp, rec_leaves),
             })
         })?;
     println!("Rotated HPKE leaf key and Ed25519 signing key (full PCS)");
     println!("  New epoch:   {}", new_epoch);
     println!("  New key fp:  {}", new_fp);
+    for (rname, rid) in recovery_leaves {
+        eprintln!(
+            "Warning: passive Cold Recovery leaf '{}' ({}) is still active and can decrypt future epochs; run `mlsgit remove {}` if your device/Keychain was compromised.",
+            rname, rid, rid
+        );
+    }
     Ok(())
 }
 

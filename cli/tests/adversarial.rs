@@ -569,10 +569,11 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
             })
             .collect();
         let empty_cp = std::collections::BTreeMap::new();
+        let sc0 = mlsgit_core::archive::compute_secret_commitment(&sec0, &gid, 0);
         let sig0 = mlsgit_core::mls::sign_bytes(
             &mal_keys,
             &mlsgit_core::archive::EpochMeta::signing_payload(
-                &gid, 0, &[], &auth0, &mal_id, &r0, &[], None, &empty_cp, None, &[], &[], &[], &[],
+                &gid, 0, &[], &[], &auth0, &sc0, &mal_id, &r0, &[], None, &empty_cp, None, &[], &[], &[], &[],
             ),
         )
         .unwrap();
@@ -580,8 +581,10 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
             v: 1,
             group_id: cfg.group_id.clone(),
             epoch: 0,
+            prev_meta_hash: vec![],
             prev_epoch_authenticator: vec![],
             epoch_authenticator: auth0.clone(),
+            secret_commitment: sc0,
             author_id: mal_id.clone(),
             roster: r0,
             plaintext: vec![],
@@ -590,12 +593,14 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
             main_checkpoint: None,
             sig: sig0,
         };
+        let m0_hash = mlsgit_core::archive::hash_meta_bytes(&serde_json::to_vec(&m0).unwrap());
         let c0 = mlsgit_core::epoch_log::write_epoch_commit(&carol, None, &m0, None, None, None, None).unwrap();
 
         let (replayed_bob_kp, _) = mlsgit_core::mls::parse_key_package(&mal_p, &bob_kp_bytes).unwrap();
         let (cm1, _, _) = mlsgit_core::mls::add_member(&mal_p, &mut rogue, &mal_keys, replayed_bob_kp).unwrap();
         let auth1 = mlsgit_core::mls::tree_hash(&rogue);
         let sec1 = mlsgit_core::mls::export_epoch_secret(&mal_p, &rogue).unwrap();
+        let sc1 = mlsgit_core::archive::compute_secret_commitment(&sec1, &gid, 1);
         let pk1 = mlsgit_core::archive::wrap_prev_epoch_secret(&gid, 1, &auth0, &sec1, &sec0).unwrap();
         let r1: Vec<_> = mlsgit_core::mls::roster(&rogue)
             .unwrap()
@@ -609,7 +614,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
         let sig1 = mlsgit_core::mls::sign_bytes(
             &mal_keys,
             &mlsgit_core::archive::EpochMeta::signing_payload(
-                &gid, 1, &auth0, &auth1, &mal_id, &r1, &[], None, &empty_cp, None, &cm1, &[], &pk1, &[],
+                &gid, 1, &m0_hash, &auth0, &auth1, &sc1, &mal_id, &r1, &[], None, &empty_cp, None, &cm1, &[], &pk1, &[],
             ),
         )
         .unwrap();
@@ -617,8 +622,10 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
             v: 1,
             group_id: cfg.group_id.clone(),
             epoch: 1,
+            prev_meta_hash: m0_hash,
             prev_epoch_authenticator: auth0,
             epoch_authenticator: auth1.clone(),
+            secret_commitment: sc1,
             author_id: mal_id.clone(),
             roster: r1,
             plaintext: vec![],
@@ -627,12 +634,14 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
             main_checkpoint: None,
             sig: sig1,
         };
+        let m1_hash = mlsgit_core::archive::hash_meta_bytes(&serde_json::to_vec(&m1).unwrap());
         let c1 = mlsgit_core::epoch_log::write_epoch_commit(&carol, Some(&c0), &m1, Some(&cm1), None, Some(&pk1), None).unwrap();
 
         let (carol_kp, _) = mlsgit_core::mls::parse_key_package(&mal_p, &carol_kp_bytes).unwrap();
         let (cm2, rogue_welcome, _) = mlsgit_core::mls::add_member(&mal_p, &mut rogue, &mal_keys, carol_kp).unwrap();
         let auth2 = mlsgit_core::mls::tree_hash(&rogue);
         let sec2 = mlsgit_core::mls::export_epoch_secret(&mal_p, &rogue).unwrap();
+        let sc2 = mlsgit_core::archive::compute_secret_commitment(&sec2, &gid, 2);
         let pk2 = mlsgit_core::archive::wrap_prev_epoch_secret(&gid, 2, &auth1, &sec2, &sec1).unwrap();
         let r2: Vec<_> = mlsgit_core::mls::roster(&rogue)
             .unwrap()
@@ -646,7 +655,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
         let sig2 = mlsgit_core::mls::sign_bytes(
             &mal_keys,
             &mlsgit_core::archive::EpochMeta::signing_payload(
-                &gid, 2, &auth1, &auth2, &mal_id, &r2, &[], Some(&carol_id), &empty_cp, None, &cm2, &rogue_welcome, &pk2, &[],
+                &gid, 2, &m1_hash, &auth1, &auth2, &sc2, &mal_id, &r2, &[], Some(&carol_id), &empty_cp, None, &cm2, &rogue_welcome, &pk2, &[],
             ),
         )
         .unwrap();
@@ -654,8 +663,10 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
             v: 1,
             group_id: cfg.group_id.clone(),
             epoch: 2,
+            prev_meta_hash: m1_hash,
             prev_epoch_authenticator: auth1,
             epoch_authenticator: auth2,
+            secret_commitment: sc2,
             author_id: mal_id,
             roster: r2,
             plaintext: vec![],

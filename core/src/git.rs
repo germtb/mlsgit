@@ -241,12 +241,17 @@ pub fn install_git_config(root: &Path, binary: &str) -> anyhow::Result<()> {
          .mlsgit/** -filter !diff !merge\n",
     )?;
 
-    // Configure `remote.origin.fetch` to fast-forward fetch `refs/mlsgit/epoch` (NO `+` force-fetch!).
+    // Configure `remote.origin.fetch` to fast-forward fetch `refs/mlsgit/epoch` (NO `+` force-fetch!)
+    // and fetch `refs/mlsgit/collab/*` so `collab_checkpoints` always captures active collaborator refs.
     if git_run(root, &["remote", "get-url", "origin"]).is_ok() {
-        let spec = format!("{}:{}", crate::epoch_log::EPOCH_REF, crate::epoch_log::REMOTE_EPOCH_REF);
         let existing = git_run(root, &["config", "--get-all", "remote.origin.fetch"]).unwrap_or_default();
-        if !existing.lines().any(|l| l.trim() == spec) {
-            let _ = git_run(root, &["config", "--add", "remote.origin.fetch", &spec]);
+        for spec in [
+            format!("{}:{}", crate::epoch_log::EPOCH_REF, crate::epoch_log::REMOTE_EPOCH_REF),
+            "refs/mlsgit/collab/*:refs/remotes/origin/mlsgit/collab/*".to_string(),
+        ] {
+            if !existing.lines().any(|l| l.trim() == spec) {
+                let _ = git_run(root, &["config", "--add", "remote.origin.fetch", &spec]);
+            }
         }
     }
     Ok(())

@@ -157,7 +157,12 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
             || msg.starts_with("Merge pull request #")
             || msg.starts_with("Merge tag '");
         if let Some(env) = msg.strip_prefix(super::hooks::COMMIT_MSG_PREFIX) {
-            super::session::validate_box_envelope(env.trim().as_bytes(), &config.group_id).map_err(|e| {
+            super::session::validate_box_envelope_for_sender(
+                env.trim().as_bytes(),
+                &config.group_id,
+                Some(&identity.member_id),
+            )
+            .map_err(|e| {
                 anyhow::anyhow!("mlsgit blocked commit with invalid encrypted commit message: {}", e)
             })?;
         } else if !is_git_auto_merge
@@ -256,25 +261,37 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
         anyhow::bail!("seal parents mismatch on {}", rev);
     }
 
-    // Enforce monotonic non-decreasing epochs along commit ancestry (kills backdated fast-forward forgeries
-    // like revoked Bob signing an epoch-1 child on top of an epoch-2 commit on main).
+    // Enforce monotonic non-decreasing epochs AND reject unsigned mlsgit parent commits (`C_bridge` bypass).
     for parent_sha in &parsed.parents {
-        if let Ok(p_raw) = git::cat_file_commit(root, parent_sha) {
-            if let Ok(p_parsed) = parse_git_commit(&p_raw) {
-                if let Some(p_armor) = p_parsed.gpgsig.as_deref() {
-                    if let Ok(p_seal) = CommitSeal::from_pgp_armor(p_armor) {
-                        if seal.epoch < p_seal.epoch {
-                            anyhow::bail!(
-                                "commit {} claims stale epoch {} behind parent {} epoch {} (backdated forgery)",
-                                rev,
-                                seal.epoch,
-                                &parent_sha[..8.min(parent_sha.len())],
-                                p_seal.epoch
-                            );
-                        }
-                    }
+        let p_raw = git::cat_file_commit(root, parent_sha)?;
+        let p_parsed = parse_git_commit(&p_raw)?;
+        let parent_has_mlsgit = git::show_rev_blob(root, parent_sha, ".mlsgit/config.toml").is_ok();
+        match p_parsed.gpgsig.as_deref() {
+            Some(p_armor) => {
+                let p_seal = CommitSeal::from_pgp_armor(p_armor).map_err(|e| {
+                    anyhow::anyhow!(
+                        "parent commit {} has invalid mlsgit seal: {}",
+                        &parent_sha[..8.min(parent_sha.len())],
+                        e
+                    )
+                })?;
+                if seal.epoch < p_seal.epoch {
+                    anyhow::bail!(
+                        "commit {} claims stale epoch {} behind parent {} epoch {} (backdated forgery)",
+                        rev,
+                        seal.epoch,
+                        &parent_sha[..8.min(parent_sha.len())],
+                        p_seal.epoch
+                    );
                 }
             }
+            None if parent_has_mlsgit => {
+                anyhow::bail!(
+                    "parent commit {} is an unsigned mlsgit commit (possible C_bridge ancestry bypass)",
+                    &parent_sha[..8.min(parent_sha.len())]
+                );
+            }
+            None => {} // Legitimate pre-mlsgit migrated ancestor before `mlsgit init`.
         }
     }
 
@@ -427,6 +444,11 @@ pub fn audit(root: &Path, rev_or_range: &str, full_history: bool) -> anyhow::Res
     let genesis = Some(cfg.genesis_oid.as_str()).filter(|s| !s.is_empty());
     let epoch_chain = match epoch_log::latest_epoch_ref(root) {
         Some(tip) => epoch_log::verify_epoch_chain(root, &tip, &gid, genesis)?,
+        None if genesis.is_some() => {
+            anyhow::bail!(
+                "audit failed: missing refs/mlsgit/epoch (fetch it in CI with: git fetch origin refs/mlsgit/epoch:refs/mlsgit/epoch)"
+            );
+        }
         None => Vec::new(),
     };
     let plaintext = epoch_chain

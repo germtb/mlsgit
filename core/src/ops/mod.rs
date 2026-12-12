@@ -8,6 +8,7 @@ use std::path::Path;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use openmls::prelude::MlsGroup;
 use openmls_basic_credential::SignatureKeyPair;
+use sha2::Digest;
 
 use crate::archive::{wrap_prev_epoch_secret, ArchivedMember, EpochKeyArchive, EpochMeta};
 use crate::config::{LocalIdentity, RepoConfig, PROTOCOL_VERSION};
@@ -185,8 +186,12 @@ where
         None => parent_meta.plaintext.clone(),
     };
 
+    let parent_raw = git::show_rev_blob(root, &parent_oid, "epoch_meta.json")?;
+    let prev_meta_hash = sha2::Sha256::digest(&parent_raw).to_vec();
     let collab_checkpoints = epoch_log::snapshot_collab_checkpoints(root);
     let main_checkpoint = epoch_log::snapshot_main_checkpoint(root);
+    let secret_commit =
+        mlsgit_tcb::archive::compute_secret_commitment(&new_secret, &group_id, new_epoch);
     let prev_key_enc = wrap_prev_epoch_secret(
         &group_id,
         new_epoch,
@@ -203,8 +208,10 @@ where
     let sig_payload = EpochMeta::signing_payload(
         &group_id,
         new_epoch,
+        &prev_meta_hash,
         &prev_auth,
         &new_auth,
+        &secret_commit,
         &identity.member_id,
         &new_roster,
         &plaintext,
@@ -221,8 +228,10 @@ where
         v: PROTOCOL_VERSION,
         group_id: config.group_id.clone(),
         epoch: new_epoch,
+        prev_meta_hash,
         prev_epoch_authenticator: prev_auth,
         epoch_authenticator: new_auth,
+        secret_commitment: secret_commit,
         author_id: identity.member_id.clone(),
         roster: new_roster,
         plaintext: plaintext.clone(),

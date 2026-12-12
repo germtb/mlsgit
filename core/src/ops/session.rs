@@ -68,6 +68,9 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
         && current_branch == main_branch
         && git::git_run(root, &["rev-parse", "--verify", &remote_main]).is_ok()
     {
+        // Verify `origin/<main>` BEFORE fast-forwarding so a forged remote commit is NEVER decrypted
+        // into the working tree!
+        super::integrity::verify_revision(root, &remote_main, false, false)?;
         git::git_run(root, &["merge", "--ff-only", &remote_main])?;
     }
     if !git::head_commit(root).is_empty() {
@@ -531,17 +534,20 @@ fn box_aad(
     pad: bool,
     prev: Option<&str>,
 ) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(48 + group_id.len() + context.len() + sender_id.len());
+    let mut aad = Vec::with_capacity(56 + group_id.len() + context.len() + sender_id.len());
     aad.extend_from_slice(b"mlsgit-box-v1");
     write_len_prefixed(&mut aad, group_id);
     aad.extend_from_slice(&epoch.to_be_bytes());
     write_len_prefixed(&mut aad, context.as_bytes());
     write_len_prefixed(&mut aad, sender_id.as_bytes());
-    if pad {
-        aad.push(1);
-    }
-    if let Some(p) = prev {
-        write_len_prefixed(&mut aad, p.as_bytes());
+    // Unconditional 1-byte flags for both `pad` and `prev` guarantee strict tuple injectivity!
+    aad.push(u8::from(pad));
+    match prev {
+        Some(p) => {
+            aad.push(1);
+            write_len_prefixed(&mut aad, p.as_bytes());
+        }
+        None => aad.push(0),
     }
     aad
 }
@@ -557,10 +563,28 @@ fn box_sig_payload(aad: &[u8], nonce: &[u8], ct: &[u8]) -> Vec<u8> {
 
 /// Validate that `bytes` is a structurally valid `mlsgit box` ciphertext envelope for `expected_group_id`.
 pub fn validate_box_envelope(bytes: &[u8], expected_group_id: &str) -> anyhow::Result<()> {
+    validate_box_envelope_for_sender(bytes, expected_group_id, None)
+}
+
+/// Validate `mlsgit box` ciphertext structure and (optionally) enforce `env.sender_id == expected_sender_id`.
+pub fn validate_box_envelope_for_sender(
+    bytes: &[u8],
+    expected_group_id: &str,
+    expected_sender_id: Option<&str>,
+) -> anyhow::Result<()> {
     let env: BoxEnvelope = serde_json::from_slice(bytes)
         .map_err(|e| anyhow::anyhow!("not a valid mlsgit box envelope: {}", e))?;
     if env.v != PROTOCOL_VERSION || env.group_id != expected_group_id {
         anyhow::bail!("box envelope version or group_id mismatch");
+    }
+    if let Some(expected_sender) = expected_sender_id {
+        if env.sender_id != expected_sender {
+            anyhow::bail!(
+                "commit message box sender '{}' does not match commit author '{}'",
+                env.sender_id,
+                expected_sender
+            );
+        }
     }
     let nonce = B64.decode(&env.nonce)?;
     let ct = B64.decode(&env.ct)?;
