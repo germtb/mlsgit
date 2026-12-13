@@ -1,13 +1,10 @@
 use std::path::Path;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use serde::Serialize;
 
+use crate::box_env;
 use crate::config::{LocalIdentity, RepoConfig, PROTOCOL_VERSION};
-use crate::crypto::{
-    aead_decrypt, aead_encrypt, derive_box_key, verify_ed25519, write_len_prefixed, NONCE_SIZE,
-};
 use crate::epoch_log;
 use crate::git;
 use crate::keychain;
@@ -274,25 +271,7 @@ pub fn attach(root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-// --- Standalone Signed + Encrypted Envelopes (`box` / `unbox`) ---
-
-const BOX_MIN_BUCKET: usize = 256;
-
-#[derive(Serialize, Deserialize)]
-struct BoxEnvelope {
-    v: u32,
-    group_id: String,
-    epoch: u64,
-    context: String,
-    sender_id: String,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pad: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    prev: Option<String>,
-    nonce: String,
-    ct: String,
-    sig: String,
-}
+// --- Layer 3b: Standalone Signed + Encrypted Envelopes (`box` / `unbox`, pure crypto in `tcb::box_env`) ---
 
 #[derive(Serialize)]
 pub struct UnboxedMessage {
@@ -310,113 +289,23 @@ pub struct UnboxedMessage {
     pub raw_plaintext: Vec<u8>,
 }
 
-/// Power-of-two bucket padding (`>= 256B`): `u32_be(len) || plaintext || 0x00...`.
-fn pad_box_plaintext(plaintext: &[u8]) -> anyhow::Result<Vec<u8>> {
-    let len: u32 = plaintext
-        .len()
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("box payload exceeds u32::MAX"))?;
-    let total = plaintext
-        .len()
-        .checked_add(4)
-        .ok_or_else(|| anyhow::anyhow!("box payload length overflow"))?;
-    let bucket = total.max(BOX_MIN_BUCKET).next_power_of_two();
-    let mut out = vec![0u8; bucket];
-    out[..4].copy_from_slice(&len.to_be_bytes());
-    out[4..4 + plaintext.len()].copy_from_slice(plaintext);
-    Ok(out)
-}
-
-fn unpad_box_plaintext(padded: &[u8]) -> anyhow::Result<Vec<u8>> {
-    if padded.len() < 4 {
-        anyhow::bail!("truncated padded box payload");
-    }
-    let len = u32::from_be_bytes(padded[..4].try_into().unwrap()) as usize;
-    let end = 4usize
-        .checked_add(len)
-        .filter(|&e| e <= padded.len())
-        .ok_or_else(|| anyhow::anyhow!("invalid padded box length"))?;
-    if !padded[end..].iter().all(|&b| b == 0) {
-        anyhow::bail!("non-zero box padding bytes");
-    }
-    Ok(padded[4..end].to_vec())
-}
-
-fn box_aad(
-    group_id: &[u8],
-    epoch: u64,
-    context: &str,
-    sender_id: &str,
-    pad: bool,
-    prev: Option<&str>,
-) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(56 + group_id.len() + context.len() + sender_id.len());
-    aad.extend_from_slice(b"mlsgit-box-v1");
-    write_len_prefixed(&mut aad, group_id);
-    aad.extend_from_slice(&epoch.to_be_bytes());
-    write_len_prefixed(&mut aad, context.as_bytes());
-    write_len_prefixed(&mut aad, sender_id.as_bytes());
-    // Unconditional 1-byte flags for both `pad` and `prev` guarantee strict tuple injectivity!
-    aad.push(u8::from(pad));
-    match prev {
-        Some(p) => {
-            aad.push(1);
-            write_len_prefixed(&mut aad, p.as_bytes());
-        }
-        None => aad.push(0),
-    }
-    aad
-}
-
-fn box_sig_payload(aad: &[u8], nonce: &[u8], ct: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(25 + aad.len() + nonce.len() + ct.len());
-    out.extend_from_slice(b"mlsgit-box-sig-v1");
-    write_len_prefixed(&mut out, aad);
-    write_len_prefixed(&mut out, nonce);
-    write_len_prefixed(&mut out, ct);
-    out
-}
-
-/// Validate that `bytes` is a structurally valid `mlsgit box` ciphertext envelope for `expected_group_id`.
 pub fn validate_box_envelope(bytes: &[u8], expected_group_id: &str) -> anyhow::Result<()> {
     validate_box_envelope_for_sender(bytes, expected_group_id, None)
 }
 
-/// Validate `mlsgit box` ciphertext structure and (optionally) enforce `env.sender_id == expected_sender_id`.
 pub fn validate_box_envelope_for_sender(
     bytes: &[u8],
     expected_group_id: &str,
     expected_sender_id: Option<&str>,
 ) -> anyhow::Result<()> {
-    let env: BoxEnvelope = serde_json::from_slice(bytes)
-        .map_err(|e| anyhow::anyhow!("not a valid mlsgit box envelope: {}", e))?;
-    if env.v != PROTOCOL_VERSION || env.group_id != expected_group_id {
-        anyhow::bail!("box envelope version or group_id mismatch");
-    }
-    if let Some(expected_sender) = expected_sender_id {
-        if env.sender_id != expected_sender {
-            anyhow::bail!(
-                "commit message box sender '{}' does not match commit author '{}'",
-                env.sender_id,
-                expected_sender
-            );
-        }
-    }
-    let nonce = B64.decode(&env.nonce)?;
-    let ct = B64.decode(&env.ct)?;
-    let sig = B64.decode(&env.sig)?;
-    if nonce.len() != NONCE_SIZE || ct.len() < 16 || sig.len() != 64 || env.sender_id.is_empty() {
-        anyhow::bail!("malformed mlsgit box envelope fields");
-    }
-    Ok(())
+    box_env::validate_structure(bytes, PROTOCOL_VERSION, expected_group_id, expected_sender_id)
+        .map(|_| ())
 }
 
-/// Encrypt and sign arbitrary payload bytes with the current MLS epoch secret + member Ed25519 leaf key.
 pub fn box_message(root: &Path, context: &str, plaintext: &[u8]) -> anyhow::Result<String> {
     box_message_chained(root, context, None, plaintext)
 }
 
-/// Encrypt and sign arbitrary payload bytes with optional `prev` stream-chaining hash (binds stream order in AAD+sig).
 pub fn box_message_chained(
     root: &Path,
     context: &str,
@@ -430,35 +319,22 @@ pub fn box_message_chained(
     }
     let st = super::open_group_state(root)?;
     let keys = mls::load_signing_keys(&st.provider, &st.identity.public_key_bytes()?)?;
-
-    let key = derive_box_key(
-        &ctx.epoch_secret,
+    box_env::seal_envelope(
+        PROTOCOL_VERSION,
         &ctx.group_id,
+        &st.config.group_id,
+        ctx.epoch,
+        &ctx.epoch_secret,
         context,
         &st.identity.member_id,
-        ctx.epoch,
-    );
-    let aad = box_aad(&ctx.group_id, ctx.epoch, context, &st.identity.member_id, true, prev);
-    let padded = Zeroizing::new(pad_box_plaintext(plaintext)?);
-    let (nonce, ct) = aead_encrypt(&key, &padded, &aad)?;
-    let sig = mls::sign_bytes(&keys, &box_sig_payload(&aad, &nonce, &ct))?;
-
-    Ok(serde_json::to_string(&BoxEnvelope {
-        v: PROTOCOL_VERSION,
-        group_id: st.config.group_id,
-        epoch: ctx.epoch,
-        context: context.to_string(),
-        sender_id: st.identity.member_id,
-        pad: true,
-        prev: prev.map(ToString::to_string),
-        nonce: B64.encode(nonce),
-        ct: B64.encode(&ct),
-        sig: B64.encode(&sig),
-    })?)
+        prev,
+        plaintext,
+        |payload| mls::sign_bytes(&keys, payload),
+    )
 }
 
 /// Verify Ed25519 sender signature against the MLS roster (live or archived) and decrypt a general
-/// `box` envelope. ALWAYS enforces fail-closed `collab_checkpoints` for removed/rotated keys.
+/// `box` envelope. ALWAYS enforces fail-closed `EpochMeta.checkpoints` for removed/rotated keys.
 pub fn unbox_message(
     root: &Path,
     expected_context: Option<&str>,
@@ -471,12 +347,9 @@ pub fn unbox_message(
     unbox_with_loaded_state(root, &ctx, &st, expected_context, allow_removed, false, envelope_bytes)
 }
 
-/// Decrypt an `mlsgit:box:` commit message (only callable from `mlsgit log` / `rebase_todo`, which
-/// verify the commit's Ed25519 `CommitSeal` + branch checkpoints rather than `refs/mlsgit/collab/*`).
-pub(crate) fn unbox_commit_message(
-    root: &Path,
-    envelope_bytes: &[u8],
-) -> anyhow::Result<UnboxedMessage> {
+/// Decrypt an `mlsgit:box:` commit message (called only by `mlsgit log` / `rebase_todo`, which
+/// verify the commit's Ed25519 `CommitSeal` + branch checkpoints).
+pub(crate) fn unbox_commit_message(root: &Path, envelope_bytes: &[u8]) -> anyhow::Result<UnboxedMessage> {
     let paths = MlsGitPaths::new(root);
     let ctx = crate::filter::load_context(&paths)?;
     let st = super::open_group_state(root)?;
@@ -500,18 +373,10 @@ fn unbox_with_loaded_state(
     commit_msg_mode: bool,
     envelope_bytes: &[u8],
 ) -> anyhow::Result<UnboxedMessage> {
-    let env: BoxEnvelope = serde_json::from_slice(envelope_bytes)
-        .map_err(|e| anyhow::anyhow!("invalid mlsgit box envelope: {}", e))?;
-    if env.v != PROTOCOL_VERSION || env.group_id != st.config.group_id {
-        anyhow::bail!("envelope version or group_id mismatch");
-    }
+    let env = box_env::validate_structure(envelope_bytes, PROTOCOL_VERSION, &st.config.group_id, None)?;
     if let Some(expected) = expected_context {
         if env.context != expected {
-            anyhow::bail!(
-                "envelope context mismatch: expected '{}', got '{}'",
-                expected,
-                env.context
-            );
+            anyhow::bail!("envelope context mismatch: expected '{}', got '{}'", expected, env.context);
         }
     }
     let (sender_name, sender_sig_key, member_still_in_group) =
@@ -528,18 +393,7 @@ fn unbox_with_loaded_state(
             .iter()
             .any(|m| m.member_id == env.sender_id && m.signature_key == sender_sig_key);
 
-    let nonce = B64.decode(&env.nonce)?;
-    let ct = B64.decode(&env.ct)?;
-    let sig = B64.decode(&env.sig)?;
-    let aad = box_aad(
-        &ctx.group_id,
-        env.epoch,
-        &env.context,
-        &env.sender_id,
-        env.pad,
-        env.prev.as_deref(),
-    );
-    let sig_valid = verify_ed25519(&sender_sig_key, &box_sig_payload(&aad, &nonce, &ct), &sig)?;
+    let sig_valid = box_env::verify_envelope_sig(&env, &ctx.group_id, &sender_sig_key)?;
     let sender_active = if commit_msg_mode {
         if let Some(ev) = ctx.evicted_at {
             if env.epoch >= ev {
@@ -554,17 +408,39 @@ fn unbox_with_loaded_state(
         }
         key_is_live
     } else {
-        // General `unbox`: ALWAYS delegate to Lean-verified `verify_unbox_decision` (cannot bypass `collab_checkpoints`!).
+        // General `unbox`: ALWAYS delegate to Lean-verified `verify_unbox_decision` against Layer 2 `checkpoints`.
         let collab_steps = if !key_is_live && allow_removed {
             let genesis = st.identity.verify_against_config(&st.config)?;
-            epoch_log::collect_collab_checkpoint_steps(
+            let collab_ref = format!("refs/mlsgit/collab/{}", env.sender_id);
+            let needle = std::str::from_utf8(envelope_bytes).unwrap_or("").trim();
+            epoch_log::ref_checkpoint_history(
                 root,
                 &ctx.group_id,
                 genesis,
                 &env.sender_id,
                 &sender_sig_key,
-                envelope_bytes,
+                &collab_ref,
             )?
+            .into_iter()
+            .map(|(epoch, key_still_live, cp_oid)| {
+                let (has_collab_checkpoint, envelope_in_checkpoint) = match cp_oid {
+                    Some(oid) => (
+                        true,
+                        git::show_rev_blob(root, &oid, "events.jsonl")
+                            .ok()
+                            .and_then(|b| String::from_utf8(b).ok())
+                            .is_some_and(|t| t.lines().any(|l| l.trim() == needle)),
+                    ),
+                    None => (false, false),
+                };
+                crate::protocol::CollabCheckpointStep {
+                    epoch,
+                    key_still_live,
+                    has_collab_checkpoint,
+                    envelope_in_checkpoint,
+                }
+            })
+            .collect()
         } else {
             Vec::new()
         };
@@ -583,17 +459,17 @@ fn unbox_with_loaded_state(
             2 => anyhow::anyhow!("envelope claims future epoch {}", env.epoch),
             3 => anyhow::anyhow!("envelope Ed25519 signature verification FAILED"),
             4 => anyhow::anyhow!(
-                "envelope key for '{}' ({}) was removed or rotated via `mlsgit update`; pass --allow-removed to accept historical pre-rotation/pre-removal envelopes",
+                "envelope key for '{}' ({}) was removed or rotated via `mlsgit update`; pass --allow-removed to accept historical envelopes",
                 sender_name,
                 env.sender_id
             ),
             5 => anyhow::anyhow!("no retirement/removal epoch found for sender '{}'", env.sender_id),
             6 => anyhow::anyhow!(
-                "no collab checkpoint recorded for refs/mlsgit/collab/{} at retirement/removal epoch (fail-closed anti-backdating)",
+                "no checkpoint recorded for refs/mlsgit/collab/{} at retirement/removal epoch (fail-closed anti-backdating)",
                 env.sender_id
             ),
             _ => anyhow::anyhow!(
-                "envelope from removed/rotated member '{}' was NOT present in checkpointed refs/mlsgit/collab/{} (post-removal/post-PCS backdating rejected)",
+                "envelope from removed/rotated member '{}' was NOT present in checkpointed refs/mlsgit/collab/{}",
                 env.sender_id,
                 env.sender_id
             ),
@@ -604,19 +480,11 @@ fn unbox_with_loaded_state(
     let epoch_secret = if env.epoch == ctx.epoch {
         ctx.epoch_secret.as_slice()
     } else {
-        ctx.archive.get(env.epoch).ok_or_else(|| {
-            anyhow::anyhow!("missing epoch {} secret in epoch_keys.enc", env.epoch)
-        })?
+        ctx.archive
+            .get(env.epoch)
+            .ok_or_else(|| anyhow::anyhow!("missing epoch {} secret in backward key ladder", env.epoch))?
     };
-
-    let key = derive_box_key(epoch_secret, &ctx.group_id, &env.context, &env.sender_id, env.epoch);
-    let decrypted = aead_decrypt(&key, &nonce, &ct, &aad)
-        .map_err(|_| anyhow::anyhow!("envelope AEAD decryption failed"))?;
-    let raw = if env.pad {
-        unpad_box_plaintext(&decrypted)?
-    } else {
-        decrypted
-    };
+    let raw = box_env::decrypt_envelope(&env, &ctx.group_id, epoch_secret)?;
     let plaintext = std::str::from_utf8(&raw).ok().map(ToString::to_string);
     Ok(UnboxedMessage {
         sender_id: env.sender_id,

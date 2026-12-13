@@ -170,8 +170,7 @@ pub fn build_and_write_epoch_commit(
         author_id: author_id.to_string(),
         roster,
         welcomed_member_id: welcome_mls.map(|(m, _)| m.to_string()),
-        collab_checkpoints: snapshot_collab_checkpoints(root),
-        branch_checkpoints: snapshot_branch_checkpoints(root, group_id, &chain_before, prev_epoch, prev_roster),
+        checkpoints: snapshot_checkpoints(root, group_id, &chain_before, prev_epoch, prev_roster),
         sig: Vec::new(),
     };
     let payload = meta.signing_payload_for_blobs(
@@ -646,22 +645,10 @@ fn snapshot_refs_ff(
     map
 }
 
-pub fn snapshot_collab_checkpoints(root: &Path) -> BTreeMap<String, String> {
-    snapshot_refs_ff(
-        root,
-        &["refs/remotes/origin/mlsgit/collab/", "refs/mlsgit/collab/"],
-        |refname, _| {
-            Some(
-                refname
-                    .strip_prefix("refs/remotes/origin/mlsgit/collab/")
-                    .map(|s| format!("refs/mlsgit/collab/{}", s))
-                    .unwrap_or_else(|| refname.to_string()),
-            )
-        },
-    )
-}
-
-pub fn snapshot_branch_checkpoints(
+/// Unified ref checkpoint snapshotter (Layer 2 — knows ZERO about `box` or `events.jsonl`!):
+/// Records canonical `refs/heads/<branch>` tips (Ed25519 CommitSeal-verified) AND `refs/mlsgit/collab/<id>` tips
+/// into a single `EpochMeta.checkpoints: BTreeMap<canonical_ref, oid>` map.
+pub fn snapshot_checkpoints(
     root: &Path,
     group_id: &[u8],
     chain: &[(String, EpochMeta)],
@@ -671,14 +658,25 @@ pub fn snapshot_branch_checkpoints(
     let expected_gid = B64.encode(group_id);
     snapshot_refs_ff(
         root,
-        &["refs/remotes/origin/", "refs/heads/"],
+        &[
+            "refs/remotes/origin/mlsgit/collab/",
+            "refs/mlsgit/collab/",
+            "refs/remotes/origin/",
+            "refs/heads/",
+        ],
         |refname, oid| {
-            let name = refname
+            if let Some(sub) = refname
+                .strip_prefix("refs/remotes/origin/mlsgit/collab/")
+                .or_else(|| refname.strip_prefix("refs/mlsgit/collab/"))
+            {
+                return Some(format!("refs/mlsgit/collab/{}", sub));
+            }
+            let branch = refname
                 .strip_prefix("refs/remotes/origin/")
                 .or_else(|| refname.strip_prefix("refs/heads/"))?;
-            if name == "HEAD" || name.starts_with("welcome/") { return None; }
-            // Bug B fix: cryptographically verify CommitSeal (group_id, parents, real Ed25519 sig)
-            // directly in-memory without re-acquiring `sync.lock`!
+            if branch == "HEAD" || branch.starts_with("welcome/") || branch.starts_with("mlsgit/") {
+                return None;
+            }
             let raw = git::cat_file_commit(root, oid).ok()?;
             let parsed = mlsgit_tcb::seal::parse_git_commit(&raw).ok()?;
             let armor = parsed.gpgsig.as_deref()?;
@@ -699,11 +697,12 @@ pub fn snapshot_branch_checkpoints(
                 )
                 .ok()?;
             }
-            Some(name.to_string())
+            Some(format!("refs/heads/{}", branch))
         },
     )
 }
 
+/// Return all signed `refs/heads/*` checkpoint OIDs recorded when `(author_id, retired_sig_key)` was removed/rotated.
 pub fn checkpoints_for_retired_key(
     chain: &[(String, EpochMeta)],
     target_epoch: u64,
@@ -712,8 +711,10 @@ pub fn checkpoints_for_retired_key(
 ) -> Vec<String> {
     let collect = |m: &EpochMeta| -> Vec<String> {
         let mut out = Vec::new();
-        for oid in m.branch_checkpoints.values() {
-            if !out.contains(oid) { out.push(oid.clone()); }
+        for (refname, oid) in &m.checkpoints {
+            if refname.starts_with("refs/heads/") && !out.contains(oid) {
+                out.push(oid.clone());
+            }
         }
         out
     };
@@ -733,42 +734,28 @@ pub fn checkpoints_for_retired_key(
         .unwrap_or_default()
 }
 
-pub fn collect_collab_checkpoint_steps(
+/// Generic Layer 2 lookup: for every epoch on `refs/mlsgit/epoch`, return `(epoch, key_still_live, checkpoint_oid)`
+/// for `canonical_ref` (Layer 3 callers decide how to verify payload membership inside `checkpoint_oid`).
+pub fn ref_checkpoint_history(
     root: &Path,
     group_id: &[u8],
     expected_genesis_oid: Option<&str>,
-    sender_id: &str,
-    retired_sig_key: &[u8],
-    raw_envelope: &[u8],
-) -> anyhow::Result<Vec<crate::protocol::CollabCheckpointStep>> {
+    member_id: &str,
+    sig_key: &[u8],
+    canonical_ref: &str,
+) -> anyhow::Result<Vec<(u64, bool, Option<String>)>> {
     let tip = latest_epoch_ref(root)
-        .ok_or_else(|| anyhow::anyhow!("missing refs/mlsgit/epoch for collab_checkpoint verification"))?;
+        .ok_or_else(|| anyhow::anyhow!("missing refs/mlsgit/epoch for checkpoint lookup"))?;
     let chain = verify_epoch_chain(root, &tip, group_id, expected_genesis_oid)?;
-    let collab_ref = format!("refs/mlsgit/collab/{}", sender_id);
-    let needle = std::str::from_utf8(raw_envelope).unwrap_or("").trim();
     Ok(chain
-        .iter()
+        .into_iter()
         .map(|(_, m)| {
             let key_still_live = m
                 .roster
                 .iter()
-                .any(|r| r.member_id == sender_id && r.signature_key.as_slice() == retired_sig_key);
-            let (has_collab_checkpoint, envelope_in_checkpoint) = match m.collab_checkpoints.get(&collab_ref) {
-                Some(cp_oid) => (
-                    true,
-                    git::show_rev_blob(root, cp_oid, "events.jsonl")
-                        .ok()
-                        .and_then(|b| String::from_utf8(b).ok())
-                        .is_some_and(|t| t.lines().any(|l| l.trim() == needle)),
-                ),
-                None => (false, false),
-            };
-            crate::protocol::CollabCheckpointStep {
-                epoch: m.epoch,
-                key_still_live,
-                has_collab_checkpoint,
-                envelope_in_checkpoint,
-            }
+                .any(|r| r.member_id == member_id && r.signature_key.as_slice() == sig_key);
+            let cp = m.checkpoints.get(canonical_ref).cloned();
+            (m.epoch, key_still_live, cp)
         })
         .collect())
 }

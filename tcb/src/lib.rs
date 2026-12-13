@@ -5,6 +5,7 @@
 
 pub mod aead;
 pub mod archive;
+pub mod box_env;
 pub mod delta;
 pub mod protocol;
 pub mod seal;

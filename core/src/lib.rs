@@ -9,7 +9,7 @@ pub mod paths;
 pub mod remote_helper;
 
 /// Re-exported pure Trusted Computing Base (`mlsgit-tcb`).
-pub use mlsgit_tcb::{aead, archive, delta, protocol, seal};
+pub use mlsgit_tcb::{aead, archive, box_env, delta, protocol, seal};
 
 /// Convenience re-export combining `tcb::aead` and `tcb::seal`.
 pub mod crypto {

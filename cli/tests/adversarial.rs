@@ -581,8 +581,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
             author_id: mal_id.clone(),
             roster: r0,
             welcomed_member_id: None,
-            collab_checkpoints: empty_cp.clone(),
-            branch_checkpoints: empty_cp.clone(),
+            checkpoints: empty_cp.clone(),
             sig: vec![],
         };
         m0.sig = mlsgit_core::mls::sign_bytes(&mal_keys, &m0.signing_payload_for_blobs(&gid, &[], &[], &[], &[])).unwrap();
@@ -615,8 +614,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
             author_id: mal_id.clone(),
             roster: r1,
             welcomed_member_id: None,
-            collab_checkpoints: empty_cp.clone(),
-            branch_checkpoints: empty_cp.clone(),
+            checkpoints: empty_cp.clone(),
             sig: vec![],
         };
         m1.sig = mlsgit_core::mls::sign_bytes(&mal_keys, &m1.signing_payload_for_blobs(&gid, &cm1, &[], &pk1, &[])).unwrap();
@@ -649,8 +647,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
             author_id: mal_id,
             roster: r2,
             welcomed_member_id: Some(carol_id.clone()),
-            collab_checkpoints: empty_cp.clone(),
-            branch_checkpoints: empty_cp,
+            checkpoints: empty_cp,
             sig: vec![],
         };
         m2.sig = mlsgit_core::mls::sign_bytes(&mal_keys, &m2.signing_payload_for_blobs(&gid, &cm2, &rogue_welcome, &pk2, &[])).unwrap();

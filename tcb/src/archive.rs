@@ -49,13 +49,10 @@ pub struct EpochMeta {
     pub roster: Vec<ArchivedMember>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub welcomed_member_id: Option<String>,
-    /// Snapshot of `refs/mlsgit/collab/*` tip OIDs at this epoch boundary (anchors pre-removal envelopes).
+    /// Unified signed snapshot of canonical Git ref tips (`refs/heads/*`, `refs/mlsgit/collab/*`)
+    /// at this epoch boundary (bounds historical commits & collab envelopes for removed/rotated keys).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub collab_checkpoints: BTreeMap<String, String>,
-    /// Signed snapshot of all active verified branch tips (`main` + open PR/feature branches,
-    /// excluding `welcome/*`) bounding historical commits signed by removed or rotated keys.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub branch_checkpoints: BTreeMap<String, String>,
+    pub checkpoints: BTreeMap<String, String>,
     #[serde(with = "b64url")]
     pub sig: Vec<u8>,
 }
@@ -87,7 +84,7 @@ impl EpochMeta {
         heal_keys_enc: &[u8],
     ) -> [u8; 32] {
         let mut h = Sha256::new();
-        h.update(b"mlsgit-epoch-meta-v8");
+        h.update(b"mlsgit-epoch-meta-v9");
         hash_len_prefixed(&mut h, group_id);
         h.update(self.epoch.to_be_bytes());
         hash_len_prefixed(&mut h, &self.prev_meta_hash);
@@ -104,14 +101,9 @@ impl EpochMeta {
             hash_len_prefixed(&mut h, &m.signature_key);
         }
         hash_len_prefixed(&mut h, self.welcomed_member_id.as_deref().unwrap_or("").as_bytes());
-        h.update((self.collab_checkpoints.len() as u32).to_be_bytes());
-        for (ref_name, oid) in &self.collab_checkpoints {
+        h.update((self.checkpoints.len() as u32).to_be_bytes());
+        for (ref_name, oid) in &self.checkpoints {
             hash_len_prefixed(&mut h, ref_name.as_bytes());
-            hash_len_prefixed(&mut h, oid.as_bytes());
-        }
-        h.update((self.branch_checkpoints.len() as u32).to_be_bytes());
-        for (br, oid) in &self.branch_checkpoints {
-            hash_len_prefixed(&mut h, br.as_bytes());
             hash_len_prefixed(&mut h, oid.as_bytes());
         }
         h.update(Sha256::digest(commit_mls));
