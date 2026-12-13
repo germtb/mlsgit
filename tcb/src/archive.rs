@@ -82,10 +82,9 @@ impl EpochMeta {
         commit_mls: &[u8],
         welcome_mls: &[u8],
         prev_key_enc: &[u8],
-        heal_keys_enc: &[u8],
     ) -> [u8; 32] {
         let mut h = Sha256::new();
-        h.update(b"mlsgit-epoch-meta-v9");
+        h.update(b"mlsgit-epoch-meta-v10");
         hash_len_prefixed(&mut h, group_id);
         h.update(self.epoch.to_be_bytes());
         hash_len_prefixed(&mut h, &self.prev_meta_hash);
@@ -110,7 +109,6 @@ impl EpochMeta {
         h.update(Sha256::digest(commit_mls));
         h.update(Sha256::digest(welcome_mls));
         h.update(Sha256::digest(prev_key_enc));
-        h.update(Sha256::digest(heal_keys_enc));
         h.finalize().into()
     }
 }
@@ -165,64 +163,6 @@ pub fn unwrap_prev_epoch_secret(
     let key = derive_prev_key_wrap_key(current_secret, group_id, epoch);
     let aad = prev_key_aad(group_id, epoch, prev_epoch_authenticator);
     aead_decrypt(&key, &data[..NONCE_SIZE], &data[NONCE_SIZE..], &aad)
-}
-
-fn derive_heal_key(current_secret: &[u8], group_id: &[u8], epoch: u64) -> [u8; AES_KEY_SIZE] {
-    let hk = Hkdf::<Sha256>::new(Some(group_id), current_secret);
-    let mut info = Vec::with_capacity(28);
-    info.extend_from_slice(b"mlsgit-heal-keys-v1");
-    info.extend_from_slice(&epoch.to_be_bytes());
-    let mut key = [0u8; AES_KEY_SIZE];
-    hk.expand(&info, &mut key).expect("HKDF 32B expand");
-    key
-}
-
-fn heal_keys_aad(group_id: &[u8], epoch: u64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(32 + group_id.len());
-    out.extend_from_slice(b"mlsgit-heal-keys-v1");
-    write_len_prefixed(&mut out, group_id);
-    out.extend_from_slice(&epoch.to_be_bytes());
-    out
-}
-
-/// Encrypt verified historical secrets (`epoch -> secret`) under `current_secret` (`epoch`) into
-/// `heal_keys.enc` so any later honest epoch automatically repairs a rogue insider's poisoned `prev_key.enc`.
-pub fn wrap_heal_keys(
-    group_id: &[u8],
-    epoch: u64,
-    current_secret: &[u8],
-    healed: &BTreeMap<u64, Vec<u8>>,
-) -> anyhow::Result<Vec<u8>> {
-    let encoded: BTreeMap<u64, String> = healed.iter().map(|(&e, s)| (e, B64URL.encode(s))).collect();
-    let plain = serde_json::to_vec(&encoded)?;
-    let key = derive_heal_key(current_secret, group_id, epoch);
-    let aad = heal_keys_aad(group_id, epoch);
-    let (nonce, ct) = aead_encrypt(&key, &plain, &aad)?;
-    let mut out = Vec::with_capacity(NONCE_SIZE + ct.len());
-    out.extend_from_slice(&nonce);
-    out.extend_from_slice(&ct);
-    Ok(out)
-}
-
-/// Decrypt `heal_keys.enc` at `epoch` into candidate historical secrets (caller verifies `secret_commitment`).
-pub fn unwrap_heal_keys(
-    data: &[u8],
-    group_id: &[u8],
-    epoch: u64,
-    current_secret: &[u8],
-) -> anyhow::Result<BTreeMap<u64, Vec<u8>>> {
-    if data.len() < NONCE_SIZE + 16 {
-        anyhow::bail!("heal_keys.enc at epoch {} is too short", epoch);
-    }
-    let key = derive_heal_key(current_secret, group_id, epoch);
-    let aad = heal_keys_aad(group_id, epoch);
-    let plain = aead_decrypt(&key, &data[..NONCE_SIZE], &data[NONCE_SIZE..], &aad)?;
-    let encoded: BTreeMap<u64, String> = serde_json::from_slice(&plain)?;
-    let mut out = BTreeMap::new();
-    for (ep, b64) in encoded {
-        out.insert(ep, B64URL.decode(b64)?);
-    }
-    Ok(out)
 }
 
 /// Resolved in-memory table of verified epoch secrets and per-epoch authenticated rosters

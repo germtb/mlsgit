@@ -39,7 +39,6 @@ impl MlsGitPaths {
     pub fn state_dir(&self) -> PathBuf { self.state_dir.clone() }
     pub fn mls_sqlite(&self) -> PathBuf { self.state_dir.join("mls.sqlite") }
     pub fn identity_toml(&self) -> PathBuf { self.state_dir.join("identity.toml") }
-    pub fn secrets_cache(&self) -> PathBuf { self.state_dir.join("secrets_cache.enc") }
     pub fn sync_lock(&self) -> PathBuf { self.state_dir.join("sync.lock") }
 
     // Per-checkout untracked paths under <git_dir>/mlsgit/

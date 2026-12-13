@@ -1543,11 +1543,10 @@ theorem verify_unbox_decision_soundness
             · simp only [↓reduceIte]; apply (WP.spec_ok _).mpr; simp [hle, hlt_ev]
           · simp only [↓reduceIte]; apply (WP.spec_ok _).mpr; simp [hle, hlt_ev]
 
-/-- Predicate: backward key-ladder rung `r` is verified via EITHER `prev_key.enc` OR a later commit's
-    `heal_keys.enc`, strictly checking ACTUAL 32-byte `secret_commitment` equality inside `tcb/`. -/
+/-- Predicate: backward key-ladder rung `r` is verified via `prev_key.enc`,
+    strictly checking ACTUAL 32-byte `secret_commitment` equality inside `tcb/`. -/
 def ValidLadderRung (r : protocol.LadderRungData) : Prop :=
-  (r.decrypt_ok = true ∧ (r.has_commitment = true → r.computed_commitment.val = r.expected_commitment.val)) ∨
-  (r.heal_ok = true ∧ (r.has_commitment = true → r.heal_commitment.val = r.expected_commitment.val))
+  r.decrypt_ok = true ∧ (r.has_commitment = true → r.computed_commitment.val = r.expected_commitment.val)
 
 private theorem check_commitment_spec
     (ok_flag has_c : Bool) (cand expected : Array Std.U8 32#usize) :
@@ -1589,36 +1588,24 @@ private theorem unwrap_ladder_decision_loop_spec
       step as ⟨r, _, hr_eq⟩
       have hp := check_commitment_spec r.decrypt_ok r.has_commitment r.computed_commitment r.expected_commitment
       step with hp as ⟨prev_ok, hprev_ok⟩
-      have hh := check_commitment_spec r.heal_ok r.has_commitment r.heal_commitment r.expected_commitment
-      step with hh as ⟨healed_ok, hhealed_ok⟩
       cases prev_ok
       · simp only [Bool.false_eq_true, ↓reduceIte]
-        cases healed_ok
-        · simp only [Bool.false_eq_true, ↓reduceIte]
-          apply (WP.spec_ok _).mpr
-          refine ⟨hcur_le, hcur_prev, fun _ hv => ?_⟩
-          rw [← hr_eq] at hv
-          rcases hv with hv1 | hv2
-          · exact Bool.false_ne_true (hprev_ok.mpr hv1)
-          · exact Bool.false_ne_true (hhealed_ok.mpr hv2)
-        · simp only [↓reduceIte]
-          step as ⟨cur1, hcur1⟩
-          refine ⟨by omega, ?_, by omega⟩
-          intro j hj hj_len
-          by_cases hjeq : j = cur.val
-          · subst hjeq; rw [← hr_eq]; exact Or.inr (hhealed_ok.mp rfl)
-          · exact hcur_prev j (by omega) hj_len
+        apply (WP.spec_ok _).mpr
+        refine ⟨hcur_le, hcur_prev, fun _ hv => ?_⟩
+        rw [← hr_eq] at hv
+        exact Bool.false_ne_true (hprev_ok.mpr hv)
       · simp only [↓reduceIte]
+        have hv_cur : ValidLadderRung r := hprev_ok.mp rfl
         step as ⟨cur1, hcur1⟩
-        refine ⟨by omega, ?_, by omega⟩
+        refine ⟨by scalar_tac, ?_, by scalar_tac⟩
         intro j hj hj_len
         by_cases hjeq : j = cur.val
-        · subst hjeq; rw [← hr_eq]; exact Or.inl (hprev_ok.mp rfl)
-        · exact hcur_prev j (by omega) hj_len
+        · subst hjeq; rw [← hr_eq]; exact hv_cur
+        · exact hcur_prev j (by scalar_tac) hj_len
     · simp only [hlt, ↓reduceIte]
       have hcur_eq : cur.val = rungs.length := by scalar_tac
       apply (WP.spec_ok _).mpr
-      exact ⟨hcur_le, hcur_prev, fun hlt2 => by omega⟩
+      exact ⟨hcur_le, hcur_prev, fun hlt' => by omega⟩
   · exact ⟨hle, hprev⟩
 
 /-- BIG PROTOCOL THEOREM 4 (Verifiable, Self-Healing, Non-Bricking Backward Key Ladder over ACTUAL 32-byte
@@ -1680,93 +1667,6 @@ theorem verify_join_decision_anti_hijack
 --    (C) `protocol::select_verified_heal` anti-shadowing & commitment soundness
 --    (D) `protocol::validate_roster_unique` pairwise distinctness (anti key-shadowing)
 -- =========================================================================
-
-private theorem select_verified_heal_loop_spec
-    (candidates : Slice protocol.HealCandidate) (target_epoch : Std.U64)
-    (expected_commitment : Array Std.U8 32#usize) (i : Std.Usize)
-    (hi : i.val ≤ candidates.length)
-    (hnone_before : ∀ (k : Nat), k < i.val → ∀ (hk : k < candidates.length),
-      let c := candidates.val[k]'(by simpa [Slice.length] using hk)
-      ¬ (c.epoch = target_epoch ∧ c.commitment.val = expected_commitment.val)) :
-    protocol.select_verified_heal_loop candidates target_epoch expected_commitment i ⦃ r =>
-      (∀ idx, r = core.option.Option.Some idx →
-        ∃ (hidx : idx.val < candidates.length),
-          let c := candidates.val[idx.val]'(by simpa [Slice.length] using hidx)
-          c.epoch = target_epoch ∧ c.commitment.val = expected_commitment.val) ∧
-      (r = core.option.Option.None →
-        ∀ (k : Nat) (hk : k < candidates.length),
-          let c := candidates.val[k]'(by simpa [Slice.length] using hk)
-          ¬ (c.epoch = target_epoch ∧ c.commitment.val = expected_commitment.val)) ⦄ := by
-  unfold protocol.select_verified_heal_loop
-  apply loop.spec_decr_nat
-    (measure := fun cur => candidates.length - cur.val)
-    (inv := fun cur =>
-      cur.val ≤ candidates.length ∧
-      ∀ (k : Nat), k < cur.val → ∀ (hk : k < candidates.length),
-        let c := candidates.val[k]'(by simpa [Slice.length] using hk)
-        ¬ (c.epoch = target_epoch ∧ c.commitment.val = expected_commitment.val))
-  · intro cur ⟨hcur_le, hcur_none⟩
-    unfold protocol.select_verified_heal_loop.body
-    step as ⟨n, hn⟩
-    by_cases hlt : cur < n
-    · simp only [hlt, ↓reduceIte]
-      have hcur_lt : cur.val < candidates.length := by scalar_tac
-      step as ⟨c, _, hc_eq⟩
-      by_cases hep : c.epoch = target_epoch
-      · simp only [hep, ↓reduceIte]
-        step as ⟨b, hb⟩
-        cases b
-        · simp only [Bool.false_eq_true, ↓reduceIte]
-          step as ⟨cur1, hcur1⟩
-          refine ⟨by omega, ?_, by omega⟩
-          intro k hk hk_len hmatch
-          by_cases hkeq : k = cur.val
-          · subst hkeq; rw [← hc_eq] at hmatch
-            exact Bool.false_ne_true (hb.mpr hmatch.2)
-          · exact hcur_none k (by omega) hk_len hmatch
-        · simp only [↓reduceIte]
-          have hcm : c.commitment.val = expected_commitment.val := hb.mp rfl
-          apply (WP.spec_ok _).mpr
-          refine ⟨fun idx hsome => ?_, (fun h => by cases h)⟩
-          injection hsome with hidx
-          subst hidx
-          refine ⟨hcur_lt, ?_⟩
-          rw [← hc_eq]; exact ⟨hep, hcm⟩
-      · simp only [hep, ↓reduceIte]
-        step as ⟨cur1, hcur1⟩
-        refine ⟨by omega, ?_, by omega⟩
-        intro k hk hk_len hmatch
-        by_cases hkeq : k = cur.val
-        · subst hkeq; rw [← hc_eq] at hmatch; exact hep hmatch.1
-        · exact hcur_none k (by omega) hk_len hmatch
-    · simp only [hlt, ↓reduceIte]
-      have hcur_eq : cur.val = candidates.length := by scalar_tac
-      apply (WP.spec_ok _).mpr
-      refine ⟨(fun _ h => by cases h), fun _ k hk => ?_⟩
-      exact hcur_none k (by omega) hk
-  · exact ⟨hi, hnone_before⟩
-
-/-- HARD THEOREM C (Anti-Shadowing & Commitment Soundness on ACTUAL extracted `protocol::select_verified_heal`,
-    called by `epoch_log::unwrap_key_ladder_counted`):
-    1. Soundness: Every `Some idx` strictly satisfies `candidates[idx].epoch = target_epoch` AND
-       `candidates[idx].commitment.val = expected_commitment.val`.
-    2. Anti-Shadowing Completeness: If ANY honest heal entry exists ANYWHERE in `candidates`,
-       `select_verified_heal` ALWAYS finds a valid entry — rogue garbage `heal_keys.enc` commits can NEVER shadow it! -/
-theorem select_verified_heal_anti_shadowing
-    (candidates : Slice protocol.HealCandidate) (target_epoch : Std.U64)
-    (expected_commitment : Array Std.U8 32#usize) :
-    protocol.select_verified_heal candidates target_epoch expected_commitment ⦃ r =>
-      (∀ idx, r = core.option.Option.Some idx →
-        ∃ (hidx : idx.val < candidates.length),
-          let c := candidates.val[idx.val]'(by simpa [Slice.length] using hidx)
-          c.epoch = target_epoch ∧ c.commitment.val = expected_commitment.val) ∧
-      (r = core.option.Option.None →
-        ∀ (k : Nat) (hk : k < candidates.length),
-          let c := candidates.val[k]'(by simpa [Slice.length] using hk)
-          ¬ (c.epoch = target_epoch ∧ c.commitment.val = expected_commitment.val)) ⦄ := by
-  unfold protocol.select_verified_heal
-  exact select_verified_heal_loop_spec candidates target_epoch expected_commitment 0#usize (by scalar_tac)
-    (fun _ hk _ => by have : (0#usize : Std.Usize).val = 0 := rfl; omega)
 
 private theorem has_duplicate_after_loop_spec
     (ids : Slice (Array Std.U8 32#usize)) (i j : Std.Usize)

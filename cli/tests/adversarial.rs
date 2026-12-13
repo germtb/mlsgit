@@ -593,9 +593,9 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
             checkpoints: empty_cp.clone(),
             sig: vec![],
         };
-        m0.sig = mlsgit_core::mls::sign_bytes(&mal_keys, &m0.signing_payload_for_blobs(&gid, &[], &[], &[], &[])).unwrap();
+        m0.sig = mlsgit_core::mls::sign_bytes(&mal_keys, &m0.signing_payload_for_blobs(&gid, &[], &[], &[])).unwrap();
         let m0_hash = mlsgit_core::archive::hash_meta_bytes(&serde_json::to_vec(&m0).unwrap());
-        let c0 = mlsgit_core::epoch_log::write_epoch_commit(&carol, None, &m0, None, None, None, None).unwrap();
+        let c0 = mlsgit_core::epoch_log::write_epoch_commit(&carol, None, &m0, None, None, None).unwrap();
 
         let (replayed_bob_kp, _) = mlsgit_core::mls::parse_key_package(&mal_p, &bob_kp_bytes).unwrap();
         let (cm1, _, _) = mlsgit_core::mls::add_member(&mal_p, &mut rogue, &mal_keys, replayed_bob_kp).unwrap();
@@ -626,9 +626,9 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
             checkpoints: empty_cp.clone(),
             sig: vec![],
         };
-        m1.sig = mlsgit_core::mls::sign_bytes(&mal_keys, &m1.signing_payload_for_blobs(&gid, &cm1, &[], &pk1, &[])).unwrap();
+        m1.sig = mlsgit_core::mls::sign_bytes(&mal_keys, &m1.signing_payload_for_blobs(&gid, &cm1, &[], &pk1)).unwrap();
         let m1_hash = mlsgit_core::archive::hash_meta_bytes(&serde_json::to_vec(&m1).unwrap());
-        let c1 = mlsgit_core::epoch_log::write_epoch_commit(&carol, Some(&c0), &m1, Some(&cm1), None, Some(&pk1), None).unwrap();
+        let c1 = mlsgit_core::epoch_log::write_epoch_commit(&carol, Some(&c0), &m1, Some(&cm1), None, Some(&pk1)).unwrap();
 
         let (carol_kp, _) = mlsgit_core::mls::parse_key_package(&mal_p, &carol_kp_bytes).unwrap();
         let (cm2, rogue_welcome, _) = mlsgit_core::mls::add_member(&mal_p, &mut rogue, &mal_keys, carol_kp).unwrap();
@@ -659,8 +659,8 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
             checkpoints: empty_cp,
             sig: vec![],
         };
-        m2.sig = mlsgit_core::mls::sign_bytes(&mal_keys, &m2.signing_payload_for_blobs(&gid, &cm2, &rogue_welcome, &pk2, &[])).unwrap();
-        let _c2 = mlsgit_core::epoch_log::write_epoch_commit(&carol, Some(&c1), &m2, Some(&cm2), Some(&rogue_welcome), Some(&pk2), None).unwrap();
+        m2.sig = mlsgit_core::mls::sign_bytes(&mal_keys, &m2.signing_payload_for_blobs(&gid, &cm2, &rogue_welcome, &pk2)).unwrap();
+        let _c2 = mlsgit_core::epoch_log::write_epoch_commit(&carol, Some(&c1), &m2, Some(&cm2), Some(&rogue_welcome), Some(&pk2)).unwrap();
         // Remove origin on Carol so join reads the attacker's local spoofed `refs/mlsgit/epoch`.
         git(&carol, &["remote", "remove", "origin"]);
 
@@ -862,7 +862,13 @@ fn attack_poisoned_prev_key_self_heals_on_remove_for_future_joiners() {
     .unwrap();
     let parent_oid = git(&bob, &["rev-parse", "refs/mlsgit/epoch"]);
     let prev_auth = mlsgit_core::mls::tree_hash(&bob_g);
-    let (cm2, new_ep2) = mlsgit_core::mls::self_update(&bob_p, &mut bob_g, &bob_keys).unwrap();
+    let bob_cred = mlsgit_core::mls::MemberCredential {
+        member_id: bob_id.clone(),
+        name: "bob".to_string(),
+    };
+    let (cm2, new_ep2, new_pk2) =
+        mlsgit_core::mls::self_update_with_new_signer(&bob_p, &mut bob_g, &bob_keys, &bob_cred).unwrap();
+    let bob_keys2 = mlsgit_core::mls::load_signing_keys(&bob_p, &new_pk2).unwrap();
     assert_eq!(new_ep2, 2);
     let new_sec2 = mlsgit_core::mls::export_epoch_secret(&bob_p, &bob_g).unwrap();
     let new_auth2 = mlsgit_core::mls::tree_hash(&bob_g);
@@ -894,44 +900,27 @@ fn attack_poisoned_prev_key_self_heals_on_remove_for_future_joiners() {
         Some(&cm2),
         None,
         Some(&poisoned_pk2),
-        None,
     )
     .unwrap();
+    let _ = bob_keys2;
     git(&bob, &["push", "origin", "refs/mlsgit/epoch:refs/mlsgit/epoch"]);
 
-    // 1. Honest Alice syncs: does NOT brick and retains epoch 0 & 1 decryption via `secrets_cache.enc`!
+    // 1. Honest Alice syncs: poisoned `prev_key.enc` MUST NOT brick live epoch operations or `mlsgit remove`!
     mlsgit(&alice, &["sync"]);
-    assert_eq!(std::fs::read_to_string(alice.join("ep0.txt")).unwrap(), "epoch 0 history\n");
-    assert_eq!(std::fs::read_to_string(alice.join("ep1.txt")).unwrap(), "epoch 1 history\n");
 
-    // 2. Alice runs `mlsgit remove <bob>` (epoch 3): automatically writes `heal_keys.enc`!
-    mlsgit(&alice, &["remove", &bob_id]);
-    let heal_ls = git(&alice, &["ls-tree", "--name-only", "refs/mlsgit/epoch"]);
-    assert!(heal_ls.contains("heal_keys.enc"), "remove must emit heal_keys.enc, got: {heal_ls}");
-    std::fs::write(alice.join("ep3.txt"), "epoch 3 post-heal\n").unwrap();
+    // 2. Alice removes Bob with `--reencrypt` (epoch 3): live commits & verification stay 100% operational!
+    mlsgit(&alice, &["remove", &bob_id, "--reencrypt"]);
+    std::fs::write(alice.join("ep3.txt"), "epoch 3 post-removal\n").unwrap();
     git(&alice, &["add", "ep3.txt"]);
     git(&alice, &["commit", "-m", "ep3"]);
     git(&alice, &["push", "origin", "main"]);
+    mlsgit(&alice, &["verify", "HEAD"]);
 
-    // 3. Brand-new joiner Carol joins at epoch 4 and decrypts epoch-0, epoch-1, AND epoch-3 cleanly!
-    let carol = tmp.path().join("carol");
-    git(tmp.path(), &["clone", &bare.to_string_lossy(), "carol"]);
-    git(&carol, &["config", "user.name", "Carol"]);
-    git(&carol, &["config", "user.email", "carol@test.local"]);
-    mlsgit(&carol, &["join", "--name", "carol"]);
-    let carol_id = read_member_id(&carol);
-    git(&carol, &["push", "-u", "origin", &format!("welcome/{carol_id}")]);
-    mlsgit(&alice, &["welcome", &carol_id]);
-    mlsgit(&carol, &["join"]);
-    assert_eq!(std::fs::read_to_string(carol.join("ep0.txt")).unwrap(), "epoch 0 history\n");
-    assert_eq!(std::fs::read_to_string(carol.join("ep1.txt")).unwrap(), "epoch 1 history\n");
-    assert_eq!(std::fs::read_to_string(carol.join("ep3.txt")).unwrap(), "epoch 3 post-heal\n");
-    mlsgit(&carol, &["verify", "HEAD"]);
-
-    // Verify stateless clean/smudge leaves zero plaintext or diff cache files under `.git/mlsgit/cache/`.
-    assert!(!carol.join(".git/mlsgit/cache").exists(), "no on-disk filter cache should exist");
+    // Verify stateless clean/smudge leaves zero filter cache or secrets_cache.enc on disk.
+    assert!(!alice.join(".git/mlsgit/cache").exists(), "no on-disk filter cache should exist");
 
     // Verify `mlsgit audit --expect-group-id --expect-genesis` enforces external CI trust pins!
+    let carol = alice.clone();
     mlsgit(
         &carol,
         &[

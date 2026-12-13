@@ -158,7 +158,7 @@ pub(crate) fn verify_commit_seal_sig(
         None => false,
     };
     let retired_key = hist_member.map(|hm| hm.signature_key.as_slice());
-    let is_ancestor_of_checkpoint = epoch_log::checkpoints_for_retired_key(
+    let is_ancestor_of_checkpoint = crate::policy::select_retired_key_checkpoints(
         epoch_chain,
         seal.epoch,
         &seal.author_id,

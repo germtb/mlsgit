@@ -98,7 +98,7 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
 
 // --- Status ---
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 struct StatusJson {
     initialized: bool,
     group_id: Option<String>,
@@ -118,149 +118,79 @@ struct StatusJson {
 /// Show local mlsgit membership, epoch, keychain state, and next steps.
 pub fn status(root: &Path, json: bool) -> anyhow::Result<()> {
     let paths = MlsGitPaths::new(root);
-    if !paths.config_toml().exists() {
-        if json {
-            println!(
-                "{}",
-                serde_json::to_string(&StatusJson {
-                    initialized: false,
-                    group_id: None,
-                    genesis_oid: None,
-                    status: "uninitialized",
-                    member_id: None,
-                    name: None,
-                    fingerprint: None,
-                    epoch: None,
-                    epoch_authenticator: None,
-                    repo_epoch: None,
-                    members: None,
-                })?
-            );
+    let mut s = StatusJson { status: "uninitialized", ..Default::default() };
+    if paths.config_toml().exists() {
+        let config = RepoConfig::read(&paths.config_toml())?;
+        s.initialized = true;
+        s.group_id = Some(config.group_id.clone());
+        s.genesis_oid = (!config.genesis_oid.is_empty()).then_some(config.genesis_oid.clone());
+        s.repo_epoch = Some(crate::filter::latest_repo_epoch(&paths));
+        if !paths.identity_toml().exists() {
+            s.status = "not_member";
         } else {
-            println!("Not an mlsgit repository (run `mlsgit init --name <name>` to initialize).");
-        }
-        return Ok(());
-    }
-    let config = RepoConfig::read(&paths.config_toml())?;
-    let repo_latest = crate::filter::latest_repo_epoch(&paths);
-    let genesis_opt = (!config.genesis_oid.is_empty()).then_some(config.genesis_oid.clone());
-
-    if !paths.identity_toml().exists() {
-        if json {
-            println!(
-                "{}",
-                serde_json::to_string(&StatusJson {
-                    initialized: true,
-                    group_id: Some(config.group_id),
-                    genesis_oid: genesis_opt,
-                    status: "not_member",
-                    member_id: None,
-                    name: None,
-                    fingerprint: None,
-                    epoch: None,
-                    epoch_authenticator: None,
-                    repo_epoch: Some(repo_latest),
-                    members: None,
-                })?
+            let identity = LocalIdentity::read(&paths.identity_toml())?;
+            s.member_id = Some(identity.member_id.clone());
+            s.name = Some(identity.name.clone());
+            s.fingerprint = Some(
+                identity
+                    .public_key_bytes()
+                    .map(|b| crate::crypto::short_fingerprint(&b))
+                    .unwrap_or_else(|_| "unknown".to_string()),
             );
-        } else {
-            println!("Group ID: {}", config.group_id);
-            println!("Status:   not a member on this machine");
-            println!("  Next:   run `mlsgit join --name <your-name>` to request access");
-        }
-        return Ok(());
-    }
-    let identity = LocalIdentity::read(&paths.identity_toml())?;
-    let pk_fp = identity
-        .public_key_bytes()
-        .map(|b| crate::crypto::short_fingerprint(&b))
-        .unwrap_or_else(|_| "unknown".to_string());
-
-    let early_status = if identity.group_id.is_empty() {
-        Some("pending")
-    } else if identity.evicted_at_epoch.is_some() {
-        Some("removed")
-    } else if !paths.gpg_wrapper().exists() {
-        Some("detached")
-    } else {
-        None
-    };
-
-    if let Some(st) = early_status {
-        if json {
-            println!(
-                "{}",
-                serde_json::to_string(&StatusJson {
-                    initialized: true,
-                    group_id: Some(config.group_id),
-                    genesis_oid: genesis_opt,
-                    status: st,
-                    member_id: Some(identity.member_id),
-                    name: Some(identity.name),
-                    fingerprint: Some(pk_fp),
-                    epoch: identity.evicted_at_epoch,
-                    epoch_authenticator: None,
-                    repo_epoch: Some(repo_latest),
-                    members: None,
-                })?
-            );
-        } else {
-            println!("Group ID: {}", config.group_id);
-            println!("Member:   {} ({})", identity.name, identity.member_id);
-            println!("Key fp:   {}", pk_fp);
-            match st {
-                "pending" => {
-                    println!("Status:   pending join (KeyPackage published on welcome/{})", identity.member_id);
-                    println!("  Next:   push welcome/{} and ask a member to run `mlsgit welcome {}`, then run `mlsgit join`", identity.member_id, identity.member_id);
-                }
-                "removed" => println!("Status:   REMOVED from group at epoch {}", identity.evicted_at_epoch.unwrap_or(0)),
-                _ => {
-                    println!("Status:   detached clone (local MLS keys exist on this machine)");
-                    println!("  Next:   run `mlsgit attach` to enable encryption and decrypt files");
-                }
+            if identity.group_id.is_empty() {
+                s.status = "pending";
+            } else if let Some(ev) = identity.evicted_at_epoch {
+                s.status = "removed";
+                s.epoch = Some(ev);
+            } else if !paths.gpg_wrapper().exists() {
+                s.status = "detached";
+            } else {
+                let sk = keychain::resolve_storage_key(&identity)?;
+                let gid = config.group_id_bytes()?;
+                let provider = SqliteProvider::open(&paths.mls_sqlite(), &sk)?;
+                let group = mls::load_group(&provider, &gid)?;
+                s.status = "active";
+                s.epoch = Some(group.epoch().as_u64());
+                s.epoch_authenticator = Some(crate::crypto::hex_encode(&mls::tree_hash(&group)));
+                s.members = Some(mls::roster(&group)?.len());
             }
         }
+    }
+    if json {
+        println!("{}", serde_json::to_string(&s)?);
         return Ok(());
     }
-
-    let sk = keychain::resolve_storage_key(&identity)?;
-    let gid = config.group_id_bytes()?;
-    let provider = SqliteProvider::open(&paths.mls_sqlite(), &sk)?;
-    let group = mls::load_group(&provider, &gid)?;
-    let local_ep = group.epoch().as_u64();
-    let members = mls::roster(&group)?.len();
-    let auth_hex = crate::crypto::hex_encode(&mls::tree_hash(&group));
-    let genesis_opt = (!config.genesis_oid.is_empty()).then_some(config.genesis_oid.clone());
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string(&StatusJson {
-                initialized: true,
-                group_id: Some(config.group_id),
-                genesis_oid: genesis_opt,
-                status: "active",
-                member_id: Some(identity.member_id),
-                name: Some(identity.name),
-                fingerprint: Some(pk_fp),
-                epoch: Some(local_ep),
-                epoch_authenticator: Some(auth_hex),
-                repo_epoch: Some(repo_latest),
-                members: Some(members),
-            })?
-        );
-    } else {
-        println!("Group ID:  {}", config.group_id);
-        if let Some(ref g) = genesis_opt {
-            println!("Genesis:   {}", g);
+    match s.status {
+        "uninitialized" => println!("Not an mlsgit repository (run `mlsgit init --name <name>` to initialize)."),
+        "not_member" => {
+            println!("Group ID: {}", s.group_id.as_deref().unwrap_or(""));
+            println!("Status:   not a member on this machine\n  Next:   run `mlsgit join --name <your-name>` to request access");
         }
-        println!("Member:    {} ({})", identity.name, identity.member_id);
-        println!("Key fp:    {}", pk_fp);
-        println!("Status:    active (OS Keychain)");
-        println!("Epoch:     {} (repo on disk: {})", local_ep, repo_latest);
-        println!("Auth hash: {}", &auth_hex[..32.min(auth_hex.len())]);
-        println!("Members:   {}", members);
-        if repo_latest > local_ep {
-            println!("  Next:    run `mlsgit sync` (or `git pull`) to apply newer epochs");
+        "active" => {
+            println!("Group ID:  {}", s.group_id.as_deref().unwrap_or(""));
+            if let Some(ref g) = s.genesis_oid { println!("Genesis:   {}", g); }
+            println!("Member:    {} ({})", s.name.as_deref().unwrap_or(""), s.member_id.as_deref().unwrap_or(""));
+            println!("Key fp:    {}", s.fingerprint.as_deref().unwrap_or(""));
+            println!("Status:    active (OS Keychain)");
+            let (ep, rep) = (s.epoch.unwrap_or(0), s.repo_epoch.unwrap_or(0));
+            println!("Epoch:     {} (repo on disk: {})", ep, rep);
+            let auth = s.epoch_authenticator.as_deref().unwrap_or("");
+            println!("Auth hash: {}", &auth[..32.min(auth.len())]);
+            println!("Members:   {}", s.members.unwrap_or(0));
+            if rep > ep {
+                println!("  Next:    run `mlsgit sync` (or `git pull`) to apply newer epochs");
+            }
+        }
+        st => {
+            let mid = s.member_id.as_deref().unwrap_or("");
+            println!("Group ID: {}", s.group_id.as_deref().unwrap_or(""));
+            println!("Member:   {} ({})", s.name.as_deref().unwrap_or(""), mid);
+            println!("Key fp:   {}", s.fingerprint.as_deref().unwrap_or(""));
+            match st {
+                "pending" => println!("Status:   pending join (KeyPackage on welcome/{mid})\n  Next:   push welcome/{mid}, ask a member to run `mlsgit welcome {mid}`, then run `mlsgit join`"),
+                "removed" => println!("Status:   REMOVED from group at epoch {}", s.epoch.unwrap_or(0)),
+                _ => println!("Status:   detached clone (local MLS keys exist)\n  Next:   run `mlsgit attach`"),
+            }
         }
     }
     Ok(())
@@ -325,19 +255,6 @@ pub struct UnboxedMessage {
     pub plaintext: Option<String>,
     #[serde(skip)]
     pub raw_plaintext: Vec<u8>,
-}
-
-pub fn validate_box_envelope(bytes: &[u8], expected_group_id: &str) -> anyhow::Result<()> {
-    validate_box_envelope_for_sender(bytes, expected_group_id, None)
-}
-
-pub fn validate_box_envelope_for_sender(
-    bytes: &[u8],
-    expected_group_id: &str,
-    expected_sender_id: Option<&str>,
-) -> anyhow::Result<()> {
-    box_env::validate_structure(bytes, PROTOCOL_VERSION, expected_group_id, expected_sender_id)
-        .map(|_| ())
 }
 
 pub fn box_message(root: &Path, context: &str, plaintext: &[u8]) -> anyhow::Result<String> {

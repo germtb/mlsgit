@@ -69,25 +69,16 @@ inductive protocol.UnboxAuth where
 | HistoricalRetiredKey : protocol.UnboxAuth
 
 /-- [mlsgit_tcb::protocol::LadderRungData]
-    Source: 'tcb/src/protocol.rs', lines 164:0-171:1
+    Source: 'tcb/src/protocol.rs', lines 163:0-168:1
     Visibility: public -/
 structure protocol.LadderRungData where
   decrypt_ok : Bool
-  heal_ok : Bool
   has_commitment : Bool
   computed_commitment : Array Std.U8 32#usize
-  heal_commitment : Array Std.U8 32#usize
   expected_commitment : Array Std.U8 32#usize
 
-/-- [mlsgit_tcb::protocol::HealCandidate]
-    Source: 'tcb/src/protocol.rs', lines 219:0-222:1
-    Visibility: public -/
-structure protocol.HealCandidate where
-  epoch : Std.U64
-  commitment : Array Std.U8 32#usize
-
 /-- [mlsgit_tcb::protocol::CheckpointCheck]
-    Source: 'tcb/src/protocol.rs', lines 268:0-272:1
+    Source: 'tcb/src/protocol.rs', lines 237:0-241:1
     Visibility: public -/
 structure protocol.CheckpointCheck where
   epoch : Std.U64

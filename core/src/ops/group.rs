@@ -55,7 +55,6 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
         None,
         None,
         None,
-        None,
     )?;
     config.write(&paths.config_toml())?;
 
@@ -72,7 +71,6 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
     }
     .write(&paths.identity_toml())?;
     paths.pin_local_group_id(&config.group_id)?;
-    epoch_log::save_local_secret(&paths, &storage_key, &group_id, epoch, &epoch_secret);
 
     std::fs::write(
         paths.root_gitattributes(),
@@ -380,14 +378,13 @@ fn join_phase2(
         Err(err) => {
             drop(group);
             drop(provider);
-            let _ = std::fs::copy(&db_bak, paths.mls_sqlite());
+            let _ = epoch_log::atomic_copy_0600(&db_bak, &paths.mls_sqlite());
             let _ = std::fs::remove_file(&db_bak);
             return Err(err);
         }
     };
     let _ = std::fs::remove_file(&db_bak);
-    epoch_log::save_archive_secrets(paths, &storage_key, &config_gid, &welcome_archive);
-    epoch_log::save_archive_secrets(paths, &storage_key, &config_gid, &full_archive);
+    let _ = (&welcome_archive, &full_archive);
 
     let epoch = group.epoch().as_u64();
     let member_count = mls::roster(&group)?.len();

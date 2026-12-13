@@ -17,11 +17,11 @@ use openmls::prelude::MlsGroup;
 use openmls_basic_credential::SignatureKeyPair;
 
 use crate::archive::{
-    compute_secret_commitment, hash_meta_bytes, unwrap_heal_keys, unwrap_prev_epoch_secret,
-    wrap_heal_keys, ArchivedMember, EpochKeyArchive, EpochMeta,
+    compute_secret_commitment, hash_meta_bytes, unwrap_prev_epoch_secret, ArchivedMember,
+    EpochKeyArchive, EpochMeta,
 };
 use crate::config::{LocalIdentity, PROTOCOL_VERSION};
-use crate::crypto::{aead_decrypt, aead_encrypt, verify_ed25519, write_len_prefixed, NONCE_SIZE};
+use crate::crypto::verify_ed25519;
 use crate::git;
 use crate::keychain::StorageKey;
 use crate::mls::{self, SqliteProvider};
@@ -103,7 +103,6 @@ pub fn write_epoch_commit(
     commit_mls: Option<&[u8]>,
     welcome_mls: Option<&[u8]>,
     prev_key_enc: Option<&[u8]>,
-    heal_keys_enc: Option<&[u8]>,
 ) -> anyhow::Result<String> {
     let mut tree_lines = vec![format!(
         "100644 blob {}\tepoch_meta.json",
@@ -113,7 +112,6 @@ pub fn write_epoch_commit(
         ("commit.mls", commit_mls),
         ("welcome.mls", welcome_mls),
         ("prev_key.enc", prev_key_enc),
-        ("heal_keys.enc", heal_keys_enc),
     ] {
         if let Some(bytes) = data {
             tree_lines.push(format!("100644 blob {}\t{}", git::hash_object_write(root, bytes)?, name));
@@ -153,7 +151,6 @@ pub fn build_and_write_epoch_commit(
     commit_mls: Option<&[u8]>,
     welcome_mls: Option<(&str, &[u8])>,
     prev_key_enc: Option<&[u8]>,
-    heal_keys_enc: Option<&[u8]>,
 ) -> anyhow::Result<String> {
     let prev_meta_hash = match parent_oid {
         Some(p) => hash_meta_bytes(&git::show_rev_blob(root, p, "epoch_meta.json")?),
@@ -184,10 +181,9 @@ pub fn build_and_write_epoch_commit(
         commit_mls.unwrap_or(&[]),
         welcome_bytes.unwrap_or(&[]),
         prev_key_enc.unwrap_or(&[]),
-        heal_keys_enc.unwrap_or(&[]),
     );
     meta.sig = mls::sign_bytes(keys, &payload)?;
-    write_epoch_commit(root, parent_oid, &meta, commit_mls, welcome_bytes, prev_key_enc, heal_keys_enc)
+    write_epoch_commit(root, parent_oid, &meta, commit_mls, welcome_bytes, prev_key_enc)
 }
 
 /// Walk and cryptographically verify the linear control-plane chain `C_0 .. C_E` at `tip_rev`
@@ -216,7 +212,7 @@ pub fn verify_epoch_chain(
             git::is_regular_file_mode(&mode)
                 && matches!(
                     path.as_str(),
-                    "epoch_meta.json" | "commit.mls" | "welcome.mls" | "prev_key.enc" | "heal_keys.enc"
+                    "epoch_meta.json" | "commit.mls" | "welcome.mls" | "prev_key.enc"
                 )
         });
         let meta_raw = git::show_rev_blob(root, oid, "epoch_meta.json")?;
@@ -266,7 +262,6 @@ pub fn verify_epoch_chain(
         };
         let prev_key_enc = if idx == 0 { Vec::new() } else { git::show_rev_blob(root, oid, "prev_key.enc")? };
         let welcome_mls = git::show_rev_blob(root, oid, "welcome.mls").unwrap_or_default();
-        let heal_keys_enc = git::show_rev_blob(root, oid, "heal_keys.enc").unwrap_or_default();
 
         let parents = if idx == 0 { Vec::new() } else { git::commit_parents(root, oid)? };
         let (has_single_parent, parent_oid_hash) = if parents.len() == 1 {
@@ -286,7 +281,6 @@ pub fn verify_epoch_chain(
             &commit_mls,
             &welcome_mls,
             &prev_key_enc,
-            &heal_keys_enc,
         );
         let sig_valid = match &signer_key {
             Some(sk) => verify_ed25519(sk, &payload, &meta.sig)?,
@@ -347,68 +341,11 @@ pub fn verify_epoch_signed_by_key(
     let commit_mls = if epoch == 0 { Vec::new() } else { git::show_rev_blob(root, oid, "commit.mls")? };
     let prev_key_enc = if epoch == 0 { Vec::new() } else { git::show_rev_blob(root, oid, "prev_key.enc")? };
     let welcome_mls = git::show_rev_blob(root, oid, "welcome.mls").unwrap_or_default();
-    let heal_keys_enc = git::show_rev_blob(root, oid, "heal_keys.enc").unwrap_or_default();
-    let payload = meta.signing_payload_for_blobs(group_id, &commit_mls, &welcome_mls, &prev_key_enc, &heal_keys_enc);
+    let payload = meta.signing_payload_for_blobs(group_id, &commit_mls, &welcome_mls, &prev_key_enc);
     verify_ed25519(sender_sig_key, &payload, &meta.sig)
 }
 
-// --- Encrypted local historical-secret cache (`~/.mlsgit/groups/<gid>/secrets_cache.enc`, 0600) ---
-
-fn secrets_cache_aad(group_id: &[u8]) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(32 + group_id.len());
-    aad.extend_from_slice(b"mlsgit-secrets-cache-v1");
-    write_len_prefixed(&mut aad, group_id);
-    aad
-}
-
-fn derive_secrets_cache_key(sk: &StorageKey, group_id: &[u8]) -> [u8; 32] {
-    let hk = hkdf::Hkdf::<sha2::Sha256>::new(Some(b"mlsgit-secrets-cache-kdf-v1"), &sk[..]);
-    let mut out = [0u8; 32];
-    hk.expand(group_id, &mut out).expect("32-byte HKDF output");
-    out
-}
-
-fn load_local_secrets(paths: &MlsGitPaths, sk: &StorageKey, gid: &[u8]) -> BTreeMap<u64, Vec<u8>> {
-    let Ok(raw) = std::fs::read(paths.secrets_cache()) else { return BTreeMap::new() };
-    if raw.len() < NONCE_SIZE + 16 { return BTreeMap::new(); }
-    let (nonce, ct) = raw.split_at(NONCE_SIZE);
-    let key = derive_secrets_cache_key(sk, gid);
-    aead_decrypt(&key, nonce, ct, &secrets_cache_aad(gid))
-        .ok()
-        .and_then(|pt| serde_json::from_slice(&pt).ok())
-        .unwrap_or_default()
-}
-
-fn write_local_secrets(paths: &MlsGitPaths, sk: &StorageKey, gid: &[u8], map: &BTreeMap<u64, Vec<u8>>) {
-    let key = derive_secrets_cache_key(sk, gid);
-    let Ok(pt) = serde_json::to_vec(map) else { return };
-    let Ok((nonce, ct)) = aead_encrypt(&key, &pt, &secrets_cache_aad(gid)) else { return };
-    let mut out = Vec::with_capacity(nonce.len() + ct.len());
-    out.extend_from_slice(&nonce);
-    out.extend_from_slice(&ct);
-    let _ = crate::paths::write_file_0600(&paths.secrets_cache(), &out);
-}
-
-pub fn save_local_secret(paths: &MlsGitPaths, sk: &StorageKey, gid: &[u8], ep: u64, secret: &[u8]) {
-    let mut map = load_local_secrets(paths, sk, gid);
-    if map.get(&ep).is_some_and(|v| v.as_slice() == secret) { return; }
-    map.insert(ep, secret.to_vec());
-    write_local_secrets(paths, sk, gid, &map);
-}
-
-pub fn save_archive_secrets(paths: &MlsGitPaths, sk: &StorageKey, gid: &[u8], archive: &EpochKeyArchive) {
-    let mut map = load_local_secrets(paths, sk, gid);
-    let mut changed = false;
-    for (ep, secret) in archive.iter_secrets() {
-        if !secret.is_empty() && map.get(&ep).is_none_or(|v| v.as_slice() != secret) {
-            map.insert(ep, secret.to_vec());
-            changed = true;
-        }
-    }
-    if changed { write_local_secrets(paths, sk, gid, &map); }
-}
-
-// --- Verifiable, Self-Healing Backward Key Ladder (`prev_key.enc` + `heal_keys.enc`) ---
+// --- Verifiable Backward Key Ladder (`prev_key.enc`) ---
 
 pub fn unwrap_key_ladder_counted(
     root: &Path,
@@ -417,8 +354,6 @@ pub fn unwrap_key_ladder_counted(
     live_secret: Vec<u8>,
     group_id: &[u8],
 ) -> anyhow::Result<(EpochKeyArchive, usize)> {
-    // Pass-8 Bug #3 fix: explicit bounds check so a malicious Welcome with epoch >= chain.len()
-    // returns an error cleanly instead of panicking on `chain[e]`!
     if (local_epoch as usize) >= chain.len() {
         anyhow::bail!(
             "MLS epoch {} exceeds refs/mlsgit/epoch chain length {}",
@@ -431,26 +366,12 @@ pub fn unwrap_key_ladder_counted(
         archive.insert_roster(m.epoch, m.roster.clone());
     }
     let mut cur_secret = live_secret;
-    let mut heal_candidates: Vec<(crate::protocol::HealCandidate, Vec<u8>)> = Vec::new();
     let mut rungs = Vec::with_capacity(local_epoch as usize);
     let mut candidates = Vec::with_capacity(local_epoch as usize);
 
     for e in (1..=local_epoch as usize).rev() {
         let (oid_e, meta_e) = &chain[e];
         let (_, meta_prev) = &chain[e - 1];
-        // Collect all decrypted `heal_keys.enc` entries; Lean-verified `select_verified_heal`
-        // guarantees garbage entries can NEVER shadow an honest commitment-matching secret!
-        if let Ok(blob) = git::show_rev_blob(root, oid_e, "heal_keys.enc") {
-            if let Ok(map) = unwrap_heal_keys(&blob, group_id, meta_e.epoch, &cur_secret) {
-                for (hep, hsec) in map {
-                    let hc = crate::protocol::HealCandidate {
-                        epoch: hep,
-                        commitment: to_arr_32(&compute_secret_commitment(&hsec, group_id, hep)),
-                    };
-                    heal_candidates.push((hc, hsec));
-                }
-            }
-        }
         let unwrapped = git::show_rev_blob(root, oid_e, "prev_key.enc").ok().and_then(|blob| {
             unwrap_prev_epoch_secret(&blob, group_id, meta_e.epoch, &meta_prev.epoch_authenticator, &cur_secret).ok()
         });
@@ -460,28 +381,14 @@ pub fn unwrap_key_ladder_counted(
             Some(s) => (true, to_arr_32(&compute_secret_commitment(s, group_id, meta_prev.epoch))),
             None => (false, [0u8; 32]),
         };
-        let hc_meta: Vec<crate::protocol::HealCandidate> =
-            heal_candidates.iter().map(|(c, _)| *c).collect();
-        let healed_cand = crate::protocol::select_verified_heal(
-            &hc_meta,
-            meta_prev.epoch,
-            &expected_commitment,
-        )
-        .map(|idx| heal_candidates[idx].1.clone());
-        let (heal_ok, heal_commitment) = match &healed_cand {
-            Some(s) => (true, to_arr_32(&compute_secret_commitment(s, group_id, meta_prev.epoch))),
-            None => (false, [0u8; 32]),
-        };
         let chosen = if decrypt_ok && (!has_commitment || computed_commitment == expected_commitment) {
             unwrapped
-        } else if heal_ok && (!has_commitment || heal_commitment == expected_commitment) {
-            healed_cand
         } else {
             None
         };
         if let Some(ref s) = chosen { cur_secret = s.clone(); }
         rungs.push(crate::protocol::LadderRungData {
-            decrypt_ok, heal_ok, has_commitment, computed_commitment, heal_commitment, expected_commitment,
+            decrypt_ok, has_commitment, computed_commitment, expected_commitment,
         });
         candidates.push((meta_prev.epoch, chosen));
     }
@@ -498,59 +405,6 @@ pub fn unwrap_key_ladder_counted(
         );
     }
     Ok((archive, accepted))
-}
-
-pub fn build_heal_keys_if_needed(
-    root: &Path,
-    paths: &MlsGitPaths,
-    sk: &StorageKey,
-    group_id: &[u8],
-    genesis: Option<&str>,
-    old_epoch: u64,
-    old_secret: &[u8],
-    new_epoch: u64,
-    new_secret: &[u8],
-) -> anyhow::Result<Option<Vec<u8>>> {
-    if old_epoch == 0 { return Ok(None); }
-    let Some(tip) = latest_epoch_ref(root) else { return Ok(None) };
-    let chain = verify_epoch_chain(root, &tip, group_id, genesis)?;
-    let (ladder_archive, accepted) = unwrap_key_ladder_counted(root, &chain, old_epoch, old_secret.to_vec(), group_id)?;
-    if accepted as u64 == old_epoch { return Ok(None); }
-    let cached = load_local_secrets(paths, sk, group_id);
-    let mut to_heal = BTreeMap::new();
-    for ep in 0..old_epoch {
-        if ladder_archive.get(ep).is_none() {
-            if let Some(sec) = cached.get(&ep) {
-                if chain.get(ep as usize).is_some_and(|(_, m)| compute_secret_commitment(sec, group_id, ep) == m.secret_commitment) {
-                    to_heal.insert(ep, sec.clone());
-                }
-            }
-        }
-    }
-    if to_heal.is_empty() { return Ok(None); }
-    eprintln!("mlsgit: automatically healing {} poisoned epoch secret(s) in heal_keys.enc at epoch {}", to_heal.len(), new_epoch);
-    Ok(Some(wrap_heal_keys(group_id, new_epoch, new_secret, &to_heal)?))
-}
-
-pub fn unwrap_key_ladder(
-    root: &Path,
-    paths: &MlsGitPaths,
-    sk: &StorageKey,
-    chain: &[(String, EpochMeta)],
-    local_epoch: u64,
-    live_secret: Vec<u8>,
-    group_id: &[u8],
-) -> anyhow::Result<EpochKeyArchive> {
-    let (mut archive, _) = unwrap_key_ladder_counted(root, chain, local_epoch, live_secret, group_id)?;
-    for (ep, sec) in load_local_secrets(paths, sk, group_id) {
-        if ep <= local_epoch && archive.get(ep).is_none()
-            && chain.get(ep as usize).is_some_and(|(_, m)| compute_secret_commitment(&sec, group_id, ep) == m.secret_commitment)
-        {
-            archive.insert(ep, sec);
-        }
-    }
-    save_archive_secrets(paths, sk, group_id, &archive);
-    Ok(archive)
 }
 
 pub fn sync_and_resolve_archive(
@@ -575,9 +429,6 @@ pub fn sync_and_resolve_archive(
     if tip_epoch < cur {
         anyhow::bail!("epoch rollback detected: remote epoch {}, local epoch {}", tip_epoch, cur);
     }
-    if let Ok(cur_sec) = mls::export_epoch_secret(provider, group) {
-        save_local_secret(paths, sk, group_id, cur, &cur_sec);
-    }
 
     let check_live = |group: &MlsGroup, meta: &EpochMeta, sec: &[u8]| -> anyhow::Result<()> {
         let mut live_roster = crate::ops::snapshot_roster(group)?;
@@ -599,7 +450,6 @@ pub fn sync_and_resolve_archive(
         mls::process_commit(provider, group, &commit_bytes)?;
         let stepped_sec = mls::export_epoch_secret(provider, group)?;
         check_live(group, meta, &stepped_sec)?;
-        save_local_secret(paths, sk, group_id, meta.epoch, &stepped_sec);
     }
 
     let local_epoch = group.epoch().as_u64();
@@ -609,13 +459,14 @@ pub fn sync_and_resolve_archive(
     let live_secret = mls::export_epoch_secret(provider, group)?;
     check_live(group, local_meta, &live_secret)?;
     let _ = git::git_run(root, &["update-ref", EPOCH_REF, local_oid]);
-    let archive = unwrap_key_ladder(root, paths, sk, &chain, local_epoch, live_secret, group_id)?;
+    let (archive, _) = unwrap_key_ladder_counted(root, &chain, local_epoch, live_secret, group_id)?;
+    let _ = (paths, sk);
     Ok((archive, tip_epoch))
 }
 
 fn evicted_archive(
     paths: &MlsGitPaths,
-    sk: &StorageKey,
+    _sk: &StorageKey,
     provider: &SqliteProvider,
     group: &MlsGroup,
     group_id: &[u8],
@@ -624,7 +475,8 @@ fn evicted_archive(
     let tip = latest_epoch_ref(&paths.root).ok_or_else(|| anyhow::anyhow!("missing refs/mlsgit/epoch"))?;
     let chain = verify_epoch_chain(&paths.root, &tip, group_id, genesis)?;
     let secret = mls::export_epoch_secret(provider, group)?;
-    unwrap_key_ladder(&paths.root, paths, sk, &chain, group.epoch().as_u64(), secret, group_id)
+    let (archive, _) = unwrap_key_ladder_counted(&paths.root, &chain, group.epoch().as_u64(), secret, group_id)?;
+    Ok(archive)
 }
 
 /// Crash- and network-partition-atomic recovery (caller MUST hold `sync.lock`):
@@ -1041,25 +893,6 @@ pub fn snapshot_checkpoints(
             }
             Some(canonical_ref)
         },
-    )
-}
-
-/// Return signed checkpoint OIDs recorded at the EXACT FIRST epoch where `(author_id, retired_sig_key)`
-/// left the live roster (delegates to pure `policy::select_retired_key_checkpoints`, scoping
-/// `refs/heads/main`/`master` strictly to its own checkpoint — Break-3 defense!).
-pub fn checkpoints_for_retired_key(
-    chain: &[(String, EpochMeta)],
-    target_epoch: u64,
-    author_id: &str,
-    retired_sig_key: Option<&[u8]>,
-    target_ref: Option<&str>,
-) -> Vec<String> {
-    crate::policy::select_retired_key_checkpoints(
-        chain,
-        target_epoch,
-        author_id,
-        retired_sig_key,
-        target_ref,
     )
 }
 

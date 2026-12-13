@@ -116,12 +116,11 @@ rule Honest_Genesis_And_DualKey_PCS_E1:
  *    Publishes `prev_key.enc`, `heal_keys.enc`, AND Post-Removal Encrypted Data!
  * ========================================================================= */
 
-rule Honest_E2_Remove_And_Heal:
+rule Honest_E2_Remove_And_Welcome:
     let
         pkA_new    = pk(~skA_new)
         sc2        = scommit(~s2, gid, ~e2)
         pk2        = senc(<'prev_key', gid, ~e2, auth1, s1>, h(<'kdf_prev', ~s2, gid, ~e2>))
-        heal2      = senc(<'heal_key', gid, ~e2, e0, s0>, h(<'kdf_heal', ~s2, gid, ~e2>))
         ct_e2      = senc(<'e2_file', gid, ~e2, ~secret_e2>, h(<'data', ~s2, gid>))
         // NON-TAUTOLOGICAL Welcome & MLSE2 locked-disk SQLite putting `~s2` on the wire!
         welcome_ct = senc(<'mls_welcome', gid, ~e2, ~s2>, ~k_j_hpke)
@@ -139,11 +138,10 @@ rule Honest_E2_Remove_And_Heal:
   --[ PostRemovalSecret(gid, ~e2, ~s2, $J)
     , PostRemovalPayload(gid, ~e2, ~secret_e2, $J)
     , RemovedMember(gid, $B, ~e2)
-    , PublishedHeal(gid, ~e2, e0, s0)
     , HonestCommit(gid, ~e2, $A, pkA_new, c2_oid) ]->
     [ !LiveSecret(gid, ~e2, ~s2, $A, pkA_new)
     , !KeychainKey(gid, $A, ~k_kc)
-    , Out(<~e2, ~auth2, meta2, sig2, pk2, heal2>)
+    , Out(<~e2, ~auth2, meta2, sig2, pk2>)
     , Out(<ct_e2, welcome_gi, gi_sig, welcome_ct, db_ct, c2_oid, c2_sig>) ]
 
 rule Compromise_Keychain:
@@ -217,24 +215,6 @@ rule Sync_Verify_And_Unwrap_Prev_Key:
     , AcceptedArchiveSecret(gid, e1, $A, pkA, s_unwrapped) ]->
     [ ]
 
-// 4d. Verifiable Self-Healing `heal_keys.enc` Unwrap Against Signed `refs/mlsgit/epoch` Chain (ZERO oracle!)
-rule Sync_Verify_And_Unwrap_Heal_Key:
-    let
-        meta0       = <'m0', gid, e0, auth0, sc0, pk0, pkB0>
-        meta1       = <'m1', gid, e1, h_m0, auth1, sc1, pk1_s, pkB1, cp1>
-        meta2       = <'m2', gid, e2, h_m1, auth2, sc2, pkA, $A, cp2>
-        k_heal      = h(<'kdf_heal', s2, gid, e2>)
-        heal_key_ct = senc(<'heal_key', gid, e2, e0, s_healed>, k_heal)
-    in
-    [ !LiveSecret(gid, e2, s2, $A, pkA)
-    , In(<meta0, meta1, meta2, sig2, heal_key_ct>) ]
-  --[ Eq(verify(sig2, meta2, pkA), true)
-    , Eq(h_m1, h(meta1))
-    , Eq(h_m0, h(meta0))
-    , Eq(scommit(s_healed, gid, e0), sc0)
-    , AcceptedArchiveSecret(gid, e0, $A, pkA, s_healed) ]->
-    [ ]
-
 // 4f. Verify Post-PCS E1 & Post-Removal E2 Data Commits (ONLY accepts active rotated `pkA_new`!)
 rule Verify_PostPCS_Commit_E1:
     [ !ActiveE1Signer(gid, e1, $A, pkA_new)
@@ -283,13 +263,12 @@ lemma exec_pcs_and_box:
         DualKeyPCSUpdate(gid, e1, A, pk_old, pk_new) @ #i1
       & VerifiedBox(gid, e1, ctx, A, pk_new, b1, b2, ct2) @ #i2"
 
-// Witness 2: Dual-key PCS + E2 removal + Welcome + locked-disk SQLite + `heal_keys.enc` is reachable!
-lemma exec_e2_removal_and_heal:
+// Witness 2: Dual-key PCS + E2 removal + Welcome + locked-disk SQLite is reachable!
+lemma exec_e2_removal_and_welcome:
     exists-trace
-    "Ex gid e0 e1 e2 A B J pk_old pk_new s0 payload #i1 #i2.
+    "Ex gid e1 e2 A B J pk_old pk_new payload #i1 #i2.
         DualKeyPCSUpdate(gid, e1, A, pk_old, pk_new) @ #i1
       & RemovedMember(gid, B, e2) @ #i2
-      & PublishedHeal(gid, e2, e0, s0) @ #i2
       & PostRemovalPayload(gid, e2, payload, J) @ #i2
       & not (Ex #c. Compromised(A, pk_new) @ #c)
       & not (Ex #cj. CompromisedHpke(J) @ #cj)

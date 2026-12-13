@@ -460,25 +460,6 @@ pub fn self_update_with_new_signer(
     Ok((commit_bytes, group.epoch().as_u64(), new_pub))
 }
 
-/// Rotate caller's own HPKE leaf key (keeping signing key). Returns (commit_tls_bytes, new_epoch).
-pub fn self_update(
-    provider: &SqliteProvider,
-    group: &mut MlsGroup,
-    keys: &SignatureKeyPair,
-) -> anyhow::Result<(Vec<u8>, u64)> {
-    let (commit_out, _welcome, _group_info) = group
-        .self_update(provider, keys, LeafNodeParameters::default())
-        .map_err(|e| anyhow::anyhow!("MLS self_update failed: {}", e))?
-        .into_contents();
-    group
-        .merge_pending_commit(provider)
-        .map_err(|e| anyhow::anyhow!("MLS merge_pending_commit failed: {}", e))?;
-    let commit_bytes = commit_out
-        .to_bytes()
-        .map_err(|e| anyhow::anyhow!("failed to serialize Commit: {}", e))?;
-    Ok((commit_bytes, group.epoch().as_u64()))
-}
-
 /// Authenticated identity of the MLS member who signed the Welcome's GroupInfo.
 #[derive(Debug, Clone)]
 pub struct WelcomeSender {
@@ -706,7 +687,9 @@ mod tests {
             let bp = SqliteProvider::open(&bob_db, &bob_key).unwrap();
             let bk = load_signing_keys(&bp, &bob_pk).unwrap();
             let mut bg = load_group(&bp, &gid).unwrap();
-            self_update(&bp, &mut bg, &bk).unwrap()
+            let (c, ep, _new_pk) =
+                self_update_with_new_signer(&bp, &mut bg, &bk, &bob_cred).unwrap();
+            (c, ep)
         };
         assert_eq!(e2, 2);
         {

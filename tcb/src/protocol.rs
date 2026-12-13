@@ -157,30 +157,24 @@ pub fn verify_unbox_decision(
     Ok(UnboxAuth::HistoricalRetiredKey)
 }
 
-/// Outcome of attempting to unwrap a single backward `prev_key.enc` rung `E -> E-1`
-/// (with optional self-healing fallback from a later commit's `heal_keys.enc`), comparing REAL
-/// 32-byte `secret_commitment` arrays inside `tcb/`.
+/// Outcome of attempting to unwrap a single backward `prev_key.enc` rung `E -> E-1`,
+/// comparing REAL 32-byte `secret_commitment` arrays inside `tcb/`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LadderRungData {
     pub decrypt_ok: bool,
-    pub heal_ok: bool,
     pub has_commitment: bool,
     pub computed_commitment: [u8; 32],
-    pub heal_commitment: [u8; 32],
     pub expected_commitment: [u8; 32],
 }
 
-/// Pure non-bricking backward key-ladder decision supporting self-healing `heal_keys.enc` rungs
-/// verified against the immutable 32-byte `secret_commitment` inside `tcb/`.
+/// Pure non-bricking backward key-ladder decision verified against the immutable 32-byte `secret_commitment`.
 pub fn unwrap_ladder_decision(rungs: &[LadderRungData]) -> usize {
     let mut accepted: usize = 0;
     while accepted < rungs.len() {
         let r = &rungs[accepted];
         let prev_ok = r.decrypt_ok
             && (!r.has_commitment || bytes_eq_32(&r.computed_commitment, &r.expected_commitment));
-        let healed_ok = r.heal_ok
-            && (!r.has_commitment || bytes_eq_32(&r.heal_commitment, &r.expected_commitment));
-        if !prev_ok && !healed_ok {
+        if !prev_ok {
             break;
         }
         accepted += 1;
@@ -212,31 +206,6 @@ pub fn verify_join_decision(
         return Err(4);
     }
     Ok(())
-}
-
-/// Candidate historical secret from `heal_keys.enc` (epoch + precomputed 32-byte `secret_commitment`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HealCandidate {
-    pub epoch: u64,
-    pub commitment: [u8; 32],
-}
-
-/// Pure, Lean-verified anti-shadowing heal selector: returns the first candidate matching BOTH
-/// `target_epoch` AND actual 32-byte `expected_commitment` (garbage entries can NEVER shadow honest ones!).
-pub fn select_verified_heal(
-    candidates: &[HealCandidate],
-    target_epoch: u64,
-    expected_commitment: &[u8; 32],
-) -> Option<usize> {
-    let mut i: usize = 0;
-    while i < candidates.len() {
-        let c = &candidates[i];
-        if c.epoch == target_epoch && bytes_eq_32(&c.commitment, expected_commitment) {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
 }
 
 fn has_duplicate_after(member_id_hashes: &[[u8; 32]], i: usize) -> bool {
