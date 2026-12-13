@@ -606,7 +606,16 @@ pub fn recover_crashed_epoch_backup(
     paths: &MlsGitPaths,
     storage_key: &StorageKey,
     group_id: &[u8],
+    genesis: Option<&str>,
 ) {
+    // Pass-9 Bug #2 fix: if a prior `sync_locked` crashed mid-step leaving `mls.sqlite.sync.bak`,
+    // restore it FIRST before any new sync overwrites it!
+    let sync_bak = paths.state_dir().join("mls.sqlite.sync.bak");
+    if sync_bak.exists() {
+        let _ = std::fs::copy(&sync_bak, paths.mls_sqlite());
+        let _ = std::fs::remove_file(&sync_bak);
+    }
+
     let bak = paths.state_dir().join("mls.sqlite.bak");
     if !bak.exists() {
         return;
@@ -620,17 +629,22 @@ pub fn recover_crashed_epoch_backup(
         .and_then(|p| mls::load_group(&p, group_id))
         .map(|g| g.epoch().as_u64() > latest_epoch_number(&paths.root))
         .unwrap_or(true);
-    // Pass-7 Bug #1 fix: distinguish 3 states when `local_oid != remote_oid`:
-    //   1. `local_oid` is ancestor of `remote_oid` -> our push landed (safe to delete `.bak`).
-    //   2. `remote_oid` is ancestor of `local_oid` -> still offline/stale remote ref (KEEP `.bak` intact!).
-    //   3. Neither is ancestor of the other -> peer's sibling commit won CAS race (roll back!).
+    // Pass-9 Bug #1 fix: ONLY treat a divergent `remote_oid` as a winning CAS sibling if `remote_oid`
+    // ACTUALLY PASSES `verify_epoch_chain` (an unsigned/forged server ref can NEVER roll back local state!).
     let (lost_cas_race, still_indeterminate) = match (local_oid.as_deref(), remote_oid.as_deref()) {
         (Some(l), Some(r)) if l != r => {
             let local_in_remote =
                 git::git_run(&paths.root, &["merge-base", "--is-ancestor", l, r]).is_ok();
             let remote_in_local =
                 git::git_run(&paths.root, &["merge-base", "--is-ancestor", r, l]).is_ok();
-            (!local_in_remote && !remote_in_local, !local_in_remote && remote_in_local)
+            if local_in_remote {
+                (false, false)
+            } else if remote_in_local {
+                (false, true)
+            } else {
+                let remote_authentic = verify_epoch_chain(&paths.root, r, group_id, genesis).is_ok();
+                (remote_authentic, !remote_authentic)
+            }
         }
         (Some(_), None) => (false, true),
         _ => (false, false),
@@ -666,7 +680,7 @@ pub fn sync_locked(
 ) -> anyhow::Result<(SqliteProvider, MlsGroup, LocalIdentity, EpochKeyArchive)> {
     let lock_file = OpenOptions::new().create(true).read(true).write(true).open(paths.sync_lock())?;
     lock_file.lock()?;
-    recover_crashed_epoch_backup(paths, storage_key, group_id);
+    recover_crashed_epoch_backup(paths, storage_key, group_id, genesis);
 
     let mut identity = LocalIdentity::read(&paths.identity_toml())?;
     let sync_bak = paths.state_dir().join("mls.sqlite.sync.bak");

@@ -97,6 +97,27 @@ pub fn mlsgit_home_dir() -> PathBuf {
     PathBuf::from(".mlsgit-home")
 }
 
+/// Atomically create/write a sensitive file with `0600` owner-only permissions from birth
+/// (Unix `OpenOptionsExt::mode(0o600)` — eliminates pre-chmod umask race window!).
+pub fn write_file_0600(path: &Path, data: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let _ = std::fs::remove_file(path);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(data)?;
+    set_mode_0600(path);
+    Ok(())
+}
+
 /// Enforce `0600` owner-only permissions on sensitive local files (Unix).
 pub fn set_mode_0600(path: &Path) {
     #[cfg(unix)]

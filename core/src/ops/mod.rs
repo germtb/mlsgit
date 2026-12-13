@@ -147,7 +147,7 @@ where
         .open(paths.sync_lock())?;
     lock_file.lock()?;
     // Bug #3 fix: run crash recovery ONLY while holding exclusive `sync.lock`!
-    epoch_log::recover_crashed_epoch_backup(&paths, &storage_key, &group_id);
+    epoch_log::recover_crashed_epoch_backup(&paths, &storage_key, &group_id, genesis);
 
     let (old_epoch, parent_oid) = {
         let sync_bak = paths.state_dir().join("mls.sqlite.sync.bak");

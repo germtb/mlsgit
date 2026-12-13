@@ -320,8 +320,7 @@ pub fn merge_driver(
     }
     let tmp_guard = MergeTmpGuard([tmp_base.clone(), tmp_ours.clone(), tmp_theirs.clone()]);
     for (p, data) in [(&tmp_base, &base_pt), (&tmp_ours, &ours_pt), (&tmp_theirs, &theirs_pt)] {
-        std::fs::write(p, data)?;
-        crate::keychain::set_owner_only(p);
+        crate::paths::write_file_0600(p, data)?;
     }
 
     let output = Command::new("git")
