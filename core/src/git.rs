@@ -50,22 +50,41 @@ pub fn ls_index_all(root: &Path) -> anyhow::Result<Vec<String>> {
         .collect())
 }
 
-/// List `(mode, path)` entries in a commit or tree (`git ls-tree -r -z <rev>`).
-pub fn ls_tree_entries(root: &Path, rev: &str) -> anyhow::Result<Vec<(String, String)>> {
-    let out = git_run(root, &["ls-tree", "-r", "-z", rev])?;
+/// List `(mode, blob_oid, path)` entries in a commit or tree using STRICT UTF-8 (`git ls-tree -r -z`).
+/// Rejects any non-UTF-8 path bytes fail-closed (blocks lossy UTF-8 filename aliasing attacks!).
+pub fn ls_tree_entries_with_oid(root: &Path, rev: &str) -> anyhow::Result<Vec<(String, String, String)>> {
+    let raw = git_run_bytes(root, &["ls-tree", "-r", "-z", rev])?;
     let mut entries = Vec::new();
-    for rec in out.split('\0').filter(|s| !s.is_empty()) {
-        // Format: "<mode> <type> <oid>\t<path>"
-        let (meta, path) = rec
+    for rec in raw.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        let rec_str = std::str::from_utf8(rec)
+            .map_err(|_| anyhow::anyhow!("forbidden non-UTF-8 filename in git tree '{}'", rev))?;
+        let (meta, path) = rec_str
             .split_once('\t')
-            .ok_or_else(|| anyhow::anyhow!("malformed git ls-tree entry: {}", rec))?;
-        let mode = meta
-            .split_whitespace()
+            .ok_or_else(|| anyhow::anyhow!("malformed git ls-tree entry: {}", rec_str))?;
+        let mut parts = meta.split_whitespace();
+        let mode = parts
             .next()
-            .ok_or_else(|| anyhow::anyhow!("missing mode in git ls-tree entry: {}", rec))?;
-        entries.push((mode.to_string(), path.to_string()));
+            .ok_or_else(|| anyhow::anyhow!("missing mode in git ls-tree entry: {}", rec_str))?;
+        let _kind = parts.next();
+        let oid = parts
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("missing blob oid in git ls-tree entry: {}", rec_str))?;
+        entries.push((mode.to_string(), oid.to_string(), path.to_string()));
     }
     Ok(entries)
+}
+
+/// List `(mode, path)` entries in a commit or tree using strict UTF-8.
+pub fn ls_tree_entries(root: &Path, rev: &str) -> anyhow::Result<Vec<(String, String)>> {
+    Ok(ls_tree_entries_with_oid(root, rev)?
+        .into_iter()
+        .map(|(m, _, p)| (m, p))
+        .collect())
+}
+
+/// Read raw blob bytes directly by Git object OID (`git cat-file blob <oid>` — immune to path aliasing!).
+pub fn cat_file_blob(root: &Path, oid: &str) -> anyhow::Result<Vec<u8>> {
+    git_run_bytes(root, &["cat-file", "blob", oid])
 }
 
 /// True for regular Git file modes (`100644` non-executable, `100755` executable).

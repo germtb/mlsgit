@@ -590,7 +590,38 @@ pub fn log(root: &Path, args: &[String]) -> anyhow::Result<()> {
                     None => (git_author.to_string(), "<unable to decrypt: no local MLS state>".to_string(), ""),
                 }
             } else {
-                (git_author.to_string(), raw_msg.to_string(), "")
+                // Bug #4 fix: also verify `CommitSeal` on non-boxed commits (e.g. Git auto-merges or
+                // hostile server unsigned plaintext commits) so `mlsgit log` ALWAYS flags unsigned history!
+                let seal_ok = loaded.as_ref().is_some_and(|(ctx, _, chain, live_roster)| {
+                    git::cat_file_commit(root, sha)
+                        .ok()
+                        .and_then(|b| mlsgit_tcb::seal::parse_git_commit(&b).ok())
+                        .and_then(|p| {
+                            let a = p.gpgsig.as_deref()?;
+                            let s = mlsgit_tcb::seal::CommitSeal::from_pgp_armor(a).ok()?;
+                            super::integrity::verify_commit_seal_sig(
+                                root,
+                                sha,
+                                &ctx.group_id,
+                                &s,
+                                &p.unsigned_payload,
+                                chain,
+                                ctx.epoch,
+                                live_roster,
+                            )
+                            .ok()
+                        })
+                        .is_some()
+                });
+                if seal_ok {
+                    (git_author.to_string(), raw_msg.to_string(), "")
+                } else {
+                    (
+                        format!("{} [UNVERIFIED SEAL]", git_author),
+                        raw_msg.to_string(),
+                        "[UNVERIFIED SEAL] ",
+                    )
+                }
             };
 
         if oneline {

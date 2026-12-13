@@ -28,11 +28,13 @@ fn inspect_tree(
     tree_oid: &str,
     mode: TreeValidation<'_>,
 ) -> anyhow::Result<(String, usize)> {
-    let entries = git::ls_tree_entries(root, tree_oid)?;
+    // Bug #1 fix: strict UTF-8 tree enumeration + read every blob directly by its exact Git OID
+    // (eliminates lossy-UTF-8 filename aliasing attacks!).
+    let entries = git::ls_tree_entries_with_oid(root, tree_oid)?;
     let mut leaves = Vec::new();
     let mut content_count = 0usize;
 
-    for (file_mode, path) in &entries {
+    for (file_mode, blob_oid, path) in &entries {
         if !git::is_regular_file_mode(file_mode) {
             anyhow::bail!(
                 "forbidden non-regular git entry '{}' (mode {}); symlinks and submodules are not permitted",
@@ -50,7 +52,7 @@ fn inspect_tree(
             );
         }
         if git::is_content_file(path) {
-            let blob = git::show_rev_blob(root, tree_oid, path)?;
+            let blob = git::cat_file_blob(root, blob_oid)?;
             match mode {
                 TreeValidation::Full(ctx) => {
                     filter::validate_ciphertext(ctx, path, &blob).map_err(|e| {
@@ -82,7 +84,7 @@ fn inspect_tree(
             leaves.push(compute_leaf_with_mode(LeafKind::File, file_mode, path, &blob));
             content_count += 1;
         } else if git::is_merkle_meta_file(path) {
-            let blob = git::show_rev_blob(root, tree_oid, path)?;
+            let blob = git::cat_file_blob(root, blob_oid)?;
             leaves.push(compute_leaf_with_mode(LeafKind::Meta, file_mode, path, &blob));
         }
     }
