@@ -184,6 +184,7 @@ fn put_external_agent(sock: &Path, account: &str, hex: &str) -> AgentPutReply {
     }
 }
 
+#[cfg(any(test, debug_assertions))]
 #[allow(unused_variables)]
 pub(crate) fn set_owner_only(path: &Path) {
     #[cfg(unix)]
