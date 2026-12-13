@@ -1002,7 +1002,7 @@ fn attack_post_removal_rebase_merge_preinit_config_and_bak_guards() {
     let tmp = TempDir::new().unwrap();
     let bare = tmp.path().join("bare.git");
     let alice = tmp.path().join("alice");
-    git(tmp.path(), &["init", "--bare", &bare.to_string_lossy()]);
+    git(tmp.path(), &["init", "--bare", "-b", "main", &bare.to_string_lossy()]);
     git(tmp.path(), &["init", "-b", "main", &alice.to_string_lossy()]);
     git(&alice, &["config", "user.name", "Alice"]);
     git(&alice, &["config", "user.email", "alice@test"]);
