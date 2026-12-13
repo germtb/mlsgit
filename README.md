@@ -27,6 +27,13 @@ Requires Rust **1.91+** and Git.
 cargo install --path cli
 ```
 
+### Desktop Client
+
+For encrypted Pull Request reviews, inline diffs, Touch ID / biometric RAM key caching (`~/.mlsgit/agent.sock`), and team management on macOS & Linux, download **`mlsgit-client`** from [GitHub Releases](https://github.com/germtb/mlsgit-client/releases).
+
+- `mlsgit` (CLI & protocol) is open source.
+- `mlsgit-client` (desktop GUI) is licensed under the [PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0/) — free for personal and non-commercial use; commercial use requires a separate commercial license.
+
 ## Usage
 
 ```bash
