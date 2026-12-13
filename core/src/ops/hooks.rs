@@ -31,12 +31,25 @@ pub fn commit_msg(root: &Path, msg_file: &Path) -> anyhow::Result<()> {
     if trimmed.is_empty() {
         return Ok(());
     }
-    // §2E fix: if rebasing or cherry-picking an existing `mlsgit:box:` commit across authors or epochs,
-    // decrypt the original subject and re-box under the current committer & current epoch!
+    // §2E + Pass-5 Bug #3 fix: if rebasing/cherry-picking an existing `mlsgit:box:` commit,
+    // ONLY accept retired/removed-key envelopes when an enclosing `CHERRY_PICK_HEAD` or `REBASE_HEAD`
+    // passes `verify_revision`; otherwise require a LIVE active signing key!
     let plaintext_bytes = if let Some(existing_env) = trimmed.strip_prefix(COMMIT_MSG_PREFIX) {
-        match super::session::unbox_commit_message(root, existing_env.trim().as_bytes()) {
+        let env_bytes = existing_env.trim().as_bytes();
+        let verified_source = ["CHERRY_PICK_HEAD", "REBASE_HEAD"]
+            .into_iter()
+            .any(|r| {
+                git::git_run(root, &["rev-parse", "--verify", "--quiet", r]).is_ok()
+                    && super::integrity::verify_revision(root, r, false, false).is_ok()
+            });
+        let unboxed = if verified_source {
+            super::session::unbox_commit_message(root, env_bytes)
+        } else {
+            super::session::unbox_message(root, Some(COMMIT_MSG_CONTEXT), false, env_bytes)
+        };
+        match unboxed {
             Ok(m) => m.raw_plaintext,
-            Err(_) => return Ok(()),
+            Err(e) => anyhow::bail!("mlsgit blocked unverified boxed commit message: {}", e),
         }
     } else {
         trimmed.as_bytes().to_vec()
@@ -46,7 +59,8 @@ pub fn commit_msg(root: &Path, msg_file: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Interactive rebase sequence editor: decrypts `mlsgit:box:...` subjects in git's rebase todo list.
+/// Interactive rebase sequence editor: decrypts `mlsgit:box:...` subjects in git's rebase todo list,
+/// verifying each commit's `CommitSeal` so forged/unverified commits are explicitly flagged!
 pub fn rebase_todo(root: &Path, todo_file: &Path) -> anyhow::Result<()> {
     let content = std::fs::read_to_string(todo_file)?;
     let mut rewritten = String::with_capacity(content.len());
@@ -54,12 +68,18 @@ pub fn rebase_todo(root: &Path, todo_file: &Path) -> anyhow::Result<()> {
         if let Some(pos) = line.find(COMMIT_MSG_PREFIX) {
             let prefix = &line[..pos];
             let env_str = line[pos + COMMIT_MSG_PREFIX.len()..].trim();
+            let sha_opt = prefix.split_whitespace().nth(1);
+            let seal_ok = sha_opt
+                .is_some_and(|sha| super::integrity::verify_revision(root, sha, false, false).is_ok());
             let decoded = super::session::unbox_commit_message(root, env_str.as_bytes())
                 .ok()
                 .and_then(|m| m.plaintext)
                 .map(|p| p.lines().next().unwrap_or("").to_string());
             if let Some(subj) = decoded {
                 rewritten.push_str(prefix);
+                if !seal_ok {
+                    rewritten.push_str("[UNVERIFIED SEAL] ");
+                }
                 rewritten.push_str(&subj);
                 rewritten.push('\n');
                 continue;

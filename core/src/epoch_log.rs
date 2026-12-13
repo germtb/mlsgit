@@ -221,6 +221,23 @@ pub fn verify_epoch_chain(
         if meta.secret_commitment.len() != 32 {
             anyhow::bail!("epoch {} on refs/mlsgit/epoch is missing 32-byte secret_commitment", meta.epoch);
         }
+        // Pass-5 Bug #2 fix: enforce exact fixed subject `mlsgit: epoch <N>` on `refs/mlsgit/epoch`
+        // (blocks smuggling arbitrary plaintext in epoch commit messages past pre-push & remote helper!).
+        let raw_commit = git::cat_file_commit(root, oid)?;
+        let commit_msg = raw_commit
+            .windows(2)
+            .position(|w| w == b"\n\n")
+            .and_then(|pos| std::str::from_utf8(&raw_commit[pos + 2..]).ok())
+            .unwrap_or("")
+            .trim();
+        let expected_msg = format!("mlsgit: epoch {}", meta.epoch);
+        if commit_msg != expected_msg {
+            anyhow::bail!(
+                "unexpected commit message on refs/mlsgit/epoch commit {} (expected '{}')",
+                &oid[..8.min(oid.len())],
+                expected_msg
+            );
+        }
 
         let commit_mls = if idx == 0 {
             Vec::new()

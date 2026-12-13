@@ -251,13 +251,31 @@ where
             root,
             &["push", "origin", &format!("{}:{}", EPOCH_REF, EPOCH_REF)],
         ) {
-            // Bug #6 fix: check if the server ACTUALLY accepted `new_oid` before dropping the ACK!
-            // Rolling back after server acceptance would leave the publisher unable to replay their own commit.
-            let already_on_remote = git::git_run(root, &["ls-remote", "origin", EPOCH_REF])
-                .ok()
-                .and_then(|out| out.split_whitespace().next().map(ToString::to_string))
-                .is_some_and(|oid| oid == new_oid);
-            if !already_on_remote {
+            // Pass-5 Bug #1 fix: fetch remote `refs/mlsgit/epoch` to distinguish true CAS rejection
+            // from lost ACK (even if another member already pushed a child commit on top of `new_oid`!).
+            let remote_check_ref = "refs/mlsgit/tmp-push-check";
+            let fetch_ok = git::git_run(
+                root,
+                &["fetch", "--quiet", "origin", &format!("+{}:{}", EPOCH_REF, remote_check_ref)],
+            )
+            .is_ok();
+            if !fetch_ok {
+                // Network error: outcome on remote is unknown — DO NOT destroy new local MLS state!
+                guard.commit();
+                let _ = lock_file.unlock();
+                anyhow::bail!(
+                    "push to origin {} failed and remote state could not be verified ({}); kept local state intact — retry push/sync once online",
+                    EPOCH_REF,
+                    e
+                );
+            }
+            let accepted_on_remote = git::git_run(
+                root,
+                &["merge-base", "--is-ancestor", &new_oid, remote_check_ref],
+            )
+            .is_ok();
+            let _ = git::git_run(root, &["update-ref", "-d", remote_check_ref]);
+            if !accepted_on_remote {
                 guard.rollback();
                 let _ = lock_file.unlock();
                 anyhow::bail!(
@@ -272,13 +290,14 @@ where
         }
     }
 
-    // Bug #6 fix: update `identity.toml` BEFORE `guard.commit()` deletes rollback backups,
-    // AND reconcile `identity.public_key` from `group.own_leaf()` on open if crashed mid-write!
+    // Remote accepted `new_oid` — commit the rollback guard FIRST so a local `identity.toml` write
+    // error can NEVER roll back an already-published epoch (open_group_state reconciles `public_key`
+    // from OpenMLS's `own_leaf()` automatically if `identity.toml` write fails!).
+    guard.commit();
     if let Some(new_pk) = new_public_key {
         identity.public_key = B64.encode(&new_pk);
         identity.write(&paths.identity_toml())?;
     }
-    guard.commit();
     epoch_log::save_local_secret(&paths, &storage_key, &group_id, new_epoch, &new_secret);
     filter::cache_invalidate_all(&paths)?;
     let _ = lock_file.unlock();
