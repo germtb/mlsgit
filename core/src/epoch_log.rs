@@ -402,6 +402,15 @@ pub fn unwrap_key_ladder_counted(
     live_secret: Vec<u8>,
     group_id: &[u8],
 ) -> anyhow::Result<(EpochKeyArchive, usize)> {
+    // Pass-8 Bug #3 fix: explicit bounds check so a malicious Welcome with epoch >= chain.len()
+    // returns an error cleanly instead of panicking on `chain[e]`!
+    if (local_epoch as usize) >= chain.len() {
+        anyhow::bail!(
+            "MLS epoch {} exceeds refs/mlsgit/epoch chain length {}",
+            local_epoch,
+            chain.len()
+        );
+    }
     let mut archive = EpochKeyArchive::with_secret(local_epoch, live_secret.clone());
     for (_, m) in chain.iter().take((local_epoch as usize) + 1) {
         archive.insert_roster(m.epoch, m.roster.clone());

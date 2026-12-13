@@ -324,11 +324,18 @@ pub(crate) fn pre_push_inner(
             } else {
                 format!("{}..{}", remote_sha, local_sha)
             };
-            for sha in git::git_run(root, &["rev-list", &range])?
+            let mut wshas: Vec<String> = git::git_run(root, &["rev-list", &range])?
                 .lines()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            {
+                .map(ToString::to_string)
+                .collect();
+            // Pass-8 Bug #1 fix: ALWAYS verify `local_sha` itself so an empty `main..local_sha`
+            // range can NEVER bypass `verify_welcome_commit`!
+            if !wshas.iter().any(|s| s == local_sha) {
+                wshas.push(local_sha.to_string());
+            }
+            for sha in &wshas {
                 verify_welcome_commit(root, sha).map_err(|e| {
                     anyhow::anyhow!("pre-push blocked welcome branch commit: {}", e)
                 })?;

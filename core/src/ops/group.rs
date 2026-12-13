@@ -302,59 +302,71 @@ fn join_phase2(
         anyhow::bail!("Welcome group_id does not match .mlsgit/config.toml");
     }
 
-    // Break 1 defense (Lean-verified `verify_join_decision`): verify `chain[welcomed_epoch]` was
-    // ACTUALLY signed by `welcome_sender` (transitively authenticating `prev_meta_hash` back to `C_0`!),
-    // verify `C_0 == config.genesis_oid`, and require the full backward key ladder `0..welcomed_epoch` to unwrap!
+    // Break 1 + Pass-8 Bug #3 defense (Lean-verified `verify_join_decision`): check bounds & unwrap
+    // with guaranteed `db_bak` restoration on ANY error so a malformed Welcome NEVER bricks KeyPackage!
     let group_epoch_at_welcome = group.epoch().as_u64();
-    let tip = epoch_log::latest_epoch_ref(root)
-        .ok_or_else(|| anyhow::anyhow!("missing refs/mlsgit/epoch"))?;
-    let chain = epoch_log::verify_epoch_chain(root, &tip, &config_gid, genesis)?;
-    let welcome_sender_signed_meta = epoch_log::verify_epoch_signed_by_key(
-        root,
-        &chain,
-        welcomed_epoch,
-        &config_gid,
-        &welcome_sender.member_id,
-        &welcome_sender.signature_key,
-    )
-    .unwrap_or(false);
-    let chain_genesis_hash: [u8; 32] = chain
-        .first()
-        .map(|(oid, _)| mlsgit_tcb::archive::hash_meta_bytes(oid.as_bytes()))
-        .and_then(|v| v.try_into().ok())
-        .unwrap_or([0u8; 32]);
-    let config_genesis_hash: [u8; 32] = mlsgit_tcb::archive::hash_meta_bytes(config.genesis_oid.as_bytes())
-        .try_into()
-        .unwrap_or([0u8; 32]);
-    let live_secret = mls::export_epoch_secret(&provider, &group)?;
-    let (welcome_archive, accepted_rungs) = epoch_log::unwrap_key_ladder_counted(
-        root,
-        &chain,
-        group_epoch_at_welcome,
-        live_secret,
-        &config_gid,
-    )?;
-    if let Err(code) = crate::protocol::verify_join_decision(
-        welcomed_epoch,
-        group_epoch_at_welcome,
-        welcome_sender_signed_meta,
-        !config.genesis_oid.is_empty(),
-        &chain_genesis_hash,
-        &config_genesis_hash,
-        accepted_rungs as u64,
-    ) {
-        drop(group);
-        drop(provider);
-        let _ = std::fs::copy(&db_bak, paths.mls_sqlite());
-        let _ = std::fs::remove_file(&db_bak);
-        let reason = match code {
-            1 => "Welcome epoch does not match refs/mlsgit/epoch commit",
-            2 => "refs/mlsgit/epoch commit was NOT signed by the authenticated Welcome sender (possible server hijack!)",
-            3 => "refs/mlsgit/epoch genesis does not match .mlsgit/config.toml genesis_oid",
-            _ => "incomplete or poisoned prev_key.enc backward ladder during join",
-        };
-        anyhow::bail!("Join rejected: {}", reason);
-    }
+    let welcome_check_res = (|| -> anyhow::Result<crate::archive::EpochKeyArchive> {
+        let tip = epoch_log::latest_epoch_ref(root)
+            .ok_or_else(|| anyhow::anyhow!("missing refs/mlsgit/epoch"))?;
+        let chain = epoch_log::verify_epoch_chain(root, &tip, &config_gid, genesis)?;
+        let welcome_sender_signed_meta = epoch_log::verify_epoch_signed_by_key(
+            root,
+            &chain,
+            welcomed_epoch,
+            &config_gid,
+            &welcome_sender.member_id,
+            &welcome_sender.signature_key,
+        )
+        .unwrap_or(false);
+        let chain_genesis_hash: [u8; 32] = chain
+            .first()
+            .map(|(oid, _)| mlsgit_tcb::archive::hash_meta_bytes(oid.as_bytes()))
+            .and_then(|v| v.try_into().ok())
+            .unwrap_or([0u8; 32]);
+        let config_genesis_hash: [u8; 32] =
+            mlsgit_tcb::archive::hash_meta_bytes(config.genesis_oid.as_bytes())
+                .try_into()
+                .unwrap_or([0u8; 32]);
+        if group_epoch_at_welcome != welcomed_epoch {
+            anyhow::bail!("Welcome epoch {} does not match refs/mlsgit/epoch commit epoch {}", group_epoch_at_welcome, welcomed_epoch);
+        }
+        let live_secret = mls::export_epoch_secret(&provider, &group)?;
+        let (welcome_archive, accepted_rungs) = epoch_log::unwrap_key_ladder_counted(
+            root,
+            &chain,
+            group_epoch_at_welcome,
+            live_secret,
+            &config_gid,
+        )?;
+        if let Err(code) = crate::protocol::verify_join_decision(
+            welcomed_epoch,
+            group_epoch_at_welcome,
+            welcome_sender_signed_meta,
+            !config.genesis_oid.is_empty(),
+            &chain_genesis_hash,
+            &config_genesis_hash,
+            accepted_rungs as u64,
+        ) {
+            let reason = match code {
+                1 => "Welcome epoch does not match refs/mlsgit/epoch commit",
+                2 => "refs/mlsgit/epoch commit was NOT signed by the authenticated Welcome sender (possible server hijack!)",
+                3 => "refs/mlsgit/epoch genesis does not match .mlsgit/config.toml genesis_oid",
+                _ => "incomplete or poisoned prev_key.enc backward ladder during join",
+            };
+            anyhow::bail!("Join rejected: {}", reason);
+        }
+        Ok(welcome_archive)
+    })();
+    let welcome_archive = match welcome_check_res {
+        Ok(a) => a,
+        Err(err) => {
+            drop(group);
+            drop(provider);
+            let _ = std::fs::copy(&db_bak, paths.mls_sqlite());
+            let _ = std::fs::remove_file(&db_bak);
+            return Err(err);
+        }
+    };
     // Advance along any subsequent epochs after `welcomed_epoch` BEFORE deleting `db_bak`
     // (so any mid-join failure restores the unconsumed KeyPackage cleanly — Bug #6b!).
     let (full_archive, _) = match epoch_log::sync_and_resolve_archive(

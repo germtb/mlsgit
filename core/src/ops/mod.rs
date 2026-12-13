@@ -353,6 +353,12 @@ impl EpochRollbackGuard {
         let id_path = paths.identity_toml();
         let id_bak_path = paths.state_dir().join("identity.toml.bak");
         let oid_bak_path = paths.state_dir().join("epoch.parent.bak");
+        // Pass-8 Bug #2 fix: NEVER overwrite a preserved recovery backup from an unresolved push!
+        if bak_path.exists() {
+            anyhow::bail!(
+                "a previous epoch push outcome is still unresolved (recovery backup exists); run `mlsgit sync` once online before advancing another epoch"
+            );
+        }
         std::fs::copy(&db_path, &bak_path)?;
         std::fs::copy(&id_path, &id_bak_path)?;
         std::fs::write(&oid_bak_path, old_epoch_oid)?;
