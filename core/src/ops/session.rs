@@ -347,6 +347,11 @@ pub fn box_message_chained(
 ) -> anyhow::Result<String> {
     let paths = MlsGitPaths::new(root);
     let ctx = crate::filter::load_context(&paths)?;
+    if paths.state_dir().join("mls.sqlite.bak").exists() {
+        anyhow::bail!(
+            "cannot box message while a previous epoch push is unresolved (mls.sqlite.bak exists); run `mlsgit sync` once online first"
+        );
+    }
     if let Some(ev_ep) = ctx.evicted_at {
         return Err(mls::EvictedError(ev_ep).into());
     }

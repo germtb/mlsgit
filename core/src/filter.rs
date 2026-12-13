@@ -83,6 +83,13 @@ fn clean_with_ctx(
     plaintext: &[u8],
     paths: &MlsGitPaths,
 ) -> anyhow::Result<Vec<u8>> {
+    // 2C defense: refuse encrypting new edits under an unconfirmed tentative epoch (preserved `.bak`)
+    // so offline commits can NEVER become permanently undecryptable if that epoch push rolls back!
+    if paths.state_dir().join("mls.sqlite.bak").exists() {
+        anyhow::bail!(
+            "cannot encrypt edits while a previous epoch push is unresolved (mls.sqlite.bak exists); run `mlsgit sync` once online first"
+        );
+    }
     // Stateless index-first clean: check Git's own immutable index blob so racy-git stat ties
     // and branch switches return the exact existing ciphertext verbatim (zero on-disk cache state!).
     if let Ok(index_ct) = git::show_index_blob(&paths.root, file_path) {

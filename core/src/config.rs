@@ -81,12 +81,7 @@ impl LocalIdentity {
     }
 
     pub fn write(&self, path: &Path) -> anyhow::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, toml::to_string_pretty(self)?)?;
-        crate::paths::set_mode_0600(path);
-        Ok(())
+        crate::paths::write_file_0600(path, toml::to_string_pretty(self)?.as_bytes())
     }
 
     /// Verify `.mlsgit/config.toml` matches this local identity's immutable `group_id` and pinned `genesis_oid`.

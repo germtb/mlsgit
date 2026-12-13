@@ -628,6 +628,7 @@ struct RecoveryState {
     lost_accepted_own_commit: bool,
     forged_ref_caused_rollback: bool,
     overwrote_unresolved_backup: bool,
+    committed_under_unconfirmed_epoch: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -658,6 +659,8 @@ enum RecoveryAction {
     OnlineSync,
     /// User attempts a second `advance_epoch` while `backup` is still present (MUST refuse!).
     AttemptSecondAdvance,
+    /// User attempts an offline data commit / `clean` / `box` while `backup` is still present (MUST refuse!).
+    AttemptOfflineDataCommit,
 }
 
 struct CrashPartitionRecoveryModel;
@@ -715,6 +718,7 @@ impl Model for CrashPartitionRecoveryModel {
             lost_accepted_own_commit: false,
             forged_ref_caused_rollback: false,
             overwrote_unresolved_backup: false,
+            committed_under_unconfirmed_epoch: false,
         }]
     }
 
@@ -740,6 +744,7 @@ impl Model for CrashPartitionRecoveryModel {
             actions.push(RecoveryAction::OfflineRecover);
             actions.push(RecoveryAction::OnlineSyncFailedEpochFetch);
             actions.push(RecoveryAction::AttemptSecondAdvance);
+            actions.push(RecoveryAction::AttemptOfflineDataCommit);
         }
         actions.push(RecoveryAction::OnlineSync);
     }
@@ -787,9 +792,16 @@ impl Model for CrashPartitionRecoveryModel {
                 run_recovery(&mut n, false);
             }
             RecoveryAction::AttemptSecondAdvance => {
-                // Mirrors `EpochRollbackGuard::begin`: MUST refuse when `backup.is_some()`!
+                // Mirrors `EpochTx::begin`: MUST refuse when `backup.is_some()`!
                 if n.backup.is_none() {
                     n.overwrote_unresolved_backup = true;
+                }
+            }
+            RecoveryAction::AttemptOfflineDataCommit => {
+                // Mirrors `clean_with_ctx`/`sign_commit`/`box_message`: MUST refuse when `backup.is_some()`!
+                run_recovery(&mut n, false);
+                if n.backup.is_none() && n.local_db == RefNode::OursE1 && !n.ours_accepted_by_server {
+                    n.committed_under_unconfirmed_epoch = true;
                 }
             }
             RecoveryAction::OnlineSync => {
@@ -818,6 +830,9 @@ impl Model for CrashPartitionRecoveryModel {
             }),
             Property::always("unresolved_backup_never_overwritten", |_, s: &RecoveryState| {
                 !s.overwrote_unresolved_backup
+            }),
+            Property::always("never_commits_data_under_unconfirmed_epoch", |_, s: &RecoveryState| {
+                !s.committed_under_unconfirmed_epoch
             }),
             // Liveness: from EVERY reachable state, one OnlineSync ALWAYS resolves backup & converges cleanly!
             Property::always("online_sync_always_resolves_without_deadlock", |m, s: &RecoveryState| {

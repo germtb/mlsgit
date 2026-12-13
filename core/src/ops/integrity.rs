@@ -85,20 +85,14 @@ fn inspect_tree(
                 }
             }
             if let Some(max_ep) = max_block_epoch {
-                let text = std::str::from_utf8(&blob)
-                    .map_err(|_| anyhow::anyhow!("non-UTF8 encrypted file '{}'", path))?;
-                for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-                        if let Some(b_ep) = v.get("epoch").and_then(|e| e.as_u64()) {
-                            if b_ep > max_ep {
-                                anyhow::bail!(
-                                    "file '{}' contains block encrypted at epoch {} > commit seal epoch {}",
-                                    path,
-                                    b_ep,
-                                    max_ep
-                                );
-                            }
-                        }
+                for b_ep in delta::block_epochs(&blob)? {
+                    if b_ep > max_ep {
+                        anyhow::bail!(
+                            "file '{}' contains block encrypted at epoch {} > commit seal epoch {}",
+                            path,
+                            b_ep,
+                            max_ep
+                        );
                     }
                 }
             }
@@ -308,6 +302,11 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
     }
 
     let ctx = filter::load_context(paths)?;
+    if paths.state_dir().join("mls.sqlite.bak").exists() {
+        anyhow::bail!(
+            "refusing to sign commit while a previous epoch push is unresolved (mls.sqlite.bak exists); run `mlsgit sync` once online first"
+        );
+    }
     let (root_hash, content_count) =
         inspect_tree(root, &parsed.tree, TreeValidation::Full(&ctx), Some(ctx.epoch))?;
 
@@ -364,7 +363,7 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
     let paths = MlsGitPaths::new(root);
     let config = RepoConfig::read(&paths.config_toml())?;
     let local_group_id = config.group_id_bytes()?;
-    let mut identity = LocalIdentity::read(&paths.identity_toml())?;
+    let identity = LocalIdentity::read(&paths.identity_toml())?;
     if identity.group_id != config.group_id {
         anyhow::bail!("local identity group_id does not match .mlsgit/config.toml");
     }
@@ -402,32 +401,33 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
         .is_some_and(|m| rev == format!("origin/{}", m));
     let is_main_tip = (rev == "HEAD" && on_main) || is_remote_main;
 
+    let (pin_max_epoch, pin_main_oid) = paths.read_verified_main();
     if is_main_tip {
-        if seal.epoch < identity.max_verified_epoch {
+        if seal.epoch < pin_max_epoch {
             anyhow::bail!(
-                "epoch rollback detected: {} is signed at epoch {}, local state already verified epoch {}",
+                "epoch rollback detected: {} is signed at epoch {}, local checkout already verified epoch {}",
                 rev,
                 seal.epoch,
-                identity.max_verified_epoch
+                pin_max_epoch
             );
         }
-        // §2B fix: fail CLOSED if `last_verified_main_oid` is missing from object DB (fresh attach rollback)
-        // OR if `rev` is NOT a fast-forward descendant of `last_verified_main_oid`!
-        if !identity.last_verified_main_oid.is_empty() {
+        // §2B + 2F fix: fail CLOSED against per-checkout `<git_dir>/mlsgit/verified_main`
+        // (isolated per clone/worktree so two local checkouts never break each other!).
+        if !pin_main_oid.is_empty() {
             let rev_oid = git::git_run(root, &["rev-parse", "--verify", rev])
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default();
-            if !rev_oid.is_empty() && rev_oid != identity.last_verified_main_oid {
-                if git::git_run(root, &["cat-file", "-e", &identity.last_verified_main_oid]).is_err() {
+            if !rev_oid.is_empty() && rev_oid != pin_main_oid {
+                if git::git_run(root, &["cat-file", "-e", &pin_main_oid]).is_err() {
                     anyhow::bail!(
                         "within-epoch rollback or history wipe detected on {}: previously verified main commit {} is missing from remote history!",
                         rev,
-                        &identity.last_verified_main_oid[..8.min(identity.last_verified_main_oid.len())]
+                        &pin_main_oid[..8.min(pin_main_oid.len())]
                     );
                 }
                 if git::git_run(
                     root,
-                    &["merge-base", "--is-ancestor", &identity.last_verified_main_oid, &rev_oid],
+                    &["merge-base", "--is-ancestor", &pin_main_oid, &rev_oid],
                 )
                 .is_err()
                 {
@@ -435,7 +435,7 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
                         "within-epoch rollback detected on {}: {} is NOT a descendant of last verified main commit {}",
                         rev,
                         &rev_oid[..8.min(rev_oid.len())],
-                        &identity.last_verified_main_oid[..8.min(identity.last_verified_main_oid.len())]
+                        &pin_main_oid[..8.min(pin_main_oid.len())]
                     );
                 }
             }
@@ -502,17 +502,10 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
 
     if rev == "HEAD" && on_main {
         let head_oid = git::head_commit(root);
-        let mut dirty = false;
-        if seal.epoch > identity.max_verified_epoch {
-            identity.max_verified_epoch = seal.epoch;
-            dirty = true;
-        }
-        if !head_oid.is_empty() && identity.last_verified_main_oid != head_oid {
-            identity.last_verified_main_oid = head_oid;
-            dirty = true;
-        }
-        if dirty {
-            let _ = identity.write(&paths.identity_toml());
+        let new_ep = pin_max_epoch.max(seal.epoch);
+        let new_oid = if head_oid.is_empty() { pin_main_oid.as_str() } else { head_oid.as_str() };
+        if new_ep != pin_max_epoch || new_oid != pin_main_oid {
+            let _ = paths.write_verified_main(new_ep, new_oid);
         }
     }
     if json {
@@ -742,6 +735,35 @@ pub fn verify_commit_range(
                         }
                     }
                 }
+                // 2A defense: even if a commit was rebased/amended after `mlsgit sync` (bumping `seal.epoch`),
+                // Git reuses old blob OIDs without re-running `clean`. Verify EVERY content file added or
+                // modified by this commit has its latest ciphertext block encrypted at epoch >= req_ep!
+                if let Ok(changed) = git::git_run(
+                    root,
+                    &["diff-tree", "--no-commit-id", "--name-only", "-r", "--diff-filter=AM", "--root", sha],
+                ) {
+                    for fpath in changed.lines().map(str::trim).filter(|p| !p.is_empty() && git::is_content_file(p)) {
+                        if let Ok(blob) = git::show_rev_blob(root, sha, fpath) {
+                            let latest_b_ep = delta::block_epochs(&blob)?
+                                .into_iter()
+                                .last()
+                                .unwrap_or(0);
+                            if latest_b_ep < req_ep {
+                                anyhow::bail!(
+                                    "{} blocked commit {}: modified file '{}' is still encrypted at stale epoch {} < current epoch {} (rebased/amended blob reuse — removed members could read it!)\n\
+                                     Re-encrypt before pushing: git rm --cached -f -- '{}' && git add -- '{}' && git commit --amend --no-edit",
+                                    label,
+                                    short,
+                                    fpath,
+                                    latest_b_ep,
+                                    req_ep,
+                                    fpath,
+                                    fpath
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -749,13 +771,18 @@ pub fn verify_commit_range(
 }
 
 /// Single source of truth for enforcing signed `EpochMeta.checkpoints[canonical_ref]` ancestry
-/// across `join_phase2`, `sync`, and `git-remote-mlsgit`.
+/// across `join_phase2`, `sync`, `git-remote-mlsgit`, and `audit`.
+/// Enforces strict fast-forward anti-rollback on protected/append-only refs (`refs/heads/main`,
+/// `refs/heads/master`, `refs/mlsgit/collab/*`) while allowing developers to freely rebase feature branches!
 pub fn verify_branch_against_checkpoints(
     root: &Path,
     canonical_ref: &str,
     candidate_oid: &str,
 ) -> anyhow::Result<()> {
-    if candidate_oid.is_empty() || !canonical_ref.starts_with("refs/heads/") {
+    let is_protected_ref = canonical_ref == "refs/heads/main"
+        || canonical_ref == "refs/heads/master"
+        || canonical_ref.starts_with("refs/mlsgit/collab/");
+    if candidate_oid.is_empty() || !is_protected_ref {
         return Ok(());
     }
     let Ok(sess) = super::RepoSession::open(root) else {
@@ -852,6 +879,25 @@ pub fn audit_with_pins(
             );
         }
     };
+    // 2D defense: when auditing `main`/`master` (or `HEAD` checked out on `main`/`master`),
+    // enforce signed `EpochMeta.checkpoints["refs/heads/<main>"]` anti-rollback!
+    if !rev_or_range.contains("..") {
+        let main_ref = git::get_main_branch(root).unwrap_or_else(|_| "main".to_string());
+        let is_main_rev = rev_or_range == main_ref
+            || rev_or_range == format!("refs/heads/{}", main_ref)
+            || rev_or_range == format!("origin/{}", main_ref)
+            || (rev_or_range == "HEAD"
+                && git::get_current_branch(root).ok().as_deref() == Some(main_ref.as_str()));
+        if is_main_rev {
+            epoch_log::verify_ref_against_signed_checkpoints(
+                root,
+                &epoch_chain,
+                &format!("refs/heads/{}", main_ref),
+                &shas[0],
+            )
+            .map_err(|e| anyhow::anyhow!("audit failed: {}", e))?;
+        }
+    }
     let latest_epoch = epoch_chain.last().map(|(_, m)| m.epoch).unwrap_or(0);
     let latest_roster = epoch_chain.last().map(|(_, m)| m.roster.as_slice()).unwrap_or(&[]);
 

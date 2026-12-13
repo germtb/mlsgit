@@ -149,13 +149,15 @@ where
     let genesis = (!genesis_owned.is_empty()).then_some(genesis_owned.as_str());
 
     if has_origin(root) {
+        // Force-update remote tracking refs (`+refs/heads/*`) so a force-pushed feature branch on
+        // origin never fails fetch and causes stale checkpoints! (Never touches `refs/mlsgit/epoch`.)
         let _ = git::git_run(
             root,
-            &["fetch", "--quiet", "origin", "refs/heads/*:refs/remotes/origin/*"],
+            &["fetch", "--quiet", "origin", "+refs/heads/*:refs/remotes/origin/*"],
         );
         let _ = git::git_run(
             root,
-            &["fetch", "origin", "refs/mlsgit/collab/*:refs/remotes/origin/mlsgit/collab/*"],
+            &["fetch", "--quiet", "origin", "+refs/mlsgit/collab/*:refs/remotes/origin/mlsgit/collab/*"],
         );
     }
 

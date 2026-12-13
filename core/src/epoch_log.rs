@@ -386,10 +386,7 @@ fn write_local_secrets(paths: &MlsGitPaths, sk: &StorageKey, gid: &[u8], map: &B
     let mut out = Vec::with_capacity(nonce.len() + ct.len());
     out.extend_from_slice(&nonce);
     out.extend_from_slice(&ct);
-    if let Some(p) = paths.secrets_cache().parent() { let _ = std::fs::create_dir_all(p); }
-    if std::fs::write(paths.secrets_cache(), out).is_ok() {
-        crate::paths::set_mode_0600(&paths.secrets_cache());
-    }
+    let _ = crate::paths::write_file_0600(&paths.secrets_cache(), &out);
 }
 
 pub fn save_local_secret(paths: &MlsGitPaths, sk: &StorageKey, gid: &[u8], ep: u64, secret: &[u8]) {
@@ -728,6 +725,9 @@ fn recover_crashed_epoch_backup_inner(
         }
     } else if still_indeterminate {
         return;
+    }
+    if let Ok(meta) = std::fs::metadata(&bak) {
+        let _ = std::fs::write(&bak, vec![0u8; meta.len() as usize]);
     }
     let _ = std::fs::remove_file(&bak);
     let _ = std::fs::remove_file(&id_bak);

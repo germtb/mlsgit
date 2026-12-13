@@ -251,6 +251,24 @@ fn parse_wire(b64: &str) -> anyhow::Result<RecordWire> {
     Ok(wire)
 }
 
+/// Return the `epoch` of every Base64URL-encoded `RecordWire` block in a ciphertext blob.
+pub fn block_epochs(ciphertext: &[u8]) -> anyhow::Result<Vec<u64>> {
+    let text = std::str::from_utf8(ciphertext)
+        .map_err(|_| anyhow::anyhow!("file is plaintext or not valid UTF-8 mlsgit ciphertext"))?;
+    let mut epochs = Vec::new();
+    for part in text.split(DELTA_SEPARATOR) {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        epochs.push(parse_wire(trimmed)?.epoch);
+    }
+    if epochs.is_empty() {
+        anyhow::bail!("ciphertext blob has zero blocks");
+    }
+    Ok(epochs)
+}
+
 fn decode_block(
     b64: &str,
     get_epoch_secret: &dyn Fn(u64) -> anyhow::Result<Vec<u8>>,

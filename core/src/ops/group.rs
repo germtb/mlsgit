@@ -456,6 +456,11 @@ pub fn welcome(root: &Path, member_id: &str, expect_fp: Option<&str>) -> anyhow:
                 expected.trim()
             );
         }
+    } else {
+        eprintln!(
+            "mlsgit warning: TOFU welcome without --expect-fp — verify member KeyPackage fingerprint '{}' out-of-band before trusting!",
+            kp_fp
+        );
     }
     let preview = mls::inspect_key_package(&kp_bytes)?;
     if preview.member_id != member_id {
