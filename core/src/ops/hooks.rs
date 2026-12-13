@@ -164,15 +164,27 @@ pub(crate) fn verify_welcome_commit(root: &Path, rev: &str) -> anyhow::Result<()
             )
         })?;
     }
-    // If the local user is an active joined member, also verify parent commit(s)!
+    // Bug #3 fix: for active joined members, REQUIRE at least one parent AND verify EVERY parent
+    // has `.mlsgit/config.toml` and passes `verify_revision` (blocks configless unsigned parent `P`!).
     let mpaths = MlsGitPaths::new(root);
     if mpaths.identity_toml().exists() {
         if let Ok(id) = crate::config::LocalIdentity::read(&mpaths.identity_toml()) {
             if !id.group_id.is_empty() {
-                for parent in git::commit_parents(root, &sha)? {
-                    if git::show_rev_blob(root, &parent, ".mlsgit/config.toml").is_ok() {
-                        super::integrity::verify_revision(root, &parent, false, false)?;
+                let parents = git::commit_parents(root, &sha)?;
+                if parents.is_empty() {
+                    anyhow::bail!(
+                        "welcome branch commit {} has no authenticated parent (orphan welcome commit rejected)",
+                        &sha[..8.min(sha.len())]
+                    );
+                }
+                for parent in parents {
+                    if git::show_rev_blob(root, &parent, ".mlsgit/config.toml").is_err() {
+                        anyhow::bail!(
+                            "welcome branch parent {} is missing .mlsgit/config.toml (unauthenticated parent rejected)",
+                            &parent[..8.min(parent.len())]
+                        );
                     }
+                    super::integrity::verify_revision(root, &parent, false, false)?;
                 }
             }
         }
@@ -304,9 +316,8 @@ pub(crate) fn pre_push_inner(
             continue;
         }
 
-        // Allow `refs/mlsgit/*` collab refs ONLY if every file contains valid `mlsgit box` envelopes.
+        // Allow `refs/mlsgit/*` collab refs ONLY if every envelope passes REAL Ed25519 signature + AEAD auth!
         if remote_ref.starts_with("refs/mlsgit/") {
-            let config = RepoConfig::read(&MlsGitPaths::new(root).config_toml())?;
             let range = if remote_sha == ZERO_SHA {
                 local_sha.to_string()
             } else {
@@ -317,7 +328,7 @@ pub(crate) fn pre_push_inner(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                // Bug #3 fix: validate commit message on `refs/mlsgit/*` (forbid arbitrary plaintext smuggling).
+                // Cryptographically verify commit message on `refs/mlsgit/*` (forbid fake envelopes & plaintext).
                 let raw_commit = git::cat_file_commit(root, sha)?;
                 if let Some(pos) = raw_commit.windows(2).position(|w| w == b"\n\n") {
                     let msg = std::str::from_utf8(&raw_commit[pos + 2..]).unwrap_or("").trim();
@@ -325,11 +336,11 @@ pub(crate) fn pre_push_inner(
                         || msg == "collab"
                         || msg == "mlsgit: collab"
                         || msg.strip_prefix(COMMIT_MSG_PREFIX).is_some_and(|e| {
-                            super::session::validate_box_envelope(e.trim().as_bytes(), &config.group_id).is_ok()
+                            super::session::unbox_commit_message(root, e.trim().as_bytes()).is_ok()
                         });
                     if !ok {
                         anyhow::bail!(
-                            "pre-push blocked plaintext commit message on {} ({})",
+                            "pre-push blocked unauthenticated/plaintext commit message on {} ({})",
                             remote_ref,
                             &sha[..8.min(sha.len())]
                         );
@@ -355,10 +366,11 @@ pub(crate) fn pre_push_inner(
                     })?;
                     let mut count = 0usize;
                     for env_line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                        super::session::validate_box_envelope(env_line.as_bytes(), &config.group_id)
+                        // Bug #1 fix: verify REAL Ed25519 signature + AEAD tag (not just JSON structure!).
+                        super::session::unbox_message(root, None, false, env_line.as_bytes())
                             .map_err(|e| {
                                 anyhow::anyhow!(
-                                    "pre-push blocked '{}' on {}: {}",
+                                    "pre-push blocked unauthenticated envelope in '{}' on {}: {}",
                                     path,
                                     remote_ref,
                                     e

@@ -571,6 +571,33 @@ fn evicted_archive(
     unwrap_key_ladder(&paths.root, paths, sk, &chain, group.epoch().as_u64(), secret, group_id)
 }
 
+/// Crash-atomic startup recovery (Bug #4): if a previous `advance_epoch` was `SIGKILL`ed after
+/// mutating `mls.sqlite` but before writing/pushing `refs/mlsgit/epoch`, automatically restore
+/// `mls.sqlite.bak` + `identity.toml.bak` so local state is NEVER bricked ahead of `refs/mlsgit/epoch`!
+pub fn recover_crashed_epoch_backup(
+    paths: &MlsGitPaths,
+    storage_key: &StorageKey,
+    group_id: &[u8],
+) {
+    let bak = paths.state_dir().join("mls.sqlite.bak");
+    if !bak.exists() {
+        return;
+    }
+    let id_bak = paths.state_dir().join("identity.toml.bak");
+    let db_ahead = SqliteProvider::open(&paths.mls_sqlite(), storage_key)
+        .and_then(|p| mls::load_group(&p, group_id))
+        .map(|g| g.epoch().as_u64() > latest_epoch_number(&paths.root))
+        .unwrap_or(true);
+    if db_ahead {
+        let _ = std::fs::copy(&bak, paths.mls_sqlite());
+        if id_bak.exists() {
+            let _ = std::fs::copy(&id_bak, paths.identity_toml());
+        }
+    }
+    let _ = std::fs::remove_file(&bak);
+    let _ = std::fs::remove_file(&id_bak);
+}
+
 /// Lock-protected, crash-safe sync helper shared by `filter`, `sync`, and `advance_epoch`.
 pub fn sync_locked(
     paths: &MlsGitPaths,
@@ -581,6 +608,7 @@ pub fn sync_locked(
 ) -> anyhow::Result<(SqliteProvider, MlsGroup, LocalIdentity, EpochKeyArchive)> {
     let lock_file = OpenOptions::new().create(true).read(true).write(true).open(paths.sync_lock())?;
     lock_file.lock()?;
+    recover_crashed_epoch_backup(paths, storage_key, group_id);
 
     let mut identity = LocalIdentity::read(&paths.identity_toml())?;
     let sync_bak = paths.state_dir().join("mls.sqlite.sync.bak");

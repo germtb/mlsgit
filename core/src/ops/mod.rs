@@ -40,6 +40,7 @@ pub(crate) fn open_group_state(root: &Path) -> anyhow::Result<GroupState> {
         anyhow::bail!("local identity group_id does not match .mlsgit/config.toml");
     }
     let storage_key = crate::keychain::resolve_storage_key(&identity)?;
+    epoch_log::recover_crashed_epoch_backup(&paths, &storage_key, &group_id);
     let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
     let group = mls::load_group(&provider, &group_id)?;
     // Crash-atomic self-heal (Bug #6): if a crash occurred between SQLite commit and `identity.toml`
