@@ -286,6 +286,12 @@ pub fn attach(root: &Path) -> anyhow::Result<()> {
         anyhow::bail!("local identity is incomplete (run `mlsgit join` to complete onboarding)");
     }
 
+    let already_attached = paths.local_group_id_pin().exists();
+    if already_attached && !git::git_run(root, &["status", "--porcelain"]).unwrap_or_default().trim().is_empty() {
+        anyhow::bail!(
+            "working tree has uncommitted changes; commit or stash them before re-running `mlsgit attach`"
+        );
+    }
     std::fs::create_dir_all(paths.local_dir())?;
     paths.pin_local_group_id(&config.group_id)?;
     let binary = git::resolve_binary()?;

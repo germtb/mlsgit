@@ -177,8 +177,17 @@ fn verify_advertised_branch_tip(
         })?;
         return Ok(());
     }
-    if !remote_ref.starts_with("refs/heads/") {
-        return Ok(());
+    // Fail-closed: verify ALL other refs (including `refs/tags/*` and custom refs!) — never allow
+    // a hostile server to smuggle unsigned commits or annotated tags past verify-before-decrypt!
+    let obj_type = git::git_run(root, &["cat-file", "-t", tip_rev])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if obj_type != "commit" {
+        anyhow::bail!(
+            "git-remote-mlsgit blocked non-commit ref '{}' (object type '{}'; annotated tags/raw objects are not permitted)",
+            remote_ref,
+            obj_type
+        );
     }
     if git::show_rev_blob(root, tip_rev, ".mlsgit/config.toml").is_err() {
         anyhow::bail!(
@@ -252,7 +261,7 @@ fn handle_list(root: &Path, real_url: &str, for_push: bool, writer: &mut impl Wr
             // Git skips sending `fetch` and fast-forwards locally. Verify any already-local advertised
             // ref RIGHT HERE before emitting it to Git!
             if active_member
-                && (name == EPOCH_REF || name.starts_with("refs/mlsgit/") || name.starts_with("refs/heads/"))
+                && name != "HEAD"
                 && git::git_run(root, &["cat-file", "-e", oid]).is_ok()
             {
                 verify_advertised_branch_tip(root, name, oid, oid)?;

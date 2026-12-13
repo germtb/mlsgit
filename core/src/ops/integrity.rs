@@ -670,10 +670,10 @@ pub fn verify_commit_range(
                 let mut changed_files: Vec<(String, Vec<u64>)> = Vec::new();
                 let changed = git::git_run(
                     root,
-                    &["diff-tree", "-m", "--no-commit-id", "--name-only", "-r", "--diff-filter=AM", "--root", sha],
+                    &["diff-tree", "-z", "-m", "--no-commit-id", "--name-only", "-r", "--diff-filter=AM", "--root", sha],
                 )?;
                 let mut seen_paths = std::collections::HashSet::new();
-                for fpath in changed.lines().map(str::trim).filter(|p| !p.is_empty() && git::is_content_file(p)) {
+                for fpath in changed.split('\0').filter(|p| !p.is_empty() && git::is_content_file(p)) {
                     if !seen_paths.insert(fpath) {
                         continue;
                     }
