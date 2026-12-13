@@ -1,7 +1,17 @@
-.PHONY: build test clean tamarin lean verify-all
+.PHONY: build install test clean tamarin lean verify-all
+
+SIGN_CERT ?= mlsgit-dev
 
 build:
 	cargo build --release
+
+install:
+	cargo install --path cli --locked
+	@if [ "$$(uname -s)" = "Darwin" ] && security find-certificate -c "$(SIGN_CERT)" >/dev/null 2>&1; then \
+		echo "Signing ~/.cargo/bin/mlsgit and git-remote-mlsgit with $(SIGN_CERT)..."; \
+		codesign -s "$(SIGN_CERT)" -i "com.mlsgit.cli" -f "$$HOME/.cargo/bin/mlsgit"; \
+		[ -x "$$HOME/.cargo/bin/git-remote-mlsgit" ] && codesign -s "$(SIGN_CERT)" -i "com.mlsgit.remote" -f "$$HOME/.cargo/bin/git-remote-mlsgit" || true; \
+	fi
 
 test:
 	cargo test --all-targets
