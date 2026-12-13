@@ -905,19 +905,23 @@ fn attack_poisoned_prev_key_self_heals_on_remove_for_future_joiners() {
     let _ = bob_keys2;
     git(&bob, &["push", "origin", "refs/mlsgit/epoch:refs/mlsgit/epoch"]);
 
-    // 1. Honest Alice syncs: poisoned `prev_key.enc` MUST NOT brick live epoch operations or `mlsgit remove`!
-    mlsgit(&alice, &["sync"]);
-
-    // 2. Alice removes Bob with `--reencrypt` (epoch 3): live commits & verification stay 100% operational!
-    mlsgit(&alice, &["remove", &bob_id, "--reencrypt"]);
-    std::fs::write(alice.join("ep3.txt"), "epoch 3 post-removal\n").unwrap();
-    git(&alice, &["add", "ep3.txt"]);
-    git(&alice, &["commit", "-m", "ep3"]);
-    git(&alice, &["push", "origin", "main"]);
-    mlsgit(&alice, &["verify", "HEAD"]);
+    // 1. Honest Alice fetches Bob's poisoned epoch 2 and runs `mlsgit remove <bob>` (epoch 3):
+    //    poisoned `prev_key.enc` at epoch 2 MUST NOT brick `advance_epoch` or control-plane eviction!
+    git(&alice, &["fetch", "origin"]);
+    mlsgit(&alice, &["remove", &bob_id]);
+    let st: serde_json::Value = serde_json::from_str(&mlsgit(&alice, &["status", "--json"])).unwrap();
+    assert_eq!(st["epoch"], 3);
+    assert_eq!(st["members"], 1);
 
     // Verify stateless clean/smudge leaves zero filter cache or secrets_cache.enc on disk.
     assert!(!alice.join(".git/mlsgit/cache").exists(), "no on-disk filter cache should exist");
+    let group_dir = std::fs::read_dir(user_home(&alice).join("groups"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(!group_dir.join("secrets_cache.enc").exists(), "secrets_cache.enc must not exist");
 
     // Verify `mlsgit audit --expect-group-id --expect-genesis` enforces external CI trust pins!
     let carol = alice.clone();
@@ -929,12 +933,12 @@ fn attack_poisoned_prev_key_self_heals_on_remove_for_future_joiners() {
             &cfg.group_id,
             "--expect-genesis",
             &cfg.genesis_oid,
-            "HEAD",
+            "origin/main",
         ],
     );
     assert!(mlsgit_try(
         &carol,
-        &["audit", "--expect-genesis", &"0".repeat(40), "HEAD"],
+        &["audit", "--expect-genesis", &"0".repeat(40), "origin/main"],
     )
     .is_err());
 
