@@ -96,7 +96,7 @@ These are intentional protocol choices (not accidental gaps):
 Unmodified upstream primitives only:
 
 - **MLS:** `openmls` + `openmls_libcrux_crypto` (HACL*/F* verified primitives) + `openmls_basic_credential` + `openmls_sqlite_storage`
-- **Ciphersuite:** `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519` (`0x0001`)
+- **Ciphersuite:** `MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519` (`0x004D` — X-Wing hybrid `ML-KEM-768 + X25519`, 256-bit ChaCha20-Poly1305, SHA-256, Ed25519, backed by Cryspen's formally verified `libcrux-ml-kem`; defends the entire backward key ladder against harvest-now-decrypt-later)
 - **Symmetric AEAD:** AES-256-GCM (`aes-gcm`)
 - **KDF / Hashing:** HKDF-SHA-256 (`hkdf`, `sha2`)
 - **Signatures:** Member's MLS Ed25519 signing key (verified strictly against the authenticated MLS roster)

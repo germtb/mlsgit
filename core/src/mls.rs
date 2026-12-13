@@ -18,7 +18,9 @@ use zeroize::Zeroizing;
 
 use crate::keychain::StorageKey;
 
-pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+/// Post-quantum hybrid MLS ciphersuite: X-Wing (ML-KEM-768 + X25519) | ChaCha20Poly1305 | SHA-256 | Ed25519.
+/// Defends the entire backward key ladder against harvest-now-decrypt-later (HNDL) quantum adversaries.
+pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
 pub const EPOCH_SECRET_LABEL: &str = "mlsgit-epoch-secret";
 const SQLITE_MAGIC_V2: &[u8; 5] = b"MLSE2";
 const SQLITE_AAD_V2: &[u8] = b"mlsgit-sqlite-v2";

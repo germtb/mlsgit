@@ -13,4 +13,4 @@ pub mod seal;
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const DELTA_SEPARATOR: &str = "\n---MLSGIT-DELTA---\n";
 pub const DEFAULT_COMPACTION_THRESHOLD: usize = 50;
-pub const MLS_CIPHERSUITE_ID: u16 = 0x0001;
+pub const MLS_CIPHERSUITE_ID: u16 = 0x004D;
