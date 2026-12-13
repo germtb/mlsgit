@@ -408,16 +408,28 @@ pub(crate) fn pre_push_inner(
 
         // For new branches (`remote_sha == ZERO_SHA`), scan only commits not yet on origin (O(new), not O(history))
         // and skip pre-mlsgit commits in migrated repositories.
-        let rev_list_out = if remote_sha == ZERO_SHA {
+        let mut shas: Vec<String> = if remote_sha == ZERO_SHA {
             git::git_run(root, &["rev-list", local_sha, "--not", "--remotes=origin"])?
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
         } else {
             git::git_run(root, &["rev-list", &format!("{}..{}", remote_sha, local_sha)])?
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
         };
-        for sha in rev_list_out
-            .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        // Pass-7 Bug #3 fix: ALWAYS verify `local_sha` itself on new-branch pushes even if already
+        // reachable from an unverified `origin/*` tracking ref (blocks cross-remote plaintext forwarding!).
+        if remote_sha == ZERO_SHA && !shas.iter().any(|s| s == local_sha) {
+            shas.push(local_sha.to_string());
+        }
+        for sha in &shas {
+            let sha = sha.as_str();
             if git::show_rev_blob(root, sha, ".mlsgit/config.toml").is_err() {
                 // §2C fix: ONLY skip legitimate pre-mlsgit migrated ancestors that NEVER had `.mlsgit/config.toml`
                 // and are ancestors of an initialized commit — reject orphan plaintext branches & stripped configs!

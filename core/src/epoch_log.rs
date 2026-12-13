@@ -611,11 +611,20 @@ pub fn recover_crashed_epoch_backup(
         .and_then(|p| mls::load_group(&p, group_id))
         .map(|g| g.epoch().as_u64() > latest_epoch_number(&paths.root))
         .unwrap_or(true);
-    let lost_cas_race = match (local_oid.as_deref(), remote_oid.as_deref()) {
+    // Pass-7 Bug #1 fix: distinguish 3 states when `local_oid != remote_oid`:
+    //   1. `local_oid` is ancestor of `remote_oid` -> our push landed (safe to delete `.bak`).
+    //   2. `remote_oid` is ancestor of `local_oid` -> still offline/stale remote ref (KEEP `.bak` intact!).
+    //   3. Neither is ancestor of the other -> peer's sibling commit won CAS race (roll back!).
+    let (lost_cas_race, still_indeterminate) = match (local_oid.as_deref(), remote_oid.as_deref()) {
         (Some(l), Some(r)) if l != r => {
-            git::git_run(&paths.root, &["merge-base", "--is-ancestor", l, r]).is_err()
+            let local_in_remote =
+                git::git_run(&paths.root, &["merge-base", "--is-ancestor", l, r]).is_ok();
+            let remote_in_local =
+                git::git_run(&paths.root, &["merge-base", "--is-ancestor", r, l]).is_ok();
+            (!local_in_remote && !remote_in_local, !local_in_remote && remote_in_local)
         }
-        _ => false,
+        (Some(_), None) => (false, true),
+        _ => (false, false),
     };
 
     if db_ahead || lost_cas_race {
@@ -629,6 +638,9 @@ pub fn recover_crashed_epoch_backup(
                 let _ = git::git_run(&paths.root, &["update-ref", EPOCH_REF, o]);
             }
         }
+    } else if still_indeterminate {
+        // Offline / stale remote-tracking ref: do NOT roll back and do NOT delete backups yet!
+        return;
     }
     let _ = std::fs::remove_file(&bak);
     let _ = std::fs::remove_file(&id_bak);

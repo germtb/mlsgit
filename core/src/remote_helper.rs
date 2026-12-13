@@ -27,6 +27,15 @@ fn resolve_repo_root() -> anyhow::Result<PathBuf> {
     if let Ok(gd) = std::env::var("GIT_DIR") {
         if !gd.is_empty() {
             let abs = std::fs::canonicalize(&gd).unwrap_or_else(|_| PathBuf::from(&gd));
+            // Pass-7 Bug #2 fix: linked Git worktrees have `<git_dir>/gitdir` pointing to `<worktree>/.git`!
+            if let Ok(backptr) = std::fs::read_to_string(abs.join("gitdir")) {
+                let bp = PathBuf::from(backptr.trim());
+                if let Some(wt_root) = bp.parent() {
+                    if !wt_root.as_os_str().is_empty() && wt_root.exists() {
+                        return Ok(wt_root.to_path_buf());
+                    }
+                }
+            }
             if abs.file_name().and_then(|s| s.to_str()) == Some(".git") {
                 if let Some(parent) = abs.parent() {
                     if !parent.as_os_str().is_empty() {
