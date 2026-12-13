@@ -260,11 +260,13 @@ where
             )
             .is_ok();
             if !fetch_ok {
-                // Network error: outcome on remote is unknown — DO NOT destroy new local MLS state!
-                guard.commit();
+                // Network error: outcome on remote is unknown — keep local state AND keep `.bak` files
+                // (`epoch.parent.bak` + `mls.sqlite.bak`) so the next online `sync` / `advance_epoch`
+                // cleanly commits if our push landed OR rolls back if a peer's sibling commit won!
+                guard.disarm_keep_backups();
                 let _ = lock_file.unlock();
                 anyhow::bail!(
-                    "push to origin {} failed and remote state could not be verified ({}); kept local state intact — retry push/sync once online",
+                    "push to origin {} failed and remote state could not be verified ({}); kept local state and rollback backup — run `mlsgit sync` once online",
                     EPOCH_REF,
                     e
                 );
@@ -339,6 +341,7 @@ struct EpochRollbackGuard {
     bak_path: std::path::PathBuf,
     id_path: std::path::PathBuf,
     id_bak_path: std::path::PathBuf,
+    oid_bak_path: std::path::PathBuf,
     old_epoch_oid: String,
     committed: bool,
 }
@@ -349,14 +352,17 @@ impl EpochRollbackGuard {
         let bak_path = paths.state_dir().join("mls.sqlite.bak");
         let id_path = paths.identity_toml();
         let id_bak_path = paths.state_dir().join("identity.toml.bak");
+        let oid_bak_path = paths.state_dir().join("epoch.parent.bak");
         std::fs::copy(&db_path, &bak_path)?;
         std::fs::copy(&id_path, &id_bak_path)?;
+        std::fs::write(&oid_bak_path, old_epoch_oid)?;
         Ok(Self {
             root: root.to_path_buf(),
             db_path,
             bak_path,
             id_path,
             id_bak_path,
+            oid_bak_path,
             old_epoch_oid: old_epoch_oid.to_string(),
             committed: false,
         })
@@ -366,6 +372,12 @@ impl EpochRollbackGuard {
         self.committed = true;
         let _ = std::fs::remove_file(&self.bak_path);
         let _ = std::fs::remove_file(&self.id_bak_path);
+        let _ = std::fs::remove_file(&self.oid_bak_path);
+    }
+
+    /// Disarm Drop rollback while preserving `.bak` files for deferred resolution once back online.
+    fn disarm_keep_backups(mut self) {
+        self.committed = true;
     }
 
     fn rollback(mut self) {
@@ -374,6 +386,7 @@ impl EpochRollbackGuard {
         let _ = std::fs::remove_file(&self.bak_path);
         let _ = std::fs::copy(&self.id_bak_path, &self.id_path);
         let _ = std::fs::remove_file(&self.id_bak_path);
+        let _ = std::fs::remove_file(&self.oid_bak_path);
         let _ = git::git_run(&self.root, &["update-ref", EPOCH_REF, &self.old_epoch_oid]);
     }
 }
@@ -385,6 +398,7 @@ impl Drop for EpochRollbackGuard {
             let _ = std::fs::remove_file(&self.bak_path);
             let _ = std::fs::copy(&self.id_bak_path, &self.id_path);
             let _ = std::fs::remove_file(&self.id_bak_path);
+            let _ = std::fs::remove_file(&self.oid_bak_path);
             let _ = git::git_run(&self.root, &["update-ref", EPOCH_REF, &self.old_epoch_oid]);
         }
     }

@@ -588,9 +588,11 @@ fn evicted_archive(
     unwrap_key_ladder(&paths.root, paths, sk, &chain, group.epoch().as_u64(), secret, group_id)
 }
 
-/// Crash-atomic startup recovery (Bug #4): if a previous `advance_epoch` was `SIGKILL`ed after
-/// mutating `mls.sqlite` but before writing/pushing `refs/mlsgit/epoch`, automatically restore
-/// `mls.sqlite.bak` + `identity.toml.bak` so local state is NEVER bricked ahead of `refs/mlsgit/epoch`!
+/// Crash- and network-partition-atomic recovery (caller MUST hold `sync.lock`):
+/// If `mls.sqlite.bak` remains from an interrupted or indeterminate `advance_epoch` push,
+/// reconcile against `refs/remotes/origin/mlsgit/epoch` (if remote diverged without our local commit,
+/// or if local SQLite is ahead of `refs/mlsgit/epoch`, cleanly restore the pre-advance backup + parent ref;
+/// if remote already contains our local commit, simply clean up the `.bak` files!).
 pub fn recover_crashed_epoch_backup(
     paths: &MlsGitPaths,
     storage_key: &StorageKey,
@@ -601,18 +603,36 @@ pub fn recover_crashed_epoch_backup(
         return;
     }
     let id_bak = paths.state_dir().join("identity.toml.bak");
+    let oid_bak = paths.state_dir().join("epoch.parent.bak");
+
+    let local_oid = resolve_ref(&paths.root, EPOCH_REF);
+    let remote_oid = resolve_ref(&paths.root, REMOTE_EPOCH_REF);
     let db_ahead = SqliteProvider::open(&paths.mls_sqlite(), storage_key)
         .and_then(|p| mls::load_group(&p, group_id))
         .map(|g| g.epoch().as_u64() > latest_epoch_number(&paths.root))
         .unwrap_or(true);
-    if db_ahead {
+    let lost_cas_race = match (local_oid.as_deref(), remote_oid.as_deref()) {
+        (Some(l), Some(r)) if l != r => {
+            git::git_run(&paths.root, &["merge-base", "--is-ancestor", l, r]).is_err()
+        }
+        _ => false,
+    };
+
+    if db_ahead || lost_cas_race {
         let _ = std::fs::copy(&bak, paths.mls_sqlite());
         if id_bak.exists() {
             let _ = std::fs::copy(&id_bak, paths.identity_toml());
         }
+        if let Ok(old_oid) = std::fs::read_to_string(&oid_bak) {
+            let o = old_oid.trim();
+            if !o.is_empty() {
+                let _ = git::git_run(&paths.root, &["update-ref", EPOCH_REF, o]);
+            }
+        }
     }
     let _ = std::fs::remove_file(&bak);
     let _ = std::fs::remove_file(&id_bak);
+    let _ = std::fs::remove_file(&oid_bak);
 }
 
 /// Lock-protected, crash-safe sync helper shared by `filter`, `sync`, and `advance_epoch`.
