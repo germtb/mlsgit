@@ -542,6 +542,7 @@ pub fn log(root: &Path, args: &[String]) -> anyhow::Result<()> {
                                             chain,
                                             ctx.epoch,
                                             live_roster,
+                                            None,
                                         )
                                         .ok()
                                     })
@@ -582,6 +583,7 @@ pub fn log(root: &Path, args: &[String]) -> anyhow::Result<()> {
                                 chain,
                                 ctx.epoch,
                                 live_roster,
+                                None,
                             )
                             .ok()
                         })

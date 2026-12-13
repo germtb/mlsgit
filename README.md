@@ -4,7 +4,7 @@ End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://epri
 
 - **Layer 1 — Post-quantum hybrid MLS (`refs/mlsgit/epoch`):** Standard unmodified OpenMLS (`0x004D`: X-Wing `ML-KEM-768 + X25519` + ChaCha20-Poly1305 + SHA-256 + Ed25519) using Git itself as the Delivery Service (zero external servers). Local state stays in AES-256-GCM-SIV encrypted SQLite (`MLSE2`) keyed by OS Keychain or `~/.mlsgit/agent.sock`.
 - **Layer 2 — Backward key ladder (`prev_key.enc` + `heal_keys.enc`):** Wraps `epoch_secret[E-1]` under `epoch_secret[E]` with signed `secret_commitment` and branch `checkpoints`, plus dual-key PCS (`mlsgit update` rotates both HPKE and Ed25519).
-- **Layer 3 — Padded `SGitChar` data plane (`mlsgit-tcb`, Lean 4 verified):** Every tracked content file is encrypted as `>= 256B` power-of-two bucket-padded, SHA-256 hash-chained AES-256-GCM deltas, sealed by a domain-separated SHA-256 `MerkleDAG` (including file modes) and Ed25519 `CommitSeal` v2.
+- **Layer 3 — Padded `SGitChar` data plane (`mlsgit-tcb`, Lean 4 verified):** Every tracked content file is encrypted as `>= 256B` power-of-two bucket-padded, SHA-256 hash-chained **AES-256-GCM-SIV** (nonce-misuse resistant) deltas, sealed by a domain-separated SHA-256 `MerkleDAG` (including file modes) and Ed25519 `CommitSeal` v2.
 - **Layer 4 — Stateless payload crypto (`mlsgit box` / `unbox`):** One stateless encrypt/decrypt primitive (`>= 256B` bucket-padded, sender-separated AEAD + Ed25519) using Layer 2's keys. Zero custom collab refs, zero logs, zero DB.
 - **Layer 5 — CLI & client UX:** `commit-msg` hook automatically encrypts commit messages via Layer 4 `box` (`mlsgit log` / `mlsgit rebase -i` decrypt transparently). `$GIT_DIR/info/attributes`, `gpg.program`, `pre-push`, `git-remote-mlsgit` (`mlsgit::<url>`), and stateless Ed25519 `mlsgit audit` enforce plaintext airlocks.
 
@@ -102,7 +102,7 @@ echo "LGTM" | mlsgit box --context pr-comment-v1 | mlsgit unbox --context pr-com
 ## Verification
 
 ```bash
-make test     # 38 Rust unit, proptest, 4 Stateright BFS models, E2E & adversarial tests
+make test     # 43 Rust unit, proptest, 4 Stateright BFS models (running real policy.rs), E2E & adversarial tests
 make tamarin  # 9/9 unified untrusted-host Tamarin Prover theorems (formal/mlsgit.spthy, zero warnings)
 make lean     # hax -> Lean 4 extraction + zero-sorry TCB proofs directly on extracted production Rust
 ```

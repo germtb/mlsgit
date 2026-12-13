@@ -1,5 +1,6 @@
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+use aes_gcm_siv::Aes256GcmSiv;
 use hkdf::Hkdf;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
@@ -88,7 +89,40 @@ pub fn hash_len_prefixed(h: &mut Sha256, data: &[u8]) {
     h.update(data);
 }
 
-/// Derive a 32-byte per-file AES-256-GCM key from an MLS epoch secret.
+/// Encrypt `plaintext` with nonce-misuse-resistant RFC 8452 AES-256-GCM-SIV and random 96-bit nonce.
+/// Used by Layer-3 `SGitChar` file blocks where multiple group members share `(epoch, file_path)`.
+pub fn aead_siv_encrypt(
+    key: &[u8; AES_KEY_SIZE],
+    plaintext: &[u8],
+    aad: &[u8],
+) -> anyhow::Result<([u8; NONCE_SIZE], Vec<u8>)> {
+    let cipher = Aes256GcmSiv::new(key.into());
+    let nonce_bytes = random_bytes::<NONCE_SIZE>();
+    let nonce = aes_gcm_siv::Nonce::from_slice(&nonce_bytes);
+    let ct = cipher
+        .encrypt(nonce, Payload { msg: plaintext, aad })
+        .map_err(|_| anyhow::anyhow!("AES-256-GCM-SIV encryption failed"))?;
+    Ok((nonce_bytes, ct))
+}
+
+/// Decrypt RFC 8452 AES-256-GCM-SIV ciphertext with AAD.
+pub fn aead_siv_decrypt(
+    key: &[u8; AES_KEY_SIZE],
+    nonce: &[u8],
+    ciphertext: &[u8],
+    aad: &[u8],
+) -> anyhow::Result<Vec<u8>> {
+    if nonce.len() != NONCE_SIZE {
+        anyhow::bail!("invalid nonce length: expected {}, got {}", NONCE_SIZE, nonce.len());
+    }
+    let cipher = Aes256GcmSiv::new(key.into());
+    let n = aes_gcm_siv::Nonce::from_slice(nonce);
+    cipher
+        .decrypt(n, Payload { msg: ciphertext, aad })
+        .map_err(|_| anyhow::anyhow!("AES-256-GCM-SIV decryption failed (wrong key, tampered data, or path swap)"))
+}
+
+/// Derive a 32-byte per-file AES-256-GCM-SIV key from an MLS epoch secret.
 pub fn derive_file_key(
     epoch_secret: &[u8],
     group_id: &[u8],

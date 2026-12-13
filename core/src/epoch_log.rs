@@ -692,39 +692,61 @@ fn recover_crashed_epoch_backup_inner(
         .and_then(|p| mls::load_group(&p, group_id))
         .map(|g| g.epoch().as_u64() > latest_epoch_number(&paths.root))
         .unwrap_or(true);
-    let (should_rollback, still_indeterminate) = match (local_oid.as_deref(), remote_oid.as_deref()) {
+    let decision = match (local_oid.as_deref(), remote_oid.as_deref()) {
         (Some(l), Some(r)) if l != r => {
             let local_in_remote =
                 git::git_run(&paths.root, &["merge-base", "--is-ancestor", l, r]).is_ok();
             let remote_in_local =
                 git::git_run(&paths.root, &["merge-base", "--is-ancestor", r, l]).is_ok();
-            if local_in_remote {
-                (false, false)
-            } else if remote_in_local {
-                // If we just fetched from origin and origin STILL lacks `l`, our push never landed -> roll back!
-                (remote_freshly_fetched, !remote_freshly_fetched)
+            let remote_authentic = if !local_in_remote && !remote_in_local {
+                verify_epoch_chain(&paths.root, r, group_id, genesis).is_ok()
             } else {
-                let remote_authentic = verify_epoch_chain(&paths.root, r, group_id, genesis).is_ok();
-                (remote_authentic, !remote_authentic)
-            }
+                false
+            };
+            crate::policy::decide_recovery_action(
+                db_ahead,
+                true,
+                local_in_remote,
+                remote_in_local,
+                remote_authentic,
+                remote_freshly_fetched,
+            )
         }
-        (Some(_), None) => (remote_freshly_fetched, !remote_freshly_fetched),
-        _ => (false, false),
+        (Some(_), None) => crate::policy::decide_recovery_action(
+            db_ahead,
+            true,
+            false,
+            true,
+            false,
+            remote_freshly_fetched,
+        ),
+        _ => crate::policy::decide_recovery_action(
+            db_ahead,
+            false,
+            false,
+            false,
+            false,
+            remote_freshly_fetched,
+        ),
     };
 
-    if db_ahead || should_rollback {
-        let _ = atomic_copy_0600(&bak, &paths.mls_sqlite());
-        if id_bak.exists() {
-            let _ = atomic_copy_0600(&id_bak, &paths.identity_toml());
-        }
-        if let Ok(old_oid) = std::fs::read_to_string(&oid_bak) {
-            let o = old_oid.trim();
-            if !o.is_empty() {
-                let _ = git::git_run(&paths.root, &["update-ref", EPOCH_REF, o]);
+    match decision {
+        crate::policy::RecoveryDecision::RollbackAndClear => {
+            let _ = atomic_copy_0600(&bak, &paths.mls_sqlite());
+            if id_bak.exists() {
+                let _ = atomic_copy_0600(&id_bak, &paths.identity_toml());
+            }
+            if let Ok(old_oid) = std::fs::read_to_string(&oid_bak) {
+                let o = old_oid.trim();
+                if !o.is_empty() {
+                    let _ = git::git_run(&paths.root, &["update-ref", EPOCH_REF, o]);
+                }
             }
         }
-    } else if still_indeterminate {
-        return;
+        crate::policy::RecoveryDecision::KeepIndeterminate => {
+            return;
+        }
+        crate::policy::RecoveryDecision::CommitAndClear => {}
     }
     if let Ok(meta) = std::fs::metadata(&bak) {
         let _ = std::fs::write(&bak, vec![0u8; meta.len() as usize]);
@@ -921,38 +943,18 @@ pub fn verify_ref_against_signed_checkpoints(
     canonical_ref: &str,
     candidate_oid: &str,
 ) -> anyhow::Result<()> {
-    let checks: Vec<crate::protocol::CheckpointCheck> = chain
-        .iter()
-        .map(|(_, meta)| match meta.checkpoints.get(canonical_ref).map(String::as_str) {
-            Some(chk_oid) => crate::protocol::CheckpointCheck {
-                epoch: meta.epoch,
-                has_checkpoint: true,
-                is_ancestor: chk_oid == candidate_oid
-                    || git::git_run(root, &["merge-base", "--is-ancestor", chk_oid, candidate_oid]).is_ok(),
-            },
-            None => crate::protocol::CheckpointCheck {
-                epoch: meta.epoch,
-                has_checkpoint: false,
-                is_ancestor: true,
-            },
-        })
-        .collect();
-    if let Err(failed_ep) = crate::protocol::verify_all_checkpoints_decision(&checks) {
-        let chk_oid = chain
-            .iter()
-            .find(|(_, m)| m.epoch == failed_ep)
-            .and_then(|(_, m)| m.checkpoints.get(canonical_ref))
-            .map(String::as_str)
-            .unwrap_or("?");
-        anyhow::bail!(
+    crate::policy::verify_ref_checkpoints_monotonic(chain, canonical_ref, candidate_oid, |anc, desc| {
+        git::git_run(root, &["merge-base", "--is-ancestor", anc, desc]).is_ok()
+    })
+    .map_err(|(failed_ep, chk_oid)| {
+        anyhow::anyhow!(
             "rollback blocked on '{}': candidate {} is NOT a descendant of signed epoch-{} checkpoint {}",
             canonical_ref,
             &candidate_oid[..8.min(candidate_oid.len())],
             failed_ep,
             &chk_oid[..8.min(chk_oid.len())]
-        );
-    }
-    Ok(())
+        )
+    })
 }
 
 /// Unified branch checkpoint snapshotter (Layer 2):
@@ -1001,7 +1003,18 @@ pub fn snapshot_checkpoints(
             if seal.v != PROTOCOL_VERSION || seal.group_id != expected_gid || seal.parents != parsed.parents {
                 return None;
             }
+            let canonical_ref = format!("refs/heads/{}", branch);
             if !chain.is_empty() {
+                // Break-4 defense: NEVER sign a protected-ref (`main`/`master`) checkpoint that fails
+                // to descend from all prior signed checkpoints (prevents hostile-server main stall!).
+                if !crate::policy::is_monotonic_checkpoint_candidate(
+                    chain,
+                    &canonical_ref,
+                    oid,
+                    |anc, desc| git::git_run(root, &["merge-base", "--is-ancestor", anc, desc]).is_ok(),
+                ) {
+                    return None;
+                }
                 crate::ops::integrity::verify_commit_seal_sig(
                     root,
                     oid,
@@ -1011,42 +1024,32 @@ pub fn snapshot_checkpoints(
                     chain,
                     live_epoch,
                     live_roster,
+                    Some(&canonical_ref),
                 )
                 .ok()?;
             }
-            Some(format!("refs/heads/{}", branch))
+            Some(canonical_ref)
         },
     )
 }
 
-/// Return all signed `refs/heads/*` checkpoint OIDs recorded at the EXACT FIRST epoch where
-/// `(author_id, retired_sig_key)` left the live roster (fail-closed — NEVER skips an empty epoch!).
+/// Return signed checkpoint OIDs recorded at the EXACT FIRST epoch where `(author_id, retired_sig_key)`
+/// left the live roster (delegates to pure `policy::select_retired_key_checkpoints`, scoping
+/// `refs/heads/main`/`master` strictly to its own checkpoint — Break-3 defense!).
 pub fn checkpoints_for_retired_key(
     chain: &[(String, EpochMeta)],
     target_epoch: u64,
     author_id: &str,
     retired_sig_key: Option<&[u8]>,
+    target_ref: Option<&str>,
 ) -> Vec<String> {
-    let collect = |m: &EpochMeta| -> Vec<String> {
-        let mut out = Vec::new();
-        for (refname, oid) in &m.checkpoints {
-            if refname.starts_with("refs/heads/") && !out.contains(oid) {
-                out.push(oid.clone());
-            }
-        }
-        out
-    };
-    for (_, meta) in chain {
-        if meta.epoch <= target_epoch { continue; }
-        let still_same_key = meta.roster.iter().any(|r| {
-            r.member_id == author_id && retired_sig_key.is_none_or(|k| r.signature_key.as_slice() == k)
-        });
-        if !still_same_key {
-            // Fail closed: return strictly this retirement epoch's checkpoints (even if empty!).
-            return collect(meta);
-        }
-    }
-    Vec::new()
+    crate::policy::select_retired_key_checkpoints(
+        chain,
+        target_epoch,
+        author_id,
+        retired_sig_key,
+        target_ref,
+    )
 }
 
 pub fn find_welcome_for_member(

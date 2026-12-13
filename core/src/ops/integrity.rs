@@ -123,6 +123,7 @@ pub(crate) fn verify_commit_seal_sig(
     epoch_chain: &[(String, crate::archive::EpochMeta)],
     live_epoch: u64,
     live_roster: &[crate::archive::ArchivedMember],
+    target_ref: Option<&str>,
 ) -> anyhow::Result<String> {
     let payload = seal_payload_v2(
         seal.v,
@@ -162,6 +163,7 @@ pub(crate) fn verify_commit_seal_sig(
         seal.epoch,
         &seal.author_id,
         retired_key,
+        target_ref,
     )
     .iter()
     .any(|cp| git::git_run(root, &["merge-base", "--is-ancestor", rev, cp]).is_ok());
@@ -452,6 +454,11 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
         .and_then(|tip| epoch_log::verify_epoch_chain(root, &tip, &local_group_id, genesis).ok())
         .unwrap_or_default();
     let live_roster = super::snapshot_roster(&group)?;
+    let target_ref_owned = if is_main_tip {
+        main_branch.as_deref().map(|m| format!("refs/heads/{}", m))
+    } else {
+        None
+    };
     let signer_name = verify_commit_seal_sig(
         root,
         rev,
@@ -461,6 +468,7 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
         &epoch_chain,
         group.epoch().as_u64(),
         &live_roster,
+        target_ref_owned.as_deref(),
     )?;
 
     let (computed_root, content_count) =
@@ -582,24 +590,20 @@ pub fn verify_commit_range(
                     }
                     None => None,
                 };
-                // On merge commits, skip any `(fpath, blob_oid)` that ALREADY matches `parent:fpath`
-                // for a parent already reachable from `origin/*` (so merging `origin/main` containing
-                // older-epoch files into an up-to-date feature branch does NOT false-positive, while
-                // merging an unpushed stale branch STILL fails closed!).
-                let origin_parents: Vec<&str> = if parsed.parents.len() > 1 {
-                    parsed
-                        .parents
-                        .iter()
-                        .map(String::as_str)
-                        .filter(|p| {
-                            git::git_run(root, &["branch", "-r", "--contains", p])
-                                .is_ok_and(|out| out.lines().any(|l| l.trim().starts_with("origin/")))
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let mut changed_files: Vec<(String, u64)> = Vec::new();
+                // Identify any parent already reachable from `origin/*` so we only enforce freshness
+                // on blocks NOT already present as an identical prefix on `origin/*` (allows normal
+                // delta appends onto already-pushed files and cross-epoch merges of `origin/main`,
+                // while ALWAYS catching unpushed pre-removal bases & offline deltas — Break 1!).
+                let origin_parents: Vec<&str> = parsed
+                    .parents
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|p| {
+                        git::git_run(root, &["branch", "-r", "--contains", p])
+                            .is_ok_and(|out| out.lines().any(|l| l.trim().starts_with("origin/")))
+                    })
+                    .collect();
+                let mut changed_files: Vec<(String, Vec<u64>)> = Vec::new();
                 let changed = git::git_run(
                     root,
                     &["diff-tree", "-m", "--no-commit-id", "--name-only", "-r", "--diff-filter=AM", "--root", sha],
@@ -609,49 +613,58 @@ pub fn verify_commit_range(
                     if !seen_paths.insert(fpath) {
                         continue;
                     }
-                    if !origin_parents.is_empty() {
-                        if let Ok(cur_oid) = git::git_run(root, &["rev-parse", "--verify", &format!("{}:{}", sha, fpath)]) {
-                            let cur_oid = cur_oid.trim();
-                            let inherited_from_origin = origin_parents.iter().any(|p| {
-                                git::git_run(root, &["rev-parse", "--verify", &format!("{}:{}", p, fpath)])
-                                    .is_ok_and(|po| po.trim() == cur_oid)
-                            });
-                            if inherited_from_origin {
-                                continue;
-                            }
-                        }
-                    }
                     let blob = git::show_rev_blob(root, sha, fpath)?;
-                    let latest_b_ep = delta::block_epochs(&blob)?.into_iter().last().unwrap_or(0);
-                    changed_files.push((fpath.to_string(), latest_b_ep));
+                    let blob_str = std::str::from_utf8(&blob)
+                        .map_err(|_| anyhow::anyhow!("{} blocked commit {}: non-UTF8 ciphertext in '{}'", label, short, fpath))?;
+                    let cur_raw: Vec<&str> = blob_str
+                        .split(mlsgit_tcb::DELTA_SEPARATOR)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let all_epochs = delta::block_epochs(&blob)?;
+                    let parent_blobs: Vec<String> = origin_parents
+                        .iter()
+                        .filter_map(|p| git::show_rev_blob(root, p, fpath).ok())
+                        .filter_map(|b| String::from_utf8(b).ok())
+                        .collect();
+                    let parent_raw: Vec<Vec<&str>> = parent_blobs
+                        .iter()
+                        .map(|s| {
+                            s.split(mlsgit_tcb::DELTA_SEPARATOR)
+                                .map(str::trim)
+                                .filter(|part| !part.is_empty())
+                                .collect()
+                        })
+                        .collect();
+                    let new_epochs = crate::policy::uninherited_block_epochs(&cur_raw, &all_epochs, &parent_raw);
+                    if !new_epochs.is_empty() {
+                        changed_files.push((fpath.to_string(), new_epochs));
+                    }
                 }
-                let blob_epochs: Vec<u64> = changed_files.iter().map(|(_, ep)| *ep).collect();
-                if let Err(code) = crate::protocol::verify_outgoing_epochs_decision(
+                if let Err(err) = crate::policy::validate_outgoing_commit_freshness(
                     req_ep,
                     seal_ep,
-                    msg_ep_opt.is_some(),
-                    msg_ep_opt.unwrap_or(0),
-                    &blob_epochs,
+                    msg_ep_opt,
+                    &changed_files,
                 ) {
-                    match code {
-                        1 => anyhow::bail!(
-                            "{} blocked commit {}: encrypted at stale epoch {} < current epoch {} (removed members could read it); re-encrypt/rebase after `mlsgit sync` before pushing",
-                            label, short, seal_ep, req_ep
-                        ),
-                        2 => anyhow::bail!(
-                            "{} blocked commit {}: encrypted commit message is still at stale epoch {} < current epoch {} (rebased message reuse — removed members could read it!); re-encrypt via `git commit --amend` before pushing",
-                            label, short, msg_ep_opt.unwrap_or(0), req_ep
-                        ),
-                        _ => {
-                            let (fpath, b_ep) = changed_files
-                                .iter()
-                                .find(|(_, ep)| *ep < req_ep)
-                                .map(|(p, e)| (p.as_str(), *e))
-                                .unwrap_or(("?", 0));
+                    match err {
+                        crate::policy::OutgoingFreshnessError::StaleSeal { seal_epoch, required_epoch } => {
                             anyhow::bail!(
-                                "{} blocked commit {}: modified file '{}' is still encrypted at stale epoch {} < current epoch {} (rebased/amended/merged blob reuse — removed members could read it!)\n\
+                                "{} blocked commit {}: encrypted at stale epoch {} < current epoch {} (removed members could read it); re-encrypt/rebase after `mlsgit sync` before pushing",
+                                label, short, seal_epoch, required_epoch
+                            );
+                        }
+                        crate::policy::OutgoingFreshnessError::StaleCommitMessage { msg_epoch, required_epoch } => {
+                            anyhow::bail!(
+                                "{} blocked commit {}: encrypted commit message is still at stale epoch {} < current epoch {} (rebased message reuse — removed members could read it!); re-encrypt via `git commit --amend` before pushing",
+                                label, short, msg_epoch, required_epoch
+                            );
+                        }
+                        crate::policy::OutgoingFreshnessError::StaleBlobBlock { file_path, block_epoch, required_epoch } => {
+                            anyhow::bail!(
+                                "{} blocked commit {}: modified file '{}' contains block encrypted at stale epoch {} < current epoch {} (unpushed base or rebased/amended/merged blob reuse — removed members could read it!)\n\
                                  Re-encrypt before pushing: git rm --cached -f -- '{}' && git add -- '{}' && git commit --amend --no-edit",
-                                label, short, fpath, b_ep, req_ep, fpath, fpath
+                                label, short, file_path, block_epoch, required_epoch, file_path, file_path
                             );
                         }
                     }
@@ -771,24 +784,23 @@ pub fn audit_with_pins(
         }
     };
     // 2D defense: when auditing `main`/`master` (or `HEAD` checked out on `main`/`master`),
-    // enforce signed `EpochMeta.checkpoints["refs/heads/<main>"]` anti-rollback!
-    if !rev_or_range.contains("..") {
-        let main_ref = git::get_main_branch(root).unwrap_or_else(|_| "main".to_string());
-        let is_main_rev = rev_or_range == main_ref
+    // enforce signed `EpochMeta.checkpoints["refs/heads/<main>"]` anti-rollback AND scope
+    // retired-key checkpoints strictly to `refs/heads/<main>` (Break-3 defense!).
+    let main_ref = git::get_main_branch(root).unwrap_or_else(|_| "main".to_string());
+    let is_main_rev = !rev_or_range.contains("..")
+        && (rev_or_range == main_ref
             || rev_or_range == format!("refs/heads/{}", main_ref)
             || rev_or_range == format!("origin/{}", main_ref)
             || (rev_or_range == "HEAD"
-                && git::get_current_branch(root).ok().as_deref() == Some(main_ref.as_str()));
-        if is_main_rev {
-            epoch_log::verify_ref_against_signed_checkpoints(
-                root,
-                &epoch_chain,
-                &format!("refs/heads/{}", main_ref),
-                &shas[0],
-            )
+                && git::get_current_branch(root).ok().as_deref() == Some(main_ref.as_str())));
+    let audit_target_ref = if is_main_rev {
+        let canonical = format!("refs/heads/{}", main_ref);
+        epoch_log::verify_ref_against_signed_checkpoints(root, &epoch_chain, &canonical, &shas[0])
             .map_err(|e| anyhow::anyhow!("audit failed: {}", e))?;
-        }
-    }
+        Some(canonical)
+    } else {
+        None
+    };
     let latest_epoch = epoch_chain.last().map(|(_, m)| m.epoch).unwrap_or(0);
     let latest_roster = epoch_chain.last().map(|(_, m)| m.roster.as_slice()).unwrap_or(&[]);
 
@@ -830,6 +842,7 @@ pub fn audit_with_pins(
                 &epoch_chain,
                 latest_epoch,
                 latest_roster,
+                audit_target_ref.as_deref(),
             )
             .map_err(|e| anyhow::anyhow!("audit failed on {}: {}", short, e))?;
         }

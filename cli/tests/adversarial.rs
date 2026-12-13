@@ -1080,7 +1080,7 @@ fn attack_post_removal_rebase_merge_preinit_config_and_bak_guards() {
     let blob_err = git_try(&bob, &["push", "-u", "origin", "feat"])
         .expect_err("rebased commit reusing stale epoch-2 blob OID must be blocked");
     assert!(
-        blob_err.contains("modified file 'late.txt' is still encrypted at stale epoch"),
+        blob_err.contains("modified file 'late.txt' contains block encrypted at stale epoch"),
         "expected stale blob error, got: {blob_err}"
     );
 

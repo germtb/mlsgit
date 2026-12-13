@@ -673,34 +673,36 @@ fn run_recovery(s: &mut RecoveryState, remote_freshly_fetched: bool) {
     let db_ahead = s.local_db.epoch() > latest_ep;
     let l = s.local_ref;
     let r = s.remote_tracking;
-    let (should_rollback, still_indeterminate) = if l != r {
-        let local_in_remote = r.descends_from(l);
-        let remote_in_local = l.descends_from(r);
-        if local_in_remote {
-            (false, false)
-        } else if remote_in_local {
-            (remote_freshly_fetched, !remote_freshly_fetched)
-        } else {
-            let remote_authentic = r.is_authentic();
-            (remote_authentic, !remote_authentic)
-        }
-    } else {
-        (false, false)
-    };
+    let refs_differ = l != r;
+    let local_in_remote = refs_differ && r.descends_from(l);
+    let remote_in_local = refs_differ && l.descends_from(r);
+    let remote_authentic = refs_differ && !local_in_remote && !remote_in_local && r.is_authentic();
 
-    if db_ahead || should_rollback {
-        if !r.is_authentic() && !db_ahead {
-            s.forged_ref_caused_rollback = true;
+    // Calls the EXACT production `mlsgit_core::policy::decide_recovery_action` (zero hand-written mirror!).
+    match mlsgit_core::policy::decide_recovery_action(
+        db_ahead,
+        refs_differ,
+        local_in_remote,
+        remote_in_local,
+        remote_authentic,
+        remote_freshly_fetched,
+    ) {
+        mlsgit_core::policy::RecoveryDecision::RollbackAndClear => {
+            if !r.is_authentic() && !db_ahead {
+                s.forged_ref_caused_rollback = true;
+            }
+            if s.ours_accepted_by_server && !db_ahead {
+                s.lost_accepted_own_commit = true;
+            }
+            s.local_db = bak_db;
+            s.local_ref = bak_ref;
+            s.backup = None;
         }
-        if s.ours_accepted_by_server && !db_ahead {
-            s.lost_accepted_own_commit = true;
+        mlsgit_core::policy::RecoveryDecision::KeepIndeterminate => {}
+        mlsgit_core::policy::RecoveryDecision::CommitAndClear => {
+            s.backup = None;
         }
-        s.local_db = bak_db;
-        s.local_ref = bak_ref;
-    } else if still_indeterminate {
-        return;
     }
-    s.backup = None;
 }
 
 impl Model for CrashPartitionRecoveryModel {

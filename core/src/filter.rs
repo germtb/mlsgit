@@ -97,6 +97,16 @@ fn clean_with_ctx(
             if index_plain == plaintext {
                 return Ok(index_ct);
             }
+            // Break-1 defense: if the index blob contains any pre-current-epoch block from an
+            // unpushed local commit (not yet on origin/*), compact to a fresh `ctx.epoch` base block
+            // instead of appending an epoch-E delta onto an unpushed epoch-(E-1) base!
+            let has_stale_block = delta::block_epochs(&index_ct)
+                .is_ok_and(|eps| eps.iter().any(|&e| e < ctx.epoch));
+            let head_on_origin = git::git_run(&paths.root, &["branch", "-r", "--contains", "HEAD"])
+                .is_ok_and(|out| out.lines().any(|l| l.trim().starts_with("origin/")));
+            if has_stale_block && !head_on_origin {
+                return Ok(delta::encrypt_full(plaintext, &ctx.epoch_secret, &ctx.group_id, file_path, ctx.epoch)?.into_bytes());
+            }
             if let Ok(old_ct_str) = std::str::from_utf8(&index_ct) {
                 return Ok(encrypt_next(ctx, file_path, &index_plain, old_ct_str, plaintext)?.into_bytes());
             }

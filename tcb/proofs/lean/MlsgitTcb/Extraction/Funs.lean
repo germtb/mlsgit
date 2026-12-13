@@ -30,7 +30,7 @@ noncomputable section
 namespace mlsgit_tcb
 
 /-- [mlsgit_tcb::aead::hex_nibble]:
-    Source: 'tcb/src/aead.rs', lines 49:0-56:1 -/
+    Source: 'tcb/src/aead.rs', lines 50:0-57:1 -/
 def aead.hex_nibble (b : Std.U8) : RustM (core.result.Result Std.U8 Str) := do
   if 48#u8 <= b
   then
@@ -95,7 +95,7 @@ def aead.hex_nibble (b : Std.U8) : RustM (core.result.Result Std.U8 Str) := do
       else ok (core.result.Result.Err (toStr "invalid hex character"))
 
 /-- [mlsgit_tcb::aead::parse_hex_32]: loop body 0:
-    Source: 'tcb/src/aead.rs', lines 35:4-41:5
+    Source: 'tcb/src/aead.rs', lines 36:4-42:5
     Visibility: public -/
 @[rust_loop_body]
 def aead.parse_hex_32_loop.body
@@ -129,7 +129,7 @@ def aead.parse_hex_32_loop.body
   else ok (done (out, ok1))
 
 /-- [mlsgit_tcb::aead::parse_hex_32]: loop 0:
-    Source: 'tcb/src/aead.rs', lines 35:4-41:5
+    Source: 'tcb/src/aead.rs', lines 36:4-42:5
     Visibility: public -/
 @[rust_loop]
 def aead.parse_hex_32_loop
@@ -142,7 +142,7 @@ def aead.parse_hex_32_loop
     (out, ok1, i)
 
 /-- [mlsgit_tcb::aead::parse_hex_32]:
-    Source: 'tcb/src/aead.rs', lines 28:0-47:1
+    Source: 'tcb/src/aead.rs', lines 29:0-48:1
     Visibility: public -/
 def aead.parse_hex_32
   (hex : Slice Std.U8) :
@@ -160,7 +160,7 @@ def aead.parse_hex_32
     else ok (core.result.Result.Err (toStr "invalid hex character"))
 
 /-- [mlsgit_tcb::aead::write_len_prefixed]: loop body 0:
-    Source: 'tcb/src/aead.rs', lines 78:4-81:5
+    Source: 'tcb/src/aead.rs', lines 79:4-82:5
     Visibility: public -/
 @[rust_loop_body]
 def aead.write_len_prefixed_loop.body
@@ -178,7 +178,7 @@ def aead.write_len_prefixed_loop.body
   else ok (done buf)
 
 /-- [mlsgit_tcb::aead::write_len_prefixed]: loop 0:
-    Source: 'tcb/src/aead.rs', lines 78:4-81:5
+    Source: 'tcb/src/aead.rs', lines 79:4-82:5
     Visibility: public -/
 @[rust_loop]
 def aead.write_len_prefixed_loop
@@ -191,7 +191,7 @@ def aead.write_len_prefixed_loop
     (buf, i)
 
 /-- [mlsgit_tcb::aead::write_len_prefixed]:
-    Source: 'tcb/src/aead.rs', lines 70:0-82:1
+    Source: 'tcb/src/aead.rs', lines 71:0-83:1
     Visibility: public -/
 def aead.write_len_prefixed
   (buf : alloc.vec.Vec Std.U8) (data : Slice Std.U8) :

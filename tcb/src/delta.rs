@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use similar::{ChangeTag, TextDiff};
 
-use crate::aead::{aead_decrypt, aead_encrypt, derive_file_key, write_len_prefixed, NONCE_SIZE};
+use crate::aead::{aead_siv_decrypt, aead_siv_encrypt, derive_file_key, write_len_prefixed, NONCE_SIZE};
 use crate::{DELTA_SEPARATOR, PROTOCOL_VERSION};
 
 const MAX_RECONSTRUCTED_BYTES: usize = 64 * 1024 * 1024;
@@ -228,7 +228,7 @@ fn encode_block(
     // Layer-3 bucket padding (`>= 256B` power-of-two via Lean-verified `pad_plaintext_bytes`)
     // hides exact byte lengths of small edits and short secrets!
     let padded = crate::box_env::pad_plaintext(plaintext)?;
-    let (nonce, ct) = aead_encrypt(&key, &padded, &aad)?;
+    let (nonce, ct) = aead_siv_encrypt(&key, &padded, &aad)?;
     let wire = RecordWire {
         v: PROTOCOL_VERSION,
         kind,
@@ -315,7 +315,7 @@ fn decode_block(
         wire.seq,
         wire.prev.as_deref(),
     );
-    let padded = aead_decrypt(&key, &iv, &ct, &aad)?;
+    let padded = aead_siv_decrypt(&key, &iv, &ct, &aad)?;
     let plaintext = crate::box_env::unpad_plaintext(&padded)?;
     Ok((wire.kind, wire.epoch, plaintext))
 }

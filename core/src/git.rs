@@ -260,15 +260,44 @@ pub fn install_git_config(root: &Path, binary: &str) -> anyhow::Result<()> {
          .mlsgit/** -filter !diff !merge\n",
     )?;
 
-    // Configure `remote.origin.fetch` to fast-forward fetch `refs/mlsgit/epoch` (NO `+` force-fetch!).
-    if git_run(root, &["remote", "get-url", "origin"]).is_ok() {
+    // Configure `remote.origin.fetch` to fast-forward fetch `refs/mlsgit/epoch` (NO `+` force-fetch!),
+    // and auto-upgrade `origin` URL to `mlsgit::<url>` whenever `git-remote-mlsgit` is on PATH
+    // so every `git pull`/`fetch`/`push` enforces verify-before-decrypt by default (Break-6 defense!).
+    if let Ok(raw_url) = git_run(root, &["remote", "get-url", "origin"]) {
+        let url = raw_url.trim();
         let existing = git_run(root, &["config", "--get-all", "remote.origin.fetch"]).unwrap_or_default();
         let spec = format!("{}:{}", crate::epoch_log::EPOCH_REF, crate::epoch_log::REMOTE_EPOCH_REF);
         if !existing.lines().any(|l| l.trim() == spec) {
             let _ = git_run(root, &["config", "--add", "remote.origin.fetch", &spec]);
         }
+        if !url.is_empty() && !url.starts_with("mlsgit::") && matching_remote_helper_on_path(binary) {
+            let _ = git_run(root, &["remote", "set-url", "origin", &format!("mlsgit::{}", url)]);
+        }
     }
     Ok(())
+}
+
+/// True iff the first `git-remote-mlsgit` executable on `PATH` lives alongside `binary`
+/// (guarantees matching version & build profile — prevents `cargo test` debug binaries from
+/// accidentally invoking a stale `~/.cargo/bin/git-remote-mlsgit` release binary!).
+fn matching_remote_helper_on_path(binary: &str) -> bool {
+    let bin_name = if cfg!(windows) {
+        "git-remote-mlsgit.exe"
+    } else {
+        "git-remote-mlsgit"
+    };
+    let expected_dir = Path::new(binary).parent().and_then(|p| std::fs::canonicalize(p).ok());
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&paths) {
+        let candidate = dir.join(bin_name);
+        if candidate.is_file() {
+            let found_dir = std::fs::canonicalize(&dir).ok();
+            return expected_dir.is_some() && found_dir == expected_dir;
+        }
+    }
+    false
 }
 
 /// Install pre-commit, commit-msg, pre-push, post-merge, post-checkout, and post-rewrite hooks
