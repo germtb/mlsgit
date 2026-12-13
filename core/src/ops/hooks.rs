@@ -354,13 +354,20 @@ pub(crate) fn pre_push_inner(
         // For new branches (`remote_sha == ZERO_SHA`), scan only commits not yet on origin (O(new), not O(history))
         // and skip pre-mlsgit commits in migrated repositories.
         // Honest-server stale-epoch guard (applies UNCONDITIONALLY on both plain HTTPS and `git-remote-mlsgit`!):
-        // Refresh `refs/mlsgit/epoch` when called from plain HTTPS (remote-helper already refreshed it from `real_url`),
-        // then record `required_push_epoch` so EVERY outgoing brand-new commit sealed at `< current_epoch` is blocked!
+        // Refresh `refs/mlsgit/epoch` when called from plain HTTPS — FAIL CLOSED if remote previously had
+        // `refs/mlsgit/epoch` and the refresh fails (blocks pushing under a stale pre-removal epoch!).
         let mut required_push_epoch: Option<u64> = None;
         let paths = MlsGitPaths::new(root);
         if paths.mls_sqlite().exists() && paths.identity_toml().exists() {
             if auto_publish_epoch && super::has_origin(root) {
-                let _ = epoch_log::fetch_epoch_ref(root);
+                let remote_had_epoch = epoch_log::resolve_ref(root, REMOTE_EPOCH_REF).is_some();
+                let fetched = epoch_log::fetch_epoch_ref(root);
+                if remote_had_epoch && !fetched {
+                    anyhow::bail!(
+                        "pre-push blocked: failed to refresh {} from origin (refusing to push without checking for newer member removals)",
+                        EPOCH_REF
+                    );
+                }
             }
             let latest_ep = epoch_log::latest_epoch_number(root);
             if let Ok(ctx) = filter::load_context(&paths) {
@@ -368,7 +375,8 @@ pub(crate) fn pre_push_inner(
             }
         }
 
-        let mut shas: Vec<String> = if remote_sha == ZERO_SHA {
+        let is_new_remote_branch = remote_sha.is_empty() || remote_sha.bytes().all(|b| b == b'0');
+        let mut shas: Vec<String> = if is_new_remote_branch {
             git::git_run(root, &["rev-list", local_sha, "--not", "--remotes=origin"])?
                 .lines()
                 .map(str::trim)
@@ -385,7 +393,7 @@ pub(crate) fn pre_push_inner(
         };
         // Pass-7 Bug #3 fix: ALWAYS verify `local_sha` itself on new-branch pushes even if already
         // reachable from an unverified `origin/*` tracking ref (blocks cross-remote plaintext forwarding!).
-        if remote_sha == ZERO_SHA && !shas.iter().any(|s| s == local_sha) {
+        if is_new_remote_branch && !shas.iter().any(|s| s == local_sha) {
             shas.push(local_sha.to_string());
         }
         super::integrity::verify_commit_range(

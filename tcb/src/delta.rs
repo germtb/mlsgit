@@ -7,6 +7,8 @@ use crate::aead::{aead_siv_decrypt, aead_siv_encrypt, derive_file_key, write_len
 use crate::{DELTA_SEPARATOR, PROTOCOL_VERSION};
 
 const MAX_RECONSTRUCTED_BYTES: usize = 64 * 1024 * 1024;
+/// Above 256 KiB, char-level Myers diff becomes O(N*D)-slow on lockfiles/JSON; compact to a full block.
+const MAX_CHAR_DELTA_BYTES: usize = 256 * 1024;
 const GCM_TAG_SIZE: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -402,6 +404,13 @@ pub fn encrypt_full(
     file_path: &str,
     epoch: u64,
 ) -> anyhow::Result<String> {
+    if plaintext.len() > MAX_RECONSTRUCTED_BYTES {
+        anyhow::bail!(
+            "file '{}' exceeds maximum supported size of {} bytes",
+            file_path,
+            MAX_RECONSTRUCTED_BYTES
+        );
+    }
     let kind = if std::str::from_utf8(plaintext).is_ok() {
         BlockKind::Base
     } else {
@@ -411,6 +420,7 @@ pub fn encrypt_full(
 }
 
 /// Append an exact encrypted char-level delta onto an existing ciphertext chain (hash-chained to previous block).
+/// Automatically compacts to a full block if either version exceeds `MAX_CHAR_DELTA_BYTES` (prevents Myers DoS).
 pub fn encrypt_delta(
     old_text: &str,
     new_text: &str,
@@ -421,6 +431,9 @@ pub fn encrypt_delta(
     epoch: u64,
     seq: u64,
 ) -> anyhow::Result<String> {
+    if old_text.len() > MAX_CHAR_DELTA_BYTES || new_text.len() > MAX_CHAR_DELTA_BYTES {
+        return encrypt_full(new_text.as_bytes(), epoch_secret, group_id, file_path, epoch);
+    }
     let prev_last = prev_ciphertext
         .rsplit(DELTA_SEPARATOR)
         .next()

@@ -345,6 +345,41 @@ pub fn verify(root: &Path) -> anyhow::Result<()> {
     verify_revision(root, "HEAD", true, false)
 }
 
+struct LoadedVerifyState {
+    paths: MlsGitPaths,
+    config: RepoConfig,
+    local_group_id: Vec<u8>,
+    identity: LocalIdentity,
+    ctx: FilterContext,
+    epoch_chain: Vec<(String, crate::archive::EpochMeta)>,
+    live_epoch: u64,
+    live_roster: Vec<crate::archive::ArchivedMember>,
+}
+
+impl LoadedVerifyState {
+    fn load(root: &Path) -> anyhow::Result<Self> {
+        let sess = super::RepoSession::open(root)?;
+        let ctx = filter::load_context(&sess.paths)?;
+        let provider = SqliteProvider::open(&sess.paths.mls_sqlite(), &sess.storage_key)?;
+        let group = mls::load_group(&provider, &sess.group_id)?;
+        let live_epoch = group.epoch().as_u64();
+        let live_roster = super::snapshot_roster(&group)?;
+        let epoch_chain = epoch_log::latest_epoch_ref(root)
+            .and_then(|tip| epoch_log::verify_epoch_chain(root, &tip, &sess.group_id, sess.genesis()).ok())
+            .unwrap_or_default();
+        Ok(Self {
+            paths: sess.paths,
+            config: sess.config,
+            local_group_id: sess.group_id,
+            identity: sess.identity,
+            ctx,
+            epoch_chain,
+            live_epoch,
+            live_roster,
+        })
+    }
+}
+
 /// Verify a specific commit's `gpgsig` seal, MerkleDAG, ciphertext blobs, parents, rollback, and signer.
 pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> anyhow::Result<()> {
     verify_revision_for_ref(root, rev, None, verbose, json)
@@ -360,15 +395,23 @@ pub fn verify_revision_for_ref(
     verbose: bool,
     json: bool,
 ) -> anyhow::Result<()> {
-    let paths = MlsGitPaths::new(root);
-    let config = RepoConfig::read(&paths.config_toml())?;
-    let local_group_id = config.group_id_bytes()?;
-    let identity = LocalIdentity::read(&paths.identity_toml())?;
-    if identity.group_id != config.group_id {
-        anyhow::bail!("local identity group_id does not match .mlsgit/config.toml");
-    }
+    let loaded = LoadedVerifyState::load(root)?;
+    verify_revision_loaded(root, &loaded, rev, explicit_target_ref, verbose, json)
+}
 
-    let ctx = filter::load_context(&paths)?;
+fn verify_revision_loaded(
+    root: &Path,
+    st: &LoadedVerifyState,
+    rev: &str,
+    explicit_target_ref: Option<&str>,
+    verbose: bool,
+    json: bool,
+) -> anyhow::Result<()> {
+    let paths = &st.paths;
+    let config = &st.config;
+    let local_group_id = &st.local_group_id;
+    let identity = &st.identity;
+    let ctx = &st.ctx;
     let parsed = parse_git_commit(&git::cat_file_commit(root, rev)?)?;
     let armor = parsed
         .gpgsig
@@ -457,16 +500,6 @@ pub fn verify_revision_for_ref(
 
     verify_parents_monotonic(root, rev, seal.epoch, &parsed.parents)?;
 
-    // Verify CommitSeal Ed25519 signature against live OpenMLS roster (or signed `main_checkpoint`
-    // historical roster) via shared `verify_commit_seal_sig`.
-    let storage_key = crate::keychain::resolve_storage_key(&identity)?;
-    let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
-    let group = mls::load_group(&provider, &local_group_id)?;
-    let genesis = identity.verify_against_config(&config)?;
-    let epoch_chain = epoch_log::latest_epoch_ref(root)
-        .and_then(|tip| epoch_log::verify_epoch_chain(root, &tip, &local_group_id, genesis).ok())
-        .unwrap_or_default();
-    let live_roster = super::snapshot_roster(&group)?;
     let target_ref_owned = explicit_target_ref.map(ToString::to_string).or_else(|| {
         if is_main_tip {
             main_branch.as_deref().map(|m| format!("refs/heads/{}", m))
@@ -477,17 +510,17 @@ pub fn verify_revision_for_ref(
     let signer_name = verify_commit_seal_sig(
         root,
         rev,
-        &local_group_id,
+        local_group_id,
         &seal,
         &parsed.unsigned_payload,
-        &epoch_chain,
-        group.epoch().as_u64(),
-        &live_roster,
+        &st.epoch_chain,
+        st.live_epoch,
+        &st.live_roster,
         target_ref_owned.as_deref(),
     )?;
 
     let (computed_root, content_count) =
-        inspect_tree(root, &parsed.tree, TreeValidation::Full(&ctx), Some(seal.epoch))?;
+        inspect_tree(root, &parsed.tree, TreeValidation::Full(ctx), Some(seal.epoch))?;
     if computed_root != seal.root_hash || content_count != seal.file_count {
         anyhow::bail!(
             "Merkle mismatch on {}: computed=({}, {}), seal=({}, {})",
@@ -547,6 +580,8 @@ pub fn verify_commit_range(
     min_new_commit_epoch: Option<u64>,
     label: &str,
 ) -> anyhow::Result<()> {
+    // Load FilterContext + verified `refs/mlsgit/epoch` chain ONCE per range (eliminates O(N*E) re-walks!).
+    let mut loaded_cache: Option<LoadedVerifyState> = None;
     for sha in shas {
         let short = &sha[..8.min(sha.len())];
         if git::show_rev_blob(root, sha, ".mlsgit/config.toml").is_err() {
@@ -568,7 +603,14 @@ pub fn verify_commit_range(
                 short
             );
         }
-        verify_revision_for_ref(root, sha, target_ref, false, false)
+        let st = match loaded_cache.as_ref() {
+            Some(s) => s,
+            None => {
+                loaded_cache = Some(LoadedVerifyState::load(root)?);
+                loaded_cache.as_ref().unwrap()
+            }
+        };
+        verify_revision_loaded(root, st, sha, target_ref, false, false)
             .map_err(|e| anyhow::anyhow!("{} blocked commit {}: {}", label, short, e))?;
         if let Some(req_ep) = min_new_commit_epoch {
             let already_on_origin = git::git_run(root, &["branch", "-r", "--contains", sha])
@@ -828,6 +870,23 @@ pub fn audit_with_pins(
 
     for sha in &shas {
         let short = &sha[..8.min(sha.len())];
+        // Validate `.mlsgit/config.toml` on EVERY commit in the audited range (not just `shas[0]`)!
+        let sha_cfg_blob = git::show_rev_blob(root, sha, ".mlsgit/config.toml")
+            .map_err(|_| anyhow::anyhow!("audit failed on {}: missing .mlsgit/config.toml", short))?;
+        let sha_cfg = RepoConfig::parse_bytes(&sha_cfg_blob)
+            .map_err(|e| anyhow::anyhow!("audit failed on {}: invalid .mlsgit/config.toml ({})", short, e))?;
+        if sha_cfg.group_id != cfg.group_id {
+            anyhow::bail!(
+                "audit failed on {}: .mlsgit/config.toml group_id mismatch (commit={}, repo={})",
+                short, sha_cfg.group_id, cfg.group_id
+            );
+        }
+        if !sha_cfg.genesis_oid.is_empty() && sha_cfg.genesis_oid != pinned_genesis {
+            anyhow::bail!(
+                "audit failed on {}: .mlsgit/config.toml genesis_oid mismatch (commit={}, pinned={})",
+                short, sha_cfg.genesis_oid, pinned_genesis
+            );
+        }
         let parsed = parse_git_commit(&git::cat_file_commit(root, sha)?)
             .map_err(|e| anyhow::anyhow!("audit failed on {}: {}", short, e))?;
         let armor = parsed.gpgsig.as_deref().ok_or_else(|| {

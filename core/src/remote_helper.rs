@@ -99,7 +99,7 @@ pub fn run(
             writeln!(writer, "unsupported")?;
             writer.flush()?;
         } else if cmd == "list" || cmd == "list for-push" {
-            handle_list(&root, real_url, writer)?;
+            handle_list(&root, real_url, cmd == "list for-push", writer)?;
         } else if let Some(first) = cmd.strip_prefix("fetch ") {
             let mut batch = vec![first.to_string()];
             loop {
@@ -143,16 +143,125 @@ pub fn run(
     Ok(())
 }
 
-fn handle_list(root: &Path, real_url: &str, writer: &mut impl Write) -> anyhow::Result<()> {
+/// Shared branch-tip verifier invoked by BOTH `handle_list` (for OIDs already in local `.git/objects`,
+/// which Git otherwise fast-forwards without ever calling `fetch`!) AND `handle_fetch` (for newly
+/// fetched staging refs). Enforces rollback pins, signed checkpoints, and Break-3 `target_ref` scoping!
+fn verify_advertised_branch_tip(
+    root: &Path,
+    remote_ref: &str,
+    tip_rev: &str,
+    tip_oid: &str,
+) -> anyhow::Result<()> {
+    if remote_ref == EPOCH_REF {
+        if let Some(local_ep_oid) = epoch_log::resolve_ref(root, EPOCH_REF) {
+            if local_ep_oid != tip_oid
+                && git::git_run(root, &["merge-base", "--is-ancestor", &local_ep_oid, tip_oid]).is_err()
+            {
+                anyhow::bail!(
+                    "git-remote-mlsgit blocked fetch: refs/mlsgit/epoch history rewrite detected"
+                );
+            }
+        }
+        return Ok(());
+    }
+    if remote_ref.starts_with("refs/mlsgit/") {
+        anyhow::bail!(
+            "git-remote-mlsgit blocked unrecognized ref '{}' under refs/mlsgit/ (only {} is permitted)",
+            remote_ref,
+            EPOCH_REF
+        );
+    }
+    if remote_ref.starts_with("refs/heads/welcome/") {
+        crate::ops::hooks::verify_welcome_commit(root, tip_rev).map_err(|e| {
+            anyhow::anyhow!("git-remote-mlsgit blocked forged welcome branch '{}': {}", remote_ref, e)
+        })?;
+        return Ok(());
+    }
+    if !remote_ref.starts_with("refs/heads/") {
+        return Ok(());
+    }
+    if git::show_rev_blob(root, tip_rev, ".mlsgit/config.toml").is_err() {
+        anyhow::bail!(
+            "git-remote-mlsgit blocked fetch of '{}': missing .mlsgit/config.toml (possible strip/downgrade attack)",
+            remote_ref
+        );
+    }
+    let paths = MlsGitPaths::new(root);
+    let main_ref = git::get_main_branch(root).ok().map(|m| format!("refs/heads/{}", m));
+    if main_ref.as_deref() == Some(remote_ref) {
+        let (_, pin_main_oid) = paths.read_verified_main();
+        if !pin_main_oid.is_empty() && tip_oid != pin_main_oid {
+            if git::git_run(root, &["cat-file", "-e", &pin_main_oid]).is_err()
+                || git::git_run(root, &["merge-base", "--is-ancestor", &pin_main_oid, tip_oid]).is_err()
+            {
+                anyhow::bail!(
+                    "git-remote-mlsgit blocked rollback on '{}': advertised {} is NOT a descendant of last verified main {}",
+                    remote_ref,
+                    &tip_oid[..8.min(tip_oid.len())],
+                    &pin_main_oid[..8.min(pin_main_oid.len())]
+                );
+            }
+        }
+    }
+    crate::ops::integrity::verify_branch_against_checkpoints(root, remote_ref, tip_oid)?;
+    let prev_tracking = remote_ref
+        .strip_prefix("refs/heads/")
+        .and_then(|b| epoch_log::resolve_ref(root, &format!("refs/remotes/origin/{}", b)));
+    let list = match prev_tracking {
+        Some(prev) => git::git_run(root, &["rev-list", "--reverse", &format!("{}..{}", prev, tip_rev)])?,
+        None => git::git_run(root, &["rev-list", "--reverse", tip_rev, "--not", "--remotes=origin"])?,
+    };
+    let shas: Vec<String> = list
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    crate::ops::integrity::verify_commit_range(
+        root,
+        &shas,
+        None,
+        Some(remote_ref),
+        None,
+        &format!("git-remote-mlsgit ({})", remote_ref),
+    )?;
+    crate::ops::integrity::verify_revision_for_ref(root, tip_rev, Some(remote_ref), false, false).map_err(|e| {
+        anyhow::anyhow!(
+            "git-remote-mlsgit blocked fetch of '{}' BEFORE checkout/merge: {}",
+            remote_ref,
+            e
+        )
+    })?;
+    Ok(())
+}
+
+fn handle_list(root: &Path, real_url: &str, for_push: bool, writer: &mut impl Write) -> anyhow::Result<()> {
     let out = git::git_run(root, &["ls-remote", "--symref", real_url])?;
+    let active_member = !for_push && is_active_joined_member(root);
+    let mut lines_to_emit = Vec::new();
     for row in out.lines().map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(rest) = row.strip_prefix("ref: ") {
             if let Some((target, name)) = rest.split_once('\t') {
-                writeln!(writer, "@{} {}", target.trim(), name.trim())?;
+                lines_to_emit.push(format!("@{} {}", target.trim(), name.trim()));
             }
         } else if let Some((oid, name)) = row.split_once('\t') {
-            writeln!(writer, "{} {}", oid.trim(), name.trim())?;
+            let oid = oid.trim();
+            let name = name.trim();
+            // CRITICAL: when Git already has `oid` in local `.git/objects` (e.g. rollback to an old
+            // commit OR hostile promotion of an already-fetched rejected PR branch onto `main`!),
+            // Git skips sending `fetch` and fast-forwards locally. Verify any already-local advertised
+            // ref RIGHT HERE before emitting it to Git!
+            if active_member
+                && (name == EPOCH_REF || name.starts_with("refs/mlsgit/") || name.starts_with("refs/heads/"))
+                && git::git_run(root, &["cat-file", "-e", oid]).is_ok()
+            {
+                verify_advertised_branch_tip(root, name, oid, oid)?;
+            }
+            lines_to_emit.push(format!("{} {}", oid, name));
         }
+    }
+    for l in lines_to_emit {
+        writeln!(writer, "{}", l)?;
     }
     writeln!(writer)?;
     writer.flush()?;
@@ -236,85 +345,12 @@ fn handle_fetch(root: &Path, real_url: &str, specs: &[String]) -> anyhow::Result
     }
 
     // 2. Verify every fetched code branch BEFORE Git updates remote-tracking refs or smudges files!
-    let main_ref = git::get_main_branch(root)
-        .ok()
-        .map(|m| format!("refs/heads/{}", m));
     for (_expected_sha, remote_ref, stage_ref) in &staged_refs {
         if remote_ref == EPOCH_REF {
             continue; // Already verified in step 1 above.
         }
-        if remote_ref.starts_with("refs/mlsgit/") {
-            anyhow::bail!(
-                "git-remote-mlsgit blocked unrecognized ref '{}' under refs/mlsgit/ (only {} is permitted)",
-                remote_ref,
-                EPOCH_REF
-            );
-        }
-        if remote_ref.starts_with("refs/heads/welcome/") {
-            // Bug #1 fix: verify welcome branches strictly (valid KeyPackage + verified parent, no rogue code!).
-            crate::ops::hooks::verify_welcome_commit(root, stage_ref).map_err(|e| {
-                anyhow::anyhow!("git-remote-mlsgit blocked forged welcome branch '{}': {}", remote_ref, e)
-            })?;
-            continue;
-        }
-        if git::show_rev_blob(root, stage_ref, ".mlsgit/config.toml").is_err() {
-            anyhow::bail!(
-                "git-remote-mlsgit blocked fetch of '{}': missing .mlsgit/config.toml (possible strip/downgrade attack)",
-                remote_ref
-            );
-        }
-        // §2B + 2F fix: enforce repo-local main rollback pins (`<git_dir>/mlsgit/verified_main`)!
         let staged_oid = epoch_log::resolve_ref(root, stage_ref).unwrap_or_default();
-        if main_ref.as_deref() == Some(remote_ref.as_str()) {
-            let (_, pin_main_oid) = paths.read_verified_main();
-            if !pin_main_oid.is_empty() && staged_oid != pin_main_oid {
-                if git::git_run(root, &["cat-file", "-e", &pin_main_oid]).is_err()
-                    || git::git_run(
-                        root,
-                        &["merge-base", "--is-ancestor", &pin_main_oid, &staged_oid],
-                    )
-                    .is_err()
-                {
-                    anyhow::bail!(
-                        "git-remote-mlsgit blocked rollback on '{}': staged {} is NOT a descendant of last verified main {}",
-                        remote_ref,
-                        &staged_oid[..8.min(staged_oid.len())],
-                        &pin_main_oid[..8.min(pin_main_oid.len())]
-                    );
-                }
-            }
-        }
-        crate::ops::integrity::verify_branch_against_checkpoints(root, remote_ref, &staged_oid)?;
-        // Verify ALL newly fetched commits (existing AND brand-new remote branches) via unified `verify_commit_range`
-        // — fail closed on `rev-list` error AND pass explicit `Some(remote_ref)` (Break-3 + 2E defense!).
-        let prev_tracking = remote_ref
-            .strip_prefix("refs/heads/")
-            .and_then(|b| epoch_log::resolve_ref(root, &format!("refs/remotes/origin/{}", b)));
-        let list = match prev_tracking {
-            Some(prev) => git::git_run(root, &["rev-list", "--reverse", &format!("{}..{}", prev, stage_ref)])?,
-            None => git::git_run(root, &["rev-list", "--reverse", stage_ref, "--not", "--remotes=origin"])?,
-        };
-        let shas: Vec<String> = list
-            .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .collect();
-        crate::ops::integrity::verify_commit_range(
-            root,
-            &shas,
-            None,
-            Some(remote_ref),
-            None,
-            &format!("git-remote-mlsgit ({})", remote_ref),
-        )?;
-        crate::ops::integrity::verify_revision_for_ref(root, stage_ref, Some(remote_ref), false, false).map_err(|e| {
-            anyhow::anyhow!(
-                "git-remote-mlsgit blocked fetch of '{}' BEFORE checkout/merge: {}",
-                remote_ref,
-                e
-            )
-        })?;
+        verify_advertised_branch_tip(root, remote_ref, stage_ref, &staged_oid)?;
     }
     Ok(())
 }
@@ -356,6 +392,8 @@ fn handle_push(
 
     // Fetch current remote `refs/mlsgit/epoch` directly from `real_url` BEFORE running the push
     // airlock so stale-epoch checks work identically on `mlsgit::<url>` remotes!
+    // Fail closed if `REMOTE_EPOCH_REF` existed previously but the host omitted `EPOCH_REF` from `ls-remote`!
+    let pushing_only_epoch = dsts.iter().all(|d| d == EPOCH_REF);
     if remote_map.contains_key(EPOCH_REF) {
         let fetch_spec = format!("{}:{}", EPOCH_REF, REMOTE_EPOCH_REF);
         if let Err(e) = git::git_run(root, &["fetch", "--quiet", real_url, &fetch_spec]) {
@@ -366,6 +404,15 @@ fn handle_push(
             }
             return Ok(());
         }
+    } else if !pushing_only_epoch && epoch_log::resolve_ref(root, REMOTE_EPOCH_REF).is_some() {
+        let msg = format!(
+            "git-remote-mlsgit blocked push: remote omitted {} from ls-remote (possible epoch-hiding freeze attack)",
+            EPOCH_REF
+        );
+        for dst in &dsts {
+            writeln!(writer, "error {} {}", dst, msg)?;
+        }
+        return Ok(());
     }
 
     // Unconditional push airlock (cannot be bypassed with `git push --no-verify`).

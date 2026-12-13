@@ -1189,3 +1189,149 @@ fn attack_post_removal_rebase_merge_preinit_config_and_bak_guards() {
     git(&bob, &["update-ref", "refs/remotes/origin/mlsgit/epoch", &cur_ep_oid]);
     let _ = std::fs::remove_file(&bak_path);
 }
+
+/// Broad E2E adversarial regression suite for the 4 severe `core/` breaks (2A, 2B, 2D, 2E):
+///   - 2A (`git-remote-mlsgit` Break-3): hostile server fast-forwards `origin/main` to removed Bob's
+///     rejected PR branch `origin/feature-x` (checkpointed at removal); `git pull` over `mlsgit::<url>`
+///     MUST block BEFORE updating `origin/main` or smudging Bob's backdoor to disk!
+///   - 2B (origin-only checkpoints): Alice's unpushed local commit on `refs/heads/main` MUST NEVER be
+///     signed into `EpochMeta.checkpoints["refs/heads/main"]` during `mlsgit update` (no team lockout!).
+///   - 2D (multi-clone `.bak` isolation): a second local clone `alice2` sharing `~/.mlsgit/groups/<gid>/`
+///     MUST NOT roll back or delete `alice`'s in-flight `mls.sqlite.bak` owned by `alice`'s `.git`!
+///   - 2E (`git mv` staged index): `pre-commit` MUST decrypt & re-encrypt the STAGED blob, never committing
+///     unstaged working-tree edits!
+#[test]
+fn attack_remote_helper_rejected_pr_unpushed_main_multiclone_bak_and_git_mv() {
+    let tmp = TempDir::new().unwrap();
+    let (bare, alice) = setup_repo(tmp.path());
+
+    // Onboard Bob (epoch 1).
+    let bob = tmp.path().join("bob");
+    git(tmp.path(), &["clone", &bare.to_string_lossy(), "bob"]);
+    git(&bob, &["config", "user.name", "Bob"]);
+    git(&bob, &["config", "user.email", "bob@test"]);
+    mlsgit(&bob, &["join", "--name", "bob"]);
+    let bob_id = read_member_id(&bob);
+    git(&bob, &["push", "-u", "origin", &format!("welcome/{bob_id}")]);
+    mlsgit(&alice, &["welcome", &bob_id]);
+    mlsgit(&bob, &["join"]);
+
+    // 2E: `git mv` with unstaged working-tree edits MUST commit ONLY the staged content!
+    std::fs::write(alice.join("orig.txt"), "staged v1\n").unwrap();
+    git(&alice, &["add", "orig.txt"]);
+    git(&alice, &["commit", "-m", "add orig"]);
+    git(&alice, &["mv", "orig.txt", "renamed.txt"]);
+    std::fs::write(alice.join("renamed.txt"), "UNSTAGED DRAFT DO NOT COMMIT\n").unwrap();
+    git(&alice, &["commit", "-m", "rename orig to renamed"]);
+    let committed_renamed = mlsgit_core::filter::smudge(
+        "renamed.txt",
+        git(&alice, &["show", "HEAD:renamed.txt"]).as_bytes(),
+        &mlsgit_core::paths::MlsGitPaths::new(&alice),
+    );
+    // Check via `git diff` + `git show` textconv (smudge uses real test home via subprocess `git show`!).
+    let diff_out = git(&alice, &["diff", "--", "renamed.txt"]);
+    assert!(
+        diff_out.contains("UNSTAGED DRAFT DO NOT COMMIT") && diff_out.contains("staged v1"),
+        "unstaged edit must remain unstaged after git mv commit, diff was:\n{diff_out}"
+    );
+    let _ = committed_renamed;
+    git(&alice, &["checkout", "--", "renamed.txt"]);
+    git(&alice, &["push", "origin", "main"]);
+    let m1_oid = git(&alice, &["rev-parse", "origin/main"]);
+
+    // 2B: Alice commits an UNPUSHED local commit `L1` on `refs/heads/main`, then runs `mlsgit update`.
+    //     `EpochMeta.checkpoints["refs/heads/main"]` MUST remain `m1_oid`, NEVER `L1`!
+    std::fs::write(alice.join("local_wip.txt"), "unpushed local main commit\n").unwrap();
+    git(&alice, &["add", "local_wip.txt"]);
+    git(&alice, &["commit", "-m", "unpushed local L1"]);
+    let l1_oid = git(&alice, &["rev-parse", "HEAD"]);
+    assert_ne!(l1_oid, m1_oid);
+    mlsgit(&alice, &["update"]);
+    let ep_meta_raw = git(&alice, &["show", "refs/mlsgit/epoch:epoch_meta.json"]);
+    let ep_meta: serde_json::Value = serde_json::from_str(&ep_meta_raw).unwrap();
+    assert_eq!(
+        ep_meta["checkpoints"]["refs/heads/main"].as_str(),
+        Some(m1_oid.as_str()),
+        "unpushed local main commit L1 must NEVER be checkpointed into refs/mlsgit/epoch!"
+    );
+    // Reset Alice's local main back to M1 (like discarding a local draft) — Bob must NOT be locked out!
+    git(&alice, &["reset", "--hard", &m1_oid]);
+    mlsgit(&bob, &["sync"]);
+
+    // 2A (`git-remote-mlsgit` Break-3): Bob pushes unreviewed backdoor branch `origin/feature-x` (B1)
+    //     branching off M1; Alice removes Bob (checkpointing both main=M1 and feature-x=B1);
+    //     hostile bare server fast-forwards `refs/heads/main` from M1 to B1!
+    git(&bob, &["checkout", "-b", "feature-x"]);
+    std::fs::write(bob.join("backdoor.txt"), "BOB_REJECTED_PR_BACKDOOR\n").unwrap();
+    git(&bob, &["add", "backdoor.txt"]);
+    git(&bob, &["commit", "-m", "bob rejected PR"]);
+    let b1_oid = git(&bob, &["rev-parse", "HEAD"]);
+    git(&bob, &["push", "-u", "origin", "feature-x"]);
+
+    mlsgit(&alice, &["remove", &bob_id]);
+    // Hostile server promotes Bob's rejected PR `B1` directly onto `refs/heads/main`!
+    git(&bare, &["update-ref", "refs/heads/main", &b1_oid]);
+
+    // Switch Alice to `mlsgit::<bare>` and run `git pull`: MUST BLOCK BEFORE updating origin/main or disk!
+    let helper_dir = PathBuf::from(MLSGIT_BIN).parent().unwrap().to_path_buf();
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let new_path = format!("{}:{}", helper_dir.display(), orig_path);
+    git(&alice, &["remote", "set-url", "origin", &format!("mlsgit::{}", bare.display())]);
+    let pull_res = Command::new("git")
+        .args(["pull", "--ff-only"])
+        .current_dir(&alice)
+        .env("PATH", &new_path)
+        .env("MLSGIT_HOME", user_home(&alice))
+        .env("MLSGIT_MOCK_KEYCHAIN_DIR", tmp.path().join(".mock-keychain"))
+        .output()
+        .unwrap();
+    assert!(
+        !pull_res.status.success(),
+        "git-remote-mlsgit MUST block hostile host promoting Bob's rejected PR onto main! stdout={} stderr={}",
+        String::from_utf8_lossy(&pull_res.stdout),
+        String::from_utf8_lossy(&pull_res.stderr)
+    );
+    assert_eq!(git(&alice, &["rev-parse", "origin/main"]), m1_oid);
+    assert!(!alice.join("backdoor.txt").exists(), "rejected PR file must NEVER touch disk!");
+    // Restore bare main to M1 for 2D test.
+    git(&bare, &["update-ref", "refs/heads/main", &m1_oid]);
+    git(&alice, &["remote", "set-url", "origin", &bare.to_string_lossy()]);
+
+    // 2D (Multi-clone `.bak` isolation): attach a second local clone `alice2` sharing Alice's MLSGIT_HOME.
+    //     When `alice` holds an in-flight `mls.sqlite.bak` owned by `alice/.git`, running `mlsgit verify`
+    //     in `alice2` (even with stale `refs/mlsgit/epoch`!) MUST NOT delete or roll back `alice`'s backup!
+    let alice2 = tmp.path().join("alice2");
+    git(tmp.path(), &["clone", &bare.to_string_lossy(), "alice2"]);
+    let run_alice2 = |args: &[&str]| -> std::process::Output {
+        Command::new(MLSGIT_BIN)
+            .args(args)
+            .current_dir(&alice2)
+            .env("MLSGIT_HOME", user_home(&alice))
+            .env("MLSGIT_MOCK_KEYCHAIN_DIR", tmp.path().join(".mock-keychain"))
+            .output()
+            .unwrap()
+    };
+    assert!(run_alice2(&["attach"]).status.success());
+    let group_dir = std::fs::read_dir(user_home(&alice).join("groups"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let bak_path = group_dir.join("mls.sqlite.bak");
+    let owner_path = group_dir.join("epoch.owner.bak");
+    std::fs::copy(group_dir.join("mls.sqlite"), &bak_path).unwrap();
+    std::fs::write(&owner_path, std::fs::canonicalize(alice.join(".git")).unwrap().to_string_lossy().as_bytes()).unwrap();
+    // Make `alice2`'s local epoch ref lag behind `mls.sqlite` (so without owner check, `db_ahead` would roll back!).
+    let old_ep = git(&alice2, &["rev-parse", "refs/mlsgit/epoch~1"]);
+    git(&alice2, &["update-ref", "refs/mlsgit/epoch", &old_ep]);
+    git(&alice2, &["update-ref", "refs/remotes/origin/mlsgit/epoch", &old_ep]);
+
+    let _ = run_alice2(&["verify", "HEAD"]);
+    assert!(
+        bak_path.exists(),
+        "second local clone alice2 must NEVER roll back or delete alice's in-flight mls.sqlite.bak!"
+    );
+    let _ = std::fs::remove_file(&bak_path);
+    let _ = std::fs::remove_file(&owner_path);
+}

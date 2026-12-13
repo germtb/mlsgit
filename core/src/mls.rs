@@ -25,8 +25,14 @@ pub const EPOCH_SECRET_LABEL: &str = "mlsgit-epoch-secret";
 const SQLITE_MAGIC_V2: &[u8; 5] = b"MLSE2";
 const SQLITE_AAD_V2: &[u8] = b"mlsgit-sqlite-v2";
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_PROVIDER_ID: AtomicU64 = AtomicU64::new(1);
+
 thread_local! {
-    static ACTIVE_STORAGE_KEY: RefCell<Option<StorageKey>> = const { RefCell::new(None) };
+    /// ID-tagged stack of active storage keys so out-of-order `SqliteProvider` drops NEVER
+    /// corrupt another live provider's key on the same thread (LIFO-independent!).
+    static ACTIVE_STORAGE_KEYS: RefCell<Vec<(u64, StorageKey)>> = const { RefCell::new(Vec::new()) };
 }
 
 #[derive(Debug)]
@@ -69,10 +75,10 @@ impl Codec for EncryptedJsonCodec {
 
     fn to_vec<T: Serialize>(value: &T) -> Result<Vec<u8>, Self::Error> {
         let json = serde_json::to_vec(value).map_err(|e| CodecError(e.to_string()))?;
-        ACTIVE_STORAGE_KEY.with(|slot| {
+        ACTIVE_STORAGE_KEYS.with(|slot| {
             let guard = slot.borrow();
-            let master = guard
-                .as_ref()
+            let (_, master) = guard
+                .last()
                 .ok_or_else(|| CodecError("MLS SQLite store is locked".into()))?;
             let aead_key = Self::derive_subkey(master, b"aead-key");
             let nonce_bytes = Self::derive_siv_nonce_v2(master, &json);
@@ -104,10 +110,10 @@ impl Codec for EncryptedJsonCodec {
         let magic = &slice[..5];
         let nonce = &slice[5..17];
         let ct = &slice[17..];
-        let json = ACTIVE_STORAGE_KEY.with(|slot| {
+        let json = ACTIVE_STORAGE_KEYS.with(|slot| {
             let guard = slot.borrow();
-            let master = guard
-                .as_ref()
+            let (_, master) = guard
+                .last()
                 .ok_or_else(|| CodecError("MLS SQLite store is locked".into()))?;
             if magic == SQLITE_MAGIC_V2 {
                 let aead_key = Self::derive_subkey(master, b"aead-key");
@@ -156,7 +162,7 @@ impl std::error::Error for EvictedError {}
 pub struct SqliteProvider {
     crypto: LibcruxCrypto,
     storage: SqliteStorageProvider<EncryptedJsonCodec, Connection>,
-    prev_key: Option<StorageKey>,
+    provider_id: u64,
 }
 
 impl SqliteProvider {
@@ -165,32 +171,46 @@ impl SqliteProvider {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let prev_key = ACTIVE_STORAGE_KEY
-            .with(|slot| slot.borrow_mut().replace(Zeroizing::new(**storage_key)));
+        let provider_id = NEXT_PROVIDER_ID.fetch_add(1, Ordering::Relaxed);
+        ACTIVE_STORAGE_KEYS.with(|slot| {
+            slot.borrow_mut()
+                .push((provider_id, Zeroizing::new(**storage_key)));
+        });
 
-        let crypto = LibcruxCrypto::new()
-            .map_err(|e| anyhow::anyhow!("libcrux crypto init failed: {:?}", e))?;
-        let conn = Connection::open(db_path)?;
+        let crypto = match LibcruxCrypto::new() {
+            Ok(c) => c,
+            Err(e) => {
+                ACTIVE_STORAGE_KEYS.with(|slot| slot.borrow_mut().retain(|(id, _)| *id != provider_id));
+                anyhow::bail!("libcrux crypto init failed: {:?}", e);
+            }
+        };
+        let conn = match Connection::open(db_path) {
+            Ok(c) => c,
+            Err(e) => {
+                ACTIVE_STORAGE_KEYS.with(|slot| slot.borrow_mut().retain(|(id, _)| *id != provider_id));
+                return Err(e.into());
+            }
+        };
         crate::paths::set_mode_0600(db_path);
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA secure_delete = ON;")?;
         let mut storage = SqliteStorageProvider::<EncryptedJsonCodec, Connection>::new(conn);
         if let Err(e) = storage.run_migrations() {
-            ACTIVE_STORAGE_KEY.with(|slot| *slot.borrow_mut() = prev_key);
+            ACTIVE_STORAGE_KEYS.with(|slot| slot.borrow_mut().retain(|(id, _)| *id != provider_id));
             anyhow::bail!("MLS sqlite migration failed: {}", e);
         }
         Ok(Self {
             crypto,
             storage,
-            prev_key,
+            provider_id,
         })
     }
 }
 
 impl Drop for SqliteProvider {
     fn drop(&mut self) {
-        let prev = self.prev_key.take();
-        ACTIVE_STORAGE_KEY.with(|slot| *slot.borrow_mut() = prev);
+        let pid = self.provider_id;
+        ACTIVE_STORAGE_KEYS.with(|slot| slot.borrow_mut().retain(|(id, _)| *id != pid));
     }
 }
 

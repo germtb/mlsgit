@@ -26,7 +26,7 @@ set_option maxRecDepth 2048
 namespace mlsgit_tcb
 
 /-- [mlsgit_tcb::delta::EditOp]
-    Source: 'tcb/src/delta.rs', lines 32:0-39:1
+    Source: 'tcb/src/delta.rs', lines 34:0-41:1
     Visibility: public -/
 @[discriminant isize]
 inductive delta.EditOp where

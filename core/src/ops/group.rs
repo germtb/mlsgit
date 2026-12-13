@@ -417,6 +417,21 @@ fn join_phase2(
                 remote_main_oid.trim(),
             )?;
         }
+        // Verify full reachable mlsgit ancestry on `origin/<main>` before checking out (not just tip!).
+        let all_main_shas: Vec<String> = git::git_run(root, &["rev-list", "--reverse", &remote_main])?
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        super::integrity::verify_commit_range(
+            root,
+            &all_main_shas,
+            None,
+            Some(&canonical_main),
+            None,
+            "join",
+        )?;
         super::integrity::verify_revision_for_ref(root, &remote_main, Some(&canonical_main), false, false)?;
     }
     if git::get_current_branch(root)? != main_branch {
