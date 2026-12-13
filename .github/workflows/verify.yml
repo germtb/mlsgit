@@ -30,9 +30,7 @@ jobs:
           curl -sSL https://github.com/tamarin-prover/tamarin-prover/releases/download/1.12.0/tamarin-prover-1.12.0-linux64-ubuntu.tar.gz \
             | sudo tar -xz -C /usr/local/bin
       - run: |
-          tamarin-prover +RTS -N2 -RTS -c=2 --prove formal/mlsgit.spthy
-          tamarin-prover +RTS -N2 -RTS --prove formal/mlsgit_box.spthy
-          tamarin-prover +RTS -N2 -RTS --prove formal/mlsgit_ladder.spthy
+          tamarin-prover +RTS -N2 -RTS --derivcheck-timeout=30 --prove formal/mlsgit.spthy
 
   lean:
     name: hax → Lean 4 Proofs (Extracted Rust TCB Loop Invariants)

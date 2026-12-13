@@ -58,14 +58,23 @@ pub fn cache_get(
     }
     let key = cache_key(epoch_secret, group_id, file_path, epoch);
     let aad = cache_aad(group_id, file_path, epoch);
-    let plain = crate::crypto::aead_decrypt(
+    let payload = crate::crypto::aead_decrypt(
         &key,
         &raw[5..5 + crate::crypto::NONCE_SIZE],
         &raw[5 + crate::crypto::NONCE_SIZE..],
         &aad,
     )
     .ok()?;
-    let ct = std::fs::read_to_string(paths.cache_ct(file_path)).ok()?;
+    if payload.len() < 4 {
+        return None;
+    }
+    let plain_len = u32::from_be_bytes(payload[..4].try_into().ok()?) as usize;
+    let ct_start = 4usize.checked_add(plain_len)?;
+    if ct_start > payload.len() {
+        return None;
+    }
+    let plain = payload[4..ct_start].to_vec();
+    let ct = String::from_utf8(payload[ct_start..].to_vec()).ok()?;
     Some((plain, ct))
 }
 
@@ -82,16 +91,24 @@ pub fn cache_put(
     if let Some(parent) = p_plain.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let plain_len: u32 = plaintext
+        .len()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("cached plaintext exceeds u32::MAX"))?;
+    // Pack (plain_len || plaintext || ciphertext) into ONE authenticated MLSC1 file written atomically
+    // so an interrupted write can NEVER pair new plaintext with stale ciphertext!
+    let mut payload = Vec::with_capacity(4 + plaintext.len() + ciphertext.len());
+    payload.extend_from_slice(&plain_len.to_be_bytes());
+    payload.extend_from_slice(plaintext);
+    payload.extend_from_slice(ciphertext.as_bytes());
     let key = cache_key(epoch_secret, group_id, file_path, epoch);
     let aad = cache_aad(group_id, file_path, epoch);
-    let (nonce, enc) = crate::crypto::aead_encrypt(&key, plaintext, &aad)?;
+    let (nonce, enc) = crate::crypto::aead_encrypt(&key, &payload, &aad)?;
     let mut buf = Vec::with_capacity(CACHE_MAGIC.len() + nonce.len() + enc.len());
     buf.extend_from_slice(CACHE_MAGIC);
     buf.extend_from_slice(&nonce);
     buf.extend_from_slice(&enc);
-    std::fs::write(&p_plain, buf)?;
-    crate::paths::set_mode_0600(&p_plain);
-    std::fs::write(paths.cache_ct(file_path), ciphertext)?;
+    crate::paths::write_file_0600(&p_plain, &buf)?;
     Ok(())
 }
 

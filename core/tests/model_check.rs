@@ -564,3 +564,274 @@ fn model_check_clean_idempotency_under_branch_switch_and_racy_git() {
     let checker = CleanIdempotencyModel.checker().spawn_bfs().join();
     checker.assert_properties();
 }
+
+// =========================================================================
+// 4. Exhaustive Crash, Network-Partition, & Forged-Ref Recovery Model
+//    Mirrors `core/src/ops/mod.rs::advance_epoch` + `core/src/epoch_log.rs::recover_crashed_epoch_backup_inner`
+// =========================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum RefNode {
+    /// Common ancestor epoch 0.
+    E0,
+    /// Our local candidate epoch 1 (`C1`, parent = E0).
+    OursE1,
+    /// Peer's competing authentic sibling epoch 1 (`D1`, parent = E0).
+    PeerE1,
+    /// Peer's follow-up epoch 2 on top of our accepted `OursE1` (`C1 -> E2`).
+    PeerOnOursE2,
+    /// Malicious server's unsigned/forged divergent ref (`Forged`, invalid chain!).
+    Forged,
+}
+
+impl RefNode {
+    fn epoch(self) -> u8 {
+        match self {
+            RefNode::E0 => 0,
+            RefNode::OursE1 | RefNode::PeerE1 | RefNode::Forged => 1,
+            RefNode::PeerOnOursE2 => 2,
+        }
+    }
+
+    fn is_authentic(self) -> bool {
+        self != RefNode::Forged
+    }
+
+    /// True iff `ancestor` is an ancestor of (or equal to) `self`.
+    fn descends_from(self, ancestor: RefNode) -> bool {
+        if self == ancestor {
+            return true;
+        }
+        match (ancestor, self) {
+            (RefNode::E0, RefNode::OursE1 | RefNode::PeerE1 | RefNode::PeerOnOursE2) => true,
+            (RefNode::OursE1, RefNode::PeerOnOursE2) => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct RecoveryState {
+    /// Authentic tip currently stored on the real remote server.
+    remote_server: RefNode,
+    /// Local `refs/remotes/origin/mlsgit/epoch` tracking ref (may be stale or server-forged!).
+    remote_tracking: RefNode,
+    /// Local `refs/mlsgit/epoch`.
+    local_ref: RefNode,
+    /// Epoch/node currently committed inside local `mls.sqlite`.
+    local_db: RefNode,
+    /// Preserved backup `(db_node, parent_ref_node)` if `mls.sqlite.bak` exists on disk.
+    backup: Option<(RefNode, RefNode)>,
+    /// True once our `OursE1` was genuinely accepted by the remote server.
+    ours_accepted_by_server: bool,
+    /// Set if an invariant was violated!
+    lost_accepted_own_commit: bool,
+    forged_ref_caused_rollback: bool,
+    overwrote_unresolved_backup: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum RecoveryAction {
+    /// Start `advance_epoch` cleanly: SQLite & local_ref advance to `OursE1`, backup holds `E0`.
+    AdvanceNormal,
+    /// `SIGKILL` mid-`advance_epoch` AFTER mutating SQLite to `OursE1` but BEFORE updating `local_ref`.
+    SigkillMidAdvance,
+    /// Push succeeds and ACK arrives (`guard.commit()`).
+    PushAcked,
+    /// Push succeeds on server, ACK drops & verification fetch fails (`guard.disarm_keep_backups()`).
+    PushLostAck,
+    /// Push never reaches server & verification fetch fails (`guard.disarm_keep_backups()`).
+    PushDropped,
+    /// Concurrent peer publishes competing authentic `PeerE1` on server (or `PeerOnOursE2` atop `OursE1`).
+    PeerAdvancesServer,
+    /// Malicious server injects an unsigned `Forged` ref into `remote_tracking`.
+    ServerInjectsForgedTracking,
+    /// Offline filter/command runs `recover_crashed_epoch_backup` (`remote_freshly_fetched = false`).
+    OfflineRecover,
+    /// User comes online and runs `mlsgit sync`: fresh fetch pulls the real remote tip
+    /// (explicit scope: models crash/network-partition/forged-ref recovery against a non-equivocating
+    /// remote; a hostile host replaying an authentic old ancestor after a lost push ACK is equivalent
+    /// to split-view equivocation, which is an explicit non-goal in README.md / docs/design.md).
+    OnlineSync,
+    /// User attempts a second `advance_epoch` while `backup` is still present (MUST refuse!).
+    AttemptSecondAdvance,
+}
+
+struct CrashPartitionRecoveryModel;
+
+fn run_recovery(s: &mut RecoveryState, remote_freshly_fetched: bool) {
+    let Some((bak_db, bak_ref)) = s.backup else {
+        return;
+    };
+    let latest_ep = s.local_ref.epoch().max(s.remote_tracking.epoch());
+    let db_ahead = s.local_db.epoch() > latest_ep;
+    let l = s.local_ref;
+    let r = s.remote_tracking;
+    let (should_rollback, still_indeterminate) = if l != r {
+        let local_in_remote = r.descends_from(l);
+        let remote_in_local = l.descends_from(r);
+        if local_in_remote {
+            (false, false)
+        } else if remote_in_local {
+            (remote_freshly_fetched, !remote_freshly_fetched)
+        } else {
+            let remote_authentic = r.is_authentic();
+            (remote_authentic, !remote_authentic)
+        }
+    } else {
+        (false, false)
+    };
+
+    if db_ahead || should_rollback {
+        if !r.is_authentic() && !db_ahead {
+            s.forged_ref_caused_rollback = true;
+        }
+        if s.ours_accepted_by_server && !db_ahead {
+            s.lost_accepted_own_commit = true;
+        }
+        s.local_db = bak_db;
+        s.local_ref = bak_ref;
+    } else if still_indeterminate {
+        return;
+    }
+    s.backup = None;
+}
+
+impl Model for CrashPartitionRecoveryModel {
+    type State = RecoveryState;
+    type Action = RecoveryAction;
+
+    fn init_states(&self) -> Vec<Self::State> {
+        vec![RecoveryState {
+            remote_server: RefNode::E0,
+            remote_tracking: RefNode::E0,
+            local_ref: RefNode::E0,
+            local_db: RefNode::E0,
+            backup: None,
+            ours_accepted_by_server: false,
+            lost_accepted_own_commit: false,
+            forged_ref_caused_rollback: false,
+            overwrote_unresolved_backup: false,
+        }]
+    }
+
+    fn actions(&self, s: &Self::State, actions: &mut Vec<Self::Action>) {
+        if s.local_db == RefNode::E0 && s.backup.is_none() {
+            actions.push(RecoveryAction::AdvanceNormal);
+            actions.push(RecoveryAction::SigkillMidAdvance);
+        }
+        if s.backup.is_some() && s.local_ref == RefNode::OursE1 && !s.ours_accepted_by_server {
+            if s.remote_server == RefNode::E0 {
+                actions.push(RecoveryAction::PushAcked);
+                actions.push(RecoveryAction::PushLostAck);
+            }
+            actions.push(RecoveryAction::PushDropped);
+        }
+        if s.remote_server == RefNode::E0 || s.remote_server == RefNode::OursE1 {
+            actions.push(RecoveryAction::PeerAdvancesServer);
+        }
+        if s.remote_tracking != RefNode::Forged {
+            actions.push(RecoveryAction::ServerInjectsForgedTracking);
+        }
+        if s.backup.is_some() {
+            actions.push(RecoveryAction::OfflineRecover);
+            actions.push(RecoveryAction::AttemptSecondAdvance);
+        }
+        actions.push(RecoveryAction::OnlineSync);
+    }
+
+    fn next_state(&self, s: &Self::State, action: Self::Action) -> Option<Self::State> {
+        let mut n = s.clone();
+        match action {
+            RecoveryAction::AdvanceNormal => {
+                n.backup = Some((s.local_db, s.local_ref));
+                n.local_db = RefNode::OursE1;
+                n.local_ref = RefNode::OursE1;
+            }
+            RecoveryAction::SigkillMidAdvance => {
+                n.backup = Some((s.local_db, s.local_ref));
+                n.local_db = RefNode::OursE1;
+                // Died before updating local_ref!
+            }
+            RecoveryAction::PushAcked => {
+                n.remote_server = RefNode::OursE1;
+                n.remote_tracking = RefNode::OursE1;
+                n.ours_accepted_by_server = true;
+                n.backup = None;
+            }
+            RecoveryAction::PushLostAck => {
+                n.remote_server = RefNode::OursE1;
+                n.ours_accepted_by_server = true;
+                // Follow-up fetch also failed: remote_tracking stays stale, backup preserved!
+            }
+            RecoveryAction::PushDropped => {
+                // Push never reached server, follow-up fetch failed: backup preserved!
+            }
+            RecoveryAction::PeerAdvancesServer => {
+                n.remote_server = match s.remote_server {
+                    RefNode::E0 => RefNode::PeerE1,
+                    RefNode::OursE1 => RefNode::PeerOnOursE2,
+                    other => other,
+                };
+            }
+            RecoveryAction::ServerInjectsForgedTracking => {
+                n.remote_tracking = RefNode::Forged;
+            }
+            RecoveryAction::OfflineRecover => {
+                run_recovery(&mut n, false);
+            }
+            RecoveryAction::AttemptSecondAdvance => {
+                // Mirrors `EpochRollbackGuard::begin`: MUST refuse when `backup.is_some()`!
+                if n.backup.is_none() {
+                    n.overwrote_unresolved_backup = true;
+                }
+            }
+            RecoveryAction::OnlineSync => {
+                // Fresh online fetch pulls real server tip, then runs online recovery + fast-forward sync.
+                n.remote_tracking = n.remote_server;
+                run_recovery(&mut n, true);
+                if n.remote_tracking.is_authentic()
+                    && n.remote_tracking.descends_from(n.local_ref)
+                    && n.backup.is_none()
+                {
+                    n.local_ref = n.remote_tracking;
+                    n.local_db = n.remote_tracking;
+                }
+            }
+        }
+        Some(n)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![
+            Property::always("never_loses_accepted_own_commit", |_, s: &RecoveryState| {
+                !s.lost_accepted_own_commit
+            }),
+            Property::always("forged_remote_ref_never_causes_rollback", |_, s: &RecoveryState| {
+                !s.forged_ref_caused_rollback
+            }),
+            Property::always("unresolved_backup_never_overwritten", |_, s: &RecoveryState| {
+                !s.overwrote_unresolved_backup
+            }),
+            // Liveness: from EVERY reachable state, one OnlineSync ALWAYS resolves backup & converges cleanly!
+            Property::always("online_sync_always_resolves_without_deadlock", |m, s: &RecoveryState| {
+                let after = m.next_state(s, RecoveryAction::OnlineSync).unwrap();
+                after.backup.is_none()
+                    && after.local_ref == after.remote_server
+                    && after.local_db == after.remote_server
+            }),
+            Property::sometimes("push_lost_ack_then_peer_advances_recovered", |_, s: &RecoveryState| {
+                s.ours_accepted_by_server
+                    && s.remote_server == RefNode::PeerOnOursE2
+                    && s.local_db == RefNode::PeerOnOursE2
+                    && s.backup.is_none()
+            }),
+        ]
+    }
+}
+
+#[test]
+fn model_check_crash_partition_and_forged_ref_recovery() {
+    let checker = CrashPartitionRecoveryModel.checker().spawn_bfs().join();
+    checker.assert_properties();
+}

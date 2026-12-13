@@ -217,6 +217,318 @@ def aead.write_len_prefixed
   let buf4 ← alloc.vec.Vec.push buf3 i11
   aead.write_len_prefixed_loop buf4 data n 0#usize
 
+/-- [mlsgit_tcb::box_env::BOX_MIN_BUCKET]
+    Source: 'tcb/src/box_env.rs', lines 15:0-15:34 -/
+@[global_simps, irreducible]
+def box_env.BOX_MIN_BUCKET : Std.Usize := 256#usize
+
+/-- [mlsgit_tcb::box_env::pad_plaintext_bytes]: loop body 1:
+    Source: 'tcb/src/box_env.rs', lines 57:4-60:5
+    Visibility: public -/
+@[rust_loop_body]
+def box_env.pad_plaintext_bytes_loop0_loop0.body
+  (plaintext : Slice Std.U8) (len : Std.Usize) (out : alloc.vec.Vec Std.U8)
+  (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec Std.U8) × Std.Usize) (alloc.vec.Vec
+    Std.U8))
+  := do
+  if i < len
+  then
+    let i1 ← Slice.index_usize plaintext i
+    let out1 ← alloc.vec.Vec.push out i1
+    let i2 ← i + 1#usize
+    ok (cont (out1, i2))
+  else ok (done out)
+
+/-- [mlsgit_tcb::box_env::pad_plaintext_bytes]: loop 1:
+    Source: 'tcb/src/box_env.rs', lines 57:4-60:5
+    Visibility: public -/
+@[rust_loop]
+def box_env.pad_plaintext_bytes_loop0_loop0
+  (plaintext : Slice Std.U8) (len : Std.Usize) (out : alloc.vec.Vec Std.U8)
+  (i : Std.Usize) :
+  RustM (alloc.vec.Vec Std.U8)
+  := do
+  loop
+    (fun (out1, i1) => box_env.pad_plaintext_bytes_loop0_loop0.body plaintext
+      len out1 i1)
+    (out, i)
+
+/-- [mlsgit_tcb::box_env::pad_plaintext_bytes]: loop body 2:
+    Source: 'tcb/src/box_env.rs', lines 62:4-65:5
+    Visibility: public -/
+@[rust_loop_body]
+def box_env.pad_plaintext_bytes_loop0_loop1.body
+  (bucket : Std.Usize) (out : alloc.vec.Vec Std.U8) (pad_i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec Std.U8) × Std.Usize) (alloc.vec.Vec
+    Std.U8))
+  := do
+  if pad_i < bucket
+  then
+    let out1 ← alloc.vec.Vec.push out 0#u8
+    let pad_i1 ← pad_i + 1#usize
+    ok (cont (out1, pad_i1))
+  else ok (done out)
+
+/-- [mlsgit_tcb::box_env::pad_plaintext_bytes]: loop 2:
+    Source: 'tcb/src/box_env.rs', lines 62:4-65:5
+    Visibility: public -/
+@[rust_loop]
+def box_env.pad_plaintext_bytes_loop0_loop1
+  (bucket : Std.Usize) (out : alloc.vec.Vec Std.U8) (pad_i : Std.Usize) :
+  RustM (alloc.vec.Vec Std.U8)
+  := do
+  loop
+    (fun (out1, pad_i1) => box_env.pad_plaintext_bytes_loop0_loop1.body bucket
+      out1 pad_i1)
+    (out, pad_i)
+
+/-- [mlsgit_tcb::box_env::pad_plaintext_bytes]: loop body 0:
+    Source: 'tcb/src/box_env.rs', lines 45:4-67:1
+    Visibility: public -/
+@[rust_loop_body]
+def box_env.pad_plaintext_bytes_loop0.body
+  (plaintext : Slice Std.U8) (len : Std.Usize) (total : Std.Usize)
+  (bucket : Std.Usize) :
+  RustM (ControlFlow Std.Usize (core.result.Result (alloc.vec.Vec Std.U8)
+    Std.U8))
+  := do
+  if bucket < total
+  then
+    let i ← core.num.Usize.MAX / 2#usize
+    if bucket > i
+    then ok (done (core.result.Result.Err 3#u8))
+    else let bucket1 ← bucket * 2#usize
+         ok (cont bucket1)
+  else
+    let out ← alloc.vec.Vec.new Std.U8
+    let i ← len >>> 24#i32
+    let i1 ← lift (i &&& 255#usize)
+    let i2 ← lift (UScalar.cast .U8 i1)
+    let out1 ← alloc.vec.Vec.push out i2
+    let i3 ← len >>> 16#i32
+    let i4 ← lift (i3 &&& 255#usize)
+    let i5 ← lift (UScalar.cast .U8 i4)
+    let out2 ← alloc.vec.Vec.push out1 i5
+    let i6 ← len >>> 8#i32
+    let i7 ← lift (i6 &&& 255#usize)
+    let i8 ← lift (UScalar.cast .U8 i7)
+    let out3 ← alloc.vec.Vec.push out2 i8
+    let i9 ← lift (len &&& 255#usize)
+    let i10 ← lift (UScalar.cast .U8 i9)
+    let out4 ← alloc.vec.Vec.push out3 i10
+    let out5 ←
+      box_env.pad_plaintext_bytes_loop0_loop0 plaintext len out4 0#usize
+    let out6 ← box_env.pad_plaintext_bytes_loop0_loop1 bucket out5 total
+    ok (done (core.result.Result.Ok out6))
+
+/-- [mlsgit_tcb::box_env::pad_plaintext_bytes]: loop 0:
+    Source: 'tcb/src/box_env.rs', lines 45:4-67:1
+    Visibility: public -/
+@[rust_loop]
+def box_env.pad_plaintext_bytes_loop0
+  (plaintext : Slice Std.U8) (len : Std.Usize) (total : Std.Usize)
+  (bucket : Std.Usize) :
+  RustM (core.result.Result (alloc.vec.Vec Std.U8) Std.U8)
+  := do
+  loop
+    (fun bucket1 => box_env.pad_plaintext_bytes_loop0.body plaintext len total
+      bucket1)
+    bucket
+
+/-- [mlsgit_tcb::box_env::pad_plaintext_bytes]:
+    Source: 'tcb/src/box_env.rs', lines 35:0-67:1
+    Visibility: public -/
+def box_env.pad_plaintext_bytes
+  (plaintext : Slice Std.U8) :
+  RustM (core.result.Result (alloc.vec.Vec Std.U8) Std.U8)
+  := do
+  let len ← core.slice.Slice.len plaintext
+  let i ← lift (UScalar.cast .Usize core.num.U32.MAX)
+  if len > i
+  then ok (core.result.Result.Err 1#u8)
+  else
+    let i1 ← core.num.Usize.MAX - 4#usize
+    if len > i1
+    then ok (core.result.Result.Err 2#u8)
+    else
+      let total ← len + 4#usize
+      box_env.pad_plaintext_bytes_loop0 plaintext len total
+        box_env.BOX_MIN_BUCKET
+
+/-- [mlsgit_tcb::box_env::unpad_plaintext_bytes]: loop body 1:
+    Source: 'tcb/src/box_env.rs', lines 90:4-93:5
+    Visibility: public -/
+@[rust_loop_body]
+def box_env.unpad_plaintext_bytes_loop0_loop0.body
+  (padded : Slice Std.U8) («end» : Std.Usize) (out : alloc.vec.Vec Std.U8)
+  (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec Std.U8) × Std.Usize) (alloc.vec.Vec
+    Std.U8))
+  := do
+  if i < «end»
+  then
+    let i1 ← Slice.index_usize padded i
+    let out1 ← alloc.vec.Vec.push out i1
+    let i2 ← i + 1#usize
+    ok (cont (out1, i2))
+  else ok (done out)
+
+/-- [mlsgit_tcb::box_env::unpad_plaintext_bytes]: loop 1:
+    Source: 'tcb/src/box_env.rs', lines 90:4-93:5
+    Visibility: public -/
+@[rust_loop]
+def box_env.unpad_plaintext_bytes_loop0_loop0
+  (padded : Slice Std.U8) («end» : Std.Usize) (out : alloc.vec.Vec Std.U8)
+  (i : Std.Usize) :
+  RustM (alloc.vec.Vec Std.U8)
+  := do
+  loop
+    (fun (out1, i1) => box_env.unpad_plaintext_bytes_loop0_loop0.body padded
+      «end» out1 i1)
+    (out, i)
+
+/-- [mlsgit_tcb::box_env::unpad_plaintext_bytes]: loop body 0:
+    Source: 'tcb/src/box_env.rs', lines 82:4-95:1
+    Visibility: public -/
+@[rust_loop_body]
+def box_env.unpad_plaintext_bytes_loop0.body
+  (padded : Slice Std.U8) («end» : Std.Usize) (k : Std.Usize) :
+  RustM (ControlFlow Std.Usize (core.result.Result (alloc.vec.Vec Std.U8)
+    Std.U8))
+  := do
+  let i ← core.slice.Slice.len padded
+  if k < i
+  then
+    let i1 ← Slice.index_usize padded k
+    if i1 != 0#u8
+    then ok (done (core.result.Result.Err 3#u8))
+    else let k1 ← k + 1#usize
+         ok (cont k1)
+  else
+    let out ← alloc.vec.Vec.new Std.U8
+    let out1 ←
+      box_env.unpad_plaintext_bytes_loop0_loop0 padded «end» out 4#usize
+    ok (done (core.result.Result.Ok out1))
+
+/-- [mlsgit_tcb::box_env::unpad_plaintext_bytes]: loop 0:
+    Source: 'tcb/src/box_env.rs', lines 82:4-95:1
+    Visibility: public -/
+@[rust_loop]
+def box_env.unpad_plaintext_bytes_loop0
+  (padded : Slice Std.U8) («end» : Std.Usize) (k : Std.Usize) :
+  RustM (core.result.Result (alloc.vec.Vec Std.U8) Std.U8)
+  := do
+  loop
+    (fun k1 => box_env.unpad_plaintext_bytes_loop0.body padded «end» k1)
+    k
+
+/-- [mlsgit_tcb::box_env::unpad_plaintext_bytes]:
+    Source: 'tcb/src/box_env.rs', lines 70:0-95:1
+    Visibility: public -/
+def box_env.unpad_plaintext_bytes
+  (padded : Slice Std.U8) :
+  RustM (core.result.Result (alloc.vec.Vec Std.U8) Std.U8)
+  := do
+  let i ← core.slice.Slice.len padded
+  if i < 4#usize
+  then ok (core.result.Result.Err 1#u8)
+  else
+    let i1 ← Slice.index_usize padded 0#usize
+    let i2 ← lift (UScalar.cast .U32 i1)
+    let i3 ← i2 * 256#u32
+    let i4 ← Slice.index_usize padded 1#usize
+    let i5 ← lift (UScalar.cast .U32 i4)
+    let i6 ← i3 + i5
+    let i7 ← i6 * 256#u32
+    let i8 ← Slice.index_usize padded 2#usize
+    let i9 ← lift (UScalar.cast .U32 i8)
+    let i10 ← i7 + i9
+    let i11 ← i10 * 256#u32
+    let i12 ← Slice.index_usize padded 3#usize
+    let i13 ← lift (UScalar.cast .U32 i12)
+    let len32 ← i11 + i13
+    let len ← lift (UScalar.cast .Usize len32)
+    let i14 ← i - 4#usize
+    if len > i14
+    then ok (core.result.Result.Err 2#u8)
+    else
+      let «end» ← 4#usize + len
+      box_env.unpad_plaintext_bytes_loop0 padded «end» «end»
+
+/-- [mlsgit_tcb::box_env::box_aad_bytes]:
+    Source: 'tcb/src/box_env.rs', lines 111:0-154:1
+    Visibility: public -/
+def box_env.box_aad_bytes
+  (group_id : Slice Std.U8) (epoch : Std.U64) (context : Slice Std.U8)
+  (sender_id : Slice Std.U8) (pad : Bool) (has_prev : Bool)
+  (prev : Slice Std.U8) :
+  RustM (alloc.vec.Vec Std.U8)
+  := do
+  let aad ← alloc.vec.Vec.new Std.U8
+  let aad1 ← alloc.vec.Vec.push aad 109#u8
+  let aad2 ← alloc.vec.Vec.push aad1 108#u8
+  let aad3 ← alloc.vec.Vec.push aad2 115#u8
+  let aad4 ← alloc.vec.Vec.push aad3 103#u8
+  let aad5 ← alloc.vec.Vec.push aad4 105#u8
+  let aad6 ← alloc.vec.Vec.push aad5 116#u8
+  let aad7 ← alloc.vec.Vec.push aad6 45#u8
+  let aad8 ← alloc.vec.Vec.push aad7 98#u8
+  let aad9 ← alloc.vec.Vec.push aad8 111#u8
+  let aad10 ← alloc.vec.Vec.push aad9 120#u8
+  let aad11 ← alloc.vec.Vec.push aad10 45#u8
+  let aad12 ← alloc.vec.Vec.push aad11 118#u8
+  let aad13 ← alloc.vec.Vec.push aad12 49#u8
+  let aad14 ← aead.write_len_prefixed aad13 group_id
+  let i ← epoch >>> 56#i32
+  let i1 ← lift (i &&& 255#u64)
+  let i2 ← lift (UScalar.cast .U8 i1)
+  let aad15 ← alloc.vec.Vec.push aad14 i2
+  let i3 ← epoch >>> 48#i32
+  let i4 ← lift (i3 &&& 255#u64)
+  let i5 ← lift (UScalar.cast .U8 i4)
+  let aad16 ← alloc.vec.Vec.push aad15 i5
+  let i6 ← epoch >>> 40#i32
+  let i7 ← lift (i6 &&& 255#u64)
+  let i8 ← lift (UScalar.cast .U8 i7)
+  let aad17 ← alloc.vec.Vec.push aad16 i8
+  let i9 ← epoch >>> 32#i32
+  let i10 ← lift (i9 &&& 255#u64)
+  let i11 ← lift (UScalar.cast .U8 i10)
+  let aad18 ← alloc.vec.Vec.push aad17 i11
+  let i12 ← epoch >>> 24#i32
+  let i13 ← lift (i12 &&& 255#u64)
+  let i14 ← lift (UScalar.cast .U8 i13)
+  let aad19 ← alloc.vec.Vec.push aad18 i14
+  let i15 ← epoch >>> 16#i32
+  let i16 ← lift (i15 &&& 255#u64)
+  let i17 ← lift (UScalar.cast .U8 i16)
+  let aad20 ← alloc.vec.Vec.push aad19 i17
+  let i18 ← epoch >>> 8#i32
+  let i19 ← lift (i18 &&& 255#u64)
+  let i20 ← lift (UScalar.cast .U8 i19)
+  let aad21 ← alloc.vec.Vec.push aad20 i20
+  let i21 ← lift (epoch &&& 255#u64)
+  let i22 ← lift (UScalar.cast .U8 i21)
+  let aad22 ← alloc.vec.Vec.push aad21 i22
+  let aad23 ← aead.write_len_prefixed aad22 context
+  let aad24 ← aead.write_len_prefixed aad23 sender_id
+  if pad
+  then
+    let aad25 ← alloc.vec.Vec.push aad24 1#u8
+    if has_prev
+    then
+      let aad26 ← alloc.vec.Vec.push aad25 1#u8
+      aead.write_len_prefixed aad26 prev
+    else alloc.vec.Vec.push aad25 0#u8
+  else
+    let aad25 ← alloc.vec.Vec.push aad24 0#u8
+    if has_prev
+    then
+      let aad26 ← alloc.vec.Vec.push aad25 1#u8
+      aead.write_len_prefixed aad26 prev
+    else alloc.vec.Vec.push aad25 0#u8
+
 /-- [mlsgit_tcb::delta::MAX_RECONSTRUCTED_BYTES]
     Source: 'tcb/src/delta.rs', lines 9:0-9:56 -/
 @[global_simps, irreducible]
@@ -790,6 +1102,135 @@ def protocol.verify_join_decision
         else ok (core.result.Result.Err 3#u8)
       else ok (core.result.Result.Err 3#u8)
     else ok (core.result.Result.Err 2#u8)
+
+/-- [mlsgit_tcb::protocol::select_verified_heal]: loop body 0:
+    Source: 'tcb/src/protocol.rs', lines 270:4-278:1
+    Visibility: public -/
+@[rust_loop_body]
+def protocol.select_verified_heal_loop.body
+  (candidates : Slice protocol.HealCandidate) (target_epoch : Std.U64)
+  (expected_commitment : Array Std.U8 32#usize) (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize (core.option.Option Std.Usize))
+  := do
+  let i1 ← core.slice.Slice.len candidates
+  if i < i1
+  then
+    let c ← Slice.index_usize candidates i
+    if c.epoch = target_epoch
+    then
+      let b ← protocol.bytes_eq_32 c.commitment expected_commitment
+      if b
+      then ok (done (core.option.Option.Some i))
+      else let i2 ← i + 1#usize
+           ok (cont i2)
+    else let i2 ← i + 1#usize
+         ok (cont i2)
+  else ok (done core.option.Option.None)
+
+/-- [mlsgit_tcb::protocol::select_verified_heal]: loop 0:
+    Source: 'tcb/src/protocol.rs', lines 270:4-278:1
+    Visibility: public -/
+@[rust_loop]
+def protocol.select_verified_heal_loop
+  (candidates : Slice protocol.HealCandidate) (target_epoch : Std.U64)
+  (expected_commitment : Array Std.U8 32#usize) (i : Std.Usize) :
+  RustM (core.option.Option Std.Usize)
+  := do
+  loop
+    (fun i1 => protocol.select_verified_heal_loop.body candidates target_epoch
+      expected_commitment i1)
+    i
+
+/-- [mlsgit_tcb::protocol::select_verified_heal]:
+    Source: 'tcb/src/protocol.rs', lines 264:0-278:1
+    Visibility: public -/
+@[reducible]
+def protocol.select_verified_heal
+  (candidates : Slice protocol.HealCandidate) (target_epoch : Std.U64)
+  (expected_commitment : Array Std.U8 32#usize) :
+  RustM (core.option.Option Std.Usize)
+  := do
+  protocol.select_verified_heal_loop candidates target_epoch
+    expected_commitment 0#usize
+
+/-- [mlsgit_tcb::protocol::has_duplicate_after]: loop body 0:
+    Source: 'tcb/src/protocol.rs', lines 282:4-289:1 -/
+@[rust_loop_body]
+def protocol.has_duplicate_after_loop.body
+  (member_id_hashes : Slice (Array Std.U8 32#usize)) (i : Std.Usize)
+  (j : Std.Usize) :
+  RustM (ControlFlow Std.Usize Bool)
+  := do
+  let i1 ← core.slice.Slice.len member_id_hashes
+  if j < i1
+  then
+    let a ← Slice.index_usize member_id_hashes i
+    let a1 ← Slice.index_usize member_id_hashes j
+    let b ← protocol.bytes_eq_32 a a1
+    if b
+    then ok (done true)
+    else let j1 ← j + 1#usize
+         ok (cont j1)
+  else ok (done false)
+
+/-- [mlsgit_tcb::protocol::has_duplicate_after]: loop 0:
+    Source: 'tcb/src/protocol.rs', lines 282:4-289:1 -/
+@[rust_loop]
+def protocol.has_duplicate_after_loop
+  (member_id_hashes : Slice (Array Std.U8 32#usize)) (i : Std.Usize)
+  (j : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun j1 => protocol.has_duplicate_after_loop.body member_id_hashes i j1)
+    j
+
+/-- [mlsgit_tcb::protocol::has_duplicate_after]:
+    Source: 'tcb/src/protocol.rs', lines 280:0-289:1 -/
+def protocol.has_duplicate_after
+  (member_id_hashes : Slice (Array Std.U8 32#usize)) (i : Std.Usize) :
+  RustM Bool
+  := do
+  let j ← i + 1#usize
+  protocol.has_duplicate_after_loop member_id_hashes i j
+
+/-- [mlsgit_tcb::protocol::validate_roster_unique]: loop body 0:
+    Source: 'tcb/src/protocol.rs', lines 295:4-302:1
+    Visibility: public -/
+@[rust_loop_body]
+def protocol.validate_roster_unique_loop.body
+  (member_id_hashes : Slice (Array Std.U8 32#usize)) (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize Bool)
+  := do
+  let i1 ← core.slice.Slice.len member_id_hashes
+  if i < i1
+  then
+    let b ← protocol.has_duplicate_after member_id_hashes i
+    if b
+    then ok (done false)
+    else let i2 ← i + 1#usize
+         ok (cont i2)
+  else ok (done true)
+
+/-- [mlsgit_tcb::protocol::validate_roster_unique]: loop 0:
+    Source: 'tcb/src/protocol.rs', lines 295:4-302:1
+    Visibility: public -/
+@[rust_loop]
+def protocol.validate_roster_unique_loop
+  (member_id_hashes : Slice (Array Std.U8 32#usize)) (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun i1 => protocol.validate_roster_unique_loop.body member_id_hashes i1)
+    i
+
+/-- [mlsgit_tcb::protocol::validate_roster_unique]:
+    Source: 'tcb/src/protocol.rs', lines 293:0-302:1
+    Visibility: public -/
+@[reducible]
+def protocol.validate_roster_unique
+  (member_id_hashes : Slice (Array Std.U8 32#usize)) : RustM Bool := do
+  protocol.validate_roster_unique_loop member_id_hashes 0#usize
 
 /-- [mlsgit_tcb::seal::{mlsgit_tcb::seal::LeafKind}::tag]:
     Source: 'tcb/src/seal.rs', lines 29:4-34:5 -/

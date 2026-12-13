@@ -221,16 +221,17 @@ pub fn verify_epoch_chain(
         if meta.secret_commitment.len() != 32 {
             anyhow::bail!("epoch {} on refs/mlsgit/epoch is missing 32-byte secret_commitment", meta.epoch);
         }
-        // Reject duplicate `member_id` in roster (prevents rogue leaf shadowing an honest member's key!).
-        let mut seen_ids = std::collections::HashSet::with_capacity(meta.roster.len());
-        for m in &meta.roster {
-            if !seen_ids.insert(m.member_id.as_str()) {
-                anyhow::bail!(
-                    "duplicate member_id '{}' in refs/mlsgit/epoch roster at epoch {}",
-                    m.member_id,
-                    meta.epoch
-                );
-            }
+        // Reject duplicate `member_id` via Lean-verified `validate_roster_unique` (prevents key shadowing!).
+        let id_hashes: Vec<[u8; 32]> = meta
+            .roster
+            .iter()
+            .map(|m| sha256_32(m.member_id.as_bytes()))
+            .collect();
+        if !crate::protocol::validate_roster_unique(&id_hashes) {
+            anyhow::bail!(
+                "duplicate member_id in refs/mlsgit/epoch roster at epoch {}",
+                meta.epoch
+            );
         }
         // Pass-5 Bug #2 fix: enforce exact fixed subject `mlsgit: epoch <N>` on `refs/mlsgit/epoch`
         // (blocks smuggling arbitrary plaintext in epoch commit messages past pre-push & remote helper!).
@@ -427,24 +428,23 @@ pub fn unwrap_key_ladder_counted(
         archive.insert_roster(m.epoch, m.roster.clone());
     }
     let mut cur_secret = live_secret;
-    let mut healed_pool: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+    let mut heal_candidates: Vec<(crate::protocol::HealCandidate, Vec<u8>)> = Vec::new();
     let mut rungs = Vec::with_capacity(local_epoch as usize);
     let mut candidates = Vec::with_capacity(local_epoch as usize);
 
     for e in (1..=local_epoch as usize).rev() {
         let (oid_e, meta_e) = &chain[e];
         let (_, meta_prev) = &chain[e - 1];
-        // Collect ONLY commitment-verified self-healing secrets so a rogue insider's garbage
-        // `heal_keys.enc` at epoch E can NEVER shadow an honest `heal_keys.enc` from an earlier epoch!
+        // Collect all decrypted `heal_keys.enc` entries; Lean-verified `select_verified_heal`
+        // guarantees garbage entries can NEVER shadow an honest commitment-matching secret!
         if let Ok(blob) = git::show_rev_blob(root, oid_e, "heal_keys.enc") {
             if let Ok(map) = unwrap_heal_keys(&blob, group_id, meta_e.epoch, &cur_secret) {
                 for (hep, hsec) in map {
-                    let valid = chain.get(hep as usize).is_some_and(|(_, hm)| {
-                        compute_secret_commitment(&hsec, group_id, hep) == hm.secret_commitment
-                    });
-                    if valid {
-                        healed_pool.entry(hep).or_insert(hsec);
-                    }
+                    let hc = crate::protocol::HealCandidate {
+                        epoch: hep,
+                        commitment: to_arr_32(&compute_secret_commitment(&hsec, group_id, hep)),
+                    };
+                    heal_candidates.push((hc, hsec));
                 }
             }
         }
@@ -457,7 +457,14 @@ pub fn unwrap_key_ladder_counted(
             Some(s) => (true, to_arr_32(&compute_secret_commitment(s, group_id, meta_prev.epoch))),
             None => (false, [0u8; 32]),
         };
-        let healed_cand = healed_pool.get(&meta_prev.epoch).cloned();
+        let hc_meta: Vec<crate::protocol::HealCandidate> =
+            heal_candidates.iter().map(|(c, _)| *c).collect();
+        let healed_cand = crate::protocol::select_verified_heal(
+            &hc_meta,
+            meta_prev.epoch,
+            &expected_commitment,
+        )
+        .map(|idx| heal_candidates[idx].1.clone());
         let (heal_ok, heal_commitment) = match &healed_cand {
             Some(s) => (true, to_arr_32(&compute_secret_commitment(s, group_id, meta_prev.epoch))),
             None => (false, [0u8; 32]),
@@ -649,6 +656,13 @@ pub fn recover_crashed_epoch_backup_online(
     }
 }
 
+/// Atomically copy `src` to `dst` with `0600` permissions via temp-file + `sync_all` + `rename`
+/// so a mid-copy crash can NEVER leave a partial `.bak` or corrupt `mls.sqlite` on disk.
+pub fn atomic_copy_0600(src: &Path, dst: &Path) -> anyhow::Result<()> {
+    let data = std::fs::read(src)?;
+    crate::paths::write_file_0600(dst, &data)
+}
+
 fn recover_crashed_epoch_backup_inner(
     paths: &MlsGitPaths,
     storage_key: &StorageKey,
@@ -658,7 +672,7 @@ fn recover_crashed_epoch_backup_inner(
 ) {
     let sync_bak = paths.state_dir().join("mls.sqlite.sync.bak");
     if sync_bak.exists() {
-        let _ = std::fs::copy(&sync_bak, paths.mls_sqlite());
+        let _ = atomic_copy_0600(&sync_bak, &paths.mls_sqlite());
         let _ = std::fs::remove_file(&sync_bak);
     }
 
@@ -696,9 +710,9 @@ fn recover_crashed_epoch_backup_inner(
     };
 
     if db_ahead || should_rollback {
-        let _ = std::fs::copy(&bak, paths.mls_sqlite());
+        let _ = atomic_copy_0600(&bak, &paths.mls_sqlite());
         if id_bak.exists() {
-            let _ = std::fs::copy(&id_bak, paths.identity_toml());
+            let _ = atomic_copy_0600(&id_bak, &paths.identity_toml());
         }
         if let Ok(old_oid) = std::fs::read_to_string(&oid_bak) {
             let o = old_oid.trim();
@@ -728,7 +742,7 @@ pub fn sync_locked(
 
     let mut identity = LocalIdentity::read(&paths.identity_toml())?;
     let sync_bak = paths.state_dir().join("mls.sqlite.sync.bak");
-    std::fs::copy(paths.mls_sqlite(), &sync_bak)?;
+    atomic_copy_0600(&paths.mls_sqlite(), &sync_bak)?;
     let provider = SqliteProvider::open(&paths.mls_sqlite(), storage_key)?;
     let mut group = mls::load_group(&provider, group_id)?;
 
@@ -759,7 +773,7 @@ pub fn sync_locked(
             } else {
                 drop(group);
                 drop(provider);
-                let _ = std::fs::copy(&sync_bak, paths.mls_sqlite());
+                let _ = atomic_copy_0600(&sync_bak, &paths.mls_sqlite());
                 let _ = std::fs::remove_file(&sync_bak);
             }
             let _ = lock_file.unlock();

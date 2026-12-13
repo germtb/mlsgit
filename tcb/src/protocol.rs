@@ -251,3 +251,52 @@ pub fn verify_join_decision(
     }
     Ok(())
 }
+
+/// Candidate historical secret from `heal_keys.enc` (epoch + precomputed 32-byte `secret_commitment`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HealCandidate {
+    pub epoch: u64,
+    pub commitment: [u8; 32],
+}
+
+/// Pure, Lean-verified anti-shadowing heal selector: returns the first candidate matching BOTH
+/// `target_epoch` AND actual 32-byte `expected_commitment` (garbage entries can NEVER shadow honest ones!).
+pub fn select_verified_heal(
+    candidates: &[HealCandidate],
+    target_epoch: u64,
+    expected_commitment: &[u8; 32],
+) -> Option<usize> {
+    let mut i: usize = 0;
+    while i < candidates.len() {
+        let c = &candidates[i];
+        if c.epoch == target_epoch && bytes_eq_32(&c.commitment, expected_commitment) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn has_duplicate_after(member_id_hashes: &[[u8; 32]], i: usize) -> bool {
+    let mut j: usize = i + 1;
+    while j < member_id_hashes.len() {
+        if bytes_eq_32(&member_id_hashes[i], &member_id_hashes[j]) {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
+/// Pure, Lean-verified roster uniqueness check: returns `true` iff ALL 32-byte `member_id` hashes
+/// are pairwise distinct (eliminates RFC 9420 duplicate-BasicCredential signing-key shadowing!).
+pub fn validate_roster_unique(member_id_hashes: &[[u8; 32]]) -> bool {
+    let mut i: usize = 0;
+    while i < member_id_hashes.len() {
+        if has_duplicate_after(member_id_hashes, i) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}

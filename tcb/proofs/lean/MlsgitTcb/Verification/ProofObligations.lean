@@ -1205,10 +1205,11 @@ theorem bytes_eq_32_spec (a b : Array Std.U8 32#usize) :
   exact bytes_eq_32_loop_spec a b 0#usize (by scalar_tac)
     (fun _ hj _ => by have : (0#usize : Std.Usize).val = 0 := rfl; omega)
 
-/-- BIG PROTOCOL THEOREM 1 (Post-Removal & Post-PCS Commit Unforgeability on ACTUAL extracted
-    `protocol::verify_commit_decision`, called by `verify`, `audit`, and `log`):
-    Any key not currently active at `live_epoch` (removed member OR rotated Ed25519 key after
-    `mlsgit update`) is rejected unless `seal_epoch < live_epoch ∧ hist_sig_ok = true ∧ is_ancestor_of_checkpoint = true`. -/
+/-- PROTOCOL DECISION THEOREM 1 (Extracted `protocol::verify_commit_decision` authorization soundness,
+    called by `verify`, `audit`, and `log`):
+    Given caller-verified signature, roster-membership, and checkpoint-ancestry booleans, any key not
+    currently active at `live_epoch` (removed member OR rotated Ed25519 key after `mlsgit update`)
+    is rejected unless `seal_epoch < live_epoch ∧ hist_sig_ok = true ∧ is_ancestor_of_checkpoint = true`. -/
 theorem verify_commit_decision_post_removal_and_pcs_unforgeability
     (seal_epoch live_epoch : Std.U64)
     (author_in_seal_epoch_roster live_sig_ok hist_sig_ok is_ancestor_of_checkpoint : Bool) :
@@ -1571,8 +1572,9 @@ theorem verify_collab_checkpoint_decision_fail_closed
   exact verify_collab_checkpoint_decision_loop_spec env_epoch steps 0#usize (by scalar_tac)
     (fun _ hk _ _ => by have : (0#usize : Std.Usize).val = 0 := rfl; omega)
 
-/-- BIG PROTOCOL THEOREM 3b (End-to-End Post-Removal & Post-PCS Box Unforgeability on ACTUAL extracted
-    `protocol::verify_unbox_decision` — UNCONDITIONAL `ValidCollabCheckpointWitness` for every retired/removed key!): -/
+/-- PROTOCOL DECISION THEOREM 3b (Extracted `protocol::verify_unbox_decision` authorization soundness):
+    Given caller-verified signature/membership booleans and checkpoint step table, every non-live
+    (retired/removed) key MUST satisfy `ValidCollabCheckpointWitness`! -/
 theorem verify_unbox_decision_pcs_and_checkpoint_soundness
     (env_epoch live_epoch : Std.U64)
     (has_evicted_at : Bool) (evicted_at : Std.U64)
@@ -1761,5 +1763,778 @@ theorem verify_join_decision_anti_hijack
           · simp only [h4, Bool.false_eq_true, ↓reduceIte]
             have heq4 : accepted_rungs.val = welcomed_epoch.val := by simpa [bne_iff_ne] using h4
             apply (WP.spec_ok _).mpr; simp [heq1, hgen_eq, heq4]
+
+
+-- =========================================================================
+-- 9. HARD END-TO-END TCB THEOREMS ON EXTRACTED PRODUCTION RUST:
+--    (A) `box_env::pad_plaintext_bytes` & `unpad_plaintext_bytes` round-trip + power-of-two `>= 256B` bucket
+--    (B) `box_env::box_aad_bytes` exact byte spec & full 7-tuple injectivity
+--    (C) `protocol::select_verified_heal` anti-shadowing & commitment soundness
+--    (D) `protocol::validate_roster_unique` pairwise distinctness (anti key-shadowing)
+-- =========================================================================
+
+private theorem select_verified_heal_loop_spec
+    (candidates : Slice protocol.HealCandidate) (target_epoch : Std.U64)
+    (expected_commitment : Array Std.U8 32#usize) (i : Std.Usize)
+    (hi : i.val ≤ candidates.length)
+    (hnone_before : ∀ (k : Nat), k < i.val → ∀ (hk : k < candidates.length),
+      let c := candidates.val[k]'(by simpa [Slice.length] using hk)
+      ¬ (c.epoch = target_epoch ∧ c.commitment.val = expected_commitment.val)) :
+    protocol.select_verified_heal_loop candidates target_epoch expected_commitment i ⦃ r =>
+      (∀ idx, r = core.option.Option.Some idx →
+        ∃ (hidx : idx.val < candidates.length),
+          let c := candidates.val[idx.val]'(by simpa [Slice.length] using hidx)
+          c.epoch = target_epoch ∧ c.commitment.val = expected_commitment.val) ∧
+      (r = core.option.Option.None →
+        ∀ (k : Nat) (hk : k < candidates.length),
+          let c := candidates.val[k]'(by simpa [Slice.length] using hk)
+          ¬ (c.epoch = target_epoch ∧ c.commitment.val = expected_commitment.val)) ⦄ := by
+  unfold protocol.select_verified_heal_loop
+  apply loop.spec_decr_nat
+    (measure := fun cur => candidates.length - cur.val)
+    (inv := fun cur =>
+      cur.val ≤ candidates.length ∧
+      ∀ (k : Nat), k < cur.val → ∀ (hk : k < candidates.length),
+        let c := candidates.val[k]'(by simpa [Slice.length] using hk)
+        ¬ (c.epoch = target_epoch ∧ c.commitment.val = expected_commitment.val))
+  · intro cur ⟨hcur_le, hcur_none⟩
+    unfold protocol.select_verified_heal_loop.body
+    step as ⟨n, hn⟩
+    by_cases hlt : cur < n
+    · simp only [hlt, ↓reduceIte]
+      have hcur_lt : cur.val < candidates.length := by scalar_tac
+      step as ⟨c, _, hc_eq⟩
+      by_cases hep : c.epoch = target_epoch
+      · simp only [hep, ↓reduceIte]
+        step as ⟨b, hb⟩
+        cases b
+        · simp only [Bool.false_eq_true, ↓reduceIte]
+          step as ⟨cur1, hcur1⟩
+          refine ⟨by omega, ?_, by omega⟩
+          intro k hk hk_len hmatch
+          by_cases hkeq : k = cur.val
+          · subst hkeq; rw [← hc_eq] at hmatch
+            exact Bool.false_ne_true (hb.mpr hmatch.2)
+          · exact hcur_none k (by omega) hk_len hmatch
+        · simp only [↓reduceIte]
+          have hcm : c.commitment.val = expected_commitment.val := hb.mp rfl
+          apply (WP.spec_ok _).mpr
+          refine ⟨fun idx hsome => ?_, (fun h => by cases h)⟩
+          injection hsome with hidx
+          subst hidx
+          refine ⟨hcur_lt, ?_⟩
+          rw [← hc_eq]; exact ⟨hep, hcm⟩
+      · simp only [hep, ↓reduceIte]
+        step as ⟨cur1, hcur1⟩
+        refine ⟨by omega, ?_, by omega⟩
+        intro k hk hk_len hmatch
+        by_cases hkeq : k = cur.val
+        · subst hkeq; rw [← hc_eq] at hmatch; exact hep hmatch.1
+        · exact hcur_none k (by omega) hk_len hmatch
+    · simp only [hlt, ↓reduceIte]
+      have hcur_eq : cur.val = candidates.length := by scalar_tac
+      apply (WP.spec_ok _).mpr
+      refine ⟨(fun _ h => by cases h), fun _ k hk => ?_⟩
+      exact hcur_none k (by omega) hk
+  · exact ⟨hi, hnone_before⟩
+
+/-- HARD THEOREM C (Anti-Shadowing & Commitment Soundness on ACTUAL extracted `protocol::select_verified_heal`,
+    called by `epoch_log::unwrap_key_ladder_counted`):
+    1. Soundness: Every `Some idx` strictly satisfies `candidates[idx].epoch = target_epoch` AND
+       `candidates[idx].commitment.val = expected_commitment.val`.
+    2. Anti-Shadowing Completeness: If ANY honest heal entry exists ANYWHERE in `candidates`,
+       `select_verified_heal` ALWAYS finds a valid entry — rogue garbage `heal_keys.enc` commits can NEVER shadow it! -/
+theorem select_verified_heal_anti_shadowing
+    (candidates : Slice protocol.HealCandidate) (target_epoch : Std.U64)
+    (expected_commitment : Array Std.U8 32#usize) :
+    protocol.select_verified_heal candidates target_epoch expected_commitment ⦃ r =>
+      (∀ idx, r = core.option.Option.Some idx →
+        ∃ (hidx : idx.val < candidates.length),
+          let c := candidates.val[idx.val]'(by simpa [Slice.length] using hidx)
+          c.epoch = target_epoch ∧ c.commitment.val = expected_commitment.val) ∧
+      (r = core.option.Option.None →
+        ∀ (k : Nat) (hk : k < candidates.length),
+          let c := candidates.val[k]'(by simpa [Slice.length] using hk)
+          ¬ (c.epoch = target_epoch ∧ c.commitment.val = expected_commitment.val)) ⦄ := by
+  unfold protocol.select_verified_heal
+  exact select_verified_heal_loop_spec candidates target_epoch expected_commitment 0#usize (by scalar_tac)
+    (fun _ hk _ => by have : (0#usize : Std.Usize).val = 0 := rfl; omega)
+
+private theorem has_duplicate_after_loop_spec
+    (ids : Slice (Array Std.U8 32#usize)) (i j : Std.Usize)
+    (hi : i.val < ids.length)
+    (hj_ge : i.val + 1 ≤ j.val)
+    (hj_le : j.val ≤ ids.length)
+    (hnone : ∀ (k : Nat), i.val < k → k < j.val → ∀ (hk : k < ids.length),
+      (ids.val[i.val]'(by simpa [Slice.length] using hi)).val ≠
+      (ids.val[k]'(by simpa [Slice.length] using hk)).val) :
+    protocol.has_duplicate_after_loop ids i j ⦃ res =>
+      res = false ↔
+        ∀ (k : Nat), i.val < k → ∀ (hk : k < ids.length),
+          (ids.val[i.val]'(by simpa [Slice.length] using hi)).val ≠
+          (ids.val[k]'(by simpa [Slice.length] using hk)).val ⦄ := by
+  unfold protocol.has_duplicate_after_loop
+  apply loop.spec_decr_nat
+    (measure := fun cur => ids.length - cur.val)
+    (inv := fun cur =>
+      i.val + 1 ≤ cur.val ∧
+      cur.val ≤ ids.length ∧
+      ∀ (k : Nat), i.val < k → k < cur.val → ∀ (hk : k < ids.length),
+        (ids.val[i.val]'(by simpa [Slice.length] using hi)).val ≠
+        (ids.val[k]'(by simpa [Slice.length] using hk)).val)
+  · intro cur ⟨hcur_ge, hcur_le, hcur_none⟩
+    unfold protocol.has_duplicate_after_loop.body
+    step as ⟨n, hn⟩
+    by_cases hlt : cur < n
+    · simp only [hlt, ↓reduceIte]
+      have hcur_lt : cur.val < ids.length := by scalar_tac
+      step as ⟨a, _, ha_eq⟩
+      step as ⟨a1, _, ha1_eq⟩
+      step as ⟨b, hb⟩
+      cases b
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        step as ⟨cur1, hcur1⟩
+        refine ⟨by omega, by omega, ?_, by omega⟩
+        intro k hki hkcur hk_len heq
+        by_cases hkeq : k = cur.val
+        · subst hkeq
+          rw [← ha_eq, ← ha1_eq] at heq
+          exact Bool.false_ne_true (hb.mpr heq)
+        · exact hcur_none k hki (by omega) hk_len heq
+      · simp only [↓reduceIte]
+        have heq_a : a.val = a1.val := hb.mp rfl
+        apply (WP.spec_ok _).mpr
+        refine ⟨(fun h => by cases h), fun hall => ?_⟩
+        have hneq := hall cur.val (by omega) hcur_lt
+        rw [← ha_eq, ← ha1_eq] at hneq
+        exact absurd heq_a hneq
+    · simp only [hlt, ↓reduceIte]
+      have hcur_eq : cur.val = ids.length := by scalar_tac
+      apply (WP.spec_ok _).mpr
+      refine ⟨fun _ k hki hk => hcur_none k hki (by omega) hk, fun _ => rfl⟩
+  · exact ⟨hj_ge, hj_le, hnone⟩
+
+@[step]
+private theorem has_duplicate_after_spec
+    (ids : Slice (Array Std.U8 32#usize)) (i : Std.Usize)
+    (hi : i.val < ids.length) :
+    protocol.has_duplicate_after ids i ⦃ res =>
+      res = false ↔
+        ∀ (k : Nat), i.val < k → ∀ (hk : k < ids.length),
+          (ids.val[i.val]'(by simpa [Slice.length] using hi)).val ≠
+          (ids.val[k]'(by simpa [Slice.length] using hk)).val ⦄ := by
+  unfold protocol.has_duplicate_after
+  step as ⟨j, hj⟩
+  exact has_duplicate_after_loop_spec ids i j hi (by scalar_tac) (by scalar_tac)
+    (fun _ h1 h2 _ => by omega)
+
+private theorem validate_roster_unique_loop_spec
+    (ids : Slice (Array Std.U8 32#usize)) (i : Std.Usize)
+    (hi : i.val ≤ ids.length)
+    (hprev : ∀ (a : Nat), a < i.val → ∀ (b : Nat), a < b → ∀ (ha : a < ids.length) (hb : b < ids.length),
+      (ids.val[a]'(by simpa [Slice.length] using ha)).val ≠
+      (ids.val[b]'(by simpa [Slice.length] using hb)).val) :
+    protocol.validate_roster_unique_loop ids i ⦃ res =>
+      res = true ↔
+        ∀ (a b : Nat) (ha : a < ids.length) (hb : b < ids.length), a ≠ b →
+          (ids.val[a]'(by simpa [Slice.length] using ha)).val ≠
+          (ids.val[b]'(by simpa [Slice.length] using hb)).val ⦄ := by
+  unfold protocol.validate_roster_unique_loop
+  apply loop.spec_decr_nat
+    (measure := fun cur => ids.length - cur.val)
+    (inv := fun cur =>
+      cur.val ≤ ids.length ∧
+      ∀ (a : Nat), a < cur.val → ∀ (b : Nat), a < b → ∀ (ha : a < ids.length) (hb : b < ids.length),
+        (ids.val[a]'(by simpa [Slice.length] using ha)).val ≠
+        (ids.val[b]'(by simpa [Slice.length] using hb)).val)
+  · intro cur ⟨hcur_le, hcur_prev⟩
+    unfold protocol.validate_roster_unique_loop.body
+    step as ⟨n, hn⟩
+    by_cases hlt : cur < n
+    · simp only [hlt, ↓reduceIte]
+      have hcur_lt : cur.val < ids.length := by scalar_tac
+      have hdup := has_duplicate_after_spec ids cur hcur_lt
+      step with hdup as ⟨b, hb⟩
+      cases b
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        have hno_dup := hb.mp rfl
+        step as ⟨cur1, hcur1⟩
+        refine ⟨by omega, ?_, by omega⟩
+        intro a ha_lt b_idx hab ha hb_len
+        by_cases haeq : a = cur.val
+        · subst haeq; exact hno_dup b_idx hab hb_len
+        · exact hcur_prev a (by omega) b_idx hab ha hb_len
+      · simp only [↓reduceIte]
+        apply (WP.spec_ok _).mpr
+        refine ⟨(fun h => by cases h), fun hall => ?_⟩
+        have hfalse : true = false := hb.mpr fun k hki hk => hall cur.val k hcur_lt hk (by omega)
+        cases hfalse
+    · simp only [hlt, ↓reduceIte]
+      have hcur_eq : cur.val = ids.length := by scalar_tac
+      apply (WP.spec_ok _).mpr
+      refine ⟨fun _ a b ha hb hne => ?_, fun _ => rfl⟩
+      rcases Nat.lt_or_gt_of_ne hne with hab | hba
+      · exact hcur_prev a (by omega) b hab ha hb
+      · exact Ne.symm (hcur_prev b (by omega) a hba hb ha)
+  · exact ⟨hi, hprev⟩
+
+/-- HARD THEOREM D (Roster Anti-Shadowing on ACTUAL extracted `protocol::validate_roster_unique`,
+    called by BOTH `epoch_log::verify_epoch_chain` AND `mls::process_commit`):
+    Returns `true` if and only if ALL `member_id` hashes in the roster are pairwise distinct —
+    proving no rogue duplicate RFC 9420 leaf can ever shadow an honest member's Ed25519 signing key! -/
+theorem validate_roster_unique_soundness
+    (ids : Slice (Array Std.U8 32#usize)) :
+    protocol.validate_roster_unique ids ⦃ res =>
+      res = true ↔
+        ∀ (a b : Nat) (ha : a < ids.length) (hb : b < ids.length), a ≠ b →
+          (ids.val[a]'(by simpa [Slice.length] using ha)).val ≠
+          (ids.val[b]'(by simpa [Slice.length] using hb)).val ⦄ := by
+  unfold protocol.validate_roster_unique
+  exact validate_roster_unique_loop_spec ids 0#usize (by scalar_tac)
+    (fun _ ha _ _ _ _ => by have : (0#usize : Std.Usize).val = 0 := rfl; omega)
+
+private theorem lp_prefix_inj {a1 a2 r1 r2 : List Std.U8}
+    (h1 : a1.length < 2 ^ 32) (h2 : a2.length < 2 ^ 32)
+    (heq : be32U8 a1.length ++ (a1 ++ r1) = be32U8 a2.length ++ (a2 ++ r2)) :
+    a1 = a2 ∧ r1 = r2 := by
+  have hbe1 : (be32U8 a1.length).length = 4 := rfl
+  have hbe2 : (be32U8 a2.length).length = 4 := rfl
+  have ⟨hbe_eq, hrest⟩ := List.append_inj heq (by omega)
+  have hlen_eq : a1.length = a2.length := be32U8_inj h1 h2 hbe_eq
+  exact List.append_inj hrest hlen_eq
+
+/-- Exact 8-byte big-endian encoding of a `U64`. -/
+def be64U8 (n : Nat) : List Std.U8 :=
+  [ ⟨BitVec.ofNat 8 (n / 72057594037927936 % 256)⟩
+  , ⟨BitVec.ofNat 8 (n / 281474976710656 % 256)⟩
+  , ⟨BitVec.ofNat 8 (n / 1099511627776 % 256)⟩
+  , ⟨BitVec.ofNat 8 (n / 4294967296 % 256)⟩
+  , ⟨BitVec.ofNat 8 (n / 16777216 % 256)⟩
+  , ⟨BitVec.ofNat 8 (n / 65536 % 256)⟩
+  , ⟨BitVec.ofNat 8 (n / 256 % 256)⟩
+  , ⟨BitVec.ofNat 8 (n % 256)⟩ ]
+
+private theorem be64U8_inj {x y : Nat} (hx : x < 2 ^ 64) (hy : y < 2 ^ 64)
+    (h : be64U8 x = be64U8 y) : x = y := by
+  unfold be64U8 at h
+  simp only [List.cons.injEq, and_true] at h
+  rcases h with ⟨h0, h1, h2, h3, h4, h5, h6, h7⟩
+  have hv0 : x / 72057594037927936 % 256 = y / 72057594037927936 % 256 := by simpa [u8_val_ofNat] using congrArg UScalar.val h0
+  have hv1 : x / 281474976710656 % 256 = y / 281474976710656 % 256 := by simpa [u8_val_ofNat] using congrArg UScalar.val h1
+  have hv2 : x / 1099511627776 % 256 = y / 1099511627776 % 256 := by simpa [u8_val_ofNat] using congrArg UScalar.val h2
+  have hv3 : x / 4294967296 % 256 = y / 4294967296 % 256 := by simpa [u8_val_ofNat] using congrArg UScalar.val h3
+  have hv4 : x / 16777216 % 256 = y / 16777216 % 256 := by simpa [u8_val_ofNat] using congrArg UScalar.val h4
+  have hv5 : x / 65536 % 256 = y / 65536 % 256 := by simpa [u8_val_ofNat] using congrArg UScalar.val h5
+  have hv6 : x / 256 % 256 = y / 256 % 256 := by simpa [u8_val_ofNat] using congrArg UScalar.val h6
+  have hv7 : x % 256 = y % 256 := by simpa [u8_val_ofNat] using congrArg UScalar.val h7
+  omega
+
+/-- Exact mathematical byte layout of `box_env::box_aad_bytes`. -/
+def boxAadSpec
+    (gid : List Std.U8) (epoch : Nat) (ctx sid : List Std.U8)
+    (pad has_prev : Bool) (prev : List Std.U8) : List Std.U8 :=
+  [109#u8, 108#u8, 115#u8, 103#u8, 105#u8, 116#u8, 45#u8, 98#u8, 111#u8, 120#u8, 45#u8, 118#u8, 49#u8] ++
+  be32U8 gid.length ++ gid ++
+  be64U8 epoch ++
+  be32U8 ctx.length ++ ctx ++
+  be32U8 sid.length ++ sid ++
+  [if pad then 1#u8 else 0#u8] ++
+  (if has_prev then [1#u8] ++ be32U8 prev.length ++ prev else [0#u8])
+
+/-- Exact mathematical injectivity of `boxAadSpec` across ALL 7 fields. -/
+theorem boxAadSpec_injective
+    {gid1 gid2 ctx1 ctx2 sid1 sid2 prev1 prev2 : List Std.U8}
+    {e1 e2 : Nat} {pad1 pad2 hp1 hp2 : Bool}
+    (hg1 : gid1.length < 2 ^ 32) (hg2 : gid2.length < 2 ^ 32)
+    (he1 : e1 < 2 ^ 64) (he2 : e2 < 2 ^ 64)
+    (hc1 : ctx1.length < 2 ^ 32) (hc2 : ctx2.length < 2 ^ 32)
+    (hs1 : sid1.length < 2 ^ 32) (hs2 : sid2.length < 2 ^ 32)
+    (hpv1 : prev1.length < 2 ^ 32) (hpv2 : prev2.length < 2 ^ 32)
+    (heq : boxAadSpec gid1 e1 ctx1 sid1 pad1 hp1 prev1 = boxAadSpec gid2 e2 ctx2 sid2 pad2 hp2 prev2) :
+    gid1 = gid2 ∧ e1 = e2 ∧ ctx1 = ctx2 ∧ sid1 = sid2 ∧ pad1 = pad2 ∧ hp1 = hp2 ∧
+      (hp1 = true → prev1 = prev2) := by
+  unfold boxAadSpec at heq
+  simp only [List.append_assoc] at heq
+  have h1 := List.append_cancel_left heq
+  have ⟨hgid, hrest1⟩ := lp_prefix_inj hg1 hg2 h1
+  have hbe64_len1 : (be64U8 e1).length = 8 := rfl
+  have hbe64_len2 : (be64U8 e2).length = 8 := rfl
+  have ⟨he_bytes, hrest2⟩ := List.append_inj hrest1 (by omega)
+  have he_eq : e1 = e2 := be64U8_inj he1 he2 he_bytes
+  have ⟨hctx, hrest3⟩ := lp_prefix_inj hc1 hc2 hrest2
+  have ⟨hsid, hrest4⟩ := lp_prefix_inj hs1 hs2 hrest3
+  simp only [List.cons_append, List.nil_append, List.cons.injEq] at hrest4
+  rcases hrest4 with ⟨hpad_byte, htail⟩
+  have hpad : pad1 = pad2 := by
+    cases pad1 <;> cases pad2 <;> simp_all
+  cases hp1 <;> cases hp2
+  · exact ⟨hgid, he_eq, hctx, hsid, hpad, rfl, fun h => by cases h⟩
+  · simp at htail
+  · simp at htail
+  · simp only [↓reduceIte, List.cons.injEq, true_and] at htail
+    have htail' : be32U8 prev1.length ++ (prev1 ++ []) = be32U8 prev2.length ++ (prev2 ++ []) := by
+      simpa [List.append_nil] using htail
+    have hprev_eq := lp_prefix_inj hpv1 hpv2 htail'
+    exact ⟨hgid, he_eq, hctx, hsid, hpad, rfl, fun _ => hprev_eq.1⟩
+
+private theorem mask255_u64_val {x y : Std.U64} (h : y.val = (x &&& 255#u64).val) :
+    y.val = x.val % 256 := by
+  have h2 : (x &&& 255#u64).val = x.val &&& (255#u64 : Std.U64).val := by
+    simp [UScalar.val_and]
+  have h255 : (255#u64 : Std.U64).val = 2 ^ 8 - 1 := by scalar_tac
+  rw [h, h2, h255, Nat.and_two_pow_sub_one_eq_mod]
+
+/-- HARD THEOREM B (Exact Byte Specification of ACTUAL extracted `box_env::box_aad_bytes`):
+    For all inputs fitting in `Usize`, extracted `box_aad_bytes` produces the exact byte vector
+    `boxAadSpec group_id.val epoch.val context.val sender_id.val pad has_prev prev.val`! -/
+@[step]
+private theorem vec_new_spec (T : Type) :
+    alloc.vec.Vec.new T ⦃ v => v.val = [] ∧ v.length = 0 ⦄ := by
+  unfold alloc.vec.Vec.new rust_primitives.sequence.seq_empty
+  have h1 : (ok (Slice.new T) : RustM (rust_primitives.sequence.Seq T)) ⦃ s => s = Slice.new T ⦄ :=
+    (WP.spec_ok _).mpr rfl
+  apply WP.spec_bind h1
+  intro s hs
+  subst hs
+  exact (WP.spec_ok _).mpr ⟨rfl, rfl⟩
+
+private theorem u64_shift_mask_byte (e s m : Std.U64) (b : Std.U8) (k : Nat)
+    (hs : s.val = e.val >>> k) (hm : m.val = (s &&& 255#u64).val)
+    (hb : b = UScalar.cast .U8 m) :
+    b = ⟨BitVec.ofNat 8 (e.val / 2 ^ k % 256)⟩ := by
+  apply u8_eq_of_val_eq; rw [u8_val_ofNat]
+  have hm' := mask255_u64_val hm
+  have hb' : b.val = m.val % 256 := by rw [hb]; scalar_tac
+  have hs' : s.val = e.val / 2 ^ k := by rw [hs, Nat.shiftRight_eq_div_pow]
+  omega
+
+private theorem u64_mask_byte (e m : Std.U64) (b : Std.U8)
+    (hm : m.val = (e &&& 255#u64).val) (hb : b = UScalar.cast .U8 m) :
+    b = ⟨BitVec.ofNat 8 (e.val % 256)⟩ := by
+  apply u8_eq_of_val_eq; rw [u8_val_ofNat]
+  have hm' := mask255_u64_val hm
+  have hb' : b.val = m.val % 256 := by rw [hb]; scalar_tac
+  omega
+
+theorem box_aad_bytes_spec
+    (group_id : Slice Std.U8) (epoch : Std.U64) (context : Slice Std.U8)
+    (sender_id : Slice Std.U8) (pad has_prev : Bool) (prev : Slice Std.U8)
+    (hg : group_id.length < 2 ^ 32) (hc : context.length < 2 ^ 32)
+    (hs : sender_id.length < 2 ^ 32) (hp : prev.length < 2 ^ 32)
+    (hcap : 13 + 4 + group_id.length + 8 + 4 + context.length + 4 + sender_id.length + 2 + 4 + prev.length ≤ Std.Usize.max) :
+    box_env.box_aad_bytes group_id epoch context sender_id pad has_prev prev ⦃ res =>
+      res.val = boxAadSpec group_id.val epoch.val context.val sender_id.val pad has_prev prev.val ⦄ := by
+  have hbits : 32 ≤ System.Platform.numBits := by
+    rcases System.Platform.numBits_eq with h | h <;> omega
+  unfold box_env.box_aad_bytes
+  step*
+  all_goals (
+    have hb0 := u64_shift_mask_byte epoch i i1 i2 56 i_post i1_post i2_post
+    have hb1 := u64_shift_mask_byte epoch i3 i4 i5 48 i3_post i4_post i5_post
+    have hb2 := u64_shift_mask_byte epoch i6 i7 i8 40 i6_post i7_post i8_post
+    have hb3 := u64_shift_mask_byte epoch i9 i10 i11 32 i9_post i10_post i11_post
+    have hb4 := u64_shift_mask_byte epoch i12 i13 i14 24 i12_post i13_post i14_post
+    have hb5 := u64_shift_mask_byte epoch i15 i16 i17 16 i15_post i16_post i17_post
+    have hb6 := u64_shift_mask_byte epoch i18 i19 i20 8 i18_post i19_post i20_post
+    have hb7 := u64_mask_byte epoch i21 i22 i21_post i22_post
+    have haad24_val : aad24.val =
+        [109#u8, 108#u8, 115#u8, 103#u8, 105#u8, 116#u8, 45#u8, 98#u8, 111#u8, 120#u8, 45#u8, 118#u8, 49#u8] ++
+        be32U8 group_id.length ++ group_id.val ++
+        be64U8 epoch.val ++
+        be32U8 context.length ++ context.val ++
+        be32U8 sender_id.length ++ sender_id.val := by
+      rw [aad24_post, aad23_post, aad22_post1, aad21_post1, aad20_post1, aad19_post1, aad18_post1,
+          aad17_post1, aad16_post1, aad15_post1, aad14_post, aad13_post1, aad12_post1, aad11_post1,
+          aad10_post1, aad9_post1, aad8_post1, aad7_post1, aad6_post1, aad5_post1, aad4_post1,
+          aad3_post1, aad2_post1, aad1_post1, aad_post, hb0, hb1, hb2, hb3, hb4, hb5, hb6, hb7]
+      simp only [be64U8, List.append_assoc, List.nil_append, List.cons_append]
+      rfl
+  )
+  · rw [res_post, aad26_post1, aad25_post1, haad24_val]; simp [boxAadSpec, List.append_assoc]
+  · rw [res_post1, aad25_post1, haad24_val]; simp [boxAadSpec, List.append_assoc]
+  · rw [res_post, aad26_post1, aad25_post1, haad24_val]; simp [boxAadSpec, List.append_assoc]
+  · rw [res_post1, aad25_post1, haad24_val]; simp [boxAadSpec, List.append_assoc]
+
+/-- HARD THEOREM B COROLLARY (Full 7-Tuple Injectivity on ACTUAL extracted `box_env::box_aad_bytes`):
+    If two calls to extracted `box_env::box_aad_bytes` return equal byte vectors, ALL 7 arguments
+    `(group_id, epoch, context, sender_id, pad, has_prev, and prev when has_prev = true)` are identical! -/
+theorem box_aad_bytes_full_injectivity
+    (gid1 gid2 ctx1 ctx2 sid1 sid2 prev1 prev2 : Slice Std.U8)
+    (e1 e2 : Std.U64) (pad1 pad2 hp1 hp2 : Bool)
+    (out1 out2 : alloc.vec.Vec Std.U8)
+    (hg1 : gid1.length < 2 ^ 32) (hg2 : gid2.length < 2 ^ 32)
+    (hc1 : ctx1.length < 2 ^ 32) (hc2 : ctx2.length < 2 ^ 32)
+    (hs1 : sid1.length < 2 ^ 32) (hs2 : sid2.length < 2 ^ 32)
+    (hp1_lt : prev1.length < 2 ^ 32) (hp2_lt : prev2.length < 2 ^ 32)
+    (hcap1 : 13 + 4 + gid1.length + 8 + 4 + ctx1.length + 4 + sid1.length + 2 + 4 + prev1.length ≤ Std.Usize.max)
+    (hcap2 : 13 + 4 + gid2.length + 8 + 4 + ctx2.length + 4 + sid2.length + 2 + 4 + prev2.length ≤ Std.Usize.max)
+    (hrun1 : box_env.box_aad_bytes gid1 e1 ctx1 sid1 pad1 hp1 prev1 = ok out1)
+    (hrun2 : box_env.box_aad_bytes gid2 e2 ctx2 sid2 pad2 hp2 prev2 = ok out2)
+    (heq : out1.val = out2.val) :
+    gid1.val = gid2.val ∧ e1 = e2 ∧ ctx1.val = ctx2.val ∧ sid1.val = sid2.val ∧
+      pad1 = pad2 ∧ hp1 = hp2 ∧ (hp1 = true → prev1.val = prev2.val) := by
+  have hs1_spec := box_aad_bytes_spec gid1 e1 ctx1 sid1 pad1 hp1 prev1 hg1 hc1 hs1 hp1_lt hcap1
+  have hs2_spec := box_aad_bytes_spec gid2 e2 ctx2 sid2 pad2 hp2 prev2 hg2 hc2 hs2 hp2_lt hcap2
+  rw [hrun1, WP.spec_ok] at hs1_spec
+  rw [hrun2, WP.spec_ok] at hs2_spec
+  have hcomb : boxAadSpec gid1.val e1.val ctx1.val sid1.val pad1 hp1 prev1.val =
+               boxAadSpec gid2.val e2.val ctx2.val sid2.val pad2 hp2 prev2.val := by
+    rw [← hs1_spec, ← hs2_spec, heq]
+  have ⟨hg, he, hc, hsi, hpd, hhp, hpr⟩ :=
+    boxAadSpec_injective hg1 hg2 e1.hBounds e2.hBounds hc1 hc2 hs1 hs2 hp1_lt hp2_lt hcomb
+  exact ⟨hg, UScalar.eq_of_val_eq he, hc, hsi, hpd, hhp, hpr⟩
+
+private theorem pad_copy_loop_spec
+    (plaintext : Slice Std.U8) (len : Std.Usize) (out : alloc.vec.Vec Std.U8) (i : Std.Usize)
+    (hlen : len.val = plaintext.length) (hi : i.val ≤ plaintext.length)
+    (hcap : out.length + (plaintext.length - i.val) ≤ Std.Usize.max) :
+    box_env.pad_plaintext_bytes_loop0_loop0 plaintext len out i ⦃ res =>
+      res.val = out.val ++ plaintext.val.drop i.val ∧
+      res.length = out.length + (plaintext.length - i.val) ⦄ := by
+  unfold box_env.pad_plaintext_bytes_loop0_loop0
+  apply loop.spec_decr_nat
+    (measure := fun st => plaintext.length - st.2.val)
+    (inv := fun st =>
+      st.2.val ≤ plaintext.length ∧
+      st.1.val ++ plaintext.val.drop st.2.val = out.val ++ plaintext.val.drop i.val ∧
+      st.1.length + (plaintext.length - st.2.val) ≤ Std.Usize.max ∧
+      st.1.length + (plaintext.length - st.2.val) = out.length + (plaintext.length - i.val))
+  · intro ⟨cur, idx⟩ ⟨hidx_le, hval, hcur_cap, hcur_len⟩
+    dsimp only at hidx_le hval hcur_cap hcur_len
+    unfold box_env.pad_plaintext_bytes_loop0_loop0.body
+    by_cases hlt : idx < len
+    · simp only [hlt, ↓reduceIte]
+      have hidx_lt : idx.val < plaintext.length := by scalar_tac
+      have hpush_ok : cur.length + 1 ≤ Std.Usize.max := by omega
+      step*
+      have hdrop : plaintext.val.drop idx.val = plaintext.val[idx.val] :: plaintext.val.drop (idx.val + 1) :=
+        List.drop_eq_getElem_cons (by simpa [Slice.length] using hidx_lt)
+      rw [‹out1.val = _›, ‹i2.val = idx.val + 1›, List.append_assoc, List.singleton_append,
+        ‹i1 = plaintext.val[idx.val]›, ← hdrop]
+      exact ⟨by omega, hval, by omega, by omega, by omega⟩
+    · simp only [hlt, ↓reduceIte]
+      have hidx_eq : idx.val = plaintext.length := by scalar_tac
+      have hdrop0 : plaintext.val.drop idx.val = [] :=
+        List.drop_eq_nil_of_le (by simpa [Slice.length] using hidx_eq.ge)
+      apply (WP.spec_ok _).mpr
+      refine ⟨by simpa [hdrop0] using hval, by omega⟩
+  · exact ⟨hi, rfl, hcap, rfl⟩
+
+private theorem pad_zero_loop_spec
+    (bucket : Std.Usize) (out : alloc.vec.Vec Std.U8) (pad_i : Std.Usize)
+    (hpi : pad_i.val ≤ bucket.val)
+    (hcap : out.length + (bucket.val - pad_i.val) ≤ Std.Usize.max) :
+    box_env.pad_plaintext_bytes_loop0_loop1 bucket out pad_i ⦃ res =>
+      res.val = out.val ++ List.replicate (bucket.val - pad_i.val) 0#u8 ∧
+      res.length = out.length + (bucket.val - pad_i.val) ⦄ := by
+  unfold box_env.pad_plaintext_bytes_loop0_loop1
+  apply loop.spec_decr_nat
+    (measure := fun st => bucket.val - st.2.val)
+    (inv := fun st =>
+      st.2.val ≤ bucket.val ∧
+      st.1.val ++ List.replicate (bucket.val - st.2.val) 0#u8 = out.val ++ List.replicate (bucket.val - pad_i.val) 0#u8 ∧
+      st.1.length + (bucket.val - st.2.val) ≤ Std.Usize.max ∧
+      st.1.length + (bucket.val - st.2.val) = out.length + (bucket.val - pad_i.val))
+  · intro ⟨cur, idx⟩ ⟨hidx_le, hval, hcur_cap, hcur_len⟩
+    dsimp only at hidx_le hval hcur_cap hcur_len
+    unfold box_env.pad_plaintext_bytes_loop0_loop1.body
+    by_cases hlt : idx < bucket
+    · simp only [hlt, ↓reduceIte]
+      have hidx_lt : idx.val < bucket.val := by scalar_tac
+      have hpush_ok : cur.length + 1 ≤ Std.Usize.max := by omega
+      step*
+      have hrep : List.replicate (bucket.val - idx.val) 0#u8 = 0#u8 :: List.replicate (bucket.val - (idx.val + 1)) 0#u8 := by
+        rw [show bucket.val - idx.val = (bucket.val - (idx.val + 1)) + 1 by omega]; rfl
+      rw [‹out1.val = _›, ‹pad_i1.val = idx.val + 1›, List.append_assoc, List.singleton_append, ← hrep]
+      exact ⟨by omega, hval, by omega, by omega, by omega⟩
+    · simp only [hlt, ↓reduceIte]
+      have hidx_eq : idx.val = bucket.val := by scalar_tac
+      have hrep0 : List.replicate (bucket.val - idx.val) 0#u8 = [] := by simp [hidx_eq]
+      apply (WP.spec_ok _).mpr
+      refine ⟨by simpa [hrep0] using hval, by omega⟩
+  · exact ⟨hpi, rfl, hcap, rfl⟩
+
+private theorem pad_bucket_loop_spec
+    (plaintext : Slice Std.U8) (len total bucket : Std.Usize)
+    (hlen : len.val = plaintext.length) (hlen32 : plaintext.length < 2 ^ 32)
+    (htot : total.val = plaintext.length + 4)
+    (hb_ge : 256 ≤ bucket.val) (hb_pow : ∃ k : Nat, bucket.val = 2 ^ k) :
+    box_env.pad_plaintext_bytes_loop0 plaintext len total bucket ⦃ res =>
+      match res with
+      | core.result.Result.Err _ => True
+      | core.result.Result.Ok v =>
+          plaintext.length < 2 ^ 32 ∧
+          256 ≤ v.val.length ∧
+          (∃ k : Nat, v.val.length = 2 ^ k) ∧
+          plaintext.length + 4 ≤ v.val.length ∧
+          v.val = be32U8 plaintext.length ++ plaintext.val ++ List.replicate (v.val.length - (plaintext.length + 4)) 0#u8 ⦄ := by
+  have hbits : 32 ≤ System.Platform.numBits := by
+    rcases System.Platform.numBits_eq with h | h <;> omega
+  unfold box_env.pad_plaintext_bytes_loop0
+  apply loop.spec_decr_nat
+    (measure := fun b => total.val - b.val)
+    (inv := fun b => 256 ≤ b.val ∧ ∃ k : Nat, b.val = 2 ^ k)
+  · intro cur ⟨hcur_ge, ⟨k, hk⟩⟩
+    unfold box_env.pad_plaintext_bytes_loop0.body
+    by_cases hlt : cur < total
+    · simp only [hlt, ↓reduceIte]
+      have hcur_lt : cur.val < total.val := by scalar_tac
+      step as ⟨half, hhalf⟩
+      by_cases hov : cur > half
+      · simp only [hov, ↓reduceIte]; apply (WP.spec_ok _).mpr; trivial
+      · simp only [hov, ↓reduceIte]
+        have hmul_ok : cur.val * 2 ≤ Std.Usize.max := by
+          have : half.val = Std.Usize.max / 2 := by
+            have : core.num.Usize.MAX.val = Std.Usize.max := by rfl
+            scalar_tac
+          scalar_tac
+        step as ⟨cur1, hcur1⟩
+        refine ⟨by omega, ⟨k + 1, by rw [hcur1, hk, Nat.pow_succ]⟩, by omega⟩
+    · simp only [hlt, ↓reduceIte]
+      have hcur_ge_tot : total.val ≤ cur.val := by scalar_tac
+      have hcur_le_max : cur.val ≤ Std.Usize.max := by scalar_tac
+      step*
+      have hb0 : i2 = ⟨BitVec.ofNat 8 (plaintext.length / 16777216 % 256)⟩ := by
+        apply u8_eq_of_val_eq; rw [u8_val_ofNat]
+        have hm := mask255_val ‹i1.val = (i &&& 255#usize).val›
+        have hc0 : i2.val = i1.val % 256 := by scalar_tac
+        have hs0 : i.val = len.val / 16777216 := by scalar_tac
+        omega
+      have hb1 : i5 = ⟨BitVec.ofNat 8 (plaintext.length / 65536 % 256)⟩ := by
+        apply u8_eq_of_val_eq; rw [u8_val_ofNat]
+        have hm := mask255_val ‹i4.val = (i3 &&& 255#usize).val›
+        have hc0 : i5.val = i4.val % 256 := by scalar_tac
+        have hs0 : i3.val = len.val / 65536 := by scalar_tac
+        omega
+      have hb2 : i8 = ⟨BitVec.ofNat 8 (plaintext.length / 256 % 256)⟩ := by
+        apply u8_eq_of_val_eq; rw [u8_val_ofNat]
+        have hm := mask255_val ‹i7.val = (i6 &&& 255#usize).val›
+        have hc0 : i8.val = i7.val % 256 := by scalar_tac
+        have hs0 : i6.val = len.val / 256 := by scalar_tac
+        omega
+      have hb3 : i10 = ⟨BitVec.ofNat 8 (plaintext.length % 256)⟩ := by
+        apply u8_eq_of_val_eq; rw [u8_val_ofNat]
+        have hm := mask255_val ‹i9.val = (len &&& 255#usize).val›
+        have hc0 : i10.val = i9.val % 256 := by scalar_tac
+        omega
+      have hout4_val : out4.val = be32U8 plaintext.length := by
+        rw [out4_post1, out3_post1, out2_post1, out1_post1, out_post, hb0, hb1, hb2, hb3]
+        rfl
+      have hcopy := pad_copy_loop_spec plaintext len out4 0#usize hlen (by scalar_tac) (by omega)
+      step with hcopy as ⟨out5, hout5_val, hout5_len⟩
+      have hzero := pad_zero_loop_spec cur out5 total (by omega) (by omega)
+      step with hzero as ⟨out6, hout6_val, hout6_len⟩
+      have hv_len : out6.val.length = cur.val := by
+        have hlen_eq : out6.val.length = out6.length := rfl
+        rw [hlen_eq, hout6_len, hout5_len]
+        have : out4.length = 4 := by simp [Slice.length, hout4_val, be32U8]
+        omega
+      refine ⟨hlen32, by omega, ⟨k, by rw [hv_len, hk]⟩, by omega, ?_⟩
+      rw [hv_len, hout6_val, hout5_val, hout4_val, htot]
+      simp [List.append_assoc]
+  · exact ⟨hb_ge, hb_pow⟩
+
+/-- HARD THEOREM A1 (Bucket Padding Spec on ACTUAL extracted `box_env::pad_plaintext_bytes`):
+    Whenever `pad_plaintext_bytes` succeeds with `Ok v`, `v` has length `>= 256`, is an exact power of two,
+    and equals `be32(plaintext.len) ++ plaintext ++ zeros`! -/
+theorem pad_plaintext_bytes_spec (plaintext : Slice Std.U8) :
+    box_env.pad_plaintext_bytes plaintext ⦃ res =>
+      match res with
+      | core.result.Result.Err _ => True
+      | core.result.Result.Ok v =>
+          plaintext.length < 2 ^ 32 ∧
+          256 ≤ v.val.length ∧
+          (∃ k : Nat, v.val.length = 2 ^ k) ∧
+          plaintext.length + 4 ≤ v.val.length ∧
+          v.val = be32U8 plaintext.length ++ plaintext.val ++ List.replicate (v.val.length - (plaintext.length + 4)) 0#u8 ⦄ := by
+  have hu32 : core.num.U32.MAX.val = 2 ^ 32 - 1 := u32_max_val
+  have hbits : 32 ≤ System.Platform.numBits := by
+    rcases System.Platform.numBits_eq with h | h <;> omega
+  unfold box_env.pad_plaintext_bytes
+  step as ⟨len, hlen⟩
+  step as ⟨u32max, hu32max⟩
+  by_cases hgt : len > u32max
+  · simp only [hgt, ↓reduceIte]; apply (WP.spec_ok _).mpr; trivial
+  · simp only [hgt, ↓reduceIte]
+    have hlen32 : plaintext.length < 2 ^ 32 := by scalar_tac
+    step as ⟨maxm4, hmaxm4⟩
+    by_cases hov : len > maxm4
+    · simp only [hov, ↓reduceIte]; apply (WP.spec_ok _).mpr; trivial
+    · simp only [hov, ↓reduceIte]
+      have hadd_ok : len.val + 4 ≤ Std.Usize.max := by
+        have : maxm4.val = Std.Usize.max - 4 := by
+          have : core.num.Usize.MAX.val = Std.Usize.max := by rfl
+          scalar_tac
+        scalar_tac
+      step as ⟨total, htotal⟩
+      have hmin_val : box_env.BOX_MIN_BUCKET.val = 256 := by unfold box_env.BOX_MIN_BUCKET; rfl
+      exact pad_bucket_loop_spec plaintext len total box_env.BOX_MIN_BUCKET
+        (by scalar_tac) hlen32 (by omega) (by omega) ⟨8, by omega⟩
+
+private theorem unpad_copy_loop_spec
+    (padded : Slice Std.U8) (end_i : Std.Usize) (out : alloc.vec.Vec Std.U8) (i : Std.Usize)
+    (hi_le : i.val ≤ end_i.val) (hend_le : end_i.val ≤ padded.length)
+    (hcap : out.length + (end_i.val - i.val) ≤ Std.Usize.max) :
+    box_env.unpad_plaintext_bytes_loop0_loop0 padded end_i out i ⦃ res =>
+      res.val = out.val ++ (padded.val.take end_i.val).drop i.val ⦄ := by
+  unfold box_env.unpad_plaintext_bytes_loop0_loop0
+  apply loop.spec_decr_nat
+    (measure := fun st => end_i.val - st.2.val)
+    (inv := fun st =>
+      st.2.val ≤ end_i.val ∧
+      st.1.val ++ (padded.val.take end_i.val).drop st.2.val = out.val ++ (padded.val.take end_i.val).drop i.val ∧
+      st.1.length + (end_i.val - st.2.val) ≤ Std.Usize.max)
+  · intro ⟨cur, idx⟩ ⟨hidx_le, hval, hcur_cap⟩
+    dsimp only at hidx_le hval hcur_cap
+    unfold box_env.unpad_plaintext_bytes_loop0_loop0.body
+    by_cases hlt : idx < end_i
+    · simp only [hlt, ↓reduceIte]
+      have hidx_lt : idx.val < end_i.val := by scalar_tac
+      have hidx_pad : idx.val < padded.length := by omega
+      have hpush_ok : cur.length + 1 ≤ Std.Usize.max := by omega
+      step*
+      have htake_len : (padded.val.take end_i.val).length = end_i.val := by
+        rw [List.length_take]; simp; omega
+      have hdrop : (padded.val.take end_i.val).drop idx.val =
+          padded.val[idx.val] :: (padded.val.take end_i.val).drop (idx.val + 1) := by
+        rw [List.drop_eq_getElem_cons (by omega), List.getElem_take]
+      rw [‹out1.val = _›, ‹i2.val = idx.val + 1›, List.append_assoc, List.singleton_append,
+        ‹i1 = padded.val[idx.val]›, ← hdrop]
+      exact ⟨by omega, hval, by omega, by omega⟩
+    · simp only [hlt, ↓reduceIte]
+      have hidx_eq : idx.val = end_i.val := by scalar_tac
+      have hdrop0 : (padded.val.take end_i.val).drop idx.val = [] := by
+        apply List.drop_eq_nil_of_le; rw [List.length_take]; simp [hidx_eq]
+      apply (WP.spec_ok _).mpr
+      simpa [hdrop0] using hval
+  · exact ⟨hi_le, rfl, hcap⟩
+
+private theorem unpad_zero_check_loop_spec
+    (padded : Slice Std.U8) (end_i k : Std.Usize)
+    (h4_le : 4 ≤ end_i.val) (hk_ge : end_i.val ≤ k.val) (hk_le : k.val ≤ padded.length)
+    (hzeros : ∀ j, k.val ≤ j → ∀ (hj : j < padded.length),
+      padded.val[j]'(by simpa [Slice.length] using hj) = 0#u8) :
+    box_env.unpad_plaintext_bytes_loop0 padded end_i k ⦃ res =>
+      ∃ v, res = core.result.Result.Ok v ∧ v.val = (padded.val.take end_i.val).drop 4 ⦄ := by
+  unfold box_env.unpad_plaintext_bytes_loop0
+  apply loop.spec_decr_nat
+    (measure := fun cur => padded.length - cur.val)
+    (inv := fun cur =>
+      end_i.val ≤ cur.val ∧ cur.val ≤ padded.length ∧
+      ∀ j, cur.val ≤ j → ∀ (hj : j < padded.length),
+        padded.val[j]'(by simpa [Slice.length] using hj) = 0#u8)
+  · intro cur ⟨hge, hle, hz⟩
+    unfold box_env.unpad_plaintext_bytes_loop0.body
+    step as ⟨n, hn⟩
+    by_cases hlt : cur < n
+    · simp only [hlt, ↓reduceIte]
+      have hcur_lt : cur.val < padded.length := by scalar_tac
+      step as ⟨b, _, hb⟩
+      have hb0 : b = 0#u8 := by rw [hb]; exact hz cur.val (le_refl _) hcur_lt
+      simp only [hb0, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+      step as ⟨cur1, hcur1⟩
+      exact ⟨by omega, by omega, fun j hj hjl => hz j (by omega) hjl, by omega⟩
+    · simp only [hlt, ↓reduceIte]
+      step as ⟨out, hout_val, hout_len⟩
+      have hcopy := unpad_copy_loop_spec padded end_i out 4#usize
+        (by scalar_tac) (by omega) (by scalar_tac)
+      step with hcopy as ⟨out1, hout1⟩
+      exact ⟨out1, rfl, by simpa [hout_val] using hout1⟩
+  · exact ⟨hk_ge, hk_le, hzeros⟩
+
+/-- HARD THEOREM A2 (EXACT ROUND-TRIP on ACTUAL extracted `pad_plaintext_bytes` & `unpad_plaintext_bytes`):
+    For EVERY plaintext `m`, if `pad_plaintext_bytes m = ok (Ok padded)`, then passing `padded` into
+    `unpad_plaintext_bytes` ALWAYS succeeds with `Ok out` where `out.val = m.val`!! -/
+theorem unpad_pad_roundtrip
+    (m : Slice Std.U8) (padded_vec : alloc.vec.Vec Std.U8) (padded_slice : Slice Std.U8)
+    (hpad : box_env.pad_plaintext_bytes m = ok (core.result.Result.Ok padded_vec))
+    (hslice : padded_slice.val = padded_vec.val) :
+    box_env.unpad_plaintext_bytes padded_slice ⦃ res =>
+      ∃ out, res = core.result.Result.Ok out ∧ out.val = m.val ⦄ := by
+  have hbits : 32 ≤ System.Platform.numBits := by
+    rcases System.Platform.numBits_eq with h | h <;> omega
+  have hspec := pad_plaintext_bytes_spec m
+  rw [hpad, WP.spec_ok] at hspec
+  rcases hspec with ⟨hm_lt32, hge256, _, hm4_le, hbytes⟩
+  have hplen : padded_slice.length = padded_vec.val.length := by
+    simp [Slice.length, hslice]
+  have hplen_ge256 : 256 ≤ padded_slice.length := by omega
+  have hm4_le_s : m.length + 4 ≤ padded_slice.length := by omega
+  have hsb : padded_slice.val = be32U8 m.length ++ m.val ++ List.replicate (padded_slice.length - (m.length + 4)) 0#u8 := by
+    rw [hslice, hbytes, hplen]
+  have hget0 : (padded_slice.val[0]'(by simpa [Slice.length] using (by omega : 0 < padded_slice.length))).val = m.length / 16777216 % 256 := by
+    simp only [hsb, be32U8, List.append_assoc, List.cons_append, List.getElem_cons_zero]
+    rw [u8_val_ofNat]; omega
+  have hget1 : (padded_slice.val[1]'(by simpa [Slice.length] using (by omega : 1 < padded_slice.length))).val = m.length / 65536 % 256 := by
+    simp only [hsb, be32U8, List.append_assoc, List.cons_append, List.getElem_cons_succ, List.getElem_cons_zero]
+    rw [u8_val_ofNat]; omega
+  have hget2 : (padded_slice.val[2]'(by simpa [Slice.length] using (by omega : 2 < padded_slice.length))).val = m.length / 256 % 256 := by
+    simp only [hsb, be32U8, List.append_assoc, List.cons_append, List.getElem_cons_succ, List.getElem_cons_zero]
+    rw [u8_val_ofNat]; omega
+  have hget3 : (padded_slice.val[3]'(by simpa [Slice.length] using (by omega : 3 < padded_slice.length))).val = m.length % 256 := by
+    simp only [hsb, be32U8, List.append_assoc, List.cons_append, List.getElem_cons_succ, List.getElem_cons_zero]
+    rw [u8_val_ofNat]; omega
+  have hzeros_all : ∀ j, m.length + 4 ≤ j → ∀ (hj : j < padded_slice.length),
+      padded_slice.val[j]'(by simpa [Slice.length] using hj) = 0#u8 := by
+    intro j hj hjl
+    have h4m : (be32U8 m.length ++ m.val).length = m.length + 4 := by
+      simp [be32U8, Slice.length]
+    simp only [hsb, List.getElem_append_right (by omega : (be32U8 m.length ++ m.val).length ≤ j)]
+    simp [List.getElem_replicate]
+  have hslice_recover : (padded_slice.val.take (m.length + 4)).drop 4 = m.val := by
+    rw [hsb]
+    have htake : (be32U8 m.length ++ m.val ++ List.replicate (padded_slice.length - (m.length + 4)) 0#u8).take (m.length + 4) =
+        be32U8 m.length ++ m.val := by
+      rw [List.take_left' (by simp [be32U8, Slice.length])]
+    rw [htake, List.drop_left' (by simp [be32U8])]
+  clear hsb hbytes hslice hpad
+  unfold box_env.unpad_plaintext_bytes
+  step as ⟨plen, hplen_v⟩
+  have hnot_lt4 : ¬ (plen < 4#usize) := by scalar_tac
+  simp only [hnot_lt4, ↓reduceIte]
+  step as ⟨i1, _, hi1⟩
+  step as ⟨i2, hi2⟩
+  have hi2_v : i2.val = m.length / 16777216 % 256 := by
+    have : i1.val = m.length / 16777216 % 256 := by rw [hi1]; exact hget0
+    scalar_tac
+  step as ⟨i3, hi3⟩
+  step as ⟨i4, _, hi4⟩
+  step as ⟨i5, hi5⟩
+  have hi5_v : i5.val = m.length / 65536 % 256 := by
+    have : i4.val = m.length / 65536 % 256 := by rw [hi4]; exact hget1
+    scalar_tac
+  step as ⟨i6, hi6⟩
+  step as ⟨i7, hi7⟩
+  step as ⟨i8, _, hi8⟩
+  step as ⟨i9, hi9⟩
+  have hi9_v : i9.val = m.length / 256 % 256 := by
+    have : i8.val = m.length / 256 % 256 := by rw [hi8]; exact hget2
+    scalar_tac
+  step as ⟨i10, hi10⟩
+  step as ⟨i11, hi11⟩
+  step as ⟨i12, _, hi12⟩
+  step as ⟨i13, hi13⟩
+  have hi13_v : i13.val = m.length % 256 := by
+    have : i12.val = m.length % 256 := by rw [hi12]; exact hget3
+    scalar_tac
+  step as ⟨len32, hlen32⟩
+  have hlen32_eq : len32.val = m.length := by omega
+  step as ⟨len, hlen⟩
+  have hlen_eq : len.val = m.length := by
+    rw [hlen]; simp only [UScalar.cast, UScalar.val, BitVec.toNat_setWidth, UScalarTy.numBits]
+    have hlt : len32.bv.toNat < 2 ^ System.Platform.numBits :=
+      lt_of_lt_of_le (by exact lt_of_eq_of_lt hlen32_eq hm_lt32) (Nat.pow_le_pow_right (by decide) hbits)
+    rw [Nat.mod_eq_of_lt hlt]; exact hlen32_eq
+  step as ⟨i14, hi14⟩
+  have hnot_gt : ¬ (len > i14) := by
+    change ¬ (i14.val < len.val)
+    omega
+  simp only [hnot_gt, ↓reduceIte]
+  step as ⟨end_i, hend_i⟩
+  have hend_eq : end_i.val = m.length + 4 := by omega
+  have hloop := unpad_zero_check_loop_spec padded_slice end_i end_i
+    (by omega) (le_refl _) (by omega) (fun j hj hjl => hzeros_all j (by omega) hjl)
+  step with hloop as ⟨r, out, hr_eq, hout_val⟩
+  exact ⟨out, hr_eq, by rw [hout_val, hend_eq]; exact hslice_recover⟩
 
 end MlsgitTcb.Verification

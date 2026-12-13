@@ -151,7 +151,7 @@ where
 
     let (old_epoch, parent_oid) = {
         let sync_bak = paths.state_dir().join("mls.sqlite.sync.bak");
-        std::fs::copy(paths.mls_sqlite(), &sync_bak)?;
+        epoch_log::atomic_copy_0600(&paths.mls_sqlite(), &sync_bak)?;
         let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
         let mut group = mls::load_group(&provider, &group_id)?;
         if let Err(err) = epoch_log::sync_and_resolve_archive(
@@ -165,7 +165,7 @@ where
         ) {
             drop(group);
             drop(provider);
-            let _ = std::fs::copy(&sync_bak, paths.mls_sqlite());
+            let _ = epoch_log::atomic_copy_0600(&sync_bak, &paths.mls_sqlite());
             let _ = std::fs::remove_file(&sync_bak);
             let _ = lock_file.unlock();
             return Err(err);
@@ -359,8 +359,8 @@ impl EpochRollbackGuard {
                 "a previous epoch push outcome is still unresolved (recovery backup exists); run `mlsgit sync` once online before advancing another epoch"
             );
         }
-        std::fs::copy(&db_path, &bak_path)?;
-        std::fs::copy(&id_path, &id_bak_path)?;
+        epoch_log::atomic_copy_0600(&db_path, &bak_path)?;
+        epoch_log::atomic_copy_0600(&id_path, &id_bak_path)?;
         std::fs::write(&oid_bak_path, old_epoch_oid)?;
         Ok(Self {
             root: root.to_path_buf(),
@@ -392,9 +392,9 @@ impl EpochRollbackGuard {
 
     fn rollback(mut self) {
         self.committed = true;
-        let _ = std::fs::copy(&self.bak_path, &self.db_path);
+        let _ = epoch_log::atomic_copy_0600(&self.bak_path, &self.db_path);
         let _ = std::fs::remove_file(&self.bak_path);
-        let _ = std::fs::copy(&self.id_bak_path, &self.id_path);
+        let _ = epoch_log::atomic_copy_0600(&self.id_bak_path, &self.id_path);
         let _ = std::fs::remove_file(&self.id_bak_path);
         let _ = std::fs::remove_file(&self.oid_bak_path);
         let _ = git::git_run(&self.root, &["update-ref", EPOCH_REF, &self.old_epoch_oid]);
@@ -404,9 +404,9 @@ impl EpochRollbackGuard {
 impl Drop for EpochRollbackGuard {
     fn drop(&mut self) {
         if !self.committed {
-            let _ = std::fs::copy(&self.bak_path, &self.db_path);
+            let _ = epoch_log::atomic_copy_0600(&self.bak_path, &self.db_path);
             let _ = std::fs::remove_file(&self.bak_path);
-            let _ = std::fs::copy(&self.id_bak_path, &self.id_path);
+            let _ = epoch_log::atomic_copy_0600(&self.id_bak_path, &self.id_path);
             let _ = std::fs::remove_file(&self.id_bak_path);
             let _ = std::fs::remove_file(&self.oid_bak_path);
             let _ = git::git_run(&self.root, &["update-ref", EPOCH_REF, &self.old_epoch_oid]);

@@ -416,13 +416,15 @@ pub(crate) fn pre_push_inner(
         // For new branches (`remote_sha == ZERO_SHA`), scan only commits not yet on origin (O(new), not O(history))
         // and skip pre-mlsgit commits in migrated repositories.
         // Honest-server stale-epoch guard: fetch `refs/mlsgit/epoch` before pushing code commits and
-        // reject pushing stale-epoch commits if a newer epoch (e.g., member removal) exists on origin!
+        // record `current_epoch` so we reject pushing BOTH out-of-date local state AND offline-created
+        // outgoing commits sealed under a stale pre-removal epoch (`commit_epoch < current_epoch`)!
+        let mut required_push_epoch: Option<u64> = None;
         if auto_publish_epoch && super::has_origin(root) {
             epoch_log::fetch_epoch_ref(root);
+            let remote_ep = epoch_log::latest_epoch_number(root);
             let paths = MlsGitPaths::new(root);
             if paths.mls_sqlite().exists() && paths.identity_toml().exists() {
                 if let Ok(ctx) = filter::load_context(&paths) {
-                    let remote_ep = epoch_log::latest_epoch_number(root);
                     if remote_ep > ctx.epoch {
                         anyhow::bail!(
                             "pre-push blocked: remote refs/mlsgit/epoch is at epoch {} (local is epoch {}); run `mlsgit sync` before pushing so new commits are not encrypted under a pre-removal epoch",
@@ -430,6 +432,7 @@ pub(crate) fn pre_push_inner(
                             ctx.epoch
                         );
                     }
+                    required_push_epoch = Some(ctx.epoch.max(remote_ep));
                 }
             }
         }
@@ -480,6 +483,30 @@ pub(crate) fn pre_push_inner(
                     e
                 )
             })?;
+            // Reject outgoing brand-new commits that were encrypted under a stale pre-removal epoch
+            // (e.g. created offline before another member was removed) so removed members cannot read them!
+            if let Some(req_ep) = required_push_epoch {
+                let already_on_origin = git::git_run(root, &["branch", "-r", "--contains", sha])
+                    .is_ok_and(|out| out.lines().any(|l| l.trim().starts_with("origin/")));
+                if !already_on_origin {
+                    if let Ok(raw_commit) = git::cat_file_commit(root, sha) {
+                        if let Ok(parsed) = crate::seal::parse_git_commit(&raw_commit) {
+                            if let Some(armor) = parsed.gpgsig.as_deref() {
+                                if let Ok(seal) = crate::seal::CommitSeal::from_pgp_armor(armor) {
+                                    if seal.epoch < req_ep {
+                                        anyhow::bail!(
+                                            "pre-push blocked commit {}: encrypted at stale epoch {} < current epoch {} (removed members could read it); re-encrypt/rebase after `mlsgit sync` before pushing",
+                                            &sha[..8.min(sha.len())],
+                                            seal.epoch,
+                                            req_ep
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

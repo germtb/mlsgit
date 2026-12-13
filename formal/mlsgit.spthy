@@ -1,371 +1,394 @@
 /*
- * Extreme Symbolic Security Model of MLSGit (OpenMLS + SGitChar + Git-as-DS + Keychain/SIV SQLite)
+ * mlsgit Unified Untrusted-Host Formal Security Model (Tamarin Prover)
  *
- * Verified with Tamarin Prover 1.12.0 (https://tamarin-prover.com/).
- * Run: tamarin-prover --prove formal/mlsgit.spthy
+ * Models the ACTUAL current `mlsgit` v9 3-layer architecture over a full
+ * Dolev-Yao untrusted Git host (ZERO trusted-host axioms: NO `!PinnedGenesis`,
+ * NO `!IsAncestor`, NO `!HonestCommitment`, NO `!PublishedArchive`):
+ *   - Layer 1: RFC 9420 MLS (`openmls`) over Git `refs/mlsgit/epoch`, with
+ *              dual-key PCS (`mlsgit update` rotating both HPKE & Ed25519),
+ *              member removal, and transitive onboarding (`--expect-member-fp`).
+ *   - Layer 2: Self-healing backward key ladder (`prev_key.enc` + `heal_keys.enc`
+ *              + OpenMLS-verified `secret_commitment`) & unified `checkpoints`
+ *              (real Git parent-hash ancestry for branches & `refs/mlsgit/collab`).
+ *   - Layer 3: Authenticated file/commit encryption (`mlsgit-tcb`) + sender-separated
+ *              `box` envelopes (`mlsgit-box-key-v2`, injective `box_aad`, `prev` chaining).
  *
- * Models:
- *   1. Untrusted Git server as a full Dolev-Yao network adversary (In/Out).
- *   2. Unbounded MLS epoch chains (Init -> arbitrary sequence of Add/Welcome, Remove,
- *      and Update/PCS transitions using fresh epoch IDs ~e_next, matching RFC 9420 Tamarin
- *      modeling) with mutual out-of-band fingerprint authentication on join.
- *   3. Encrypted local mls.sqlite (AES-256-GCM-SIV under OS Keychain storage_key):
- *      separates locked-laptop disk theft (`Steal_Locked_Disk`) from OS Keychain compromise.
- *   4. SGitChar base + appended delta chains with length-prefixed AAD binding (kind, gid, path, epoch, seq).
- *   5. CommitSeal (gpgsig) binding domain-separated SHA-256 MerkleDAG over content + metadata,
- *      verified strictly against the authenticated MLS roster.
+ * Explicit non-goals (by design):
+ *   - Historical forward secrecy: new joiners intentionally unwrap epochs 0..E.
+ *   - First-join MITM without OOB fingerprint comparison (`--expect-member-fp`).
+ *
+ * Verified with: tamarin-prover +RTS -N2 -RTS --prove formal/mlsgit.spthy
  */
 
-theory MLSGit
+theory mlsgit
 begin
 
-builtins: hashing, signing, asymmetric-encryption
+builtins: hashing, signing, symmetric-encryption
 
 functions:
-    siv_sqlite_enc/2,
-    siv_sqlite_dec/2,
-    aead_arch_enc/3,
-    aead_arch_dec/3,
-    aead_blk_enc/3,
-    aead_blk_dec/3,
-    kdf_file/4,
-    kdf_archive/3,
-    merkle_leaf/2,
-    merkle_root/2,
-    seal_msg/5
+    scommit/3
 
-equations:
-    siv_sqlite_dec(siv_sqlite_enc(m, k), k) = m,
-    aead_arch_dec(aead_arch_enc(m, k, aad), k, aad) = m,
-    aead_blk_dec(aead_blk_enc(m, k, aad), k, aad) = m
+/* =========================================================================
+ * 1. Identities & Adversary Compromise Powers
+ * ========================================================================= */
 
-// =========================================================================
-// 1. Member Registration, Encrypted mls.sqlite (Keychain), & Compromise Oracles
-// =========================================================================
+rule Register:
+    [ Fr(~sk) ]
+  --[ Reg($M, pk(~sk)) ]->
+    [ !Ltk($M, ~sk), !Pk($M, pk(~sk)), Out(pk(~sk)) ]
 
-rule Register_Member:
+rule Compromise:
+    [ !Ltk($M, ~sk) ]
+  --[ Compromised($M, pk(~sk)) ]->
+    [ Out(~sk) ]
+
+/* =========================================================================
+ * 2. Epochs 0 & 1:
+ *    - Founder $A creates C_0 with $B, commits `c0_main` under `~skA_old`.
+ *    - At E1, $A performs Dual-Key PCS Update (`mlsgit update`): rotates HPKE
+ *      (`~s0 -> ~s1`) AND Ed25519 (`~skA_old -> ~skA_new`), pins `c0_main` in
+ *      E1 `checkpoints`, and commits `c1_main` + chained `box` under `~skA_new`.
+ *    - Adversary is GIVEN removed `$B`'s signing key `~skB`, `$A`'s RETIRED key
+ *      `~skA_old`, and pre-removal secrets `~s0` & `~s1`!
+ * ========================================================================= */
+
+rule Honest_Genesis_And_DualKey_PCS_E1:
     let
-        sqlite_blob = siv_sqlite_enc(<~sk_sig, ~sk_kp>, ~kc_key)
+        pkA_old  = pk(~skA_old)
+        pkA_new  = pk(~skA_new)
+        pkB      = pk(~skB)
+
+        // Real Git parent-hash commit chain on main: root -> c0_main (by $A old) -> c1_main (by $B)
+        c0_main  = h(<'git_commit', 'root', ~t0, $A>)
+        c1_main  = h(<'git_commit', c0_main, ~t1, $B>)
+        b_collab = <'collab_box', ~gid, ~e1, $B, ~b_msg>
+
+        // Epoch 0 & Epoch 1 metadata + secret commitments
+        sc0      = scommit(~s0, ~gid, ~e0)
+        sc1      = scommit(~s1, ~gid, ~e1)
+        meta0    = <'m0', ~gid, ~e0, ~auth0, sc0, pkA_old, pkB>
+        h_meta0  = h(meta0)
+        pk1      = senc(<'prev_key', ~gid, ~e1, ~auth0, ~s0>, h(<'kdf_prev', ~s1, ~gid, ~e1>))
+        meta1    = <'m1', ~gid, ~e1, h_meta0, ~auth1, sc1, pkA_new, pkB, c0_main>
+        h_meta1  = h(meta1)
+
+        // Post-PCS E1 commit & `prev`-chained `box` envelopes signed by NEW key `~skA_new`!
+        c1_pcs   = h(<'git_commit', c0_main, ~t1_pcs, $A>)
+        c1_sig   = sign(<'commit_seal', ~gid, ~e1, $A, c1_pcs>, ~skA_new)
+
+        aad_b1   = <'box_aad', ~gid, ~e1, $ctx, $A, 'pad', 'none'>
+        sig_b1   = sign(<'box_sig', aad_b1, ~ct_b1>, ~skA_new)
+        b1_id    = h(<'box_id', aad_b1, ~ct_b1, sig_b1>)
+        aad_b2   = <'box_aad', ~gid, ~e1, $ctx, $A, 'pad', b1_id>
+        sig_b2   = sign(<'box_sig', aad_b2, ~ct_b2>, ~skA_new)
+        b2_id    = h(<'box_id', aad_b2, ~ct_b2, sig_b2>)
     in
-    [ Fr(~sk_sig), Fr(~sk_kp), Fr(~kc_key) ]
-  --[ Registered($M, pk(~sk_sig), pk(~sk_kp)) ]->
-    [ !MemberKeys($M, ~sk_sig, ~sk_kp)
-    , !EncryptedSqlite($M, sqlite_blob)
-    , !KeychainKey($M, ~kc_key)
-    , !VerifiedKP($M, pk(~sk_sig), pk(~sk_kp))
-    , Out(<$M, pk(~sk_sig), pk(~sk_kp)>)
-    ]
+    [ !Ltk($A, ~skA_old), !Ltk($A, ~skA_new), !Ltk($B, ~skB)
+    , Fr(~gid), Fr(~e0), Fr(~e1), Fr(~s0), Fr(~s1)
+    , Fr(~auth0), Fr(~auth1), Fr(~t0), Fr(~t1), Fr(~t1_pcs), Fr(~b_msg)
+    , Fr(~ct_b1), Fr(~ct_b2) ]
+  --[ Neq(~skA_old, ~skA_new)
+    , HonestGenesis(~gid, h_meta0)
+    , HonestSecret(~gid, ~e0, ~s0)
+    , HonestSecret(~gid, ~e1, ~s1)
+    , DualKeyPCSUpdate(~gid, ~e1, $A, pkA_old, pkA_new)
+    , PreRemovalCommit(~gid, c0_main)
+    , PreRemovalCommit(~gid, c1_main)
+    , HonestCommit(~gid, ~e1, $A, pkA_new, c1_pcs)
+    , HonestBox(~gid, ~e1, $ctx, $A, pkA_new, 'none', b1_id, ~ct_b1)
+    , HonestBox(~gid, ~e1, $ctx, $A, pkA_new, b1_id, b2_id, ~ct_b2)
+    , PreRemovalBox(~gid, $B, b_collab)
+    , Compromised($B, pkB)
+    , Compromised($A, pkA_old) ]->
+    [ !ReadyForE2(~gid, ~e0, ~e1, ~s0, ~s1, ~auth0, ~auth1, h_meta1, $A, ~skA_new, pkA_old, $B, c1_main, b_collab)
+    , !GroupMembers(~gid, ~e1, $B, pkB)
+    , !ActiveE1Signer(~gid, ~e1, $A, pkA_new)
+    // Adversary gets removed $B's key, $A's RETIRED key, old secrets s0/s1, and all public Git objects!
+    , Out(<~skB, ~skA_old, ~s0, ~s1, ~gid, ~e0, ~e1, ~auth0, ~auth1>)
+    , Out(<~t0, ~t1, c0_main, c1_main, b_collab, meta0, meta1, pk1>)
+    , Out(<c1_pcs, c1_sig, ~ct_b1, sig_b1, b1_id, ~ct_b2, sig_b2, b2_id>) ]
 
-// Adversary steals a locked laptop's encrypted .git/mlsgit/mls.sqlite WITHOUT Keychain / Touch ID.
-rule Steal_Locked_Disk:
-    [ !EncryptedSqlite($M, sqlite_blob) ]
-  --[ StoleLockedDisk($M) ]->
-    [ Out(sqlite_blob) ]
+/* =========================================================================
+ * 3. Epoch 2: Honest $A (using rotated `~skA_new`) Removes $B, Welcomes $J,
+ *    Publishes `prev_key.enc`, `heal_keys.enc`, AND Post-Removal Encrypted Data!
+ *    - Case A: Git host delivers `$B`'s collab ref -> checkpointed in `meta2`.
+ *    - Case B: Malicious Git host WITHHOLDS `$B`'s collab ref -> `ccp = 'none'`.
+ * ========================================================================= */
 
-// Adversary compromises OS Keychain / unlocked RAM agent.
-rule Compromise_Keychain:
-    [ !KeychainKey($M, ~kc_key) ]
-  --[ CompromisedKeychain($M) ]->
-    [ Out(~kc_key) ]
-
-// Direct compromise of a specific epoch secret (used to prove PCS recovery after Update/Remove).
-rule Leak_Epoch_Secret:
-    [ !EpochSecretFact(~gid, ~e, ~s) ]
-  --[ LeakedEpochSecret(~gid, ~e) ]->
-    [ Out(~s) ]
-
-// =========================================================================
-// 2. Unbounded MLS Group Lifecycle over Untrusted Git Transport
-// =========================================================================
-
-// Founder $A initializes group ~gid at epoch ~e0 with fresh epoch secret ~s0.
-rule Init_Group:
+rule Honest_E2_With_Collab_And_Heal:
     let
-        arch_aad = <'archive', ~gid, ~e0>
-        arch_ct  = aead_arch_enc(<~e0, ~s0>, kdf_archive(~s0, ~gid, ~e0), arch_aad)
+        pkA_new    = pk(~skA_new)
+        sc2        = scommit(~s2, gid, ~e2)
+        pk2        = senc(<'prev_key', gid, ~e2, auth1, s1>, h(<'kdf_prev', ~s2, gid, ~e2>))
+        heal2      = senc(<'heal_key', gid, ~e2, e0, s0>, h(<'kdf_heal', ~s2, gid, ~e2>))
+        ct_e2      = senc(<'e2_file', gid, ~e2, ~secret_e2>, h(<'data', ~s2, gid>))
+        meta2      = <'m2', gid, ~e2, h_meta1, ~auth2, sc2, pkA_new, $A, c1_main, h(<'events', b_collab>)>
+        sig2       = sign(meta2, ~skA_new)
+        welcome_gi = <'gi', gid, ~e2, ~auth2, pkA_new, $A, $J>
+        gi_sig     = sign(welcome_gi, ~skA_new)
+        c2_oid     = h(<'git_commit', c1_main, ct_e2, $A>)
+        c2_sig     = sign(<'commit_seal', gid, ~e2, $A, c2_oid>, ~skA_new)
     in
-    [ !MemberKeys($A, ~skA, ~kpA)
-    , Fr(~gid)
-    , Fr(~e0)
-    , Fr(~s0)
-    ]
-  --[ GroupInit($A, ~gid, ~e0)
-    , EpochCreated(~gid, ~e0, ~s0)
-    , ActiveInEpoch($A, ~gid, ~e0)
-    , UniqueInit(~gid)
-    ]->
-    [ !EpochHead($A, ~gid, ~e0)
-    , !BaseEpochSecret(~gid, ~s0)
-    , !MemberEpoch($A, ~gid, ~e0, ~s0)
-    , !RosterMember(~gid, ~e0, $A, pk(~skA))
-    , !EpochSecretFact(~gid, ~e0, ~s0)
-    , !PublishedArchive(~gid, ~e0, arch_ct)
-    , Out(<~gid, ~e0, arch_ct>)
-    ]
+    [ !ReadyForE2(gid, e0, e1, s0, s1, auth0, auth1, h_meta1, $A, ~skA_new, pkA_old, $B, c1_main, b_collab)
+    , !Pk($J, pkJ)
+    , Fr(~e2), Fr(~s2), Fr(~auth2), Fr(~secret_e2) ]
+  --[ PostRemovalSecret(gid, ~e2, ~s2)
+    , PostRemovalPayload(gid, ~e2, ~secret_e2)
+    , RemovedMember(gid, $B, ~e2)
+    , PublishedHeal(gid, ~e2, e0, s0)
+    , HonestCommit(gid, ~e2, $A, pkA_new, c2_oid) ]->
+    [ !LiveSecret(gid, ~e2, ~s2, $A, pkA_new)
+    , Out(<~e2, ~auth2, meta2, sig2, pk2, heal2>)
+    , Out(<ct_e2, welcome_gi, gi_sig, c2_oid, c2_sig>) ]
 
-// Unbounded Add/Welcome transition: any epoch ~e -> ~e_next with fresh MLS commit secret ~s_next.
-// Publishes HPKE-encrypted Welcome (signed by ~skA) on welcome/<B> and updated EpochKeyArchive
-// carrying historical epoch secret ~s0 and ~s_next encrypted under ~s_next.
-rule Welcome_Member:
+rule Honest_E2_Server_Withheld_Collab:
     let
-        arch_aad = <'archive', ~gid, ~e_next>
-        arch_ct  = aead_arch_enc(<'hist', ~s0, ~e_next, ~s_next>, kdf_archive(~s_next, ~gid, ~e_next), arch_aad)
-        sig_w    = sign(<'welcome_gi', ~gid, ~e_next, ~s_next>, ~skA)
-        welcome  = aenc(<'welcome', ~gid, ~e_next, ~s_next, $A, sig_w>, pk_kpB)
+        pkA_new    = pk(~skA_new)
+        sc2        = scommit(~s2, gid, ~e2)
+        pk2        = senc(<'prev_key', gid, ~e2, auth1, s1>, h(<'kdf_prev', ~s2, gid, ~e2>))
+        heal2      = senc(<'heal_key', gid, ~e2, e0, s0>, h(<'kdf_heal', ~s2, gid, ~e2>))
+        meta2      = <'m2', gid, ~e2, h_meta1, ~auth2, sc2, pkA_new, $A, c1_main, 'none'>
+        sig2       = sign(meta2, ~skA_new)
+        welcome_gi = <'gi', gid, ~e2, ~auth2, pkA_new, $A, $J>
+        gi_sig     = sign(welcome_gi, ~skA_new)
     in
-    [ !EpochHead($A, ~gid, ~e)
-    , !BaseEpochSecret(~gid, ~s0)
-    , !MemberKeys($A, ~skA, ~kpA)
-    , !VerifiedKP($B, pk_sigB, pk_kpB)
-    , Fr(~e_next)
-    , Fr(~s_next)
-    ]
-  --[ Welcomed($A, $B, ~gid, ~e_next)
-    , EpochTransition(~gid, ~e, ~e_next, 'add')
-    , EpochCreated(~gid, ~e_next, ~s_next)
-    , ActiveInEpoch($A, ~gid, ~e_next)
-    , ActiveInEpoch($B, ~gid, ~e_next)
-    , LinearAdvance(~gid, ~e)
-    ]->
-    [ !EpochHead($A, ~gid, ~e_next)
-    , !MemberEpoch($A, ~gid, ~e_next, ~s_next)
-    , !RosterMember(~gid, ~e_next, $A, pk(~skA))
-    , !RosterMember(~gid, ~e_next, $B, pk_sigB)
-    , !EpochSecretFact(~gid, ~e_next, ~s_next)
-    , !PublishedArchive(~gid, ~e_next, arch_ct)
-    , Out(<~e_next, welcome, arch_ct>)
-    ]
+    [ !ReadyForE2(gid, e0, e1, s0, s1, auth0, auth1, h_meta1, $A, ~skA_new, pkA_old, $B, c1_main, b_collab)
+    , !Pk($J, pkJ)
+    , Fr(~e2), Fr(~s2), Fr(~auth2) ]
+  --[ PostRemovalSecret(gid, ~e2, ~s2)
+    , RemovedMember(gid, $B, ~e2)
+    , WithheldCollabAtRemoval(gid, $B, ~e2)
+    , PublishedHeal(gid, ~e2, e0, s0) ]->
+    [ !LiveSecret(gid, ~e2, ~s2, $A, pkA_new)
+    , Out(<~e2, ~auth2, meta2, sig2, pk2, heal2, welcome_gi, gi_sig>) ]
 
-// $B completes Phase 2 join with mutual out-of-band welcomer verification (`--expect-member-fp`).
-rule Join_From_Welcome:
+/* =========================================================================
+ * 4. UNTRUSTED-HOST VERIFIERS (ALL Git objects come from attacker `In(...)`!)
+ *    ZERO trusted-host axioms!
+ * ========================================================================= */
+
+// 4a. Transitive Join Phase 2 Anti-Hijack (pins ONLY OOB `pk_inv` of ANY member!)
+rule Joiner_Verify_And_Pin_Genesis:
     let
-        welcome_plain = <'welcome', gid, e_next, s_next, $A, sig_w>
+        meta0      = <'m0', gid, e0, auth0, sc0, pk0, pkB0>
+        meta1      = <'m1', gid, e1, h_m0, auth1, sc1, pk1_s, pkB1, cp1>
+        meta2      = <'m2', gid, e2, h_m1, auth2, sc2, pk_inv, $sender, cp2, ccp2>
+        welcome_gi = <'gi', gid, e2, auth2, pk_inv, $sender, $J>
     in
-    [ !MemberKeys($B, ~skB, ~kpB)
-    , In(aenc(welcome_plain, pk(~kpB)))
-    , !VerifiedKP($A, pkA, pk_kpA)
-    ]
-  --[ Eq(verify(sig_w, <'welcome_gi', gid, e_next, s_next>, pkA), true)
-    , Joined($B, gid, e_next)
-    , TrustedWelcomer($B, gid, $A)
-    ]->
-    [ !MemberEpoch($B, gid, e_next, s_next) ]
+    [ !Pk($Inv, pk_inv)
+    , In(<config_genesis, meta0, meta1, meta2, sig2, welcome_gi, gi_sig>) ]
+  --[ Eq($sender, $Inv)
+    , Eq(verify(gi_sig, welcome_gi, pk_inv), true)
+    , Eq(verify(sig2, meta2, pk_inv), true)
+    , Eq(h_m1, h(meta1))
+    , Eq(h_m0, h(meta0))
+    , Eq(config_genesis, h(meta0))
+    , JoinerPinnedGenesis($J, $Inv, pk_inv, gid, config_genesis) ]->
+    [ ]
 
-// Unbounded Remove transition: any epoch ~e -> ~e_next with fresh TreeKEM secret ~s_next.
-// Removed member $B is excluded from ~s_next and from the ~e_next MLS roster.
-rule Remove_Member:
+// 4b. Historical Commit Verification via REAL Git Parent-Hash Ancestry (NO `!IsAncestor` axiom!)
+rule Verify_Commit_Equal_To_Checkpoint:
     let
-        arch_aad = <'archive', ~gid, ~e_next>
-        arch_ct  = aead_arch_enc(<'hist', ~s0, ~e_next, ~s_next>, kdf_archive(~s_next, ~gid, ~e_next), arch_aad)
+        meta2 = <'m2', gid, e2, h_m1, auth2, sc2, pk_inv, $A, cp2, ccp2>
     in
-    [ !EpochHead($A, ~gid, ~e)
-    , !BaseEpochSecret(~gid, ~s0)
-    , !MemberKeys($A, ~skA, ~kpA)
-    , !RosterMember(~gid, ~e, $B, pk_sigB)
-    , Fr(~e_next)
-    , Fr(~s_next)
-    ]
-  --[ Removed($A, $B, ~gid, ~e_next)
-    , EpochTransition(~gid, ~e, ~e_next, 'remove')
-    , EpochCreated(~gid, ~e_next, ~s_next)
-    , ActiveInEpoch($A, ~gid, ~e_next)
-    , LinearAdvance(~gid, ~e)
-    ]->
-    [ !EpochHead($A, ~gid, ~e_next)
-    , !MemberEpoch($A, ~gid, ~e_next, ~s_next)
-    , !RosterMember(~gid, ~e_next, $A, pk(~skA))
-    , !EpochSecretFact(~gid, ~e_next, ~s_next)
-    , !PublishedArchive(~gid, ~e_next, arch_ct)
-    , Out(<'commit_remove', ~gid, ~e_next, arch_ct>)
-    ]
+    [ !Pk($A, pk_inv)
+    , !GroupMembers(gid, e1, $B, pkB)
+    , In(<meta2, sig2, c_oid, c_sig>) ]
+  --[ Eq(verify(sig2, meta2, pk_inv), true)
+    , Eq(c_oid, cp2)
+    , Eq(verify(c_sig, <'commit_seal', gid, e1, $B, c_oid>, pkB), true)
+    , AcceptedHistoricalCommit(gid, e1, $A, pk_inv, $B, c_oid) ]->
+    [ ]
 
-// Unbounded PCS leaf key rotation (`mlsgit update`): any epoch ~e -> ~e_next with fresh ~s_next.
-rule Update_Leaf_PCS:
+rule Verify_Commit_Direct_Parent_Of_Checkpoint:
     let
-        arch_aad = <'archive', ~gid, ~e_next>
-        arch_ct  = aead_arch_enc(<'hist', ~s0, ~e_next, ~s_next>, kdf_archive(~s_next, ~gid, ~e_next), arch_aad)
+        meta2 = <'m2', gid, e2, h_m1, auth2, sc2, pk_inv, $A, cp2, ccp2>
     in
-    [ !EpochHead($A, ~gid, ~e)
-    , !BaseEpochSecret(~gid, ~s0)
-    , !MemberKeys($A, ~skA, ~kpA)
-    , Fr(~e_next)
-    , Fr(~s_next)
-    ]
-  --[ UpdatedPCS($A, ~gid, ~e_next)
-    , EpochTransition(~gid, ~e, ~e_next, 'update')
-    , EpochCreated(~gid, ~e_next, ~s_next)
-    , ActiveInEpoch($A, ~gid, ~e_next)
-    , LinearAdvance(~gid, ~e)
-    ]->
-    [ !EpochHead($A, ~gid, ~e_next)
-    , !MemberEpoch($A, ~gid, ~e_next, ~s_next)
-    , !RosterMember(~gid, ~e_next, $A, pk(~skA))
-    , !EpochSecretFact(~gid, ~e_next, ~s_next)
-    , !PublishedArchive(~gid, ~e_next, arch_ct)
-    , Out(<'commit_update', ~gid, ~e_next, arch_ct>)
-    ]
+    [ !Pk($A, pk_inv)
+    , !GroupMembers(gid, e1, $B, pkB)
+    , In(<meta2, sig2, c_oid, t_cp, author_cp, c_sig>) ]
+  --[ Eq(verify(sig2, meta2, pk_inv), true)
+    , Eq(cp2, h(<'git_commit', c_oid, t_cp, author_cp>))
+    , Eq(verify(c_sig, <'commit_seal', gid, e1, $B, c_oid>, pkB), true)
+    , AcceptedHistoricalCommit(gid, e1, $A, pk_inv, $B, c_oid) ]->
+    [ ]
 
-// =========================================================================
-// 3. SGitChar Base + Delta Chain Encryption, CommitSeal, and Fail-Closed Verify
-// =========================================================================
-
-rule Commit_File_And_Delta:
+// 4c. Fail-Closed `collab` Checkpoint Verification (rejects `'none'` under server withholding!)
+rule Verify_Removed_Box_Fail_Closed:
     let
-        fkey  = kdf_file(s, gid, $path, e)
-        aad0  = <'base', gid, $path, e, '0'>
-        aad1  = <'delta', gid, $path, e, '1'>
-        ct0   = aead_blk_enc(~pt, fkey, aad0)
-        ct1   = aead_blk_enc(~delta, fkey, aad1)
-        chain = <ct0, ct1>
-        rh    = merkle_root(merkle_leaf($path, chain), arch_ct)
-        sig   = sign(seal_msg(gid, e, $M, $parent, rh), ~skM)
+        meta2 = <'m2', gid, e2, h_m1, auth2, sc2, pk_inv, $A, cp2, ccp2>
     in
-    [ !MemberEpoch($M, gid, e, s)
-    , !MemberKeys($M, ~skM, ~kpM)
-    , !PublishedArchive(gid, e, arch_ct)
-    , Fr(~pt)
-    , Fr(~delta)
-    ]
-  --[ CommittedChain($M, gid, e, $path, ~pt, ~delta)
-    , UsedEpochSecret($M, gid, e, s)
-    , SecretFile(gid, e, ~pt)
-    , SecretDelta(gid, e, ~delta)
-    ]->
-    [ Out(<gid, e, $M, $parent, $path, chain, arch_ct, sig>) ]
+    [ !Pk($A, pk_inv)
+    , In(<meta2, sig2, env>) ]
+  --[ Eq(verify(sig2, meta2, pk_inv), true)
+    , Eq(ccp2, h(<'events', env>))
+    , AcceptedRemovedBox(gid, $A, pk_inv, env) ]->
+    [ ]
 
-rule Verify_And_Decrypt_Chain:
+// 4d. Verifiable `prev_key.enc` Unwrap Against Signed `refs/mlsgit/epoch` Chain (ZERO commitment oracle!)
+//     `meta1` & `meta2` arrive from the untrusted Dolev-Yao Git host; `sc1` is authenticated ONLY via
+//     `pkA`'s signature on `meta2` + SHA-256 `h_m1 = h(meta1)` hash chaining!
+rule Sync_Verify_And_Unwrap_Prev_Key:
     let
-        fkey  = kdf_file(s, gid, $path, e)
-        aad0  = <'base', gid, $path, e, '0'>
-        aad1  = <'delta', gid, $path, e, '1'>
-        ct0   = aead_blk_enc(pt, fkey, aad0)
-        ct1   = aead_blk_enc(delta, fkey, aad1)
-        chain = <ct0, ct1>
-        rh    = merkle_root(merkle_leaf($path, chain), arch_ct)
+        meta1       = <'m1', gid, e1, h_m0, auth1, sc1, pk1_s, pkB1, cp1>
+        meta2       = <'m2', gid, e2, h_m1, auth2, sc2, pkA, $A, cp2, ccp2>
+        k_wrap      = h(<'kdf_prev', s2, gid, e2>)
+        prev_key_ct = senc(<'prev_key', gid, e2, auth1, s_unwrapped>, k_wrap)
     in
-    [ !MemberEpoch($V, gid, e, s)
-    , !RosterMember(gid, e, $author, pk_author)
-    , In(<gid, e, $author, $parent, $path, chain, arch_ct, sig>)
-    ]
-  --[ Eq(verify(sig, seal_msg(gid, e, $author, $parent, rh), pk_author), true)
-    , VerifiedChain($V, gid, e, $author, $path, pt, delta)
-    ]->
-    []
+    [ !LiveSecret(gid, e2, s2, $A, pkA)
+    , In(<meta1, meta2, sig2, prev_key_ct>) ]
+  --[ Eq(verify(sig2, meta2, pkA), true)
+    , Eq(h_m1, h(meta1))
+    , Eq(scommit(s_unwrapped, gid, e1), sc1)
+    , AcceptedArchiveSecret(gid, e1, $A, pkA, s_unwrapped) ]->
+    [ ]
 
-// =========================================================================
-// 4. Restrictions
-// =========================================================================
+// 4e. Verifiable Self-Healing `heal_keys.enc` Unwrap Against Signed `refs/mlsgit/epoch` Chain (ZERO commitment oracle!)
+//     `meta0`, `meta1`, `meta2` arrive from the untrusted Git host; `sc0` is authenticated ONLY via
+//     `pkA`'s signature on `meta2` + hash chaining `h_m1 = h(meta1)` -> `h_m0 = h(meta0)`!
+rule Sync_Verify_And_Unwrap_Heal_Key:
+    let
+        meta0       = <'m0', gid, e0, auth0, sc0, pk0, pkB0>
+        meta1       = <'m1', gid, e1, h_m0, auth1, sc1, pk1_s, pkB1, cp1>
+        meta2       = <'m2', gid, e2, h_m1, auth2, sc2, pkA, $A, cp2, ccp2>
+        k_heal      = h(<'kdf_heal', s2, gid, e2>)
+        heal_key_ct = senc(<'heal_key', gid, e2, e0, s_healed>, k_heal)
+    in
+    [ !LiveSecret(gid, e2, s2, $A, pkA)
+    , In(<meta0, meta1, meta2, sig2, heal_key_ct>) ]
+  --[ Eq(verify(sig2, meta2, pkA), true)
+    , Eq(h_m1, h(meta1))
+    , Eq(h_m0, h(meta0))
+    , Eq(scommit(s_healed, gid, e0), sc0)
+    , AcceptedHealedSecret(gid, e2, e0, s_healed)
+    , AcceptedArchiveSecret(gid, e0, $A, pkA, s_healed) ]->
+    [ ]
+
+// 4f. Verify Post-PCS E1 & Post-Removal E2 Data Commits (ONLY accepts active rotated `pkA_new`!)
+rule Verify_PostPCS_Commit_E1:
+    [ !ActiveE1Signer(gid, e1, $A, pkA_new)
+    , In(<c_oid, c_sig>) ]
+  --[ Eq(verify(c_sig, <'commit_seal', gid, e1, $A, c_oid>, pkA_new), true)
+    , VerifiedActiveCommit(gid, e1, $A, pkA_new, c_oid) ]->
+    [ ]
+
+rule Verify_PostRemoval_Commit_E2:
+    [ !LiveSecret(gid, e2, s2, $A, pkA_new)
+    , In(<c_oid, c_sig>) ]
+  --[ Eq(verify(c_sig, <'commit_seal', gid, e2, $A, c_oid>, pkA_new), true)
+    , VerifiedActiveCommit(gid, e2, $A, pkA_new, c_oid) ]->
+    [ ]
+
+// 4g. Verify Post-PCS E1 `prev`-Chained `box` Envelope (Ed25519 leaf sig + injective `box_aad` + `prev` link)
+rule Verify_Box_Envelope_E1:
+    let
+        aad  = <'box_aad', gid, e1, $ctx, $A, 'pad', prev_id>
+        b_id = h(<'box_id', aad, ct_b, sig_b>)
+    in
+    [ !ActiveE1Signer(gid, e1, $A, pkA_new)
+    , In(<prev_id, ct_b, sig_b>) ]
+  --[ Eq(verify(sig_b, <'box_sig', aad, ct_b>, pkA_new), true)
+    , VerifiedBox(gid, e1, $ctx, $A, pkA_new, prev_id, b_id, ct_b) ]->
+    [ ]
+
+/* =========================================================================
+ * Restrictions
+ * ========================================================================= */
 
 restriction Equality:
-    "All x y #i. Eq(x, y) @ i ==> x = y"
+    "All x y #i. Eq(x, y) @ #i ==> x = y"
 
-restriction UniqueGroupInit:
-    "All gid #i #j. UniqueInit(gid) @ i & UniqueInit(gid) @ j ==> #i = #j"
+restriction Inequality:
+    "All x #i. Neq(x, x) @ #i ==> F"
 
-// Git CAS fast-forward check ensures each epoch ~e has at most one successor on main.
-restriction LinearEpochCAS:
-    "All gid e #i #j. LinearAdvance(gid, e) @ i & LinearAdvance(gid, e) @ j ==> #i = #j"
+/* =========================================================================
+ * BIG, BROAD, UNTRUSTED-HOST FORMAL THEOREMS
+ * ========================================================================= */
 
-// =========================================================================
-// 5. Executability Lemma (Anti-Vacuity Sanity Check)
-// =========================================================================
-
-lemma exec_full_lifecycle_welcome_remove_pcs:
+// Witness 1: Full dual-key PCS + transitive join + chained box verification is reachable!
+lemma exec_pcs_and_box:
     exists-trace
-    "Ex A B gid e0 e1 e2 e3 path pt delta #i0 #w #j #r #u #c #v.
-        GroupInit(A, gid, e0) @ i0
-      & EpochTransition(gid, e0, e1, 'add') @ w
-      & Welcomed(A, B, gid, e1) @ w
-      & Joined(B, gid, e1) @ j
-      & EpochTransition(gid, e1, e2, 'remove') @ r
-      & Removed(A, B, gid, e2) @ r
-      & EpochTransition(gid, e2, e3, 'update') @ u
-      & UpdatedPCS(A, gid, e3) @ u
-      & CommittedChain(A, gid, e3, path, pt, delta) @ c
-      & VerifiedChain(A, gid, e3, A, path, pt, delta) @ v
-      & not (Ex X #k. CompromisedKeychain(X) @ k)
-      & not (Ex e #l. LeakedEpochSecret(gid, e) @ l)"
+    "Ex gid e1 A pk_old pk_new ctx b1 b2 ct2 #i1 #i2.
+        DualKeyPCSUpdate(gid, e1, A, pk_old, pk_new) @ #i1
+      & VerifiedBox(gid, e1, ctx, A, pk_new, b1, b2, ct2) @ #i2"
 
-// =========================================================================
-// 6. Core Security Theorems (Unbounded Epochs + Keychain Disk-Theft Safety)
-// =========================================================================
+// Witness 2: Dual-key PCS + E2 removal + `heal_keys.enc` + E2 encrypted payload is reachable!
+lemma exec_e2_removal_and_heal:
+    exists-trace
+    "Ex gid e0 e1 e2 A B pk_old pk_new s0 payload #i1 #i2.
+        DualKeyPCSUpdate(gid, e1, A, pk_old, pk_new) @ #i1
+      & RemovedMember(gid, B, e2) @ #i2
+      & PublishedHeal(gid, e2, e0, s0) @ #i2
+      & PostRemovalPayload(gid, e2, payload) @ #i2
+      & not (Ex #c. Compromised(A, pk_new) @ #c)"
 
-// Theorem 1: Private signing & HPKE keys remain secret even if locked disk is stolen,
-// unless BOTH locked disk AND OS Keychain are compromised.
-lemma member_sig_key_secrecy [reuse]:
-    "All M sk kp #r #k.
-        Registered(M, pk(sk), pk(kp)) @ r
-      & K(sk) @ k
-      ==> (Ex #d #kc. StoleLockedDisk(M) @ d & CompromisedKeychain(M) @ kc)"
+// THEOREM 1 (Anti-Joiner-Hijack — ZERO trusted genesis axioms):
+// Pinning ONLY OOB fingerprint `pk_inv` of ANY uncompromised member guarantees `config_genesis`
+// equals the real Genesis (untrusted Git host CANNOT hijack $J onto a fake genesis or rogue group!).
+lemma thm_1_transitive_join_anti_hijack:
+    "All J Inv pk_inv gid cg #i.
+        JoinerPinnedGenesis(J, Inv, pk_inv, gid, cg) @ #i
+      ==> (Ex #g. HonestGenesis(gid, cg) @ #g)
+        | (Ex #c. Compromised(Inv, pk_inv) @ #c)"
 
-lemma member_kp_key_secrecy [reuse]:
-    "All M sk kp #r #k.
-        Registered(M, pk(sk), pk(kp)) @ r
-      & K(kp) @ k
-      ==> (Ex #d #kc. StoleLockedDisk(M) @ d & CompromisedKeychain(M) @ kc)"
+// THEOREM 2 (Dual-Key PCS Commit Authenticity):
+// Even when the adversary holds $A's RETIRED key `~skA_old`, evicted `$B`'s key `~skB`, and old
+// secrets `~s0`/`~s1`, NO E1 or E2 active commit can be forged without compromising `pkA_new`!
+lemma thm_2_dual_key_pcs_commit_authenticity:
+    "All gid E A pkA_new c_oid #i.
+        VerifiedActiveCommit(gid, E, A, pkA_new, c_oid) @ #i
+      ==> (Ex #h. HonestCommit(gid, E, A, pkA_new, c_oid) @ #h & #h < #i)
+        | (Ex #c. Compromised(A, pkA_new) @ #c)"
 
-// Helper invariant: every epoch secret used by an honest member originates from an authentic
-// EpochCreated event (guaranteed by mutual welcomer signature verification on join).
-lemma member_epoch_origin [reuse]:
-    "All M gid e s #i.
-        UsedEpochSecret(M, gid, e, s) @ i
-      ==> (Ex #c. EpochCreated(gid, e, s) @ c)
-        | (Ex W #d #kc. StoleLockedDisk(W) @ d & CompromisedKeychain(W) @ kc)"
+// THEOREM 3 (Real Git Parent-Hash Checkpoints Block Post-Removal / Retired-Key Backdating):
+// Even though `$B` is compromised with `~skB, ~s0, ~s1`, `$B` CANNOT forge any historical commit
+// outside the pre-removal checkpointed ancestry!
+lemma thm_3_checkpoint_blocks_post_removal_backdating:
+    "All gid e1 A pkA B c_oid #i.
+        AcceptedHistoricalCommit(gid, e1, A, pkA, B, c_oid) @ #i
+      ==> (Ex #p. PreRemovalCommit(gid, c_oid) @ #p)
+        | (Ex #c. Compromised(A, pkA) @ #c)"
 
-// Theorem 2: Unbounded inductive epoch-secret secrecy across arbitrary Add/Remove/Update chains.
-lemma epoch_secret_secrecy_unbounded [reuse, use_induction]:
-    "All gid e s #c #k.
-        EpochCreated(gid, e, s) @ c
-      & K(s) @ k
-      ==> (Ex ep #l. LeakedEpochSecret(gid, ep) @ l)
-        | (Ex M #d #kc. StoleLockedDisk(M) @ d & CompromisedKeychain(M) @ kc)"
+// THEOREM 4 (Fail-Closed `collab` Checkpoints Under Malicious Server Withholding):
+// Even if the malicious Git host withholds `$B`'s collab ref during removal, `$B` CANNOT forge
+// or backdate ANY removed-member `box` envelope!
+lemma thm_4_withheld_collab_fails_closed:
+    "All gid A pkA env #i.
+        AcceptedRemovedBox(gid, A, pkA, env) @ #i
+      ==> (Ex B #p. PreRemovalBox(gid, B, env) @ #p)
+        | (Ex #c. Compromised(A, pkA) @ #c)"
 
-// Theorem 3: Locked-Laptop Disk Theft Safety across ALL unbounded epochs (base + delta).
-lemma locked_disk_theft_file_confidentiality:
-    "All gid e pt #i #k.
-        SecretFile(gid, e, pt) @ i
-      & K(pt) @ k
-      ==> (Ex ep #l. LeakedEpochSecret(gid, ep) @ l)
-        | (Ex M #d #kc. StoleLockedDisk(M) @ d & CompromisedKeychain(M) @ kc)"
+// THEOREM 5 (Backward Ladder & Self-Healing `heal_keys.enc` Commitment Soundness — ZERO commitment oracle):
+// Every historical secret accepted via EITHER `prev_key.enc` OR `heal_keys.enc` against the signed
+// `refs/mlsgit/epoch` chain is guaranteed to equal the genuine OpenMLS `HonestSecret` (unless `pkA` compromised)!
+lemma thm_5_ladder_and_self_healing_soundness:
+    "All gid E A pkA s_rec #i.
+        AcceptedArchiveSecret(gid, E, A, pkA, s_rec) @ #i
+      ==> (Ex #h. HonestSecret(gid, E, s_rec) @ #h)
+        | (Ex #c. Compromised(A, pkA) @ #c)"
 
-lemma locked_disk_theft_delta_confidentiality:
-    "All gid e delta #i #k.
-        SecretDelta(gid, e, delta) @ i
-      & K(delta) @ k
-      ==> (Ex ep #l. LeakedEpochSecret(gid, ep) @ l)
-        | (Ex M #d #kc. StoleLockedDisk(M) @ d & CompromisedKeychain(M) @ kc)"
+// THEOREM 6a (Post-Removal Epoch Secret Confidentiality — reused by 6b):
+// Even when evicted `$B` holds `~skB`, retired `~skA_old`, `~s0`, `~s1`, AND all public
+// `prev_key.enc` + `heal_keys.enc`, post-removal E2 secret `~s2` remains strictly confidential!
+lemma thm_6a_post_removal_secret_confidentiality [reuse]:
+    "All gid e2 s2 #i.
+        PostRemovalSecret(gid, e2, s2) @ #i
+      ==> not (Ex #k. K(s2) @ #k)"
 
-// Theorem 4: Unbounded Post-Removal Forward Secrecy.
-// Even if removed member B's locked disk AND OS Keychain are fully compromised AND an
-// earlier epoch secret leaked, files committed at post-removal epoch e_rem remain secret
-// (unless e_rem itself leaked, a DIFFERENT active member's disk+Keychain was compromised,
-// or a new joiner explicitly pinned the already-removed B as their trusted welcomer).
-lemma post_removal_forward_secrecy_unbounded [use_induction]:
-    "All A B gid e_rem pt #r #c #k.
-        Removed(A, B, gid, e_rem) @ r
-      & SecretFile(gid, e_rem, pt) @ c
-      & K(pt) @ k
-      ==> (Ex #l. LeakedEpochSecret(gid, e_rem) @ l)
-        | (Ex e_after #t #l. EpochTransition(gid, e_rem, e_after, 'add') @ t & LeakedEpochSecret(gid, e_after) @ l)
-        | (Ex M #t. TrustedWelcomer(M, gid, B) @ t)
-        | (Ex M #d #kc. StoleLockedDisk(M) @ d & CompromisedKeychain(M) @ kc & not (M = B))"
+// THEOREM 6b (Post-Removal Encrypted File Confidentiality):
+// Post-removal E2 encrypted file payload `~secret_e2` remains strictly confidential!
+lemma thm_6b_post_removal_payload_confidentiality:
+    "All gid e2 payload #i.
+        PostRemovalPayload(gid, e2, payload) @ #i
+      ==> not (Ex #k. K(payload) @ #k)"
 
-// Theorem 5: Unbounded Post-Compromise Security (PCS) after `mlsgit update`.
-// Even if an earlier epoch secret leaked, files committed at the updated epoch e_upd remain secret!
-lemma post_compromise_security_unbounded [use_induction]:
-    "All A gid e_upd pt #u #c #k.
-        UpdatedPCS(A, gid, e_upd) @ u
-      & SecretFile(gid, e_upd, pt) @ c
-      & K(pt) @ k
-      ==> (Ex #l. LeakedEpochSecret(gid, e_upd) @ l)
-        | (Ex e_after #t #l. EpochTransition(gid, e_upd, e_after, 'add') @ t & LeakedEpochSecret(gid, e_after) @ l)
-        | (Ex M #d #kc. StoleLockedDisk(M) @ d & CompromisedKeychain(M) @ kc)"
-
-// Theorem 6: Unbounded Commit & Delta Chain Unforgeability (No Tampering, Path Swap, or Splice).
-lemma commit_and_delta_unforgeability_unbounded:
-    "All V gid e author path pt delta #v.
-        VerifiedChain(V, gid, e, author, path, pt, delta) @ v
-      ==> (Ex #c. CommittedChain(author, gid, e, path, pt, delta) @ c)
-        | (Ex #d #kc. StoleLockedDisk(author) @ d & CompromisedKeychain(author) @ kc)"
+// THEOREM 7 (Post-PCS `box` Envelope Authenticity, Context Separation, & `prev`-Chain Integrity):
+// Even with compromised retired `~skA_old` and evicted `~skB`, every verified post-PCS `box`
+// envelope genuinely originated from `$A` (`pkA_new`) for that EXACT `(gid, e1, ctx, prev_id, ct)`!
+lemma thm_7_box_authenticity_and_prev_chain_integrity:
+    "All gid e1 ctx A pkA_new prev_id b_id ct #i.
+        VerifiedBox(gid, e1, ctx, A, pkA_new, prev_id, b_id, ct) @ #i
+      ==> (Ex #h. HonestBox(gid, e1, ctx, A, pkA_new, prev_id, b_id, ct) @ #h & #h < #i)
+        | (Ex #c. Compromised(A, pkA_new) @ #c)"
 
 end

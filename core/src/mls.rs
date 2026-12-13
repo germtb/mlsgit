@@ -527,15 +527,19 @@ pub fn process_commit(
             group
                 .merge_staged_commit(provider, *staged)
                 .map_err(|e| anyhow::anyhow!("MLS merge_staged_commit failed: {}", e))?;
-            // Reject duplicate member_id injection on the receiver side (RFC 9420 allows duplicate BasicCredentials!).
-            let mut seen = std::collections::HashSet::new();
-            for m in roster(group)? {
-                if !seen.insert(m.member_id.clone()) {
-                    anyhow::bail!(
-                        "MLS commit injected duplicate member_id '{}' into roster (shadowing attack rejected)",
-                        m.member_id
-                    );
-                }
+            // Reject duplicate member_id injection via Lean-verified `validate_roster_unique`!
+            let id_hashes: Vec<[u8; 32]> = roster(group)?
+                .into_iter()
+                .map(|m| {
+                    mlsgit_tcb::archive::hash_meta_bytes(m.member_id.as_bytes())
+                        .try_into()
+                        .unwrap_or([0u8; 32])
+                })
+                .collect();
+            if !mlsgit_tcb::protocol::validate_roster_unique(&id_hashes) {
+                anyhow::bail!(
+                    "MLS commit injected duplicate member_id into roster (shadowing attack rejected)"
+                );
             }
             Ok(group.epoch().as_u64())
         }

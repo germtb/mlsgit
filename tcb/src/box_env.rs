@@ -31,36 +31,126 @@ pub struct BoxEnvelope {
     pub sig: String,
 }
 
-/// Power-of-two bucket padding (`>= 256B`): `u32_be(len) || plaintext || 0x00...`.
-pub fn pad_plaintext(plaintext: &[u8]) -> anyhow::Result<Vec<u8>> {
-    let len: u32 = plaintext
-        .len()
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("box payload exceeds u32::MAX"))?;
-    let total = plaintext
-        .len()
-        .checked_add(4)
-        .ok_or_else(|| anyhow::anyhow!("box payload length overflow"))?;
-    let bucket = total.max(BOX_MIN_BUCKET).next_power_of_two();
-    let mut out = vec![0u8; bucket];
-    out[..4].copy_from_slice(&len.to_be_bytes());
-    out[4..4 + plaintext.len()].copy_from_slice(plaintext);
+/// Pure, Lean-verified power-of-two bucket padding (`>= 256B`): `u32_be(len) || plaintext || 0x00...`.
+pub fn pad_plaintext_bytes(plaintext: &[u8]) -> Result<Vec<u8>, u8> {
+    let len = plaintext.len();
+    if len > u32::MAX as usize {
+        return Err(1);
+    }
+    if len > usize::MAX - 4 {
+        return Err(2);
+    }
+    let total = len + 4;
+    let mut bucket: usize = BOX_MIN_BUCKET;
+    while bucket < total {
+        if bucket > usize::MAX / 2 {
+            return Err(3);
+        }
+        bucket *= 2;
+    }
+    let mut out = Vec::new();
+    out.push(((len >> 24) & 0xff) as u8);
+    out.push(((len >> 16) & 0xff) as u8);
+    out.push(((len >> 8) & 0xff) as u8);
+    out.push((len & 0xff) as u8);
+    let mut i: usize = 0;
+    while i < len {
+        out.push(plaintext[i]);
+        i += 1;
+    }
+    let mut pad_i: usize = total;
+    while pad_i < bucket {
+        out.push(0u8);
+        pad_i += 1;
+    }
     Ok(out)
 }
 
-pub fn unpad_plaintext(padded: &[u8]) -> anyhow::Result<Vec<u8>> {
+/// Pure, Lean-verified unpadding: checks exact `u32_be` length and rejects any non-zero padding byte.
+pub fn unpad_plaintext_bytes(padded: &[u8]) -> Result<Vec<u8>, u8> {
     if padded.len() < 4 {
-        anyhow::bail!("truncated padded box payload");
+        return Err(1);
     }
-    let len = u32::from_be_bytes(padded[..4].try_into().unwrap()) as usize;
-    let end = 4usize
-        .checked_add(len)
-        .filter(|&e| e <= padded.len())
-        .ok_or_else(|| anyhow::anyhow!("invalid padded box length"))?;
-    if !padded[end..].iter().all(|&b| b == 0) {
-        anyhow::bail!("non-zero box padding bytes");
+    let len32 = (((padded[0] as u32) * 256 + (padded[1] as u32)) * 256 + (padded[2] as u32)) * 256
+        + (padded[3] as u32);
+    let len = len32 as usize;
+    if len > padded.len() - 4 {
+        return Err(2);
     }
-    Ok(padded[4..end].to_vec())
+    let end = 4 + len;
+    let mut k: usize = end;
+    while k < padded.len() {
+        if padded[k] != 0u8 {
+            return Err(3);
+        }
+        k += 1;
+    }
+    let mut out = Vec::new();
+    let mut i: usize = 4;
+    while i < end {
+        out.push(padded[i]);
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// Power-of-two bucket padding (`>= 256B`): `u32_be(len) || plaintext || 0x00...`.
+pub fn pad_plaintext(plaintext: &[u8]) -> anyhow::Result<Vec<u8>> {
+    pad_plaintext_bytes(plaintext).map_err(|_| anyhow::anyhow!("box payload length overflow"))
+}
+
+pub fn unpad_plaintext(padded: &[u8]) -> anyhow::Result<Vec<u8>> {
+    unpad_plaintext_bytes(padded).map_err(|code| match code {
+        1 => anyhow::anyhow!("truncated padded box payload"),
+        2 => anyhow::anyhow!("invalid padded box length"),
+        _ => anyhow::anyhow!("non-zero box padding bytes"),
+    })
+}
+
+/// Pure, Lean-verified tuple-injective AAD with unconditional 1-byte flags for both `pad` and `has_prev`.
+pub fn box_aad_bytes(
+    group_id: &[u8],
+    epoch: u64,
+    context: &[u8],
+    sender_id: &[u8],
+    pad: bool,
+    has_prev: bool,
+    prev: &[u8],
+) -> Vec<u8> {
+    let mut aad = Vec::new();
+    // "mlsgit-box-v1" (13 bytes)
+    aad.push(b'm');
+    aad.push(b'l');
+    aad.push(b's');
+    aad.push(b'g');
+    aad.push(b'i');
+    aad.push(b't');
+    aad.push(b'-');
+    aad.push(b'b');
+    aad.push(b'o');
+    aad.push(b'x');
+    aad.push(b'-');
+    aad.push(b'v');
+    aad.push(b'1');
+    write_len_prefixed(&mut aad, group_id);
+    aad.push(((epoch >> 56) & 0xff) as u8);
+    aad.push(((epoch >> 48) & 0xff) as u8);
+    aad.push(((epoch >> 40) & 0xff) as u8);
+    aad.push(((epoch >> 32) & 0xff) as u8);
+    aad.push(((epoch >> 24) & 0xff) as u8);
+    aad.push(((epoch >> 16) & 0xff) as u8);
+    aad.push(((epoch >> 8) & 0xff) as u8);
+    aad.push((epoch & 0xff) as u8);
+    write_len_prefixed(&mut aad, context);
+    write_len_prefixed(&mut aad, sender_id);
+    aad.push(if pad { 1u8 } else { 0u8 });
+    if has_prev {
+        aad.push(1u8);
+        write_len_prefixed(&mut aad, prev);
+    } else {
+        aad.push(0u8);
+    }
+    aad
 }
 
 /// Strict tuple-injective AAD with unconditional 1-byte flags for both `pad` and `prev`.
@@ -72,21 +162,10 @@ pub fn box_aad(
     pad: bool,
     prev: Option<&str>,
 ) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(56 + group_id.len() + context.len() + sender_id.len());
-    aad.extend_from_slice(b"mlsgit-box-v1");
-    write_len_prefixed(&mut aad, group_id);
-    aad.extend_from_slice(&epoch.to_be_bytes());
-    write_len_prefixed(&mut aad, context.as_bytes());
-    write_len_prefixed(&mut aad, sender_id.as_bytes());
-    aad.push(u8::from(pad));
     match prev {
-        Some(p) => {
-            aad.push(1);
-            write_len_prefixed(&mut aad, p.as_bytes());
-        }
-        None => aad.push(0),
+        Some(p) => box_aad_bytes(group_id, epoch, context.as_bytes(), sender_id.as_bytes(), pad, true, p.as_bytes()),
+        None => box_aad_bytes(group_id, epoch, context.as_bytes(), sender_id.as_bytes(), pad, false, &[]),
     }
-    aad
 }
 
 pub fn box_sig_payload(aad: &[u8], nonce: &[u8], ct: &[u8]) -> Vec<u8> {
