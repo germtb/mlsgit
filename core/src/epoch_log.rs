@@ -221,6 +221,17 @@ pub fn verify_epoch_chain(
         if meta.secret_commitment.len() != 32 {
             anyhow::bail!("epoch {} on refs/mlsgit/epoch is missing 32-byte secret_commitment", meta.epoch);
         }
+        // Reject duplicate `member_id` in roster (prevents rogue leaf shadowing an honest member's key!).
+        let mut seen_ids = std::collections::HashSet::with_capacity(meta.roster.len());
+        for m in &meta.roster {
+            if !seen_ids.insert(m.member_id.as_str()) {
+                anyhow::bail!(
+                    "duplicate member_id '{}' in refs/mlsgit/epoch roster at epoch {}",
+                    m.member_id,
+                    meta.epoch
+                );
+            }
+        }
         // Pass-5 Bug #2 fix: enforce exact fixed subject `mlsgit: epoch <N>` on `refs/mlsgit/epoch`
         // (blocks smuggling arbitrary plaintext in epoch commit messages past pre-push & remote helper!).
         let raw_commit = git::cat_file_commit(root, oid)?;
@@ -423,9 +434,18 @@ pub fn unwrap_key_ladder_counted(
     for e in (1..=local_epoch as usize).rev() {
         let (oid_e, meta_e) = &chain[e];
         let (_, meta_prev) = &chain[e - 1];
+        // Collect ONLY commitment-verified self-healing secrets so a rogue insider's garbage
+        // `heal_keys.enc` at epoch E can NEVER shadow an honest `heal_keys.enc` from an earlier epoch!
         if let Ok(blob) = git::show_rev_blob(root, oid_e, "heal_keys.enc") {
             if let Ok(map) = unwrap_heal_keys(&blob, group_id, meta_e.epoch, &cur_secret) {
-                for (hep, hsec) in map { healed_pool.entry(hep).or_insert(hsec); }
+                for (hep, hsec) in map {
+                    let valid = chain.get(hep as usize).is_some_and(|(_, hm)| {
+                        compute_secret_commitment(&hsec, group_id, hep) == hm.secret_commitment
+                    });
+                    if valid {
+                        healed_pool.entry(hep).or_insert(hsec);
+                    }
+                }
             }
         }
         let unwrapped = git::show_rev_blob(root, oid_e, "prev_key.enc").ok().and_then(|blob| {
@@ -608,8 +628,34 @@ pub fn recover_crashed_epoch_backup(
     group_id: &[u8],
     genesis: Option<&str>,
 ) {
-    // Pass-9 Bug #2 fix: if a prior `sync_locked` crashed mid-step leaving `mls.sqlite.sync.bak`,
-    // restore it FIRST before any new sync overwrites it!
+    recover_crashed_epoch_backup_inner(paths, storage_key, group_id, genesis, false);
+}
+
+/// Online variant called by `mlsgit sync` right after a fresh `git fetch` succeeded: if `remote_oid`
+/// is STILL strictly behind `local_oid`, our indeterminate push NEVER reached `origin`, so roll back
+/// cleanly to break the liveness deadlock!
+pub fn recover_crashed_epoch_backup_online(
+    paths: &MlsGitPaths,
+    storage_key: &StorageKey,
+    group_id: &[u8],
+    genesis: Option<&str>,
+) {
+    let Ok(lock_file) = OpenOptions::new().create(true).read(true).write(true).open(paths.sync_lock()) else {
+        return;
+    };
+    if lock_file.lock().is_ok() {
+        recover_crashed_epoch_backup_inner(paths, storage_key, group_id, genesis, true);
+        let _ = lock_file.unlock();
+    }
+}
+
+fn recover_crashed_epoch_backup_inner(
+    paths: &MlsGitPaths,
+    storage_key: &StorageKey,
+    group_id: &[u8],
+    genesis: Option<&str>,
+    remote_freshly_fetched: bool,
+) {
     let sync_bak = paths.state_dir().join("mls.sqlite.sync.bak");
     if sync_bak.exists() {
         let _ = std::fs::copy(&sync_bak, paths.mls_sqlite());
@@ -629,9 +675,7 @@ pub fn recover_crashed_epoch_backup(
         .and_then(|p| mls::load_group(&p, group_id))
         .map(|g| g.epoch().as_u64() > latest_epoch_number(&paths.root))
         .unwrap_or(true);
-    // Pass-9 Bug #1 fix: ONLY treat a divergent `remote_oid` as a winning CAS sibling if `remote_oid`
-    // ACTUALLY PASSES `verify_epoch_chain` (an unsigned/forged server ref can NEVER roll back local state!).
-    let (lost_cas_race, still_indeterminate) = match (local_oid.as_deref(), remote_oid.as_deref()) {
+    let (should_rollback, still_indeterminate) = match (local_oid.as_deref(), remote_oid.as_deref()) {
         (Some(l), Some(r)) if l != r => {
             let local_in_remote =
                 git::git_run(&paths.root, &["merge-base", "--is-ancestor", l, r]).is_ok();
@@ -640,17 +684,18 @@ pub fn recover_crashed_epoch_backup(
             if local_in_remote {
                 (false, false)
             } else if remote_in_local {
-                (false, true)
+                // If we just fetched from origin and origin STILL lacks `l`, our push never landed -> roll back!
+                (remote_freshly_fetched, !remote_freshly_fetched)
             } else {
                 let remote_authentic = verify_epoch_chain(&paths.root, r, group_id, genesis).is_ok();
                 (remote_authentic, !remote_authentic)
             }
         }
-        (Some(_), None) => (false, true),
+        (Some(_), None) => (remote_freshly_fetched, !remote_freshly_fetched),
         _ => (false, false),
     };
 
-    if db_ahead || lost_cas_race {
+    if db_ahead || should_rollback {
         let _ = std::fs::copy(&bak, paths.mls_sqlite());
         if id_bak.exists() {
             let _ = std::fs::copy(&id_bak, paths.identity_toml());
@@ -662,7 +707,6 @@ pub fn recover_crashed_epoch_backup(
             }
         }
     } else if still_indeterminate {
-        // Offline / stale remote-tracking ref: do NOT roll back and do NOT delete backups yet!
         return;
     }
     let _ = std::fs::remove_file(&bak);
@@ -784,6 +828,15 @@ pub fn snapshot_checkpoints(
             }
             let branch = refname.strip_prefix("refs/heads/")?;
             if branch == "HEAD" || branch.starts_with("welcome/") || branch.starts_with("mlsgit/") {
+                return None;
+            }
+            // Never leak private unpushed local WIP branch names to `refs/mlsgit/epoch`!
+            // Only checkpoint `main`/`master` or local branches that already exist on `origin` (or when no origin exists).
+            let is_shared_branch = branch == "main"
+                || branch == "master"
+                || !crate::ops::has_origin(root)
+                || resolve_ref(root, &format!("refs/remotes/origin/{}", branch)).is_some();
+            if !is_shared_branch {
                 return None;
             }
             let raw = git::cat_file_commit(root, oid).ok()?;

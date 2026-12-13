@@ -415,6 +415,25 @@ pub(crate) fn pre_push_inner(
 
         // For new branches (`remote_sha == ZERO_SHA`), scan only commits not yet on origin (O(new), not O(history))
         // and skip pre-mlsgit commits in migrated repositories.
+        // Honest-server stale-epoch guard: fetch `refs/mlsgit/epoch` before pushing code commits and
+        // reject pushing stale-epoch commits if a newer epoch (e.g., member removal) exists on origin!
+        if auto_publish_epoch && super::has_origin(root) {
+            epoch_log::fetch_epoch_ref(root);
+            let paths = MlsGitPaths::new(root);
+            if paths.mls_sqlite().exists() && paths.identity_toml().exists() {
+                if let Ok(ctx) = filter::load_context(&paths) {
+                    let remote_ep = epoch_log::latest_epoch_number(root);
+                    if remote_ep > ctx.epoch {
+                        anyhow::bail!(
+                            "pre-push blocked: remote refs/mlsgit/epoch is at epoch {} (local is epoch {}); run `mlsgit sync` before pushing so new commits are not encrypted under a pre-removal epoch",
+                            remote_ep,
+                            ctx.epoch
+                        );
+                    }
+                }
+            }
+        }
+
         let mut shas: Vec<String> = if remote_sha == ZERO_SHA {
             git::git_run(root, &["rev-list", local_sha, "--not", "--remotes=origin"])?
                 .lines()

@@ -376,6 +376,10 @@ impl EpochRollbackGuard {
 
     fn commit(mut self) {
         self.committed = true;
+        // Overwrite `mls.sqlite.bak` with zeros before unlinking (complements PRAGMA secure_delete = ON).
+        if let Ok(meta) = std::fs::metadata(&self.bak_path) {
+            let _ = std::fs::write(&self.bak_path, vec![0u8; meta.len() as usize]);
+        }
         let _ = std::fs::remove_file(&self.bak_path);
         let _ = std::fs::remove_file(&self.id_bak_path);
         let _ = std::fs::remove_file(&self.oid_bak_path);

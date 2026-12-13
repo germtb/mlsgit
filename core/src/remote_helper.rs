@@ -299,6 +299,26 @@ fn handle_fetch(root: &Path, real_url: &str, specs: &[String]) -> anyhow::Result
                 }
             }
         }
+        // Verify ALL newly fetched commits (not just tip!) since the previous tracking ref!
+        let prev_tracking = remote_ref
+            .strip_prefix("refs/heads/")
+            .and_then(|b| epoch_log::resolve_ref(root, &format!("refs/remotes/origin/{}", b)));
+        if let Some(prev) = prev_tracking {
+            if let Ok(list) = git::git_run(root, &["rev-list", "--reverse", &format!("{}..{}", prev, stage_ref)]) {
+                for sha in list.lines().map(str::trim).filter(|s| !s.is_empty()) {
+                    if git::show_rev_blob(root, sha, ".mlsgit/config.toml").is_ok() {
+                        crate::ops::integrity::verify_revision(root, sha, false, false).map_err(|e| {
+                            anyhow::anyhow!(
+                                "git-remote-mlsgit blocked intermediate commit {} on '{}' BEFORE checkout/merge: {}",
+                                &sha[..8.min(sha.len())],
+                                remote_ref,
+                                e
+                            )
+                        })?;
+                    }
+                }
+            }
+        }
         crate::ops::integrity::verify_revision(root, stage_ref, false, false).map_err(|e| {
             anyhow::anyhow!(
                 "git-remote-mlsgit blocked fetch of '{}' BEFORE checkout/merge: {}",

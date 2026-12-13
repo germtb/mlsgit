@@ -438,7 +438,8 @@ fn attack_removed_member_forged_commit_rejected_by_roster() {
     std::fs::write(bob.join("from_evicted_bob.txt"), "rogue payload\n").unwrap();
     git(&bob, &["add", "from_evicted_bob.txt"]);
     git(&bob, &["commit", "-m", "commit by evicted bob"]);
-    git(&bob, &["push", "origin", "rogue-bob"]);
+    // Malicious evicted Bob bypasses his own local pre-push hook (which now catches stale epochs!).
+    git(&bob, &["push", "--no-verify", "origin", "rogue-bob"]);
 
     // Alice fetches rogue-bob and runs `mlsgit verify origin/rogue-bob` -> MUST REJECT (Bob not in roster!).
     git(&alice, &["fetch", "origin", "rogue-bob"]);

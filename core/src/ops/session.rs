@@ -38,6 +38,9 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
     }
 
     let genesis = identity.verify_against_config(&config)?;
+    if has_remote {
+        epoch_log::recover_crashed_epoch_backup_online(&paths, &storage_key, &group_id, genesis);
+    }
     let (provider, group, _, _) =
         epoch_log::sync_locked(&paths, &storage_key, &group_id, genesis, false)?;
     let after_epoch = group.epoch().as_u64();
@@ -53,7 +56,31 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
         && current_branch == main_branch
         && git::git_run(root, &["rev-parse", "--verify", &remote_main]).is_ok()
     {
-        super::integrity::verify_revision(root, &remote_main, false, false)?;
+        // Verify ALL new incoming commits in `HEAD..origin/<main>` (not just tip!) before merging.
+        let head = git::head_commit(root);
+        let range = if head.is_empty() {
+            remote_main.clone()
+        } else {
+            format!("{}..{}", head, remote_main)
+        };
+        let mut incoming: Vec<String> = git::git_run(root, &["rev-list", &range])
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        if incoming.is_empty() {
+            super::integrity::verify_revision(root, &remote_main, false, false)?;
+        } else {
+            incoming.reverse();
+            for sha in &incoming {
+                if git::show_rev_blob(root, sha, ".mlsgit/config.toml").is_ok() {
+                    super::integrity::verify_revision(root, sha, false, false)?;
+                }
+            }
+            super::integrity::verify_revision(root, &remote_main, false, false)?;
+        }
         git::git_run(root, &["merge", "--ff-only", &remote_main])?;
     }
     if !git::head_commit(root).is_empty() {
