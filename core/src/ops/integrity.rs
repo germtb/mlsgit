@@ -502,16 +502,17 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
 
 /// Single source of truth for verifying a range of commits across `pre_push`, `sync`,
 /// and `git-remote-mlsgit` (eliminates duplicate range loops & sibling bypass bugs!).
-/// - Rejects stripped-config `C_bridge` commits (only skips legitimate pre-`mlsgit init`
-///   ancestors that NEVER had `.mlsgit/config.toml`; when `require_init_ancestor` is true,
-///   also verifies the skipped commit is an ancestor of an initialized commit).
+/// - Rejects stripped-config `C_bridge` commits and orphan plaintext branches (only skips
+///   legitimate pre-`mlsgit init` ancestors that NEVER had `.mlsgit/config.toml`; when
+///   `pushed_tip` is `Some(tip)`, also verifies `sha != tip` and `tip` itself has `.mlsgit/config.toml`!).
 /// - Calls `verify_revision(root, sha, false, false)` on every mlsgit commit.
 /// - When `min_new_commit_epoch` is `Some(req_ep)`, rejects any brand-new commit not already
-///   on `origin/*` whose `CommitSeal.epoch < req_ep` (stale-epoch push guard!).
+///   on `origin/*` whose `CommitSeal.epoch < req_ep` OR whose added/modified content blobs
+///   (including merge commits via `-m`) have latest block epoch `< req_ep`.
 pub fn verify_commit_range(
     root: &Path,
     shas: &[String],
-    require_init_ancestor: bool,
+    pushed_tip: Option<&str>,
     min_new_commit_epoch: Option<u64>,
     label: &str,
 ) -> anyhow::Result<()> {
@@ -520,13 +521,13 @@ pub fn verify_commit_range(
         if git::show_rev_blob(root, sha, ".mlsgit/config.toml").is_err() {
             let ever_had = ever_had_mlsgit_config(root, sha);
             let allowed_pre_init = !ever_had
-                && (!require_init_ancestor
-                    || git::git_run(root, &["log", "-1", "--format=%H", "--", ".mlsgit/config.toml"])
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                        .is_some_and(|init_sha| {
-                            git::git_run(root, &["merge-base", "--is-ancestor", sha, init_sha.trim()]).is_ok()
-                        }));
+                && match pushed_tip {
+                    Some(tip) => {
+                        sha.as_str() != tip
+                            && git::show_rev_blob(root, tip, ".mlsgit/config.toml").is_ok()
+                    }
+                    None => true,
+                };
             if allowed_pre_init {
                 continue;
             }
@@ -559,12 +560,11 @@ pub fn verify_commit_range(
                         }
                     }
                 }
-                // 2A defense: even if a commit was rebased/amended after `mlsgit sync` (bumping `seal.epoch`),
-                // Git reuses old blob OIDs without re-running `clean`. Verify EVERY content file added or
-                // modified by this commit has its latest ciphertext block encrypted at epoch >= req_ep!
+                // 2A defense: even if a commit was rebased/amended/merged after `mlsgit sync` (bumping `seal.epoch`),
+                // Git reuses old blob OIDs without re-running `clean`. `-m` ensures merge commits are inspected too!
                 if let Ok(changed) = git::git_run(
                     root,
-                    &["diff-tree", "--no-commit-id", "--name-only", "-r", "--diff-filter=AM", "--root", sha],
+                    &["diff-tree", "-m", "--no-commit-id", "--name-only", "-r", "--diff-filter=AM", "--root", sha],
                 ) {
                     for fpath in changed.lines().map(str::trim).filter(|p| !p.is_empty() && git::is_content_file(p)) {
                         if let Ok(blob) = git::show_rev_blob(root, sha, fpath) {

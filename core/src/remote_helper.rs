@@ -303,7 +303,7 @@ fn handle_fetch(root: &Path, real_url: &str, specs: &[String]) -> anyhow::Result
             crate::ops::integrity::verify_commit_range(
                 root,
                 &shas,
-                false,
+                None,
                 None,
                 &format!("git-remote-mlsgit ({})", remote_ref),
             )?;

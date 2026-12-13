@@ -80,7 +80,7 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
         if incoming.is_empty() {
             super::integrity::verify_revision(root, &remote_main, false, false)?;
         } else {
-            super::integrity::verify_commit_range(root, &incoming, false, None, "sync")?;
+            super::integrity::verify_commit_range(root, &incoming, None, None, "sync")?;
             super::integrity::verify_revision(root, &remote_main, false, false)?;
         }
         let _ = &mut incoming;

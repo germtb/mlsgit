@@ -49,7 +49,7 @@ enum Commands {
         /// Require the envelope's context to match this exact domain
         #[arg(long)]
         context: Option<String>,
-        /// Accept historical pre-removal envelopes from members who have since been removed
+        /// Accept historical envelopes signed by a removed or rotated key at `env.epoch` (stateless — no anti-backdating; anchor in CommitSeal-signed commits if anti-backdating is required)
         #[arg(long)]
         allow_removed: bool,
         /// Output verified metadata and plaintext as JSON instead of raw plaintext bytes

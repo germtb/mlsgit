@@ -34,12 +34,25 @@ impl RepoConfig {
         Ok(B64.decode(&self.group_id)?)
     }
 
+    fn validate(self) -> anyhow::Result<Self> {
+        if self.cipher_suite != MLS_CIPHERSUITE_ID {
+            anyhow::bail!(
+                "unsupported MLS ciphersuite 0x{:04X} in .mlsgit/config.toml (expected 0x{:04X} X-Wing ML-KEM-768+X25519; re-initialize older 0x0001 repos)",
+                self.cipher_suite,
+                MLS_CIPHERSUITE_ID
+            );
+        }
+        Ok(self)
+    }
+
     pub fn read(path: &Path) -> anyhow::Result<Self> {
-        Ok(toml::from_str(&std::fs::read_to_string(path)?)?)
+        let cfg: Self = toml::from_str(&std::fs::read_to_string(path)?)?;
+        cfg.validate()
     }
 
     pub fn parse_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
-        Ok(toml::from_str(std::str::from_utf8(bytes)?)?)
+        let cfg: Self = toml::from_str(std::str::from_utf8(bytes)?)?;
+        cfg.validate()
     }
 
     pub fn write(&self, path: &Path) -> anyhow::Result<()> {

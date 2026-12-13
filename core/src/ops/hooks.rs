@@ -391,7 +391,7 @@ pub(crate) fn pre_push_inner(
         super::integrity::verify_commit_range(
             root,
             &shas,
-            true,
+            Some(local_sha),
             required_push_epoch,
             "pre-push",
         )?;

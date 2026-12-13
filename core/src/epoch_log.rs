@@ -913,32 +913,30 @@ fn snapshot_refs_ff(
 }
 
 /// Enforce that `candidate_oid` on `canonical_ref` (e.g. `"refs/heads/main"`) descends from
-/// the latest signed `EpochMeta.checkpoints[canonical_ref]` in the authenticated `refs/mlsgit/epoch`
-/// chain — protects fresh joiners, lagging members, and ALL checkpointed branches from host rollback!
+/// EVERY historical signed `EpochMeta.checkpoints[canonical_ref]` in the authenticated `refs/mlsgit/epoch`
+/// chain — prevents a lagging member's epoch advance from ever downgrading an earlier checkpoint!
 pub fn verify_ref_against_signed_checkpoints(
     root: &Path,
     chain: &[(String, EpochMeta)],
     canonical_ref: &str,
     candidate_oid: &str,
 ) -> anyhow::Result<()> {
-    let latest_chk = chain
-        .iter()
-        .rev()
-        .find_map(|(_, meta)| meta.checkpoints.get(canonical_ref).map(|oid| (meta.epoch, oid.as_str())));
-    let Some((chk_ep, chk_oid)) = latest_chk else {
-        return Ok(());
-    };
-    if chk_oid == candidate_oid {
-        return Ok(());
-    }
-    if git::git_run(root, &["merge-base", "--is-ancestor", chk_oid, candidate_oid]).is_err() {
-        anyhow::bail!(
-            "rollback blocked on '{}': candidate {} is NOT a descendant of signed epoch-{} checkpoint {}",
-            canonical_ref,
-            &candidate_oid[..8.min(candidate_oid.len())],
-            chk_ep,
-            &chk_oid[..8.min(chk_oid.len())]
-        );
+    for (_, meta) in chain {
+        let Some(chk_oid) = meta.checkpoints.get(canonical_ref).map(String::as_str) else {
+            continue;
+        };
+        if chk_oid == candidate_oid {
+            continue;
+        }
+        if git::git_run(root, &["merge-base", "--is-ancestor", chk_oid, candidate_oid]).is_err() {
+            anyhow::bail!(
+                "rollback blocked on '{}': candidate {} is NOT a descendant of signed epoch-{} checkpoint {}",
+                canonical_ref,
+                &candidate_oid[..8.min(candidate_oid.len())],
+                meta.epoch,
+                &chk_oid[..8.min(chk_oid.len())]
+            );
+        }
     }
     Ok(())
 }
