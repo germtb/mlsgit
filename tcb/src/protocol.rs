@@ -27,15 +27,20 @@ pub enum CommitAuth {
 }
 
 /// Pure CommitSeal authorization decision (single source of truth for `verify`, `audit`, and `log`).
+/// Enforces `author_in_seal_epoch_roster` so newly joined members cannot backdate commits to pre-join epochs!
 pub fn verify_commit_decision(
     seal_epoch: u64,
     live_epoch: u64,
+    author_in_seal_epoch_roster: bool,
     live_sig_ok: bool,
     hist_sig_ok: bool,
     is_ancestor_of_checkpoint: bool,
 ) -> Result<CommitAuth, u8> {
     if seal_epoch > live_epoch {
         return Err(1);
+    }
+    if !author_in_seal_epoch_roster {
+        return Err(3);
     }
     if live_sig_ok {
         return Ok(CommitAuth::ActiveLiveKey);

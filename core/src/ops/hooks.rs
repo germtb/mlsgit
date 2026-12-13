@@ -28,10 +28,20 @@ pub fn commit_msg(root: &Path, msg_file: &Path) -> anyhow::Result<()> {
         .collect::<Vec<_>>()
         .join("\n");
     let trimmed = cleaned.trim();
-    if trimmed.is_empty() || trimmed.starts_with(COMMIT_MSG_PREFIX) {
+    if trimmed.is_empty() {
         return Ok(());
     }
-    let envelope = super::session::box_message(root, COMMIT_MSG_CONTEXT, trimmed.as_bytes())?;
+    // §2E fix: if rebasing or cherry-picking an existing `mlsgit:box:` commit across authors or epochs,
+    // decrypt the original subject and re-box under the current committer & current epoch!
+    let plaintext_bytes = if let Some(existing_env) = trimmed.strip_prefix(COMMIT_MSG_PREFIX) {
+        match super::session::unbox_commit_message(root, existing_env.trim().as_bytes()) {
+            Ok(m) => m.raw_plaintext,
+            Err(_) => return Ok(()),
+        }
+    } else {
+        trimmed.as_bytes().to_vec()
+    };
+    let envelope = super::session::box_message(root, COMMIT_MSG_CONTEXT, &plaintext_bytes)?;
     std::fs::write(msg_file, format!("{}{}\n", COMMIT_MSG_PREFIX, envelope))?;
     Ok(())
 }
@@ -211,7 +221,7 @@ pub(crate) fn pre_push_inner(
             {
                 let changed = git::git_run(
                     root,
-                    &["diff-tree", "--no-commit-id", "--name-only", "-r", "--root", sha],
+                    &["diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--root", sha],
                 )?;
                 for path in changed.lines().map(str::trim).filter(|s| !s.is_empty()) {
                     let allowed = (path.starts_with(".mlsgit/pending/") && path.ends_with(".kp"))
@@ -293,7 +303,20 @@ pub(crate) fn pre_push_inner(
             .filter(|s| !s.is_empty())
         {
             if git::show_rev_blob(root, sha, ".mlsgit/config.toml").is_err() {
-                continue;
+                // §2C fix: ONLY skip legitimate pre-mlsgit migrated ancestors that NEVER had `.mlsgit/config.toml`
+                // and are ancestors of an initialized commit — reject orphan plaintext branches & stripped configs!
+                let ever_had = git::git_run(root, &["log", "-1", "--format=%H", sha, "--", ".mlsgit/config.toml"])
+                    .is_ok_and(|s| !s.trim().is_empty());
+                let is_pre_init_ancestor = !ever_had
+                    && git::show_rev_blob(root, local_sha, ".mlsgit/config.toml").is_ok()
+                    && sha != local_sha;
+                if is_pre_init_ancestor {
+                    continue;
+                }
+                anyhow::bail!(
+                    "pre-push blocked commit {}: missing .mlsgit/config.toml (possible strip or orphan plaintext branch)",
+                    &sha[..8.min(sha.len())]
+                );
             }
             super::integrity::verify_revision(root, sha, false, false).map_err(|e| {
                 anyhow::anyhow!(

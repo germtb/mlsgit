@@ -1211,11 +1211,12 @@ theorem bytes_eq_32_spec (a b : Array Std.U8 32#usize) :
     `mlsgit update`) is rejected unless `seal_epoch < live_epoch ∧ hist_sig_ok = true ∧ is_ancestor_of_checkpoint = true`. -/
 theorem verify_commit_decision_post_removal_and_pcs_unforgeability
     (seal_epoch live_epoch : Std.U64)
-    (live_sig_ok hist_sig_ok is_ancestor_of_checkpoint : Bool) :
+    (author_in_seal_epoch_roster live_sig_ok hist_sig_ok is_ancestor_of_checkpoint : Bool) :
     protocol.verify_commit_decision
-      seal_epoch live_epoch live_sig_ok hist_sig_ok is_ancestor_of_checkpoint ⦃ r =>
+      seal_epoch live_epoch author_in_seal_epoch_roster live_sig_ok hist_sig_ok is_ancestor_of_checkpoint ⦃ r =>
       (∀ auth, r = core.result.Result.Ok auth →
         seal_epoch.val ≤ live_epoch.val ∧
+        author_in_seal_epoch_roster = true ∧
         ((auth = protocol.CommitAuth.ActiveLiveKey ∧ live_sig_ok = true) ∨
          (auth = protocol.CommitAuth.CheckpointedHistoricalKey ∧
           seal_epoch.val < live_epoch.val ∧
@@ -1228,19 +1229,22 @@ theorem verify_commit_decision_post_removal_and_pcs_unforgeability
   · simp only [hgt, ↓reduceIte]; apply (WP.spec_ok _).mpr; simp
   · simp only [hgt, ↓reduceIte]
     have hle : seal_epoch.val ≤ live_epoch.val := by scalar_tac
-    cases live_sig_ok
-    · simp only [Bool.false_eq_true, ↓reduceIte]
-      by_cases hlt : seal_epoch < live_epoch
-      · simp only [hlt, ↓reduceIte]
-        have hltv : seal_epoch.val < live_epoch.val := by scalar_tac
-        cases hist_sig_ok
-        · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; simp
-        · simp only [↓reduceIte]
-          cases is_ancestor_of_checkpoint
+    cases author_in_seal_epoch_roster
+    · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; simp
+    · simp only [↓reduceIte]
+      cases live_sig_ok
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        by_cases hlt : seal_epoch < live_epoch
+        · simp only [hlt, ↓reduceIte]
+          have hltv : seal_epoch.val < live_epoch.val := by scalar_tac
+          cases hist_sig_ok
           · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; simp
-          · simp only [↓reduceIte]; apply (WP.spec_ok _).mpr; simp [hle, hltv]
-      · simp only [hlt, ↓reduceIte]; apply (WP.spec_ok _).mpr; simp
-    · simp only [↓reduceIte]; apply (WP.spec_ok _).mpr; simp [hle]
+          · simp only [↓reduceIte]
+            cases is_ancestor_of_checkpoint
+            · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; simp
+            · simp only [↓reduceIte]; apply (WP.spec_ok _).mpr; simp [hle, hltv]
+        · simp only [hlt, ↓reduceIte]; apply (WP.spec_ok _).mpr; simp
+      · simp only [↓reduceIte]; apply (WP.spec_ok _).mpr; simp [hle]
 
 private theorem usize_cast_u64_val (x : Std.Usize) :
     (UScalar.cast .U64 x).val = x.val := by

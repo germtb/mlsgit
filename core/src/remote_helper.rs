@@ -213,6 +213,9 @@ fn handle_fetch(root: &Path, real_url: &str, specs: &[String]) -> anyhow::Result
     }
 
     // 2. Verify every fetched code branch BEFORE Git updates remote-tracking refs or smudges files!
+    let main_ref = git::get_main_branch(root)
+        .ok()
+        .map(|m| format!("refs/heads/{}", m));
     for (remote_ref, stage_ref) in &staged_refs {
         if remote_ref.starts_with("refs/mlsgit/") || remote_ref.starts_with("refs/heads/welcome/") {
             continue;
@@ -222,6 +225,26 @@ fn handle_fetch(root: &Path, real_url: &str, specs: &[String]) -> anyhow::Result
                 "git-remote-mlsgit blocked fetch of '{}': missing .mlsgit/config.toml (possible strip/downgrade attack)",
                 remote_ref
             );
+        }
+        // §2B fix: enforce main rollback pins (`max_verified_epoch` + `last_verified_main_oid`) on staged main!
+        if main_ref.as_deref() == Some(remote_ref.as_str()) {
+            let staged_oid = epoch_log::resolve_ref(root, stage_ref).unwrap_or_default();
+            if !identity.last_verified_main_oid.is_empty() && staged_oid != identity.last_verified_main_oid {
+                if git::git_run(root, &["cat-file", "-e", &identity.last_verified_main_oid]).is_err()
+                    || git::git_run(
+                        root,
+                        &["merge-base", "--is-ancestor", &identity.last_verified_main_oid, &staged_oid],
+                    )
+                    .is_err()
+                {
+                    anyhow::bail!(
+                        "git-remote-mlsgit blocked rollback on '{}': staged {} is NOT a descendant of last verified main {}",
+                        remote_ref,
+                        &staged_oid[..8.min(staged_oid.len())],
+                        &identity.last_verified_main_oid[..8.min(identity.last_verified_main_oid.len())]
+                    );
+                }
+            }
         }
         crate::ops::integrity::verify_revision(root, stage_ref, false, false).map_err(|e| {
             anyhow::anyhow!(

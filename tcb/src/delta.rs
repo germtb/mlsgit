@@ -39,6 +39,7 @@ pub enum EditOp {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RecordWire {
     v: u32,
     kind: BlockKind,
@@ -257,7 +258,7 @@ fn decode_block(
     file_path: &str,
     expected_seq: u64,
     expected_prev: Option<&str>,
-) -> anyhow::Result<(BlockKind, Vec<u8>)> {
+) -> anyhow::Result<(BlockKind, u64, Vec<u8>)> {
     let wire = parse_wire(b64)?;
     if wire.path != file_path {
         anyhow::bail!(
@@ -293,7 +294,7 @@ fn decode_block(
         wire.seq,
         wire.prev.as_deref(),
     );
-    Ok((wire.kind, aead_decrypt(&key, &iv, &ct, &aad)?))
+    Ok((wire.kind, wire.epoch, aead_decrypt(&key, &iv, &ct, &aad)?))
 }
 
 /// Stateless structural ciphertext validation (no keys needed — for CI / server `audit`).
@@ -430,7 +431,7 @@ pub fn decrypt_chain(
         anyhow::bail!("empty ciphertext for '{}'", file_path);
     }
 
-    let (first_kind, first_plain) =
+    let (first_kind, first_epoch, first_plain) =
         decode_block(blocks[0], get_epoch_secret, group_id, file_path, 0, None)?;
 
     match first_kind {
@@ -442,9 +443,10 @@ pub fn decrypt_chain(
         BlockKind::Base => {
             std::str::from_utf8(&first_plain)?;
             let mut cur = first_plain;
+            let mut prev_epoch = first_epoch;
             for (i, block) in blocks.iter().enumerate().skip(1) {
                 let exp_prev = block_digest(blocks[i - 1]);
-                let (kind, delta_bytes) = decode_block(
+                let (kind, epoch, delta_bytes) = decode_block(
                     block,
                     get_epoch_secret,
                     group_id,
@@ -455,6 +457,16 @@ pub fn decrypt_chain(
                 if kind != BlockKind::Delta {
                     anyhow::bail!("expected delta at seq {} for '{}'", i, file_path);
                 }
+                if epoch < prev_epoch {
+                    anyhow::bail!(
+                        "non-monotonic delta epoch {} < {} at seq {} for '{}'",
+                        epoch,
+                        prev_epoch,
+                        i,
+                        file_path
+                    );
+                }
+                prev_epoch = epoch;
                 cur = apply_ops_json(&cur, &delta_bytes)?;
             }
             Ok(cur)

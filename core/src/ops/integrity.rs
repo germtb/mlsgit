@@ -142,9 +142,11 @@ pub(crate) fn verify_commit_seal_sig(
     .iter()
     .any(|cp| git::git_run(root, &["merge-base", "--is-ancestor", rev, cp]).is_ok());
 
+    let author_in_seal_epoch_roster = hist_member.is_some();
     match crate::protocol::verify_commit_decision(
         seal.epoch,
         live_epoch,
+        author_in_seal_epoch_roster,
         live_sig_ok,
         hist_sig_ok,
         is_ancestor_of_checkpoint,
@@ -154,6 +156,14 @@ pub(crate) fn verify_commit_seal_sig(
         }
         Ok(crate::protocol::CommitAuth::CheckpointedHistoricalKey) => {
             Ok(hist_member.map(|m| m.name.clone()).unwrap_or_default())
+        }
+        Err(3) => {
+            anyhow::bail!(
+                "commit {} author '{}' was NOT a member at claimed epoch {} (pre-join epoch backdating rejected)",
+                rev,
+                seal.author_id,
+                seal.epoch
+            );
         }
         Err(_) => {
             if seal.epoch < live_epoch && !is_ancestor_of_checkpoint && (live_member.is_none() || hist_sig_ok) {
@@ -272,33 +282,13 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
     let ctx = filter::load_context(&paths)?;
     let (root_hash, content_count) = inspect_tree(root, &parsed.tree, TreeValidation::Full(&ctx))?;
 
-    // Enforce encrypted commit messages (catches `git commit --no-verify -m "plaintext"`).
-    if let Some(msg_pos) = parsed.unsigned_payload.windows(2).position(|w| w == b"\n\n") {
-        let msg = std::str::from_utf8(&parsed.unsigned_payload[msg_pos + 2..])
-            .unwrap_or("")
-            .trim();
-        let is_git_auto_merge = !msg.contains('\n')
-            && (msg.starts_with("Merge branch '")
-                || msg.starts_with("Merge remote-tracking branch '")
-                || msg.starts_with("Merge pull request #")
-                || msg.starts_with("Merge tag '"));
-        if let Some(env) = msg.strip_prefix(super::hooks::COMMIT_MSG_PREFIX) {
-            super::session::validate_box_envelope_for_sender(
-                env.trim().as_bytes(),
-                &config.group_id,
-                Some(&identity.member_id),
-            )
-            .map_err(|e| {
-                anyhow::anyhow!("mlsgit blocked commit with invalid encrypted commit message: {}", e)
-            })?;
-        } else if !is_git_auto_merge
-            && !msg.starts_with(&format!("Revert \"{}", super::hooks::COMMIT_MSG_PREFIX))
-        {
-            anyhow::bail!(
-                "mlsgit blocked plaintext commit message (run `git commit` without `--no-verify` so the commit-msg hook encrypts it)"
-            );
-        }
-    }
+    // Enforce encrypted commit messages via single shared validator (closes `Revert` & non-merge `Merge` leaks!).
+    validate_commit_message(
+        &parsed.unsigned_payload,
+        &config.group_id,
+        Some(&identity.member_id),
+        parsed.parents.len() > 1,
+    )?;
 
     let storage_key = crate::keychain::resolve_storage_key(&identity)?;
     let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
@@ -372,32 +362,47 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
     let on_main = main_branch
         .as_deref()
         .is_some_and(|m| git::get_current_branch(root).ok().as_deref() == Some(m));
+    let is_remote_main = main_branch
+        .as_deref()
+        .is_some_and(|m| rev == format!("origin/{}", m));
+    let is_main_tip = (rev == "HEAD" && on_main) || is_remote_main;
 
-    if rev == "HEAD" && on_main {
+    if is_main_tip {
         if seal.epoch < identity.max_verified_epoch {
             anyhow::bail!(
-                "epoch rollback detected: HEAD is signed at epoch {}, local state already verified epoch {}",
+                "epoch rollback detected: {} is signed at epoch {}, local state already verified epoch {}",
+                rev,
                 seal.epoch,
                 identity.max_verified_epoch
             );
         }
-        // Bug C fix: block within-epoch rollback on `main` (require HEAD to be a descendant of last verified main OID).
+        // §2B fix: fail CLOSED if `last_verified_main_oid` is missing from object DB (fresh attach rollback)
+        // OR if `rev` is NOT a fast-forward descendant of `last_verified_main_oid`!
         if !identity.last_verified_main_oid.is_empty() {
-            let head_oid = git::head_commit(root);
-            if !head_oid.is_empty()
-                && head_oid != identity.last_verified_main_oid
-                && git::git_run(root, &["cat-file", "-e", &identity.last_verified_main_oid]).is_ok()
-                && git::git_run(
+            let rev_oid = git::git_run(root, &["rev-parse", "--verify", rev])
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            if !rev_oid.is_empty() && rev_oid != identity.last_verified_main_oid {
+                if git::git_run(root, &["cat-file", "-e", &identity.last_verified_main_oid]).is_err() {
+                    anyhow::bail!(
+                        "within-epoch rollback or history wipe detected on {}: previously verified main commit {} is missing from remote history!",
+                        rev,
+                        &identity.last_verified_main_oid[..8.min(identity.last_verified_main_oid.len())]
+                    );
+                }
+                if git::git_run(
                     root,
-                    &["merge-base", "--is-ancestor", &identity.last_verified_main_oid, &head_oid],
+                    &["merge-base", "--is-ancestor", &identity.last_verified_main_oid, &rev_oid],
                 )
                 .is_err()
-            {
-                anyhow::bail!(
-                    "within-epoch rollback detected on main: HEAD {} is NOT a descendant of last verified main commit {}",
-                    &head_oid[..8.min(head_oid.len())],
-                    &identity.last_verified_main_oid[..8.min(identity.last_verified_main_oid.len())]
-                );
+                {
+                    anyhow::bail!(
+                        "within-epoch rollback detected on {}: {} is NOT a descendant of last verified main commit {}",
+                        rev,
+                        &rev_oid[..8.min(rev_oid.len())],
+                        &identity.last_verified_main_oid[..8.min(identity.last_verified_main_oid.len())]
+                    );
+                }
             }
         }
     }
@@ -430,7 +435,12 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
         group.epoch().as_u64(),
         &live_roster,
     )?;
-    validate_commit_message(&parsed.unsigned_payload, &config.group_id, Some(&seal.author_id))?;
+    validate_commit_message(
+        &parsed.unsigned_payload,
+        &config.group_id,
+        Some(&seal.author_id),
+        parsed.parents.len() > 1,
+    )?;
 
     let (computed_root, content_count) =
         inspect_tree(root, &parsed.tree, TreeValidation::Full(&ctx))?;
@@ -483,42 +493,51 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
     Ok(())
 }
 
-/// Validate that a commit's message is a valid `mlsgit:box:` envelope (or single-line Git auto-merge subject).
+/// Validate that a commit's message is a valid `mlsgit:box:` envelope (with `context == COMMIT_MSG_CONTEXT`
+/// and no `prev` smuggling), a validated `Revert "mlsgit:box:..."`, or a real multi-parent Git auto-merge subject.
 fn validate_commit_message(
     unsigned_payload: &[u8],
     expected_group_id: &str,
     expected_sender_id: Option<&str>,
+    is_merge_commit: bool,
 ) -> anyhow::Result<()> {
     if let Some(msg_pos) = unsigned_payload.windows(2).position(|w| w == b"\n\n") {
         let msg = std::str::from_utf8(&unsigned_payload[msg_pos + 2..])
             .unwrap_or("")
             .trim();
-        let is_git_auto_merge = !msg.contains('\n')
+        let is_git_auto_merge = is_merge_commit
+            && !msg.contains('\n')
             && (msg.starts_with("Merge branch '")
                 || msg.starts_with("Merge remote-tracking branch '")
                 || msg.starts_with("Merge pull request #")
                 || msg.starts_with("Merge tag '"));
-        if let Some(env) = msg.strip_prefix(super::hooks::COMMIT_MSG_PREFIX) {
-            super::session::validate_box_envelope_for_sender(
-                env.trim().as_bytes(),
+        if let Some(env_raw) = msg.strip_prefix(super::hooks::COMMIT_MSG_PREFIX) {
+            let env = crate::box_env::validate_structure(
+                env_raw.trim().as_bytes(),
+                PROTOCOL_VERSION,
                 expected_group_id,
                 expected_sender_id,
             )
             .map_err(|e| {
                 anyhow::anyhow!("mlsgit blocked commit with invalid encrypted commit message: {}", e)
             })?;
+            if env.context != super::hooks::COMMIT_MSG_CONTEXT || env.prev.is_some() {
+                anyhow::bail!("mlsgit blocked commit message with invalid box context or prev field");
+            }
         } else if let Some(rest) = msg.strip_prefix(&format!("Revert \"{}", super::hooks::COMMIT_MSG_PREFIX)) {
-            // Bug D2 fix: strictly validate inner `box` envelope (on first line before closing `"`)
-            // and forbid arbitrary plaintext trailer!
             let (first_line, tail) = rest.split_once('\n').unwrap_or((rest, ""));
             let Some(inner_env) = first_line.trim_end().strip_suffix('"') else {
                 anyhow::bail!("mlsgit blocked malformed Revert commit message");
             };
-            super::session::validate_box_envelope_for_sender(
+            let env = crate::box_env::validate_structure(
                 inner_env.trim().as_bytes(),
+                PROTOCOL_VERSION,
                 expected_group_id,
                 None,
             )?;
+            if env.context != super::hooks::COMMIT_MSG_CONTEXT || env.prev.is_some() {
+                anyhow::bail!("mlsgit blocked Revert commit message with invalid box context or prev field");
+            }
             let tail_trim = tail.trim();
             let valid_tail = tail_trim.is_empty()
                 || tail_trim
@@ -665,8 +684,13 @@ pub fn audit_with_pins(
             )
             .map_err(|e| anyhow::anyhow!("audit failed on {}: {}", short, e))?;
         }
-        validate_commit_message(&parsed.unsigned_payload, &cfg.group_id, None)
-            .map_err(|e| anyhow::anyhow!("audit failed on {}: {}", short, e))?;
+        validate_commit_message(
+            &parsed.unsigned_payload,
+            &cfg.group_id,
+            Some(&seal.author_id),
+            parsed.parents.len() > 1,
+        )
+        .map_err(|e| anyhow::anyhow!("audit failed on {}: {}", short, e))?;
         let (computed_root, content_count) =
             inspect_tree(root, &parsed.tree, TreeValidation::Stateless)
                 .map_err(|e| anyhow::anyhow!("audit failed on {}: {}", short, e))?;

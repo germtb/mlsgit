@@ -225,7 +225,7 @@ def delta.MAX_RECONSTRUCTED_BYTES : RustM Std.Usize := do
   i * 1024#usize
 
 /-- [mlsgit_tcb::delta::apply_one_op]: loop body 0:
-    Source: 'tcb/src/delta.rs', lines 124:32-127:33 -/
+    Source: 'tcb/src/delta.rs', lines 125:32-128:33 -/
 @[rust_loop_body]
 def delta.apply_one_op_loop0.body
   (old_bytes : Slice Std.U8) («end» : Std.Usize) (out : alloc.vec.Vec Std.U8)
@@ -242,7 +242,7 @@ def delta.apply_one_op_loop0.body
   else ok (done out)
 
 /-- [mlsgit_tcb::delta::apply_one_op]: loop 0:
-    Source: 'tcb/src/delta.rs', lines 124:32-127:33 -/
+    Source: 'tcb/src/delta.rs', lines 125:32-128:33 -/
 @[rust_loop]
 def delta.apply_one_op_loop0
   (old_bytes : Slice Std.U8) (out : alloc.vec.Vec Std.U8) («end» : Std.Usize)
@@ -254,7 +254,7 @@ def delta.apply_one_op_loop0
     (out, k)
 
 /-- [mlsgit_tcb::delta::apply_one_op]: loop body 1:
-    Source: 'tcb/src/delta.rs', lines 156:24-159:25 -/
+    Source: 'tcb/src/delta.rs', lines 157:24-160:25 -/
 @[rust_loop_body]
 def delta.apply_one_op_loop1.body
   (bytes : Slice Std.U8) (out : alloc.vec.Vec Std.U8) (k : Std.Usize) :
@@ -271,7 +271,7 @@ def delta.apply_one_op_loop1.body
   else ok (done out)
 
 /-- [mlsgit_tcb::delta::apply_one_op]: loop 1:
-    Source: 'tcb/src/delta.rs', lines 156:24-159:25 -/
+    Source: 'tcb/src/delta.rs', lines 157:24-160:25 -/
 @[rust_loop]
 def delta.apply_one_op_loop1
   (out : alloc.vec.Vec Std.U8) (bytes : Slice Std.U8) (k : Std.Usize) :
@@ -282,7 +282,7 @@ def delta.apply_one_op_loop1
     (out, k)
 
 /-- [mlsgit_tcb::delta::apply_one_op]:
-    Source: 'tcb/src/delta.rs', lines 104:0-166:1 -/
+    Source: 'tcb/src/delta.rs', lines 105:0-167:1 -/
 def delta.apply_one_op
   (old_bytes : Slice Std.U8) (op : delta.EditOp) (out : alloc.vec.Vec Std.U8)
   (pos : Std.Usize) :
@@ -334,7 +334,7 @@ def delta.apply_one_op
         ok (0#u8, out1, pos)
 
 /-- [mlsgit_tcb::delta::apply_ops_bytes]: loop body 0:
-    Source: 'tcb/src/delta.rs', lines 180:4-183:5
+    Source: 'tcb/src/delta.rs', lines 181:4-184:5
     Visibility: public -/
 @[rust_loop_body]
 def delta.apply_ops_bytes_loop.body
@@ -357,7 +357,7 @@ def delta.apply_ops_bytes_loop.body
   else ok (done (out, pos, err_code))
 
 /-- [mlsgit_tcb::delta::apply_ops_bytes]: loop 0:
-    Source: 'tcb/src/delta.rs', lines 180:4-183:5
+    Source: 'tcb/src/delta.rs', lines 181:4-184:5
     Visibility: public -/
 @[rust_loop]
 def delta.apply_ops_bytes_loop
@@ -372,7 +372,7 @@ def delta.apply_ops_bytes_loop
     (out, pos, err_code, idx)
 
 /-- [mlsgit_tcb::delta::apply_ops_bytes]:
-    Source: 'tcb/src/delta.rs', lines 169:0-200:1
+    Source: 'tcb/src/delta.rs', lines 170:0-201:1
     Visibility: public -/
 def delta.apply_ops_bytes
   (old_bytes : Slice Std.U8) (ops : Slice delta.EditOp) :
@@ -449,33 +449,37 @@ def protocol.bytes_eq_32
   protocol.bytes_eq_32_loop a b 0#usize
 
 /-- [mlsgit_tcb::protocol::verify_commit_decision]:
-    Source: 'tcb/src/protocol.rs', lines 30:0-47:1
+    Source: 'tcb/src/protocol.rs', lines 31:0-52:1
     Visibility: public -/
 def protocol.verify_commit_decision
-  (seal_epoch : Std.U64) (live_epoch : Std.U64) (live_sig_ok : Bool)
+  (seal_epoch : Std.U64) (live_epoch : Std.U64)
+  (author_in_seal_epoch_roster : Bool) (live_sig_ok : Bool)
   (hist_sig_ok : Bool) (is_ancestor_of_checkpoint : Bool) :
   RustM (core.result.Result protocol.CommitAuth Std.U8)
   := do
   if seal_epoch > live_epoch
   then ok (core.result.Result.Err 1#u8)
   else
-    if live_sig_ok
-    then ok (core.result.Result.Ok protocol.CommitAuth.ActiveLiveKey)
-    else
-      if seal_epoch < live_epoch
-      then
-        if hist_sig_ok
+    if author_in_seal_epoch_roster
+    then
+      if live_sig_ok
+      then ok (core.result.Result.Ok protocol.CommitAuth.ActiveLiveKey)
+      else
+        if seal_epoch < live_epoch
         then
-          if is_ancestor_of_checkpoint
+          if hist_sig_ok
           then
-            ok (core.result.Result.Ok
-              protocol.CommitAuth.CheckpointedHistoricalKey)
+            if is_ancestor_of_checkpoint
+            then
+              ok (core.result.Result.Ok
+                protocol.CommitAuth.CheckpointedHistoricalKey)
+            else ok (core.result.Result.Err 2#u8)
           else ok (core.result.Result.Err 2#u8)
         else ok (core.result.Result.Err 2#u8)
-      else ok (core.result.Result.Err 2#u8)
+    else ok (core.result.Result.Err 3#u8)
 
 /-- [mlsgit_tcb::protocol::verify_epoch_chain_decision]: loop body 0:
-    Source: 'tcb/src/protocol.rs', lines 79:4-115:1
+    Source: 'tcb/src/protocol.rs', lines 84:4-120:1
     Visibility: public -/
 @[rust_loop_body]
 def protocol.verify_epoch_chain_decision_loop.body
@@ -567,7 +571,7 @@ def protocol.verify_epoch_chain_decision_loop.body
     ok (done (core.result.Result.Ok i3))
 
 /-- [mlsgit_tcb::protocol::verify_epoch_chain_decision]: loop 0:
-    Source: 'tcb/src/protocol.rs', lines 79:4-115:1
+    Source: 'tcb/src/protocol.rs', lines 84:4-120:1
     Visibility: public -/
 @[rust_loop]
 def protocol.verify_epoch_chain_decision_loop
@@ -581,7 +585,7 @@ def protocol.verify_epoch_chain_decision_loop
     i
 
 /-- [mlsgit_tcb::protocol::verify_epoch_chain_decision]:
-    Source: 'tcb/src/protocol.rs', lines 70:0-115:1
+    Source: 'tcb/src/protocol.rs', lines 75:0-120:1
     Visibility: public -/
 def protocol.verify_epoch_chain_decision
   (steps : Slice protocol.EpochStepData) (require_genesis_pin : Bool)
@@ -596,7 +600,7 @@ def protocol.verify_epoch_chain_decision
       pinned_genesis_hash 0#usize
 
 /-- [mlsgit_tcb::protocol::verify_collab_checkpoint_decision]: loop body 0:
-    Source: 'tcb/src/protocol.rs', lines 134:4-148:1
+    Source: 'tcb/src/protocol.rs', lines 139:4-153:1
     Visibility: public -/
 @[rust_loop_body]
 def protocol.verify_collab_checkpoint_decision_loop.body
@@ -625,7 +629,7 @@ def protocol.verify_collab_checkpoint_decision_loop.body
   else ok (done (core.result.Result.Err 5#u8))
 
 /-- [mlsgit_tcb::protocol::verify_collab_checkpoint_decision]: loop 0:
-    Source: 'tcb/src/protocol.rs', lines 134:4-148:1
+    Source: 'tcb/src/protocol.rs', lines 139:4-153:1
     Visibility: public -/
 @[rust_loop]
 def protocol.verify_collab_checkpoint_decision_loop
@@ -639,7 +643,7 @@ def protocol.verify_collab_checkpoint_decision_loop
     i
 
 /-- [mlsgit_tcb::protocol::verify_collab_checkpoint_decision]:
-    Source: 'tcb/src/protocol.rs', lines 129:0-148:1
+    Source: 'tcb/src/protocol.rs', lines 134:0-153:1
     Visibility: public -/
 @[reducible]
 def protocol.verify_collab_checkpoint_decision
@@ -649,7 +653,7 @@ def protocol.verify_collab_checkpoint_decision
   protocol.verify_collab_checkpoint_decision_loop env_epoch steps 0#usize
 
 /-- [mlsgit_tcb::protocol::verify_unbox_decision]:
-    Source: 'tcb/src/protocol.rs', lines 162:0-191:1
+    Source: 'tcb/src/protocol.rs', lines 167:0-196:1
     Visibility: public -/
 def protocol.verify_unbox_decision
   (env_epoch : Std.U64) (live_epoch : Std.U64) (has_evicted_at : Bool)
@@ -704,7 +708,7 @@ def protocol.verify_unbox_decision
       else ok (core.result.Result.Err 3#u8)
 
 /-- [mlsgit_tcb::protocol::unwrap_ladder_decision]: loop body 0:
-    Source: 'tcb/src/protocol.rs', lines 210:4-220:5
+    Source: 'tcb/src/protocol.rs', lines 215:4-225:5
     Visibility: public -/
 @[rust_loop_body]
 def protocol.unwrap_ladder_decision_loop.body
@@ -740,7 +744,7 @@ def protocol.unwrap_ladder_decision_loop.body
   else ok (done accepted)
 
 /-- [mlsgit_tcb::protocol::unwrap_ladder_decision]: loop 0:
-    Source: 'tcb/src/protocol.rs', lines 210:4-220:5
+    Source: 'tcb/src/protocol.rs', lines 215:4-225:5
     Visibility: public -/
 @[rust_loop]
 def protocol.unwrap_ladder_decision_loop
@@ -753,7 +757,7 @@ def protocol.unwrap_ladder_decision_loop
     accepted
 
 /-- [mlsgit_tcb::protocol::unwrap_ladder_decision]:
-    Source: 'tcb/src/protocol.rs', lines 208:0-222:1
+    Source: 'tcb/src/protocol.rs', lines 213:0-227:1
     Visibility: public -/
 @[reducible]
 def protocol.unwrap_ladder_decision
@@ -761,7 +765,7 @@ def protocol.unwrap_ladder_decision
   protocol.unwrap_ladder_decision_loop rungs 0#usize
 
 /-- [mlsgit_tcb::protocol::verify_join_decision]:
-    Source: 'tcb/src/protocol.rs', lines 226:0-248:1
+    Source: 'tcb/src/protocol.rs', lines 231:0-253:1
     Visibility: public -/
 def protocol.verify_join_decision
   (welcomed_epoch : Std.U64) (group_epoch : Std.U64)

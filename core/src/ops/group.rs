@@ -380,25 +380,35 @@ fn join_phase2(
     epoch_log::save_archive_secrets(paths, &storage_key, &config_gid, &full_archive);
 
     let epoch = group.epoch().as_u64();
+    let member_count = mls::roster(&group)?.len();
+    let main_branch = git::get_main_branch(root)?;
+    let remote_main = format!("origin/{}", main_branch);
+
+    // §2D fix: write identity & verify `origin/<main>` BEFORE fast-forwarding or smudging plaintext to disk!
     identity.group_id = config.group_id.clone();
     identity.genesis_oid = config.genesis_oid;
     identity.write(&paths.identity_toml())?;
     paths.pin_local_group_id(&config.group_id)?;
-
-    let main_branch = git::get_main_branch(root)?;
-    if git::get_current_branch(root)? != main_branch {
-        git::git_run(root, &["checkout", &main_branch])?;
-    }
-    if super::has_origin(root) {
-        let remote_main = format!("origin/{}", main_branch);
-        if git::git_run(root, &["rev-parse", "--verify", &remote_main]).is_ok() {
-            git::git_run(root, &["merge", "--ff-only", &remote_main])?;
-        }
-    }
+    drop(group);
+    drop(provider);
 
     let binary = git::resolve_binary()?;
     git::install_git_config(root, &binary)?;
     git::install_hooks(root, &binary)?;
+
+    if super::has_origin(root)
+        && git::git_run(root, &["rev-parse", "--verify", &remote_main]).is_ok()
+    {
+        super::integrity::verify_revision(root, &remote_main, false, false)?;
+    }
+    if git::get_current_branch(root)? != main_branch {
+        git::git_run(root, &["checkout", &main_branch])?;
+    }
+    if super::has_origin(root)
+        && git::git_run(root, &["rev-parse", "--verify", &remote_main]).is_ok()
+    {
+        git::git_run(root, &["merge", "--ff-only", &remote_main])?;
+    }
 
     let _ = git::git_run(root, &["branch", "-D", &welcome_branch]);
     if super::has_origin(root) {
@@ -411,7 +421,7 @@ fn join_phase2(
     println!("Successfully joined group!");
     println!("  Member ID: {}", member_id);
     println!("  Epoch:     {}", epoch);
-    println!("  Members:   {}", mls::roster(&group)?.len());
+    println!("  Members:   {}", member_count);
     Ok(())
 }
 

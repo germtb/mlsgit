@@ -326,22 +326,28 @@ fn secrets_cache_aad(group_id: &[u8]) -> Vec<u8> {
     aad
 }
 
+fn derive_secrets_cache_key(sk: &StorageKey, group_id: &[u8]) -> [u8; 32] {
+    let hk = hkdf::Hkdf::<sha2::Sha256>::new(Some(b"mlsgit-secrets-cache-kdf-v1"), &sk[..]);
+    let mut out = [0u8; 32];
+    hk.expand(group_id, &mut out).expect("32-byte HKDF output");
+    out
+}
+
 fn load_local_secrets(paths: &MlsGitPaths, sk: &StorageKey, gid: &[u8]) -> BTreeMap<u64, Vec<u8>> {
     let Ok(raw) = std::fs::read(paths.secrets_cache()) else { return BTreeMap::new() };
     if raw.len() < NONCE_SIZE + 16 { return BTreeMap::new(); }
     let (nonce, ct) = raw.split_at(NONCE_SIZE);
-    aead_decrypt(sk, nonce, ct, &secrets_cache_aad(gid))
+    let key = derive_secrets_cache_key(sk, gid);
+    aead_decrypt(&key, nonce, ct, &secrets_cache_aad(gid))
         .ok()
         .and_then(|pt| serde_json::from_slice(&pt).ok())
         .unwrap_or_default()
 }
 
 fn write_local_secrets(paths: &MlsGitPaths, sk: &StorageKey, gid: &[u8], map: &BTreeMap<u64, Vec<u8>>) {
-    let (Ok(pt), Ok((nonce, ct))) = (
-        serde_json::to_vec(map),
-        serde_json::to_vec(map).and_then(|p| aead_encrypt(sk, &p, &secrets_cache_aad(gid)).map_err(|_| serde_json::Error::io(std::io::Error::other("aead")))),
-    ) else { return };
-    let _ = pt;
+    let key = derive_secrets_cache_key(sk, gid);
+    let Ok(pt) = serde_json::to_vec(map) else { return };
+    let Ok((nonce, ct)) = aead_encrypt(&key, &pt, &secrets_cache_aad(gid)) else { return };
     let mut out = Vec::with_capacity(nonce.len() + ct.len());
     out.extend_from_slice(&nonce);
     out.extend_from_slice(&ct);
@@ -645,9 +651,9 @@ fn snapshot_refs_ff(
     map
 }
 
-/// Unified ref checkpoint snapshotter (Layer 2 — knows ZERO about `box` or `events.jsonl`!):
-/// Records canonical `refs/heads/<branch>` tips (Ed25519 CommitSeal-verified) AND `refs/mlsgit/collab/<id>` tips
-/// into a single `EpochMeta.checkpoints: BTreeMap<canonical_ref, oid>` map.
+/// Unified ref checkpoint snapshotter (Layer 2 — §2A defense!):
+/// Snapshots ONLY locally present `refs/heads/*` (never blind-harvesting arbitrary untrusted remote
+/// `origin/*` branches the caller never reviewed!) and verified `refs/mlsgit/collab/*` tips.
 pub fn snapshot_checkpoints(
     root: &Path,
     group_id: &[u8],
@@ -661,7 +667,6 @@ pub fn snapshot_checkpoints(
         &[
             "refs/remotes/origin/mlsgit/collab/",
             "refs/mlsgit/collab/",
-            "refs/remotes/origin/",
             "refs/heads/",
         ],
         |refname, oid| {
@@ -669,11 +674,15 @@ pub fn snapshot_checkpoints(
                 .strip_prefix("refs/remotes/origin/mlsgit/collab/")
                 .or_else(|| refname.strip_prefix("refs/mlsgit/collab/"))
             {
+                // Verify every line in `events.jsonl` is a valid `BoxEnvelope` for this group.
+                let blob = git::show_rev_blob(root, oid, "events.jsonl").ok()?;
+                let text = std::str::from_utf8(&blob).ok()?;
+                for line in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
+                    crate::box_env::validate_structure(line.as_bytes(), PROTOCOL_VERSION, &expected_gid, None).ok()?;
+                }
                 return Some(format!("refs/mlsgit/collab/{}", sub));
             }
-            let branch = refname
-                .strip_prefix("refs/remotes/origin/")
-                .or_else(|| refname.strip_prefix("refs/heads/"))?;
+            let branch = refname.strip_prefix("refs/heads/")?;
             if branch == "HEAD" || branch.starts_with("welcome/") || branch.starts_with("mlsgit/") {
                 return None;
             }
@@ -702,7 +711,8 @@ pub fn snapshot_checkpoints(
     )
 }
 
-/// Return all signed `refs/heads/*` checkpoint OIDs recorded when `(author_id, retired_sig_key)` was removed/rotated.
+/// Return all signed `refs/heads/*` checkpoint OIDs recorded at the EXACT FIRST epoch where
+/// `(author_id, retired_sig_key)` left the live roster (fail-closed — NEVER skips an empty epoch!).
 pub fn checkpoints_for_retired_key(
     chain: &[(String, EpochMeta)],
     target_epoch: u64,
@@ -724,14 +734,11 @@ pub fn checkpoints_for_retired_key(
             r.member_id == author_id && retired_sig_key.is_none_or(|k| r.signature_key.as_slice() == k)
         });
         if !still_same_key {
-            let cps = collect(meta);
-            if !cps.is_empty() { return cps; }
+            // Fail closed: return strictly this retirement epoch's checkpoints (even if empty!).
+            return collect(meta);
         }
     }
-    chain
-        .iter()
-        .find_map(|(_, m)| (m.epoch > target_epoch).then(|| collect(m)).filter(|v| !v.is_empty()))
-        .unwrap_or_default()
+    Vec::new()
 }
 
 /// Generic Layer 2 lookup: for every epoch on `refs/mlsgit/epoch`, return `(epoch, key_still_live, checkpoint_oid)`

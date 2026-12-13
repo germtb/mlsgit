@@ -43,7 +43,7 @@ inductive protocol.CommitAuth where
 | CheckpointedHistoricalKey : protocol.CommitAuth
 
 /-- [mlsgit_tcb::protocol::EpochStepData]
-    Source: 'tcb/src/protocol.rs', lines 53:0-67:1
+    Source: 'tcb/src/protocol.rs', lines 58:0-72:1
     Visibility: public -/
 structure protocol.EpochStepData where
   epoch : Std.U64
@@ -61,7 +61,7 @@ structure protocol.EpochStepData where
   tree_whitelist_ok : Bool
 
 /-- [mlsgit_tcb::protocol::CollabCheckpointStep]
-    Source: 'tcb/src/protocol.rs', lines 120:0-125:1
+    Source: 'tcb/src/protocol.rs', lines 125:0-130:1
     Visibility: public -/
 structure protocol.CollabCheckpointStep where
   epoch : Std.U64
@@ -70,7 +70,7 @@ structure protocol.CollabCheckpointStep where
   envelope_in_checkpoint : Bool
 
 /-- [mlsgit_tcb::protocol::UnboxAuth]
-    Source: 'tcb/src/protocol.rs', lines 152:0-158:1
+    Source: 'tcb/src/protocol.rs', lines 157:0-163:1
     Visibility: public -/
 @[discriminant isize]
 inductive protocol.UnboxAuth where
@@ -78,7 +78,7 @@ inductive protocol.UnboxAuth where
 | HistoricalRetiredKey : protocol.UnboxAuth
 
 /-- [mlsgit_tcb::protocol::LadderRungData]
-    Source: 'tcb/src/protocol.rs', lines 197:0-204:1
+    Source: 'tcb/src/protocol.rs', lines 202:0-209:1
     Visibility: public -/
 structure protocol.LadderRungData where
   decrypt_ok : Bool

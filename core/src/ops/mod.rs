@@ -121,17 +121,12 @@ where
     let genesis = identity.verify_against_config(&config)?;
     let storage_key = crate::keychain::resolve_storage_key(&identity)?;
 
-    // Fetch remote branches and `refs/mlsgit/collab/*` (NOT `refs/mlsgit/epoch`, preserving strict CAS
-    // rollback on concurrent control-plane advances!) so `main_checkpoint` and `collab_checkpoints` are fresh.
+    // Fetch only `refs/mlsgit/collab/*` (NOT untrusted remote `refs/heads/*` branches, preventing §2A
+    // untrusted branch harvesting, and NOT `refs/mlsgit/epoch`, preserving strict CAS rollback!).
     if has_origin(root) {
         let _ = git::git_run(
             root,
-            &[
-                "fetch",
-                "origin",
-                "refs/heads/*:refs/remotes/origin/*",
-                "refs/mlsgit/collab/*:refs/remotes/origin/mlsgit/collab/*",
-            ],
+            &["fetch", "origin", "refs/mlsgit/collab/*:refs/remotes/origin/mlsgit/collab/*"],
         );
     }
 
