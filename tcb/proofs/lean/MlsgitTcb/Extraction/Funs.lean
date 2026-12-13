@@ -218,12 +218,12 @@ def aead.write_len_prefixed
   aead.write_len_prefixed_loop buf4 data n 0#usize
 
 /-- [mlsgit_tcb::box_env::BOX_MIN_BUCKET]
-    Source: 'tcb/src/box_env.rs', lines 15:0-15:34 -/
+    Source: 'tcb/src/box_env.rs', lines 18:0-18:34 -/
 @[global_simps, irreducible]
 def box_env.BOX_MIN_BUCKET : Std.Usize := 256#usize
 
 /-- [mlsgit_tcb::box_env::pad_plaintext_bytes]: loop body 1:
-    Source: 'tcb/src/box_env.rs', lines 57:4-60:5
+    Source: 'tcb/src/box_env.rs', lines 60:4-63:5
     Visibility: public -/
 @[rust_loop_body]
 def box_env.pad_plaintext_bytes_loop0_loop0.body
@@ -241,7 +241,7 @@ def box_env.pad_plaintext_bytes_loop0_loop0.body
   else ok (done out)
 
 /-- [mlsgit_tcb::box_env::pad_plaintext_bytes]: loop 1:
-    Source: 'tcb/src/box_env.rs', lines 57:4-60:5
+    Source: 'tcb/src/box_env.rs', lines 60:4-63:5
     Visibility: public -/
 @[rust_loop]
 def box_env.pad_plaintext_bytes_loop0_loop0
@@ -255,7 +255,7 @@ def box_env.pad_plaintext_bytes_loop0_loop0
     (out, i)
 
 /-- [mlsgit_tcb::box_env::pad_plaintext_bytes]: loop body 2:
-    Source: 'tcb/src/box_env.rs', lines 62:4-65:5
+    Source: 'tcb/src/box_env.rs', lines 65:4-68:5
     Visibility: public -/
 @[rust_loop_body]
 def box_env.pad_plaintext_bytes_loop0_loop1.body
@@ -271,7 +271,7 @@ def box_env.pad_plaintext_bytes_loop0_loop1.body
   else ok (done out)
 
 /-- [mlsgit_tcb::box_env::pad_plaintext_bytes]: loop 2:
-    Source: 'tcb/src/box_env.rs', lines 62:4-65:5
+    Source: 'tcb/src/box_env.rs', lines 65:4-68:5
     Visibility: public -/
 @[rust_loop]
 def box_env.pad_plaintext_bytes_loop0_loop1
@@ -284,7 +284,7 @@ def box_env.pad_plaintext_bytes_loop0_loop1
     (out, pad_i)
 
 /-- [mlsgit_tcb::box_env::pad_plaintext_bytes]: loop body 0:
-    Source: 'tcb/src/box_env.rs', lines 45:4-67:1
+    Source: 'tcb/src/box_env.rs', lines 48:4-70:1
     Visibility: public -/
 @[rust_loop_body]
 def box_env.pad_plaintext_bytes_loop0.body
@@ -323,7 +323,7 @@ def box_env.pad_plaintext_bytes_loop0.body
     ok (done (core.result.Result.Ok out6))
 
 /-- [mlsgit_tcb::box_env::pad_plaintext_bytes]: loop 0:
-    Source: 'tcb/src/box_env.rs', lines 45:4-67:1
+    Source: 'tcb/src/box_env.rs', lines 48:4-70:1
     Visibility: public -/
 @[rust_loop]
 def box_env.pad_plaintext_bytes_loop0
@@ -337,7 +337,7 @@ def box_env.pad_plaintext_bytes_loop0
     bucket
 
 /-- [mlsgit_tcb::box_env::pad_plaintext_bytes]:
-    Source: 'tcb/src/box_env.rs', lines 35:0-67:1
+    Source: 'tcb/src/box_env.rs', lines 38:0-70:1
     Visibility: public -/
 def box_env.pad_plaintext_bytes
   (plaintext : Slice Std.U8) :
@@ -357,7 +357,7 @@ def box_env.pad_plaintext_bytes
         box_env.BOX_MIN_BUCKET
 
 /-- [mlsgit_tcb::box_env::unpad_plaintext_bytes]: loop body 1:
-    Source: 'tcb/src/box_env.rs', lines 90:4-93:5
+    Source: 'tcb/src/box_env.rs', lines 93:4-96:5
     Visibility: public -/
 @[rust_loop_body]
 def box_env.unpad_plaintext_bytes_loop0_loop0.body
@@ -375,7 +375,7 @@ def box_env.unpad_plaintext_bytes_loop0_loop0.body
   else ok (done out)
 
 /-- [mlsgit_tcb::box_env::unpad_plaintext_bytes]: loop 1:
-    Source: 'tcb/src/box_env.rs', lines 90:4-93:5
+    Source: 'tcb/src/box_env.rs', lines 93:4-96:5
     Visibility: public -/
 @[rust_loop]
 def box_env.unpad_plaintext_bytes_loop0_loop0
@@ -389,7 +389,7 @@ def box_env.unpad_plaintext_bytes_loop0_loop0
     (out, i)
 
 /-- [mlsgit_tcb::box_env::unpad_plaintext_bytes]: loop body 0:
-    Source: 'tcb/src/box_env.rs', lines 82:4-95:1
+    Source: 'tcb/src/box_env.rs', lines 85:4-98:1
     Visibility: public -/
 @[rust_loop_body]
 def box_env.unpad_plaintext_bytes_loop0.body
@@ -412,7 +412,7 @@ def box_env.unpad_plaintext_bytes_loop0.body
     ok (done (core.result.Result.Ok out1))
 
 /-- [mlsgit_tcb::box_env::unpad_plaintext_bytes]: loop 0:
-    Source: 'tcb/src/box_env.rs', lines 82:4-95:1
+    Source: 'tcb/src/box_env.rs', lines 85:4-98:1
     Visibility: public -/
 @[rust_loop]
 def box_env.unpad_plaintext_bytes_loop0
@@ -424,7 +424,7 @@ def box_env.unpad_plaintext_bytes_loop0
     k
 
 /-- [mlsgit_tcb::box_env::unpad_plaintext_bytes]:
-    Source: 'tcb/src/box_env.rs', lines 70:0-95:1
+    Source: 'tcb/src/box_env.rs', lines 73:0-98:1
     Visibility: public -/
 def box_env.unpad_plaintext_bytes
   (padded : Slice Std.U8) :
@@ -457,7 +457,7 @@ def box_env.unpad_plaintext_bytes
       box_env.unpad_plaintext_bytes_loop0 padded «end» «end»
 
 /-- [mlsgit_tcb::box_env::box_aad_bytes]:
-    Source: 'tcb/src/box_env.rs', lines 111:0-154:1
+    Source: 'tcb/src/box_env.rs', lines 114:0-157:1
     Visibility: public -/
 def box_env.box_aad_bytes
   (group_id : Slice Std.U8) (epoch : Std.U64) (context : Slice Std.U8)

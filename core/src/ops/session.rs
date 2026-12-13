@@ -56,34 +56,33 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
         && current_branch == main_branch
         && git::git_run(root, &["rev-parse", "--verify", &remote_main]).is_ok()
     {
+        let canonical_main = format!("refs/heads/{}", main_branch);
         if let Ok(remote_main_oid) = git::git_run(root, &["rev-parse", "--verify", &remote_main]) {
             super::integrity::verify_branch_against_checkpoints(
                 root,
-                &format!("refs/heads/{}", main_branch),
+                &canonical_main,
                 remote_main_oid.trim(),
             )?;
         }
-        // Verify ALL new incoming commits in `HEAD..origin/<main>` via unified `verify_commit_range`.
+        // Verify ALL new incoming commits in `HEAD..origin/<main>` via unified `verify_commit_range` (fail closed!).
         let head = git::head_commit(root);
         let range = if head.is_empty() {
             remote_main.clone()
         } else {
             format!("{}..{}", head, remote_main)
         };
-        let mut incoming: Vec<String> = git::git_run(root, &["rev-list", "--reverse", &range])
-            .unwrap_or_default()
+        let incoming: Vec<String> = git::git_run(root, &["rev-list", "--reverse", &range])?
             .lines()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .collect();
         if incoming.is_empty() {
-            super::integrity::verify_revision(root, &remote_main, false, false)?;
+            super::integrity::verify_revision_for_ref(root, &remote_main, Some(&canonical_main), false, false)?;
         } else {
-            super::integrity::verify_commit_range(root, &incoming, None, None, "sync")?;
-            super::integrity::verify_revision(root, &remote_main, false, false)?;
+            super::integrity::verify_commit_range(root, &incoming, None, Some(&canonical_main), None, "sync")?;
+            super::integrity::verify_revision_for_ref(root, &remote_main, Some(&canonical_main), false, false)?;
         }
-        let _ = &mut incoming;
         git::git_run(root, &["merge", "--ff-only", &remote_main])?;
     }
     if !git::head_commit(root).is_empty() {

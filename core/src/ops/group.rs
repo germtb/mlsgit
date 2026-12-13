@@ -409,14 +409,15 @@ fn join_phase2(
     if super::has_origin(root)
         && git::git_run(root, &["rev-parse", "--verify", &remote_main]).is_ok()
     {
+        let canonical_main = format!("refs/heads/{}", main_branch);
         if let Ok(remote_main_oid) = git::git_run(root, &["rev-parse", "--verify", &remote_main]) {
             super::integrity::verify_branch_against_checkpoints(
                 root,
-                &format!("refs/heads/{}", main_branch),
+                &canonical_main,
                 remote_main_oid.trim(),
             )?;
         }
-        super::integrity::verify_revision(root, &remote_main, false, false)?;
+        super::integrity::verify_revision_for_ref(root, &remote_main, Some(&canonical_main), false, false)?;
     }
     if git::get_current_branch(root)? != main_branch {
         git::git_run(root, &["checkout", &main_branch])?;

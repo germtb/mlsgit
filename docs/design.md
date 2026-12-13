@@ -6,7 +6,7 @@ End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://epri
 
 1. **Dynamic group key lifecycle (`sgit` §6 open problem):** Replaces `sgit`'s static owner-managed ACL (`f_acs`) with post-quantum hybrid RFC 9420 MLS (`0x004D` X-Wing `ML-KEM-768 + X25519`) — dynamic member add/remove, post-removal future-epoch confidentiality, and dual-key post-compromise security (PCS) via leaf key updates.
 2. **Zero external infrastructure (Git as Delivery Service):** MLS `KeyPackage`s, `Welcome`s, and `Commit`s travel as ordinary files/branches over standard `git push`/`git pull`.
-3. **Silent & agent-proof Git integration:** Standard `git` commands (`add`, `commit`, `commit --no-verify`, `diff`, `pull`, `merge`, `rebase`, `cherry-pick`, `push`) work natively while `gpg.program` and `pre-push` airlocks prevent plaintext leaks.
+3. **Silent & agent-proof Git integration:** Standard `git` commands (`add`, `commit`, `commit --no-verify`, `diff`, `pull`, `merge`, `rebase`, `cherry-pick`, `push`) work natively while `gpg.program`, `pre-push`, and `git-remote-mlsgit` prevent plaintext **file** leaks (commit-message encryption is automatic via CLI Layer-5 `commit-msg` hook).
 
 **Four-layer decoupled protocol (+ Layer 5 clients/CLI):**
 1. **Layer 1 — Group Key Agreement (`openmls` over dumb queue `refs/mlsgit/epoch`):** All MLS state stays locally in `~/.mlsgit/groups/<gid>/mls.sqlite` (encrypted at rest with RFC 8452 `aes-gcm-siv`). Exports `(E, epoch_secret[E], live_roster)`.

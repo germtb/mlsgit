@@ -403,7 +403,7 @@ fn write_pkt_line(writer: &mut impl std::io::Write, payload: &[u8]) -> anyhow::R
     Ok(())
 }
 
-fn decrypt_with_ctx(
+pub(crate) fn decrypt_with_ctx(
     ctx: &FilterContext,
     file_path: &str,
     ciphertext: &[u8],

@@ -6,7 +6,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 use crate::aead::{
-    aead_decrypt, aead_encrypt, hash_len_prefixed, write_len_prefixed, AES_KEY_SIZE, NONCE_SIZE,
+    aead_siv_decrypt as aead_decrypt, aead_siv_encrypt as aead_encrypt, hash_len_prefixed,
+    write_len_prefixed, AES_KEY_SIZE, NONCE_SIZE,
 };
 
 mod b64url {

@@ -347,6 +347,19 @@ pub fn verify(root: &Path) -> anyhow::Result<()> {
 
 /// Verify a specific commit's `gpgsig` seal, MerkleDAG, ciphertext blobs, parents, rollback, and signer.
 pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> anyhow::Result<()> {
+    verify_revision_for_ref(root, rev, None, verbose, json)
+}
+
+/// Verify a commit with an explicit `explicit_target_ref` (e.g. `Some("refs/heads/main")` from
+/// `git-remote-mlsgit` / `sync` / `join`) so Break-3 retired-key checkpoint scoping is ALWAYS enforced
+/// even when verifying staging refs or raw commit SHAs!
+pub fn verify_revision_for_ref(
+    root: &Path,
+    rev: &str,
+    explicit_target_ref: Option<&str>,
+    verbose: bool,
+    json: bool,
+) -> anyhow::Result<()> {
     let paths = MlsGitPaths::new(root);
     let config = RepoConfig::read(&paths.config_toml())?;
     let local_group_id = config.group_id_bytes()?;
@@ -454,11 +467,13 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
         .and_then(|tip| epoch_log::verify_epoch_chain(root, &tip, &local_group_id, genesis).ok())
         .unwrap_or_default();
     let live_roster = super::snapshot_roster(&group)?;
-    let target_ref_owned = if is_main_tip {
-        main_branch.as_deref().map(|m| format!("refs/heads/{}", m))
-    } else {
-        None
-    };
+    let target_ref_owned = explicit_target_ref.map(ToString::to_string).or_else(|| {
+        if is_main_tip {
+            main_branch.as_deref().map(|m| format!("refs/heads/{}", m))
+        } else {
+            None
+        }
+    });
     let signer_name = verify_commit_seal_sig(
         root,
         rev,
@@ -528,6 +543,7 @@ pub fn verify_commit_range(
     root: &Path,
     shas: &[String],
     pushed_tip: Option<&str>,
+    target_ref: Option<&str>,
     min_new_commit_epoch: Option<u64>,
     label: &str,
 ) -> anyhow::Result<()> {
@@ -552,7 +568,7 @@ pub fn verify_commit_range(
                 short
             );
         }
-        verify_revision(root, sha, false, false)
+        verify_revision_for_ref(root, sha, target_ref, false, false)
             .map_err(|e| anyhow::anyhow!("{} blocked commit {}: {}", label, short, e))?;
         if let Some(req_ep) = min_new_commit_epoch {
             let already_on_origin = git::git_run(root, &["branch", "-r", "--contains", sha])
@@ -590,19 +606,25 @@ pub fn verify_commit_range(
                     }
                     None => None,
                 };
-                // Identify any parent already reachable from `origin/*` so we only enforce freshness
-                // on blocks NOT already present as an identical prefix on `origin/*` (allows normal
-                // delta appends onto already-pushed files and cross-epoch merges of `origin/main`,
-                // while ALWAYS catching unpushed pre-removal bases & offline deltas — Break 1!).
-                let origin_parents: Vec<&str> = parsed
+                // Identify the nearest ancestor(s) of `sha` already reachable from `origin/*`
+                // (handles BOTH direct parents AND multi-commit unpushed local chains cleanly!).
+                let mut origin_bases: Vec<String> = parsed
                     .parents
                     .iter()
-                    .map(String::as_str)
                     .filter(|p| {
                         git::git_run(root, &["branch", "-r", "--contains", p])
                             .is_ok_and(|out| out.lines().any(|l| l.trim().starts_with("origin/")))
                     })
+                    .cloned()
                     .collect();
+                if origin_bases.is_empty() {
+                    if let Ok(base_out) = git::git_run(root, &["rev-list", "-1", sha, "--remotes=origin"]) {
+                        let b = base_out.trim();
+                        if !b.is_empty() && b != sha {
+                            origin_bases.push(b.to_string());
+                        }
+                    }
+                }
                 let mut changed_files: Vec<(String, Vec<u64>)> = Vec::new();
                 let changed = git::git_run(
                     root,
@@ -622,7 +644,7 @@ pub fn verify_commit_range(
                         .filter(|s| !s.is_empty())
                         .collect();
                     let all_epochs = delta::block_epochs(&blob)?;
-                    let parent_blobs: Vec<String> = origin_parents
+                    let parent_blobs: Vec<String> = origin_bases
                         .iter()
                         .filter_map(|p| git::show_rev_blob(root, p, fpath).ok())
                         .filter_map(|b| String::from_utf8(b).ok())

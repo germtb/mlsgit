@@ -685,6 +685,18 @@ fn recover_crashed_epoch_backup_inner(
     }
     let id_bak = paths.state_dir().join("identity.toml.bak");
     let oid_bak = paths.state_dir().join("epoch.parent.bak");
+    let owner_bak = paths.state_dir().join("epoch.owner.bak");
+    // 2D defense: if another local clone/worktree created `mls.sqlite.bak`, NEVER roll back
+    // using this clone's potentially stale `refs/mlsgit/epoch` (prevents OwnPrivateMessage bricking!).
+    if let Ok(owner) = std::fs::read_to_string(&owner_bak) {
+        let this_git_dir = std::fs::canonicalize(paths.git_dir())
+            .unwrap_or_else(|_| paths.git_dir().to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+        if !owner.trim().is_empty() && owner.trim() != this_git_dir {
+            return;
+        }
+    }
 
     let local_oid = resolve_ref(&paths.root, EPOCH_REF);
     let remote_oid = resolve_ref(&paths.root, REMOTE_EPOCH_REF);
@@ -754,10 +766,11 @@ fn recover_crashed_epoch_backup_inner(
     let _ = std::fs::remove_file(&bak);
     let _ = std::fs::remove_file(&id_bak);
     let _ = std::fs::remove_file(&oid_bak);
+    let _ = std::fs::remove_file(&owner_bak);
 }
 
 /// Single unified transaction guard for epoch-advancing mutations (`mls.sqlite.bak` +
-/// `identity.toml.bak` + `epoch.parent.bak`). Paired directly with `recover_crashed_epoch_backup_inner`.
+/// `identity.toml.bak` + `epoch.parent.bak` + `epoch.owner.bak`). Paired with `recover_crashed_epoch_backup_inner`.
 pub struct EpochTx {
     root: std::path::PathBuf,
     db_path: std::path::PathBuf,
@@ -765,6 +778,7 @@ pub struct EpochTx {
     id_path: std::path::PathBuf,
     id_bak_path: std::path::PathBuf,
     oid_bak_path: std::path::PathBuf,
+    owner_bak_path: std::path::PathBuf,
     old_epoch_oid: String,
     committed: bool,
 }
@@ -776,14 +790,20 @@ impl EpochTx {
         let id_path = paths.identity_toml();
         let id_bak_path = paths.state_dir().join("identity.toml.bak");
         let oid_bak_path = paths.state_dir().join("epoch.parent.bak");
+        let owner_bak_path = paths.state_dir().join("epoch.owner.bak");
         if bak_path.exists() {
             anyhow::bail!(
                 "a previous epoch push outcome is still unresolved (recovery backup exists); run `mlsgit sync` once online before advancing another epoch"
             );
         }
+        let owner_git_dir = std::fs::canonicalize(paths.git_dir())
+            .unwrap_or_else(|_| paths.git_dir().to_path_buf())
+            .to_string_lossy()
+            .into_owned();
         atomic_copy_0600(&db_path, &bak_path)?;
         atomic_copy_0600(&id_path, &id_bak_path)?;
         crate::paths::write_file_0600(&oid_bak_path, old_epoch_oid.as_bytes())?;
+        crate::paths::write_file_0600(&owner_bak_path, owner_git_dir.as_bytes())?;
         Ok(Self {
             root: root.to_path_buf(),
             db_path,
@@ -791,6 +811,7 @@ impl EpochTx {
             id_path,
             id_bak_path,
             oid_bak_path,
+            owner_bak_path,
             old_epoch_oid: old_epoch_oid.to_string(),
             committed: false,
         })
@@ -804,6 +825,7 @@ impl EpochTx {
         let _ = std::fs::remove_file(&self.bak_path);
         let _ = std::fs::remove_file(&self.id_bak_path);
         let _ = std::fs::remove_file(&self.oid_bak_path);
+        let _ = std::fs::remove_file(&self.owner_bak_path);
     }
 
     pub fn disarm_keep_backups(mut self) {
@@ -817,6 +839,7 @@ impl EpochTx {
         let _ = atomic_copy_0600(&self.id_bak_path, &self.id_path);
         let _ = std::fs::remove_file(&self.id_bak_path);
         let _ = std::fs::remove_file(&self.oid_bak_path);
+        let _ = std::fs::remove_file(&self.owner_bak_path);
         let _ = git::git_run(&self.root, &["update-ref", EPOCH_REF, &self.old_epoch_oid]);
     }
 
@@ -957,9 +980,10 @@ pub fn verify_ref_against_signed_checkpoints(
     })
 }
 
-/// Unified branch checkpoint snapshotter (Layer 2):
-/// Snapshots cryptographically verified `refs/heads/*` and `refs/remotes/origin/*` tips
-/// (never leaking private unpushed local WIP branch names).
+/// Unified branch checkpoint snapshotter (Layer 2 — Break 2B defense!):
+/// When `origin` exists, snapshots ONLY verified `refs/remotes/origin/*` tips (NEVER unpushed local
+/// `refs/heads/*` commits that could lock out teammates!). Falls back to `refs/heads/*` only in
+/// local-only repos without an `origin` remote.
 pub fn snapshot_checkpoints(
     root: &Path,
     group_id: &[u8],
@@ -968,32 +992,19 @@ pub fn snapshot_checkpoints(
     live_roster: &[ArchivedMember],
 ) -> BTreeMap<String, String> {
     let expected_gid = B64.encode(group_id);
+    let prefixes: &[&str] = if crate::ops::has_origin(root) {
+        &["refs/remotes/origin/"]
+    } else {
+        &["refs/heads/"]
+    };
     snapshot_refs_ff(
         root,
-        &[
-            "refs/remotes/origin/",
-            "refs/heads/",
-        ],
+        prefixes,
         |refname, oid| {
-            let (branch, from_remote) = if let Some(b) = refname.strip_prefix("refs/remotes/origin/") {
-                (b, true)
-            } else if let Some(b) = refname.strip_prefix("refs/heads/") {
-                (b, false)
-            } else {
-                return None;
-            };
+            let branch = refname
+                .strip_prefix("refs/remotes/origin/")
+                .or_else(|| refname.strip_prefix("refs/heads/"))?;
             if branch == "HEAD" || branch.starts_with("welcome/") || branch.starts_with("mlsgit/") {
-                return None;
-            }
-            // Never leak private unpushed local WIP branch names to `refs/mlsgit/epoch`!
-            // Remote tracking branches (`from_remote == true`), `main`/`master`, and local branches
-            // already pushed to `origin` are shared and verified cryptographically below.
-            let is_shared_branch = from_remote
-                || branch == "main"
-                || branch == "master"
-                || !crate::ops::has_origin(root)
-                || resolve_ref(root, &format!("refs/remotes/origin/{}", branch)).is_some();
-            if !is_shared_branch {
                 return None;
             }
             let raw = git::cat_file_commit(root, oid).ok()?;

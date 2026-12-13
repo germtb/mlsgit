@@ -277,23 +277,27 @@ pub fn install_git_config(root: &Path, binary: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// True iff the first `git-remote-mlsgit` executable on `PATH` lives alongside `binary`
-/// (guarantees matching version & build profile — prevents `cargo test` debug binaries from
-/// accidentally invoking a stale `~/.cargo/bin/git-remote-mlsgit` release binary!).
+/// True iff the first `git-remote-mlsgit` executable on `PATH` resolves (following symlinks!) to
+/// the same directory as `binary` (supports Homebrew/usr-local symlinks while still preventing
+/// `cargo test` debug binaries from accidentally invoking a stale `~/.cargo/bin/git-remote-mlsgit`!).
 fn matching_remote_helper_on_path(binary: &str) -> bool {
     let bin_name = if cfg!(windows) {
         "git-remote-mlsgit.exe"
     } else {
         "git-remote-mlsgit"
     };
-    let expected_dir = Path::new(binary).parent().and_then(|p| std::fs::canonicalize(p).ok());
+    let expected_dir = std::fs::canonicalize(binary)
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
     let Some(paths) = std::env::var_os("PATH") else {
         return false;
     };
     for dir in std::env::split_paths(&paths) {
         let candidate = dir.join(bin_name);
         if candidate.is_file() {
-            let found_dir = std::fs::canonicalize(&dir).ok();
+            let found_dir = std::fs::canonicalize(&candidate)
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_path_buf));
             return expected_dir.is_some() && found_dir == expected_dir;
         }
     }

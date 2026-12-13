@@ -285,30 +285,30 @@ fn handle_fetch(root: &Path, real_url: &str, specs: &[String]) -> anyhow::Result
             }
         }
         crate::ops::integrity::verify_branch_against_checkpoints(root, remote_ref, &staged_oid)?;
-        // Verify ALL newly fetched commits (existing AND brand-new remote branches) via unified `verify_commit_range`.
+        // Verify ALL newly fetched commits (existing AND brand-new remote branches) via unified `verify_commit_range`
+        // — fail closed on `rev-list` error AND pass explicit `Some(remote_ref)` (Break-3 + 2E defense!).
         let prev_tracking = remote_ref
             .strip_prefix("refs/heads/")
             .and_then(|b| epoch_log::resolve_ref(root, &format!("refs/remotes/origin/{}", b)));
-        let range_list = match prev_tracking {
-            Some(prev) => git::git_run(root, &["rev-list", "--reverse", &format!("{}..{}", prev, stage_ref)]),
-            None => git::git_run(root, &["rev-list", "--reverse", stage_ref, "--not", "--remotes=origin"]),
+        let list = match prev_tracking {
+            Some(prev) => git::git_run(root, &["rev-list", "--reverse", &format!("{}..{}", prev, stage_ref)])?,
+            None => git::git_run(root, &["rev-list", "--reverse", stage_ref, "--not", "--remotes=origin"])?,
         };
-        if let Ok(list) = range_list {
-            let shas: Vec<String> = list
-                .lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .collect();
-            crate::ops::integrity::verify_commit_range(
-                root,
-                &shas,
-                None,
-                None,
-                &format!("git-remote-mlsgit ({})", remote_ref),
-            )?;
-        }
-        crate::ops::integrity::verify_revision(root, stage_ref, false, false).map_err(|e| {
+        let shas: Vec<String> = list
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        crate::ops::integrity::verify_commit_range(
+            root,
+            &shas,
+            None,
+            Some(remote_ref),
+            None,
+            &format!("git-remote-mlsgit ({})", remote_ref),
+        )?;
+        crate::ops::integrity::verify_revision_for_ref(root, stage_ref, Some(remote_ref), false, false).map_err(|e| {
             anyhow::anyhow!(
                 "git-remote-mlsgit blocked fetch of '{}' BEFORE checkout/merge: {}",
                 remote_ref,

@@ -9,7 +9,10 @@
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::{Deserialize, Serialize};
 
-use crate::aead::{aead_decrypt, aead_encrypt, derive_box_key, write_len_prefixed, NONCE_SIZE};
+use crate::aead::{
+    aead_siv_decrypt as aead_decrypt, aead_siv_encrypt as aead_encrypt, derive_box_key,
+    write_len_prefixed, NONCE_SIZE,
+};
 use crate::seal::verify_ed25519;
 
 const BOX_MIN_BUCKET: usize = 256;

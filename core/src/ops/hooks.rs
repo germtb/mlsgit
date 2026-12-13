@@ -237,8 +237,10 @@ pub fn pre_commit(root: &Path) -> anyhow::Result<()> {
         .filter(|s| !s.is_empty() && git::is_content_file(s))
     {
         if let Ok(blob) = git::show_index_blob(root, path) {
-            if delta::peek_path(&blob).is_some_and(|embedded| embedded != path) {
-                needs_reencrypt.push(path);
+            if let Some(embedded) = delta::peek_path(&blob) {
+                if embedded != path {
+                    needs_reencrypt.push((embedded, path));
+                }
             }
         }
     }
@@ -246,12 +248,10 @@ pub fn pre_commit(root: &Path) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    for path in needs_reencrypt {
-        let disk = root.join(path);
-        if !disk.is_file() {
-            continue;
-        }
-        let plaintext = std::fs::read(&disk)?;
+    for (old_path, path) in needs_reencrypt {
+        // 2E defense: decrypt the STAGED index blob (never reading unstaged working-tree edits from disk!).
+        let staged_ct = git::show_index_blob(root, path)?;
+        let plaintext = filter::decrypt_with_ctx(&ctx, &old_path, &staged_ct)?;
         let ct = delta::encrypt_full(&plaintext, &ctx.epoch_secret, &ctx.group_id, path, ctx.epoch)?;
         let oid = git::hash_object_write(root, ct.as_bytes())?;
         let mode = git::index_file_mode(root, path)?;
@@ -392,6 +392,7 @@ pub(crate) fn pre_push_inner(
             root,
             &shas,
             Some(local_sha),
+            Some(remote_ref),
             required_push_epoch,
             "pre-push",
         )?;
