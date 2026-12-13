@@ -1090,7 +1090,7 @@ fn attack_post_removal_rebase_merge_preinit_config_and_bak_guards() {
     git(&bob, &["commit", "--amend", "-m", "fresh epoch-3 commit"]);
     git(&bob, &["push", "-u", "origin", "feat"]);
 
-    // 3. Merge commit introducing a stale-epoch file MUST be caught via `git diff-tree -m`!
+    // 3a. Merge commit introducing a stale-epoch file from an UNPUSHED branch MUST be blocked (`diff-tree -m`)!
     git(&bob, &["checkout", "-b", "merged", "origin/main"]);
     git(&bob, &["merge", "--no-ff", "old-merge", "-m", "merge old branch"]);
     let merge_err = git_try(&bob, &["push", "-u", "origin", "merged"])
@@ -1099,6 +1099,15 @@ fn attack_post_removal_rebase_merge_preinit_config_and_bak_guards() {
         merge_err.contains("stale epoch"),
         "expected stale epoch error on merge commit, got: {merge_err}"
     );
+
+    // 3b. Conversely, merging ALREADY-PUSHED `origin/main` (carrying Epoch-0 `legacy.txt` and Epoch-3 `main_post.txt`)
+    //     into a fresh Epoch-3 branch MUST SUCCEED (no false-positive rejection of inherited origin/* blobs!).
+    git(&bob, &["checkout", "-b", "good-merge", "origin/main~1"]);
+    std::fs::write(bob.join("fresh_e3.txt"), "new file at epoch 3\n").unwrap();
+    git(&bob, &["add", "fresh_e3.txt"]);
+    git(&bob, &["commit", "-m", "fresh e3 branch commit"]);
+    git(&bob, &["merge", "--no-ff", "origin/main", "-m", "merge origin/main into fresh branch"]);
+    git(&bob, &["push", "-u", "origin", "good-merge"]);
 
     // 4. Tampered `rev:.mlsgit/config.toml` (wrong `cipher_suite = 1`) inside an un-checked-out commit
     //    MUST fail `mlsgit verify <bad_sha>` even while working tree `.mlsgit/config.toml` is valid!

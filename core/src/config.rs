@@ -35,6 +35,13 @@ impl RepoConfig {
     }
 
     fn validate(self) -> anyhow::Result<Self> {
+        if self.version != PROTOCOL_VERSION {
+            anyhow::bail!(
+                "unsupported mlsgit protocol version {} in .mlsgit/config.toml (expected {})",
+                self.version,
+                PROTOCOL_VERSION
+            );
+        }
         if self.cipher_suite != MLS_CIPHERSUITE_ID {
             anyhow::bail!(
                 "unsupported MLS ciphersuite 0x{:04X} in .mlsgit/config.toml (expected 0x{:04X} X-Wing ML-KEM-768+X25519; re-initialize older 0x0001 repos)",

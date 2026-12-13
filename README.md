@@ -86,7 +86,7 @@ echo "LGTM" | mlsgit box --context pr-comment-v1 | mlsgit unbox --context pr-com
 | `mlsgit attach` | Re-attach a fresh clone on this machine to existing `~/.mlsgit/` group state |
 | `mlsgit status [--json]` | Show local membership, epoch, keychain status, and next steps |
 | `mlsgit box [--context <domain>] [--prev <hash>]` | Pad (`>=256B`), encrypt, and Ed25519-sign stdin bytes into an authenticated envelope |
-| `mlsgit unbox [--context <domain>] [--allow-removed] [--json]` | Verify sender (and `collab_checkpoints` if removed) and decrypt a `box` envelope |
+| `mlsgit unbox [--context <domain>] [--allow-removed] [--json]` | Verify sender against MLS roster and decrypt a stateless Layer-4 `box` envelope |
 | `mlsgit review [--json]` | List pending and welcomed join requests with KeyPackage fingerprints |
 | `mlsgit welcome <member-id> [--expect-fp <fp>]` | Approve pending KeyPackage and publish Commit + atomic Welcome on `refs/mlsgit/epoch` |
 | `mlsgit remove <member-id> [--reencrypt]` | Remove member, sign branch `checkpoints`, and advance epoch |

@@ -558,25 +558,72 @@ pub fn verify_commit_range(
                     .and_then(|a| CommitSeal::from_pgp_armor(a).ok())
                     .map(|s| s.epoch)
                     .unwrap_or(0);
-                let msg_ep_opt = parsed
+                let msg_ep_opt = match parsed
                     .unsigned_payload
                     .windows(2)
                     .position(|w| w == b"\n\n")
                     .and_then(|pos| std::str::from_utf8(&parsed.unsigned_payload[pos + 2..]).ok())
                     .and_then(|b| b.trim().strip_prefix(super::hooks::COMMIT_MSG_PREFIX))
-                    .and_then(|raw_env| serde_json::from_str::<serde_json::Value>(raw_env.trim()).ok())
-                    .and_then(|v| v.get("epoch").and_then(|e| e.as_u64()));
+                {
+                    Some(raw_env) => {
+                        let v: serde_json::Value = serde_json::from_str(raw_env.trim()).map_err(|e| {
+                            anyhow::anyhow!(
+                                "{} blocked commit {}: malformed mlsgit:box commit message JSON ({})",
+                                label, short, e
+                            )
+                        })?;
+                        let ep = v.get("epoch").and_then(|e| e.as_u64()).ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "{} blocked commit {}: mlsgit:box commit message missing numeric epoch",
+                                label, short
+                            )
+                        })?;
+                        Some(ep)
+                    }
+                    None => None,
+                };
+                // On merge commits, skip any `(fpath, blob_oid)` that ALREADY matches `parent:fpath`
+                // for a parent already reachable from `origin/*` (so merging `origin/main` containing
+                // older-epoch files into an up-to-date feature branch does NOT false-positive, while
+                // merging an unpushed stale branch STILL fails closed!).
+                let origin_parents: Vec<&str> = if parsed.parents.len() > 1 {
+                    parsed
+                        .parents
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|p| {
+                            git::git_run(root, &["branch", "-r", "--contains", p])
+                                .is_ok_and(|out| out.lines().any(|l| l.trim().starts_with("origin/")))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let mut changed_files: Vec<(String, u64)> = Vec::new();
-                if let Ok(changed) = git::git_run(
+                let changed = git::git_run(
                     root,
                     &["diff-tree", "-m", "--no-commit-id", "--name-only", "-r", "--diff-filter=AM", "--root", sha],
-                ) {
-                    for fpath in changed.lines().map(str::trim).filter(|p| !p.is_empty() && git::is_content_file(p)) {
-                        if let Ok(blob) = git::show_rev_blob(root, sha, fpath) {
-                            let latest_b_ep = delta::block_epochs(&blob)?.into_iter().last().unwrap_or(0);
-                            changed_files.push((fpath.to_string(), latest_b_ep));
+                )?;
+                let mut seen_paths = std::collections::HashSet::new();
+                for fpath in changed.lines().map(str::trim).filter(|p| !p.is_empty() && git::is_content_file(p)) {
+                    if !seen_paths.insert(fpath) {
+                        continue;
+                    }
+                    if !origin_parents.is_empty() {
+                        if let Ok(cur_oid) = git::git_run(root, &["rev-parse", "--verify", &format!("{}:{}", sha, fpath)]) {
+                            let cur_oid = cur_oid.trim();
+                            let inherited_from_origin = origin_parents.iter().any(|p| {
+                                git::git_run(root, &["rev-parse", "--verify", &format!("{}:{}", p, fpath)])
+                                    .is_ok_and(|po| po.trim() == cur_oid)
+                            });
+                            if inherited_from_origin {
+                                continue;
+                            }
                         }
                     }
+                    let blob = git::show_rev_blob(root, sha, fpath)?;
+                    let latest_b_ep = delta::block_epochs(&blob)?.into_iter().last().unwrap_or(0);
+                    changed_files.push((fpath.to_string(), latest_b_ep));
                 }
                 let blob_epochs: Vec<u64> = changed_files.iter().map(|(_, ep)| *ep).collect();
                 if let Err(code) = crate::protocol::verify_outgoing_epochs_decision(
