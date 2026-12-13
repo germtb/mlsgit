@@ -8,10 +8,12 @@ End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://epri
 2. **Zero external infrastructure (Git as Delivery Service):** MLS `KeyPackage`s, `Welcome`s, and `Commit`s travel as ordinary files/branches over standard `git push`/`git pull`.
 3. **Silent & agent-proof Git integration:** Standard `git` commands (`add`, `commit`, `commit --no-verify`, `diff`, `pull`, `merge`, `rebase`, `cherry-pick`, `push`) work natively while `gpg.program` and `pre-push` airlocks prevent plaintext leaks.
 
-**Three-layer decoupled architecture:**
-1. **Layer 1 — Group Key Agreement (`openmls` over dumb queue `refs/mlsgit/epoch`):** All MLS state stays locally in `~/.mlsgit/groups/<gid>/mls.sqlite` (encrypted at rest with RFC 8452 `aes-gcm-siv`, like WhatsApp's local DB). Exports `(E, epoch_secret[E], live_roster)`.
-2. **Layer 2 — History Ladder (`prev_key.enc` + signed `epoch_meta.json` on `refs/mlsgit/epoch`):** Independent of MLS internals — linearly chains `prev_epoch_authenticator`, pins `genesis_oid` (`C_0`) in `.mlsgit/config.toml`, signs `main_checkpoint` + `collab_checkpoints`, and wraps `epoch_secret[E-1]` under `epoch_secret[E]`. Exports `(secrets[0..E], verified_rosters[0..E])`.
-3. **Layer 3 — SGitChar Data Plane (`mlsgit-tcb`, 1,151 LOC, Lean 4 verified):** Pure zero-I/O TCB (`HKDF`/`AEAD` framing, `SGitChar` hash-chained exact deltas, SHA-256 `MerkleDAG` with file modes, non-malleable `CommitSeal` v2, padded `box`/`unbox` envelopes) — completely ignorant of MLS.
+**Four-layer decoupled protocol (+ Layer 5 clients/CLI):**
+1. **Layer 1 — Group Key Agreement (`openmls` over dumb queue `refs/mlsgit/epoch`):** All MLS state stays locally in `~/.mlsgit/groups/<gid>/mls.sqlite` (encrypted at rest with RFC 8452 `aes-gcm-siv`). Exports `(E, epoch_secret[E], live_roster)`.
+2. **Layer 2 — History Ladder (`prev_key.enc` + signed `epoch_meta.json` on `refs/mlsgit/epoch`):** Linearly chains `prev_meta_hash`, pins `genesis_oid` (`C_0`) in `.mlsgit/config.toml`, signs branch `checkpoints`, and wraps `epoch_secret[E-1]` under `epoch_secret[E]` (with `secret_commitment` & `heal_keys.enc`). Exports `(secrets[0..E], verified_rosters[0..E])`.
+3. **Layer 3 — SGitChar Data Plane (`mlsgit-tcb`, Lean 4 verified):** Pure zero-I/O TCB (`HKDF`/`AEAD` framing, `>= 256B` power-of-two bucket-padded `SGitChar` hash-chained deltas, SHA-256 `MerkleDAG` with file modes, non-malleable `CommitSeal` v2) — completely ignorant of MLS and commit messages.
+4. **Layer 4 — Stateless Payload Crypto (`tcb/src/box_env.rs` → `mlsgit box`/`unbox`):** One stateless encrypt/decrypt primitive (`>= 256B` bucket-padded, sender-separated AEAD + Ed25519 leaf sig + injective `box_aad`) using Layer 2's keys. Zero custom Git refs, zero logs, zero DB.
+5. **Layer 5 — Clients (`mlsgit` CLI hooks/`log`/`rebase -i`, `mlsgit-client`):** Our CLI's `commit-msg` hook automatically encrypts commit messages via Layer 4 `box` and `mlsgit log`/`rebase -i` decrypt via `unbox`; external clients build PR reviews/issues/chat on top of Layer 4 `box`/`unbox` or regular encrypted Git branches.
 
 **Crate split:**
 - **`tcb/` (`mlsgit-tcb`, 1,151 LOC):** Pure, zero-I/O Trusted Computing Base. Zero Git, filesystem, SQLite, or OS Keychain dependencies.

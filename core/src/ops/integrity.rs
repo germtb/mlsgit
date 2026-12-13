@@ -313,21 +313,6 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
     let provider = SqliteProvider::open(&paths.mls_sqlite(), &sess.storage_key)?;
     let keys = mls::load_signing_keys(&provider, &identity.public_key_bytes()?)?;
 
-    let sign_chain = epoch_log::latest_epoch_ref(root)
-        .and_then(|tip| epoch_log::verify_epoch_chain(root, &tip, group_id, sess.genesis()).ok())
-        .unwrap_or_default();
-    validate_commit_message(
-        &parsed.unsigned_payload,
-        &config.group_id,
-        group_id,
-        Some(&identity.member_id),
-        Some(&identity.public_key_bytes()?),
-        Some(ctx.epoch),
-        &sign_chain,
-        Some(&ctx),
-        parsed.parents.len() > 1,
-    )?;
-
     let payload = seal_payload_v2(
         PROTOCOL_VERSION,
         group_id,
@@ -470,22 +455,6 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
         group.epoch().as_u64(),
         &live_roster,
     )?;
-    let signer_key = epoch_chain
-        .iter()
-        .find(|(_, m)| m.epoch == seal.epoch)
-        .and_then(|(_, m)| m.roster.iter().find(|r| r.member_id == seal.author_id))
-        .map(|r| r.signature_key.as_slice());
-    validate_commit_message(
-        &parsed.unsigned_payload,
-        &config.group_id,
-        &local_group_id,
-        Some(&seal.author_id),
-        signer_key,
-        Some(seal.epoch),
-        &epoch_chain,
-        Some(&ctx),
-        parsed.parents.len() > 1,
-    )?;
 
     let (computed_root, content_count) =
         inspect_tree(root, &parsed.tree, TreeValidation::Full(&ctx), Some(seal.epoch))?;
@@ -527,151 +496,6 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
         println!("  Epoch:       {}", seal.epoch);
         println!("  Files:       {}", seal.file_count);
         println!("  Merkle root: {}", seal.root_hash);
-    }
-    Ok(())
-}
-
-/// Exact match for Git's default auto-generated merge subjects (forbids arbitrary trailing plaintext!).
-fn is_exact_git_auto_merge(msg: &str) -> bool {
-    if msg.contains('\n') {
-        return false;
-    }
-    let valid_quoted_branch = |rest: &str| -> bool {
-        let Some((branch, tail)) = rest.split_once('\'') else { return false };
-        if branch.is_empty() {
-            return false;
-        }
-        tail.is_empty()
-            || tail
-                .strip_prefix(" into ")
-                .is_some_and(|b| !b.is_empty() && !b.contains(char::is_whitespace))
-    };
-    if let Some(r) = msg.strip_prefix("Merge branch '") {
-        return valid_quoted_branch(r);
-    }
-    if let Some(r) = msg.strip_prefix("Merge remote-tracking branch '") {
-        return valid_quoted_branch(r);
-    }
-    if let Some(r) = msg.strip_prefix("Merge tag '") {
-        return valid_quoted_branch(r);
-    }
-    if let Some(r) = msg.strip_prefix("Merge pull request #") {
-        if let Some((num, rest)) = r.split_once(" from ") {
-            return !num.is_empty()
-                && num.bytes().all(|b| b.is_ascii_digit())
-                && !rest.is_empty()
-                && !rest.contains(char::is_whitespace);
-        }
-    }
-    false
-}
-
-/// Cryptographically validate a commit's message (`mlsgit:box:` Ed25519 signature + optional AEAD tag,
-/// cryptographically verified `Revert "mlsgit:box:..."`, or exact multi-parent Git auto-merge subject).
-#[allow(clippy::too_many_arguments)]
-fn validate_commit_message(
-    unsigned_payload: &[u8],
-    expected_group_id_b64: &str,
-    expected_group_id_bytes: &[u8],
-    expected_sender_id: Option<&str>,
-    expected_sender_sig_key: Option<&[u8]>,
-    expected_seal_epoch: Option<u64>,
-    epoch_chain: &[(String, crate::archive::EpochMeta)],
-    ctx: Option<&FilterContext>,
-    is_merge_commit: bool,
-) -> anyhow::Result<()> {
-    let check_crypto = |env: &crate::box_env::BoxEnvelope, explicit_key: Option<&[u8]>| -> anyhow::Result<()> {
-        let lookup_key = explicit_key.or_else(|| {
-            epoch_chain
-                .iter()
-                .find(|(_, m)| m.epoch == env.epoch)
-                .and_then(|(_, m)| m.roster.iter().find(|r| r.member_id == env.sender_id))
-                .map(|r| r.signature_key.as_slice())
-        });
-        let sig_key = lookup_key.ok_or_else(|| {
-            anyhow::anyhow!(
-                "commit message box sender '{}' not found in authenticated roster at epoch {}",
-                env.sender_id,
-                env.epoch
-            )
-        })?;
-        if !crate::box_env::verify_envelope_sig(env, expected_group_id_bytes, sig_key)? {
-            anyhow::bail!("mlsgit blocked commit message with invalid box Ed25519 signature");
-        }
-        if let Some(c) = ctx {
-            let sec = if env.epoch == c.epoch {
-                Some(c.epoch_secret.as_slice())
-            } else {
-                c.archive.get(env.epoch)
-            };
-            let s = sec.ok_or_else(|| {
-                anyhow::anyhow!("missing epoch {} secret to authenticate commit message AEAD", env.epoch)
-            })?;
-            crate::box_env::decrypt_envelope(env, expected_group_id_bytes, s).map_err(|e| {
-                anyhow::anyhow!("mlsgit blocked commit message failing AEAD authentication: {}", e)
-            })?;
-        }
-        Ok(())
-    };
-
-    if let Some(msg_pos) = unsigned_payload.windows(2).position(|w| w == b"\n\n") {
-        let msg = std::str::from_utf8(&unsigned_payload[msg_pos + 2..])
-            .unwrap_or("")
-            .trim();
-        let is_git_auto_merge = is_merge_commit && is_exact_git_auto_merge(msg);
-        if let Some(env_raw) = msg.strip_prefix(super::hooks::COMMIT_MSG_PREFIX) {
-            let env = crate::box_env::validate_structure(
-                env_raw.trim().as_bytes(),
-                PROTOCOL_VERSION,
-                expected_group_id_b64,
-                expected_sender_id,
-            )
-            .map_err(|e| {
-                anyhow::anyhow!("mlsgit blocked commit with invalid encrypted commit message: {}", e)
-            })?;
-            if env.context != super::hooks::COMMIT_MSG_CONTEXT || env.prev.is_some() {
-                anyhow::bail!("mlsgit blocked commit message with invalid box context or prev field");
-            }
-            if let Some(seal_ep) = expected_seal_epoch {
-                if env.epoch != seal_ep {
-                    anyhow::bail!(
-                        "mlsgit blocked commit message with epoch {} != commit seal epoch {}",
-                        env.epoch,
-                        seal_ep
-                    );
-                }
-            }
-            check_crypto(&env, expected_sender_sig_key)?;
-        } else if let Some(rest) = msg.strip_prefix(&format!("Revert \"{}", super::hooks::COMMIT_MSG_PREFIX)) {
-            let (first_line, tail) = rest.split_once('\n').unwrap_or((rest, ""));
-            let Some(inner_env) = first_line.trim_end().strip_suffix('"') else {
-                anyhow::bail!("mlsgit blocked malformed Revert commit message");
-            };
-            let env = crate::box_env::validate_structure(
-                inner_env.trim().as_bytes(),
-                PROTOCOL_VERSION,
-                expected_group_id_b64,
-                None,
-            )?;
-            if env.context != super::hooks::COMMIT_MSG_CONTEXT || env.prev.is_some() {
-                anyhow::bail!("mlsgit blocked Revert commit message with invalid box context or prev field");
-            }
-            // Bug #2 fix: verify REAL Ed25519 signature + AEAD tag on the reverted `box` envelope too!
-            check_crypto(&env, None)?;
-            let tail_trim = tail.trim();
-            let valid_tail = tail_trim.is_empty()
-                || tail_trim
-                    .strip_prefix("This reverts commit ")
-                    .and_then(|s| s.strip_suffix('.'))
-                    .is_some_and(|sha| mlsgit_tcb::seal::is_valid_git_oid_bytes(sha.as_bytes()));
-            if !valid_tail {
-                anyhow::bail!("mlsgit blocked plaintext content appended to Revert commit message");
-            }
-        } else if !is_git_auto_merge {
-            anyhow::bail!(
-                "mlsgit blocked plaintext commit message (run `git commit` without `--no-verify` so the commit-msg hook encrypts it)"
-            );
-        }
     }
     Ok(())
 }
@@ -772,16 +596,15 @@ pub fn verify_commit_range(
 
 /// Single source of truth for enforcing signed `EpochMeta.checkpoints[canonical_ref]` ancestry
 /// across `join_phase2`, `sync`, `git-remote-mlsgit`, and `audit`.
-/// Enforces strict fast-forward anti-rollback on protected/append-only refs (`refs/heads/main`,
-/// `refs/heads/master`, `refs/mlsgit/collab/*`) while allowing developers to freely rebase feature branches!
+/// Enforces strict fast-forward anti-rollback on protected refs (`refs/heads/main`,
+/// `refs/heads/master`) while allowing developers to freely rebase feature branches!
 pub fn verify_branch_against_checkpoints(
     root: &Path,
     canonical_ref: &str,
     candidate_oid: &str,
 ) -> anyhow::Result<()> {
     let is_protected_ref = canonical_ref == "refs/heads/main"
-        || canonical_ref == "refs/heads/master"
-        || canonical_ref.starts_with("refs/mlsgit/collab/");
+        || canonical_ref == "refs/heads/master";
     if candidate_oid.is_empty() || !is_protected_ref {
         return Ok(());
     }
@@ -942,23 +765,6 @@ pub fn audit_with_pins(
             )
             .map_err(|e| anyhow::anyhow!("audit failed on {}: {}", short, e))?;
         }
-        let audit_signer_key = epoch_chain
-            .iter()
-            .find(|(_, m)| m.epoch == seal.epoch)
-            .and_then(|(_, m)| m.roster.iter().find(|r| r.member_id == seal.author_id))
-            .map(|r| r.signature_key.as_slice());
-        validate_commit_message(
-            &parsed.unsigned_payload,
-            &cfg.group_id,
-            &gid,
-            Some(&seal.author_id),
-            audit_signer_key,
-            Some(seal.epoch),
-            &epoch_chain,
-            None,
-            parsed.parents.len() > 1,
-        )
-        .map_err(|e| anyhow::anyhow!("audit failed on {}: {}", short, e))?;
         let (computed_root, content_count) =
             inspect_tree(root, &parsed.tree, TreeValidation::Stateless, Some(seal.epoch))
                 .map_err(|e| anyhow::anyhow!("audit failed on {}: {}", short, e))?;

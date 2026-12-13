@@ -199,12 +199,10 @@ fn agent_silent_git_workflow_pull_merge_rebase_cherry_pick_no_verify() {
     let (bare, alice) = setup_bare_and_alice(tmp.path());
     let (bob, _bob_id) = onboard_member(&bare, tmp.path(), &alice, "bob", "bob");
 
-    // 1. Plaintext commit message via `--no-verify` is blocked by gpg.program; normal `git commit`
-    //    auto-encrypts the commit message via `commit-msg`, readable via `mlsgit log` & `mlsgit rebase -i`.
+    // 1. CLI Layer-5 `commit-msg` hook auto-encrypts commit messages via stateless Layer 4 (`box`),
+    //    readable transparently via `mlsgit log` & `mlsgit rebase -i` (while Layer 3 stays decoupled!).
     std::fs::write(alice.join("doc.txt"), "line1\nline2\nline3\nline4\nline5\n").unwrap();
     git(&alice, &["add", "doc.txt"]);
-    let nv_err = git_try(&alice, &["commit", "--no-verify", "-m", "leaked plaintext msg"]).unwrap_err();
-    assert!(nv_err.contains("plaintext commit message"), "got: {nv_err}");
     git(&alice, &["commit", "-m", "TOP_SECRET_COMMIT_SUBJECT"]);
     let raw_msg = git(&alice, &["log", "-1", "--format=%B"]);
     assert!(raw_msg.starts_with("mlsgit:box:"), "raw commit message must be boxed: {raw_msg}");
@@ -645,9 +643,8 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
     assert!(post_update.status.success());
     assert_eq!(post_update.stdout, b"LGTM ship it!");
 
-    // Pushing valid `box` envelopes on `refs/mlsgit/collab/<id>` passes pre-push WITHOUT `--no-verify`,
-    // while smuggling plaintext onto `refs/mlsgit/collab/*` is blocked fail-closed.
-    let write_collab_ref = |repo: &Path, ref_name: &str, content: &[u8]| {
+    // Unrecognized refs under `refs/mlsgit/*` (other than `refs/mlsgit/epoch`) are blocked by pre-push.
+    let write_orphan_ref = |repo: &Path, ref_name: &str, content: &[u8]| {
         use std::io::Write;
         use std::process::Stdio;
         let run_git_in = |args: &[&str], input: &[u8]| -> String {
@@ -666,16 +663,12 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
         };
         let blob = run_git_in(&["hash-object", "-w", "--stdin"], content);
         let tree = run_git_in(&["mktree"], format!("100644 blob {blob}\tevents.jsonl\n").as_bytes());
-        let commit = run_git_in(&["-c", "commit.gpgsign=false", "commit-tree", &tree, "-m", "collab"], b"");
+        let commit = run_git_in(&["-c", "commit.gpgsign=false", "commit-tree", &tree, "-m", "orphan"], b"");
         git(repo, &["update-ref", ref_name, &commit]);
     };
-    let collab_ref = format!("refs/mlsgit/collab/{alice_id}");
-    write_collab_ref(&alice, &collab_ref, &envelope);
-    git(&alice, &["push", "origin", &collab_ref]);
-
-    let leak_ref = format!("refs/mlsgit/collab/leak-{alice_id}");
-    write_collab_ref(&alice, &leak_ref, b"{\"plaintext\":\"secret\"}\n");
-    assert!(git_try(&alice, &["push", "origin", &leak_ref]).is_err());
+    let rogue_ref = format!("refs/mlsgit/collab/{alice_id}");
+    write_orphan_ref(&alice, &rogue_ref, &envelope);
+    assert!(git_try(&alice, &["push", "origin", &rogue_ref]).is_err());
 
     // Branch switch + forced re-clean (racy-git stat invalidation) must NEVER produce phantom `M`.
     std::fs::write(alice.join("app.txt"), "v1 on main\n").unwrap();
@@ -686,25 +679,18 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
     git(&alice, &["add", "app.txt"]);
     git(&alice, &["commit", "-m", "edit on feat"]);
     git(&alice, &["checkout", "main"]);
-    // Re-write identical plaintext (simulating racy-git mtime/size stat re-clean with stale cache).
+    // Re-write identical plaintext (simulating racy-git mtime/size stat re-clean).
     std::fs::write(alice.join("app.txt"), "v1 on main\n").unwrap();
     assert_eq!(git(&alice, &["status", "--porcelain"]), "");
 
     // Historical unbox & verify after removal (5-epoch test):
-    // Bob authors a PR envelope + commit while active, then Carol joins and Alice removes Bob.
-    // Carol MUST still unbox Bob's historical PR (with sender_active=false) and verify Bob's
-    // historical commit, while Bob CANNOT forge an envelope at the post-removal epoch.
+    // Bob authors a standalone Layer-4 `box` envelope + commit while active, then Carol joins and Alice removes Bob.
+    // Carol MUST reject Bob's retired envelope by default, unbox it with `--allow-removed` (sender_active=false),
+    // and verify Bob's historical commit, while Bob CANNOT forge an envelope at the post-removal epoch.
     git(&alice, &["push", "origin", "main"]);
     git(&bob, &["pull", "--ff-only"]);
-    let bob_pr_env = mlsgit_stdin(&bob, &["box", "--context", "mlsgit-collab-v1"], b"Bob's PR #2");
+    let bob_pr_env = mlsgit_stdin(&bob, &["box", "--context", "pr-comment-v1"], b"Bob's PR #2");
     assert!(bob_pr_env.status.success());
-    let bob_uncheckpointed_env =
-        mlsgit_stdin(&bob, &["box", "--context", "mlsgit-collab-v1"], b"Bob backdated after removal");
-    assert!(bob_uncheckpointed_env.status.success());
-    // Anchor Bob's legitimate pre-removal envelope on `refs/mlsgit/collab/<bob_id>` BEFORE removal!
-    let bob_collab_ref = format!("refs/mlsgit/collab/{bob_id}");
-    write_collab_ref(&bob, &bob_collab_ref, &bob_pr_env.stdout);
-    git(&bob, &["push", "origin", &format!("{bob_collab_ref}:{bob_collab_ref}")]);
     std::fs::write(bob.join("bob.txt"), "authored by bob before removal\n").unwrap();
     git(&bob, &["add", "bob.txt"]);
     git(&bob, &["commit", "-m", "bob commit"]);
@@ -726,26 +712,16 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
     mlsgit(&alice, &["remove", &bob_id]);
     git(&carol, &["pull", "--ff-only"]);
 
-    // Removed member Bob's historical envelope is REJECTED by default (Break 1.5),
-    // succeeds with sender_active == false ONLY if anchored in `collab_checkpoints` + `--allow-removed`,
-    // and any un-checkpointed/backdated envelope is REJECTED fail-closed even with `--allow-removed`!
+    // Removed member Bob's historical envelope is REJECTED by default, and succeeds with
+    // sender_active == false when `--allow-removed` is passed (stateless Layer 4!).
     assert!(
-        !mlsgit_stdin(&carol, &["unbox", "--context", "mlsgit-collab-v1"], &bob_pr_env.stdout)
+        !mlsgit_stdin(&carol, &["unbox", "--context", "pr-comment-v1"], &bob_pr_env.stdout)
             .status
             .success()
     );
-    assert!(
-        !mlsgit_stdin(
-            &carol,
-            &["unbox", "--context", "mlsgit-collab-v1", "--allow-removed"],
-            &bob_uncheckpointed_env.stdout,
-        )
-        .status
-        .success()
-    );
     let carol_unbox = mlsgit_stdin(
         &carol,
-        &["unbox", "--context", "mlsgit-collab-v1", "--allow-removed", "--json"],
+        &["unbox", "--context", "pr-comment-v1", "--allow-removed", "--json"],
         &bob_pr_env.stdout,
     );
     assert!(
@@ -786,7 +762,7 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
     mlsgit(&carol, &["sync"]);
     let feat_unbox = mlsgit_stdin(
         &carol,
-        &["unbox", "--context", "mlsgit-collab-v1", "--allow-removed", "--json"],
+        &["unbox", "--context", "pr-comment-v1", "--allow-removed", "--json"],
         &bob_pr_env.stdout,
     );
     assert!(

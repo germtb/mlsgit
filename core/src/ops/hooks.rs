@@ -342,94 +342,13 @@ pub(crate) fn pre_push_inner(
             continue;
         }
 
-        // Allow `refs/mlsgit/*` collab refs ONLY if every envelope passes REAL Ed25519 signature + AEAD auth!
+        // Reject unrecognized refs under `refs/mlsgit/` (only `refs/mlsgit/epoch` is part of the protocol).
         if remote_ref.starts_with("refs/mlsgit/") {
-            let range = if remote_sha == ZERO_SHA {
-                local_sha.to_string()
-            } else {
-                format!("{}..{}", remote_sha, local_sha)
-            };
-            for sha in git::git_run(root, &["rev-list", &range])?
-                .lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                // Cryptographically verify commit message on `refs/mlsgit/*` (forbid fake envelopes & plaintext).
-                let raw_commit = git::cat_file_commit(root, sha)?;
-                if let Some(pos) = raw_commit.windows(2).position(|w| w == b"\n\n") {
-                    let msg = std::str::from_utf8(&raw_commit[pos + 2..]).unwrap_or("").trim();
-                    let ok = msg.is_empty()
-                        || msg == "collab"
-                        || msg == "mlsgit: collab"
-                        || msg.strip_prefix(COMMIT_MSG_PREFIX).is_some_and(|e| {
-                            super::session::unbox_commit_message(root, e.trim().as_bytes()).is_ok()
-                        });
-                    if !ok {
-                        anyhow::bail!(
-                            "pre-push blocked unauthenticated/plaintext commit message on {} ({})",
-                            remote_ref,
-                            &sha[..8.min(sha.len())]
-                        );
-                    }
-                }
-                let listing = git::git_run(root, &["ls-tree", "-r", "-z", sha])?;
-                for entry in listing.split('\0').filter(|s| !s.is_empty()) {
-                    let (meta, path) = entry
-                        .split_once('\t')
-                        .ok_or_else(|| anyhow::anyhow!("malformed ls-tree entry on {}", sha))?;
-                    let mode = meta.split_whitespace().next().unwrap_or("");
-                    if mode != "100644" && mode != "100755" {
-                        anyhow::bail!(
-                            "pre-push blocked non-regular file '{}' (mode {}) on {}",
-                            path,
-                            mode,
-                            remote_ref
-                        );
-                    }
-                    let blob = git::show_rev_blob(root, sha, path)?;
-                    let text = std::str::from_utf8(&blob).map_err(|_| {
-                        anyhow::anyhow!("pre-push blocked non-UTF8 blob '{}' on {}", path, remote_ref)
-                    })?;
-                    // Lines ALREADY present on the remote ref are historical (may have been signed by a
-                    // rotated/retired key before `mlsgit update`); verify those with `allow_removed = true`,
-                    // while EVERY newly appended line MUST be signed by an active live key (`allow_removed = false`)!
-                    let existing_remote_lines: std::collections::HashSet<String> =
-                        if remote_sha != ZERO_SHA {
-                            git::show_rev_blob(root, remote_sha, path)
-                                .ok()
-                                .and_then(|b| String::from_utf8(b).ok())
-                                .map(|s| {
-                                    s.lines()
-                                        .map(str::trim)
-                                        .filter(|l| !l.is_empty())
-                                        .map(ToString::to_string)
-                                        .collect()
-                                })
-                                .unwrap_or_default()
-                        } else {
-                            std::collections::HashSet::new()
-                        };
-                    let mut count = 0usize;
-                    for env_line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                        let allow_hist = existing_remote_lines.contains(env_line);
-                        // Bug #1 fix: verify REAL Ed25519 signature + AEAD tag (not just JSON structure!).
-                        super::session::unbox_message(root, None, allow_hist, env_line.as_bytes())
-                            .map_err(|e| {
-                                anyhow::anyhow!(
-                                    "pre-push blocked unauthenticated envelope in '{}' on {}: {}",
-                                    path,
-                                    remote_ref,
-                                    e
-                                )
-                            })?;
-                        count += 1;
-                    }
-                    if count == 0 {
-                        anyhow::bail!("pre-push blocked empty file '{}' on {}", path, remote_ref);
-                    }
-                }
-            }
-            continue;
+            anyhow::bail!(
+                "pre-push blocked unrecognized ref '{}' under refs/mlsgit/ (only {} is permitted)",
+                remote_ref,
+                EPOCH_REF
+            );
         }
 
         // For new branches (`remote_sha == ZERO_SHA`), scan only commits not yet on origin (O(new), not O(history))

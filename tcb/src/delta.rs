@@ -225,7 +225,10 @@ fn encode_block(
 ) -> anyhow::Result<String> {
     let key = derive_file_key(epoch_secret, group_id, file_path, epoch);
     let aad = block_aad(PROTOCOL_VERSION, kind, group_id, file_path, epoch, seq, prev.as_deref());
-    let (nonce, ct) = aead_encrypt(&key, plaintext, &aad)?;
+    // Layer-3 bucket padding (`>= 256B` power-of-two via Lean-verified `pad_plaintext_bytes`)
+    // hides exact byte lengths of small edits and short secrets!
+    let padded = crate::box_env::pad_plaintext(plaintext)?;
+    let (nonce, ct) = aead_encrypt(&key, &padded, &aad)?;
     let wire = RecordWire {
         v: PROTOCOL_VERSION,
         kind,
@@ -312,7 +315,9 @@ fn decode_block(
         wire.seq,
         wire.prev.as_deref(),
     );
-    Ok((wire.kind, wire.epoch, aead_decrypt(&key, &iv, &ct, &aad)?))
+    let padded = aead_decrypt(&key, &iv, &ct, &aad)?;
+    let plaintext = crate::box_env::unpad_plaintext(&padded)?;
+    Ok((wire.kind, wire.epoch, plaintext))
 }
 
 /// Stateless structural ciphertext validation (no keys needed — for CI / server `audit`).

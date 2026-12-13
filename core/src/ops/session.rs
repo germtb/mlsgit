@@ -403,12 +403,12 @@ pub(crate) fn unbox_commit_message(root: &Path, envelope_bytes: &[u8]) -> anyhow
 }
 
 fn unbox_with_loaded_state(
-    root: &Path,
+    _root: &Path,
     ctx: &crate::filter::FilterContext,
     st: &super::GroupState,
     expected_context: Option<&str>,
     allow_removed: bool,
-    commit_msg_mode: bool,
+    _commit_msg_mode: bool,
     envelope_bytes: &[u8],
 ) -> anyhow::Result<UnboxedMessage> {
     let env = box_env::validate_structure(envelope_bytes, PROTOCOL_VERSION, &st.config.group_id, None)?;
@@ -432,88 +432,27 @@ fn unbox_with_loaded_state(
             .any(|m| m.member_id == env.sender_id && m.signature_key == sender_sig_key);
 
     let sig_valid = box_env::verify_envelope_sig(&env, &ctx.group_id, &sender_sig_key)?;
-    let sender_active = if commit_msg_mode {
-        if let Some(ev) = ctx.evicted_at {
-            if env.epoch >= ev {
-                return Err(mls::EvictedError(ev).into());
-            }
-        }
-        if env.epoch > ctx.epoch {
-            anyhow::bail!("envelope claims future epoch {}", env.epoch);
-        }
-        if !sig_valid {
-            anyhow::bail!("envelope Ed25519 signature verification FAILED");
-        }
-        key_is_live
-    } else {
-        // General `unbox`: ALWAYS delegate to Lean-verified `verify_unbox_decision` against Layer 2 `checkpoints`.
-        let collab_steps = if !key_is_live && allow_removed {
-            let genesis = st.identity.verify_against_config(&st.config)?;
-            let collab_ref = format!("refs/mlsgit/collab/{}", env.sender_id);
-            let needle = std::str::from_utf8(envelope_bytes).unwrap_or("").trim();
-            epoch_log::ref_checkpoint_history(
-                root,
-                &ctx.group_id,
-                genesis,
-                &env.sender_id,
-                &sender_sig_key,
-                &collab_ref,
-            )?
-            .into_iter()
-            .map(|(epoch, key_still_live, cp_oid)| {
-                let (has_collab_checkpoint, envelope_in_checkpoint) = match cp_oid {
-                    Some(oid) => (
-                        true,
-                        git::show_rev_blob(root, &oid, "events.jsonl")
-                            .ok()
-                            .and_then(|b| String::from_utf8(b).ok())
-                            .is_some_and(|t| t.lines().any(|l| l.trim() == needle)),
-                    ),
-                    None => (false, false),
-                };
-                crate::protocol::CollabCheckpointStep {
-                    epoch,
-                    key_still_live,
-                    has_collab_checkpoint,
-                    envelope_in_checkpoint,
-                }
-            })
-            .collect()
-        } else {
-            Vec::new()
-        };
-        let auth = crate::protocol::verify_unbox_decision(
-            env.epoch,
-            ctx.epoch,
-            ctx.evicted_at.is_some(),
-            ctx.evicted_at.unwrap_or(0),
-            key_is_live,
-            sig_valid,
-            allow_removed,
-            &collab_steps,
-        )
-        .map_err(|code| match code {
-            1 => anyhow::Error::from(mls::EvictedError(ctx.evicted_at.unwrap_or(0))),
-            2 => anyhow::anyhow!("envelope claims future epoch {}", env.epoch),
-            3 => anyhow::anyhow!("envelope Ed25519 signature verification FAILED"),
-            4 => anyhow::anyhow!(
-                "envelope key for '{}' ({}) was removed or rotated via `mlsgit update`; pass --allow-removed to accept historical envelopes",
-                sender_name,
-                env.sender_id
-            ),
-            5 => anyhow::anyhow!("no retirement/removal epoch found for sender '{}'", env.sender_id),
-            6 => anyhow::anyhow!(
-                "no checkpoint recorded for refs/mlsgit/collab/{} at retirement/removal epoch (fail-closed anti-backdating)",
-                env.sender_id
-            ),
-            _ => anyhow::anyhow!(
-                "envelope from removed/rotated member '{}' was NOT present in checkpointed refs/mlsgit/collab/{}",
-                env.sender_id,
-                env.sender_id
-            ),
-        })?;
-        auth == crate::protocol::UnboxAuth::ActiveLiveKey
-    };
+    // Stateless Layer-4 `unbox` decision via Lean-verified `verify_unbox_decision`.
+    let auth = crate::protocol::verify_unbox_decision(
+        env.epoch,
+        ctx.epoch,
+        ctx.evicted_at.is_some(),
+        ctx.evicted_at.unwrap_or(0),
+        key_is_live,
+        sig_valid,
+        allow_removed,
+    )
+    .map_err(|code| match code {
+        1 => anyhow::Error::from(mls::EvictedError(ctx.evicted_at.unwrap_or(0))),
+        2 => anyhow::anyhow!("envelope claims future epoch {}", env.epoch),
+        3 => anyhow::anyhow!("envelope Ed25519 signature verification FAILED"),
+        _ => anyhow::anyhow!(
+            "envelope key for '{}' ({}) was removed or rotated via `mlsgit update`; pass --allow-removed to accept historical envelopes",
+            sender_name,
+            env.sender_id
+        ),
+    })?;
+    let sender_active = auth == crate::protocol::UnboxAuth::ActiveLiveKey;
 
     let epoch_secret = if env.epoch == ctx.epoch {
         ctx.epoch_secret.as_slice()

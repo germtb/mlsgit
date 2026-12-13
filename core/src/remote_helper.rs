@@ -243,30 +243,11 @@ fn handle_fetch(root: &Path, real_url: &str, specs: &[String]) -> anyhow::Result
         if remote_ref == EPOCH_REF {
             continue; // Already verified in step 1 above.
         }
-        if remote_ref.starts_with("refs/mlsgit/collab/") {
-            // Bug #2 fix: verify collab refs contain ONLY authenticated `box` envelopes (never code!).
-            for (mode, blob_oid, path) in git::ls_tree_entries_with_oid(root, stage_ref)? {
-                if !git::is_regular_file_mode(&mode) {
-                    anyhow::bail!("git-remote-mlsgit blocked non-regular entry '{}' on '{}'", path, remote_ref);
-                }
-                let blob = git::cat_file_blob(root, &blob_oid)?;
-                let text = std::str::from_utf8(&blob)
-                    .map_err(|_| anyhow::anyhow!("non-UTF-8 blob '{}' on '{}'", path, remote_ref))?;
-                for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                    crate::ops::session::unbox_message(root, None, true, line.as_bytes()).map_err(|e| {
-                        anyhow::anyhow!("git-remote-mlsgit blocked unauthenticated collab envelope on '{}': {}", remote_ref, e)
-                    })?;
-                }
-            }
-            // 2D defense: enforce signed `EpochMeta.checkpoints[remote_ref]` anti-rollback on collab/* refs too!
-            let staged_collab_oid = epoch_log::resolve_ref(root, stage_ref).unwrap_or_default();
-            crate::ops::integrity::verify_branch_against_checkpoints(root, remote_ref, &staged_collab_oid)?;
-            continue;
-        }
         if remote_ref.starts_with("refs/mlsgit/") {
             anyhow::bail!(
-                "git-remote-mlsgit blocked unrecognized ref '{}' under refs/mlsgit/ (only epoch and collab/* are permitted)",
-                remote_ref
+                "git-remote-mlsgit blocked unrecognized ref '{}' under refs/mlsgit/ (only {} is permitted)",
+                remote_ref,
+                EPOCH_REF
             );
         }
         if remote_ref.starts_with("refs/heads/welcome/") {

@@ -102,6 +102,6 @@ echo "LGTM" | mlsgit box --context pr-comment-v1 | mlsgit unbox --context pr-com
 
 ```bash
 make test     # 37 Rust unit, proptest, 4 Stateright BFS models, E2E & adversarial tests
-make tamarin  # 10/10 unified untrusted-host Tamarin Prover theorems (formal/mlsgit.spthy, zero warnings)
+make tamarin  # 9/9 unified untrusted-host Tamarin Prover theorems (formal/mlsgit.spthy, zero warnings)
 make lean     # hax -> Lean 4 extraction + zero-sorry TCB proofs directly on extracted production Rust
 ```

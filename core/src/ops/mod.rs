@@ -155,10 +155,6 @@ where
             root,
             &["fetch", "--quiet", "origin", "+refs/heads/*:refs/remotes/origin/*"],
         );
-        let _ = git::git_run(
-            root,
-            &["fetch", "--quiet", "origin", "+refs/mlsgit/collab/*:refs/remotes/origin/mlsgit/collab/*"],
-        );
     }
 
     let lock_file = std::fs::OpenOptions::new()

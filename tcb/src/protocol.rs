@@ -119,51 +119,17 @@ pub fn verify_epoch_chain_decision(
     Ok((steps.len() - 1) as u64)
 }
 
-/// Per-epoch collab-checkpoint record handed directly from `refs/mlsgit/epoch` into `tcb/`
-/// (eliminates pre-computed `checkpoint_missing: bool` and makes fail-open `return Ok(())` impossible!).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CollabCheckpointStep {
-    pub epoch: u64,
-    pub key_still_live: bool,
-    pub has_collab_checkpoint: bool,
-    pub envelope_in_checkpoint: bool,
-}
-
-/// Fail-closed walk over `chain` to find the FIRST epoch `> env_epoch` where the sender's key was
-/// removed or rotated, and verify that a `collab_checkpoint` existed AND contained the envelope.
-pub fn verify_collab_checkpoint_decision(
-    env_epoch: u64,
-    steps: &[CollabCheckpointStep],
-) -> Result<(), u8> {
-    let mut i: usize = 0;
-    while i < steps.len() {
-        let s = &steps[i];
-        if s.epoch > env_epoch && !s.key_still_live {
-            if !s.has_collab_checkpoint {
-                return Err(6);
-            }
-            if !s.envelope_in_checkpoint {
-                return Err(7);
-            }
-            return Ok(());
-        }
-        i += 1;
-    }
-    Err(5)
-}
-
 /// Result of authorizing a `box` envelope on `unbox`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnboxAuth {
     /// Sender is active AND envelope was verified by sender's CURRENT live Ed25519 signing key.
     ActiveLiveKey,
     /// Sender was removed OR rotated their Ed25519 key; accepted only with `allow_removed = true`
-    /// and (for non-commit-message contexts) fail-closed `verify_collab_checkpoint_decision`.
+    /// and a valid Ed25519 signature against the authenticated historical roster at `env_epoch`.
     HistoricalRetiredKey,
 }
 
-/// Pure general `unbox` authorization decision: NEVER skips `verify_collab_checkpoint_decision`
-/// for any removed or rotated key (removes `is_commit_msg_context` bypass class completely!).
+/// Pure `unbox` authorization decision.
 pub fn verify_unbox_decision(
     env_epoch: u64,
     live_epoch: u64,
@@ -172,7 +138,6 @@ pub fn verify_unbox_decision(
     key_is_live: bool,
     sig_valid: bool,
     allow_removed: bool,
-    collab_steps: &[CollabCheckpointStep],
 ) -> Result<UnboxAuth, u8> {
     if has_evicted_at && env_epoch >= evicted_at {
         return Err(1);
@@ -189,10 +154,7 @@ pub fn verify_unbox_decision(
     if !allow_removed {
         return Err(4);
     }
-    match verify_collab_checkpoint_decision(env_epoch, collab_steps) {
-        Ok(()) => Ok(UnboxAuth::HistoricalRetiredKey),
-        Err(e) => Err(e),
-    }
+    Ok(UnboxAuth::HistoricalRetiredKey)
 }
 
 /// Outcome of attempting to unwrap a single backward `prev_key.enc` rung `E -> E-1`

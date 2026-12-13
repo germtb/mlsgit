@@ -943,10 +943,9 @@ pub fn verify_ref_against_signed_checkpoints(
     Ok(())
 }
 
-/// Unified ref checkpoint snapshotter (Layer 2 — §2A defense!):
-/// Snapshots cryptographically verified `refs/heads/*`, `refs/remotes/origin/*` (so stale local
-/// `main` or remote peer/multi-device feature branches are NEVER omitted and bricked on `remove`/`update`!),
-/// and verified `refs/mlsgit/collab/*` tips. Never leaks private unpushed local WIP branch names.
+/// Unified branch checkpoint snapshotter (Layer 2):
+/// Snapshots cryptographically verified `refs/heads/*` and `refs/remotes/origin/*` tips
+/// (never leaking private unpushed local WIP branch names).
 pub fn snapshot_checkpoints(
     root: &Path,
     group_id: &[u8],
@@ -958,24 +957,10 @@ pub fn snapshot_checkpoints(
     snapshot_refs_ff(
         root,
         &[
-            "refs/remotes/origin/mlsgit/collab/",
-            "refs/mlsgit/collab/",
             "refs/remotes/origin/",
             "refs/heads/",
         ],
         |refname, oid| {
-            if let Some(sub) = refname
-                .strip_prefix("refs/remotes/origin/mlsgit/collab/")
-                .or_else(|| refname.strip_prefix("refs/mlsgit/collab/"))
-            {
-                // Verify every line in `events.jsonl` is a valid `BoxEnvelope` for this group.
-                let blob = git::show_rev_blob(root, oid, "events.jsonl").ok()?;
-                let text = std::str::from_utf8(&blob).ok()?;
-                for line in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
-                    crate::box_env::validate_structure(line.as_bytes(), PROTOCOL_VERSION, &expected_gid, None).ok()?;
-                }
-                return Some(format!("refs/mlsgit/collab/{}", sub));
-            }
             let (branch, from_remote) = if let Some(b) = refname.strip_prefix("refs/remotes/origin/") {
                 (b, true)
             } else if let Some(b) = refname.strip_prefix("refs/heads/") {
@@ -1050,32 +1035,6 @@ pub fn checkpoints_for_retired_key(
         }
     }
     Vec::new()
-}
-
-/// Generic Layer 2 lookup: for every epoch on `refs/mlsgit/epoch`, return `(epoch, key_still_live, checkpoint_oid)`
-/// for `canonical_ref` (Layer 3 callers decide how to verify payload membership inside `checkpoint_oid`).
-pub fn ref_checkpoint_history(
-    root: &Path,
-    group_id: &[u8],
-    expected_genesis_oid: Option<&str>,
-    member_id: &str,
-    sig_key: &[u8],
-    canonical_ref: &str,
-) -> anyhow::Result<Vec<(u64, bool, Option<String>)>> {
-    let tip = latest_epoch_ref(root)
-        .ok_or_else(|| anyhow::anyhow!("missing refs/mlsgit/epoch for checkpoint lookup"))?;
-    let chain = verify_epoch_chain(root, &tip, group_id, expected_genesis_oid)?;
-    Ok(chain
-        .into_iter()
-        .map(|(_, m)| {
-            let key_still_live = m
-                .roster
-                .iter()
-                .any(|r| r.member_id == member_id && r.signature_key.as_slice() == sig_key);
-            let cp = m.checkpoints.get(canonical_ref).cloned();
-            (m.epoch, key_still_live, cp)
-        })
-        .collect())
 }
 
 pub fn find_welcome_for_member(

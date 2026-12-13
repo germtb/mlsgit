@@ -1489,109 +1489,25 @@ theorem verify_epoch_chain_decision_soundness
     step with hloop as ⟨r, hr⟩
     exact ⟨hnonempty, (hr _ ‹_›).1, (hr _ ‹_›).2⟩
 
-/-- Predicate: `j` is the FIRST retirement/removal epoch `> env_epoch` in `steps` AND has a
-    signed `collab_checkpoint` containing the envelope (fail-closed — makes Break 4 uncompilable!). -/
-def ValidCollabCheckpointWitness
-    (env_epoch : Std.U64) (steps : Slice protocol.CollabCheckpointStep) : Prop :=
-  ∃ (j : Nat) (hj : j < steps.length),
-    let s := steps.val[j]'(by simpa [Slice.length] using hj)
-    s.epoch.val > env_epoch.val ∧
-    s.key_still_live = false ∧
-    s.has_collab_checkpoint = true ∧
-    s.envelope_in_checkpoint = true ∧
-    (∀ (k : Nat), k < j → ∀ (hk : k < steps.length),
-      let sk := steps.val[k]'(by simpa [Slice.length] using hk)
-      sk.epoch.val > env_epoch.val → sk.key_still_live = true)
-
-private theorem verify_collab_checkpoint_decision_loop_spec
-    (env_epoch : Std.U64) (steps : Slice protocol.CollabCheckpointStep) (i : Std.Usize)
-    (hi : i.val ≤ steps.length)
-    (hprev : ∀ (k : Nat), k < i.val → ∀ (hk : k < steps.length),
-      let sk := steps.val[k]'(by simpa [Slice.length] using hk)
-      sk.epoch.val > env_epoch.val → sk.key_still_live = true) :
-    protocol.verify_collab_checkpoint_decision_loop env_epoch steps i ⦃ r =>
-      r = core.result.Result.Ok () → ValidCollabCheckpointWitness env_epoch steps ⦄ := by
-  unfold protocol.verify_collab_checkpoint_decision_loop
-  apply loop.spec_decr_nat
-    (measure := fun cur => steps.length - cur.val)
-    (inv := fun cur =>
-      cur.val ≤ steps.length ∧
-      ∀ (k : Nat), k < cur.val → ∀ (hk : k < steps.length),
-        let sk := steps.val[k]'(by simpa [Slice.length] using hk)
-        sk.epoch.val > env_epoch.val → sk.key_still_live = true)
-  · intro cur ⟨hcur_le, hcur_prev⟩
-    unfold protocol.verify_collab_checkpoint_decision_loop.body
-    step as ⟨n, hn⟩
-    by_cases hlt : cur < n
-    · simp only [hlt, ↓reduceIte]
-      have hcur_lt : cur.val < steps.length := by scalar_tac
-      step as ⟨s, _, hs_eq⟩
-      by_cases hgt : s.epoch > env_epoch
-      · simp only [hgt, ↓reduceIte]
-        have hgt_nat : s.epoch.val > env_epoch.val := by scalar_tac
-        cases hlive : s.key_still_live
-        · simp only [Bool.false_eq_true, ↓reduceIte]
-          cases hhas : s.has_collab_checkpoint
-          · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; intro h; cases h
-          · simp only [↓reduceIte]
-            cases hin : s.envelope_in_checkpoint
-            · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; intro h; cases h
-            · simp only [↓reduceIte]
-              apply (WP.spec_ok _).mpr
-              intro _
-              refine ⟨cur.val, hcur_lt, ?_⟩
-              simp only [← hs_eq]
-              exact ⟨hgt_nat, hlive, hhas, hin, hcur_prev⟩
-        · simp only [↓reduceIte]
-          step as ⟨cur1, hcur1⟩
-          refine ⟨by scalar_tac, ?_, by scalar_tac⟩
-          intro k hk hk_len hke
-          by_cases hkeq : k = cur.val
-          · subst hkeq; rw [← hs_eq]; exact hlive
-          · exact hcur_prev k (by scalar_tac) hk_len hke
-      · simp only [hgt, ↓reduceIte]
-        have hle_nat : s.epoch.val ≤ env_epoch.val := by scalar_tac
-        step as ⟨cur1, hcur1⟩
-        refine ⟨by scalar_tac, ?_, by scalar_tac⟩
-        intro k hk hk_len hke
-        by_cases hkeq : k = cur.val
-        · subst hkeq; rw [← hs_eq] at hke; omega
-        · exact hcur_prev k (by scalar_tac) hk_len hke
-    · simp only [hlt, ↓reduceIte]
-      apply (WP.spec_ok _).mpr; intro h; cases h
-  · exact ⟨hi, hprev⟩
-
-/-- BIG PROTOCOL THEOREM 3a (Fail-Closed `collab_checkpoints` Anti-Backdating on ACTUAL extracted
-    `protocol::verify_collab_checkpoint_decision` — makes Break 4 `else { return Ok(()) }` UNCOMPILABLE!): -/
-@[step]
-theorem verify_collab_checkpoint_decision_fail_closed
-    (env_epoch : Std.U64) (steps : Slice protocol.CollabCheckpointStep) :
-    protocol.verify_collab_checkpoint_decision env_epoch steps ⦃ r =>
-      r = core.result.Result.Ok () → ValidCollabCheckpointWitness env_epoch steps ⦄ := by
-  unfold protocol.verify_collab_checkpoint_decision
-  exact verify_collab_checkpoint_decision_loop_spec env_epoch steps 0#usize (by scalar_tac)
-    (fun _ hk _ _ => by have : (0#usize : Std.Usize).val = 0 := rfl; omega)
-
-/-- PROTOCOL DECISION THEOREM 3b (Extracted `protocol::verify_unbox_decision` authorization soundness):
-    Given caller-verified signature/membership booleans and checkpoint step table, every non-live
-    (retired/removed) key MUST satisfy `ValidCollabCheckpointWitness`! -/
-theorem verify_unbox_decision_pcs_and_checkpoint_soundness
+/-- PROTOCOL DECISION THEOREM 3 (Extracted `protocol::verify_unbox_decision` stateless Layer-4 soundness):
+    Given caller-verified signature & live-key booleans:
+    - Never accepts envelopes from `>= evicted_at` (post-removal lockout) or `> live_epoch`.
+    - Requires `sig_valid = true`.
+    - When `allow_removed = false`, ONLY accepts active live keys (`ActiveLiveKey`).
+    - When `key_is_live = false`, requires `allow_removed = true` and returns `HistoricalRetiredKey`. -/
+theorem verify_unbox_decision_soundness
     (env_epoch live_epoch : Std.U64)
     (has_evicted_at : Bool) (evicted_at : Std.U64)
-    (key_is_live sig_valid allow_removed : Bool)
-    (collab_steps : Slice protocol.CollabCheckpointStep) :
+    (key_is_live sig_valid allow_removed : Bool) :
     protocol.verify_unbox_decision
       env_epoch live_epoch has_evicted_at evicted_at
-      key_is_live sig_valid allow_removed collab_steps ⦃ r =>
+      key_is_live sig_valid allow_removed ⦃ r =>
       ∀ auth, r = core.result.Result.Ok auth →
         sig_valid = true ∧
         env_epoch.val ≤ live_epoch.val ∧
         (has_evicted_at = true → env_epoch.val < evicted_at.val) ∧
         (allow_removed = false → auth = protocol.UnboxAuth.ActiveLiveKey ∧ key_is_live = true) ∧
-        (key_is_live = false →
-          auth = protocol.UnboxAuth.HistoricalRetiredKey ∧
-          allow_removed = true ∧
-          ValidCollabCheckpointWitness env_epoch collab_steps) ⦄ := by
+        (key_is_live = false → auth = protocol.UnboxAuth.HistoricalRetiredKey ∧ allow_removed = true) ⦄ := by
   unfold protocol.verify_unbox_decision
   cases has_evicted_at
   · simp only [Bool.false_eq_true, ↓reduceIte]
@@ -1606,17 +1522,13 @@ theorem verify_unbox_decision_pcs_and_checkpoint_soundness
         · simp only [Bool.false_eq_true, ↓reduceIte]
           cases allow_removed
           · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; simp
-          · simp only [↓reduceIte]
-            step as ⟨rc, hrc⟩
-            cases rc with
-            | Err _ => apply (WP.spec_ok _).mpr; simp
-            | Ok u => cases u; apply (WP.spec_ok _).mpr; have hw := hrc rfl; simp [hle, hw]
+          · simp only [↓reduceIte]; apply (WP.spec_ok _).mpr; simp [hle]
         · simp only [↓reduceIte]; apply (WP.spec_ok _).mpr; simp [hle]
   · simp only [↓reduceIte]
-    by_cases hge : env_epoch >= evicted_at
-    · simp only [hge, ↓reduceIte]; apply (WP.spec_ok _).mpr; simp
-    · simp only [hge, ↓reduceIte]
-      have hev : env_epoch.val < evicted_at.val := by scalar_tac
+    by_cases hev : env_epoch >= evicted_at
+    · simp only [hev, ↓reduceIte]; apply (WP.spec_ok _).mpr; simp
+    · simp only [hev, ↓reduceIte]
+      have hlt_ev : env_epoch.val < evicted_at.val := by scalar_tac
       by_cases hgt : env_epoch > live_epoch
       · simp only [hgt, ↓reduceIte]; apply (WP.spec_ok _).mpr; simp
       · simp only [hgt, ↓reduceIte]
@@ -1628,12 +1540,8 @@ theorem verify_unbox_decision_pcs_and_checkpoint_soundness
           · simp only [Bool.false_eq_true, ↓reduceIte]
             cases allow_removed
             · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; simp
-            · simp only [↓reduceIte]
-              step as ⟨rc, hrc⟩
-              cases rc with
-              | Err _ => apply (WP.spec_ok _).mpr; simp
-              | Ok u => cases u; apply (WP.spec_ok _).mpr; have hw := hrc rfl; simp [hle, hev, hw]
-          · simp only [↓reduceIte]; apply (WP.spec_ok _).mpr; simp [hle, hev]
+            · simp only [↓reduceIte]; apply (WP.spec_ok _).mpr; simp [hle, hlt_ev]
+          · simp only [↓reduceIte]; apply (WP.spec_ok _).mpr; simp [hle, hlt_ev]
 
 /-- Predicate: backward key-ladder rung `r` is verified via EITHER `prev_key.enc` OR a later commit's
     `heal_keys.enc`, strictly checking ACTUAL 32-byte `secret_commitment` equality inside `tcb/`. -/

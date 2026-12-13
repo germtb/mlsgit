@@ -60,17 +60,8 @@ structure protocol.EpochStepData where
   sig_valid : Bool
   tree_whitelist_ok : Bool
 
-/-- [mlsgit_tcb::protocol::CollabCheckpointStep]
-    Source: 'tcb/src/protocol.rs', lines 125:0-130:1
-    Visibility: public -/
-structure protocol.CollabCheckpointStep where
-  epoch : Std.U64
-  key_still_live : Bool
-  has_collab_checkpoint : Bool
-  envelope_in_checkpoint : Bool
-
 /-- [mlsgit_tcb::protocol::UnboxAuth]
-    Source: 'tcb/src/protocol.rs', lines 157:0-163:1
+    Source: 'tcb/src/protocol.rs', lines 124:0-130:1
     Visibility: public -/
 @[discriminant isize]
 inductive protocol.UnboxAuth where
@@ -78,7 +69,7 @@ inductive protocol.UnboxAuth where
 | HistoricalRetiredKey : protocol.UnboxAuth
 
 /-- [mlsgit_tcb::protocol::LadderRungData]
-    Source: 'tcb/src/protocol.rs', lines 202:0-209:1
+    Source: 'tcb/src/protocol.rs', lines 164:0-171:1
     Visibility: public -/
 structure protocol.LadderRungData where
   decrypt_ok : Bool
@@ -89,7 +80,7 @@ structure protocol.LadderRungData where
   expected_commitment : Array Std.U8 32#usize
 
 /-- [mlsgit_tcb::protocol::HealCandidate]
-    Source: 'tcb/src/protocol.rs', lines 257:0-260:1
+    Source: 'tcb/src/protocol.rs', lines 219:0-222:1
     Visibility: public -/
 structure protocol.HealCandidate where
   epoch : Std.U64

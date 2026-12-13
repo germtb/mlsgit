@@ -911,66 +911,13 @@ def protocol.verify_epoch_chain_decision
     protocol.verify_epoch_chain_decision_loop steps require_genesis_pin
       pinned_genesis_hash 0#usize
 
-/-- [mlsgit_tcb::protocol::verify_collab_checkpoint_decision]: loop body 0:
-    Source: 'tcb/src/protocol.rs', lines 139:4-153:1
-    Visibility: public -/
-@[rust_loop_body]
-def protocol.verify_collab_checkpoint_decision_loop.body
-  (env_epoch : Std.U64) (steps : Slice protocol.CollabCheckpointStep)
-  (i : Std.Usize) :
-  RustM (ControlFlow Std.Usize (core.result.Result Unit Std.U8))
-  := do
-  let i1 ← core.slice.Slice.len steps
-  if i < i1
-  then
-    let s ← Slice.index_usize steps i
-    if s.epoch > env_epoch
-    then
-      if s.key_still_live
-      then let i2 ← i + 1#usize
-           ok (cont i2)
-      else
-        if s.has_collab_checkpoint
-        then
-          if s.envelope_in_checkpoint
-          then ok (done (core.result.Result.Ok ()))
-          else ok (done (core.result.Result.Err 7#u8))
-        else ok (done (core.result.Result.Err 6#u8))
-    else let i2 ← i + 1#usize
-         ok (cont i2)
-  else ok (done (core.result.Result.Err 5#u8))
-
-/-- [mlsgit_tcb::protocol::verify_collab_checkpoint_decision]: loop 0:
-    Source: 'tcb/src/protocol.rs', lines 139:4-153:1
-    Visibility: public -/
-@[rust_loop]
-def protocol.verify_collab_checkpoint_decision_loop
-  (env_epoch : Std.U64) (steps : Slice protocol.CollabCheckpointStep)
-  (i : Std.Usize) :
-  RustM (core.result.Result Unit Std.U8)
-  := do
-  loop
-    (fun i1 => protocol.verify_collab_checkpoint_decision_loop.body env_epoch
-      steps i1)
-    i
-
-/-- [mlsgit_tcb::protocol::verify_collab_checkpoint_decision]:
-    Source: 'tcb/src/protocol.rs', lines 134:0-153:1
-    Visibility: public -/
-@[reducible]
-def protocol.verify_collab_checkpoint_decision
-  (env_epoch : Std.U64) (steps : Slice protocol.CollabCheckpointStep) :
-  RustM (core.result.Result Unit Std.U8)
-  := do
-  protocol.verify_collab_checkpoint_decision_loop env_epoch steps 0#usize
-
 /-- [mlsgit_tcb::protocol::verify_unbox_decision]:
-    Source: 'tcb/src/protocol.rs', lines 167:0-196:1
+    Source: 'tcb/src/protocol.rs', lines 133:0-158:1
     Visibility: public -/
 def protocol.verify_unbox_decision
   (env_epoch : Std.U64) (live_epoch : Std.U64) (has_evicted_at : Bool)
   (evicted_at : Std.U64) (key_is_live : Bool) (sig_valid : Bool)
-  (allow_removed : Bool) (collab_steps : Slice protocol.CollabCheckpointStep) :
+  (allow_removed : Bool) :
   RustM (core.result.Result protocol.UnboxAuth Std.U8)
   := do
   if has_evicted_at
@@ -988,14 +935,8 @@ def protocol.verify_unbox_decision
           else
             if allow_removed
             then
-              let r ←
-                protocol.verify_collab_checkpoint_decision env_epoch
-                  collab_steps
-              match r with
-              | core.result.Result.Ok _ =>
-                ok (core.result.Result.Ok
-                  protocol.UnboxAuth.HistoricalRetiredKey)
-              | core.result.Result.Err e => ok (core.result.Result.Err e)
+              ok (core.result.Result.Ok
+                protocol.UnboxAuth.HistoricalRetiredKey)
             else ok (core.result.Result.Err 4#u8)
         else ok (core.result.Result.Err 3#u8)
   else
@@ -1009,18 +950,12 @@ def protocol.verify_unbox_decision
         else
           if allow_removed
           then
-            let r ←
-              protocol.verify_collab_checkpoint_decision env_epoch collab_steps
-            match r with
-            | core.result.Result.Ok _ =>
-              ok (core.result.Result.Ok
-                protocol.UnboxAuth.HistoricalRetiredKey)
-            | core.result.Result.Err e => ok (core.result.Result.Err e)
+            ok (core.result.Result.Ok protocol.UnboxAuth.HistoricalRetiredKey)
           else ok (core.result.Result.Err 4#u8)
       else ok (core.result.Result.Err 3#u8)
 
 /-- [mlsgit_tcb::protocol::unwrap_ladder_decision]: loop body 0:
-    Source: 'tcb/src/protocol.rs', lines 215:4-225:5
+    Source: 'tcb/src/protocol.rs', lines 177:4-187:5
     Visibility: public -/
 @[rust_loop_body]
 def protocol.unwrap_ladder_decision_loop.body
@@ -1056,7 +991,7 @@ def protocol.unwrap_ladder_decision_loop.body
   else ok (done accepted)
 
 /-- [mlsgit_tcb::protocol::unwrap_ladder_decision]: loop 0:
-    Source: 'tcb/src/protocol.rs', lines 215:4-225:5
+    Source: 'tcb/src/protocol.rs', lines 177:4-187:5
     Visibility: public -/
 @[rust_loop]
 def protocol.unwrap_ladder_decision_loop
@@ -1069,7 +1004,7 @@ def protocol.unwrap_ladder_decision_loop
     accepted
 
 /-- [mlsgit_tcb::protocol::unwrap_ladder_decision]:
-    Source: 'tcb/src/protocol.rs', lines 213:0-227:1
+    Source: 'tcb/src/protocol.rs', lines 175:0-189:1
     Visibility: public -/
 @[reducible]
 def protocol.unwrap_ladder_decision
@@ -1077,7 +1012,7 @@ def protocol.unwrap_ladder_decision
   protocol.unwrap_ladder_decision_loop rungs 0#usize
 
 /-- [mlsgit_tcb::protocol::verify_join_decision]:
-    Source: 'tcb/src/protocol.rs', lines 231:0-253:1
+    Source: 'tcb/src/protocol.rs', lines 193:0-215:1
     Visibility: public -/
 def protocol.verify_join_decision
   (welcomed_epoch : Std.U64) (group_epoch : Std.U64)
@@ -1104,7 +1039,7 @@ def protocol.verify_join_decision
     else ok (core.result.Result.Err 2#u8)
 
 /-- [mlsgit_tcb::protocol::select_verified_heal]: loop body 0:
-    Source: 'tcb/src/protocol.rs', lines 270:4-278:1
+    Source: 'tcb/src/protocol.rs', lines 232:4-240:1
     Visibility: public -/
 @[rust_loop_body]
 def protocol.select_verified_heal_loop.body
@@ -1128,7 +1063,7 @@ def protocol.select_verified_heal_loop.body
   else ok (done core.option.Option.None)
 
 /-- [mlsgit_tcb::protocol::select_verified_heal]: loop 0:
-    Source: 'tcb/src/protocol.rs', lines 270:4-278:1
+    Source: 'tcb/src/protocol.rs', lines 232:4-240:1
     Visibility: public -/
 @[rust_loop]
 def protocol.select_verified_heal_loop
@@ -1142,7 +1077,7 @@ def protocol.select_verified_heal_loop
     i
 
 /-- [mlsgit_tcb::protocol::select_verified_heal]:
-    Source: 'tcb/src/protocol.rs', lines 264:0-278:1
+    Source: 'tcb/src/protocol.rs', lines 226:0-240:1
     Visibility: public -/
 @[reducible]
 def protocol.select_verified_heal
@@ -1154,7 +1089,7 @@ def protocol.select_verified_heal
     expected_commitment 0#usize
 
 /-- [mlsgit_tcb::protocol::has_duplicate_after]: loop body 0:
-    Source: 'tcb/src/protocol.rs', lines 282:4-289:1 -/
+    Source: 'tcb/src/protocol.rs', lines 244:4-251:1 -/
 @[rust_loop_body]
 def protocol.has_duplicate_after_loop.body
   (member_id_hashes : Slice (Array Std.U8 32#usize)) (i : Std.Usize)
@@ -1174,7 +1109,7 @@ def protocol.has_duplicate_after_loop.body
   else ok (done false)
 
 /-- [mlsgit_tcb::protocol::has_duplicate_after]: loop 0:
-    Source: 'tcb/src/protocol.rs', lines 282:4-289:1 -/
+    Source: 'tcb/src/protocol.rs', lines 244:4-251:1 -/
 @[rust_loop]
 def protocol.has_duplicate_after_loop
   (member_id_hashes : Slice (Array Std.U8 32#usize)) (i : Std.Usize)
@@ -1186,7 +1121,7 @@ def protocol.has_duplicate_after_loop
     j
 
 /-- [mlsgit_tcb::protocol::has_duplicate_after]:
-    Source: 'tcb/src/protocol.rs', lines 280:0-289:1 -/
+    Source: 'tcb/src/protocol.rs', lines 242:0-251:1 -/
 def protocol.has_duplicate_after
   (member_id_hashes : Slice (Array Std.U8 32#usize)) (i : Std.Usize) :
   RustM Bool
@@ -1195,7 +1130,7 @@ def protocol.has_duplicate_after
   protocol.has_duplicate_after_loop member_id_hashes i j
 
 /-- [mlsgit_tcb::protocol::validate_roster_unique]: loop body 0:
-    Source: 'tcb/src/protocol.rs', lines 295:4-302:1
+    Source: 'tcb/src/protocol.rs', lines 257:4-264:1
     Visibility: public -/
 @[rust_loop_body]
 def protocol.validate_roster_unique_loop.body
@@ -1213,7 +1148,7 @@ def protocol.validate_roster_unique_loop.body
   else ok (done true)
 
 /-- [mlsgit_tcb::protocol::validate_roster_unique]: loop 0:
-    Source: 'tcb/src/protocol.rs', lines 295:4-302:1
+    Source: 'tcb/src/protocol.rs', lines 257:4-264:1
     Visibility: public -/
 @[rust_loop]
 def protocol.validate_roster_unique_loop
@@ -1225,7 +1160,7 @@ def protocol.validate_roster_unique_loop
     i
 
 /-- [mlsgit_tcb::protocol::validate_roster_unique]:
-    Source: 'tcb/src/protocol.rs', lines 293:0-302:1
+    Source: 'tcb/src/protocol.rs', lines 255:0-264:1
     Visibility: public -/
 @[reducible]
 def protocol.validate_roster_unique

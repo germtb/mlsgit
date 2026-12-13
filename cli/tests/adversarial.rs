@@ -276,17 +276,25 @@ fn attack_gitattributes_tampering_and_epoch_archive_downgrade() {
     assert!(mlsgit_try(&alice, &["verify", &bad_attr_commit]).is_err());
 
     // 2. Rogue local agent deletes `.gitattributes`: `$GIT_DIR/info/attributes` STILL encrypts `oops.txt`
-    //    AND `gpg.program` blocks plaintext commits even with `--no-verify`!
+    //    (so no plaintext content is staged even if `.gitattributes` is deleted)!
     std::fs::remove_file(alice.join(".gitattributes")).unwrap();
     std::fs::write(alice.join("oops.txt"), "leaked secret").unwrap();
     git(&alice, &["add", "-A"]);
-    assert!(!git(&alice, &["show", ":oops.txt"]).contains("leaked secret"));
-    assert!(
-        git_try(&alice, &["commit", "--no-verify", "-m", "deleted gitattributes"]).is_err(),
-        "gpg.program must block plaintext commit message even if .gitattributes was deleted"
+    let staged_ct = git(&alice, &["show", ":oops.txt"]);
+    assert!(!staged_ct.contains("leaked secret"));
+    // Verify Layer-3 SGitChar bucket padding: a 1-byte file and a 100-byte file produce identical ciphertext length!
+    std::fs::write(alice.join("pad_a.txt"), "x").unwrap();
+    std::fs::write(alice.join("pad_b.txt"), "y".repeat(100)).unwrap();
+    git(&alice, &["add", "pad_a.txt", "pad_b.txt"]);
+    assert_eq!(
+        git(&alice, &["show", ":pad_a.txt"]).len(),
+        git(&alice, &["show", ":pad_b.txt"]).len(),
+        "Layer-3 SGitChar blocks must be bucket-padded (>=256B power-of-two)"
     );
     git(&alice, &["reset", "--hard", "HEAD"]);
     let _ = std::fs::remove_file(alice.join("oops.txt"));
+    let _ = std::fs::remove_file(alice.join("pad_a.txt"));
+    let _ = std::fs::remove_file(alice.join("pad_b.txt"));
 
     // 3. Malicious server downgrades `refs/mlsgit/epoch` from epoch 1 back to epoch 0!
     git(&alice, &["update-ref", "refs/mlsgit/epoch", &epoch0_ref_oid]);
