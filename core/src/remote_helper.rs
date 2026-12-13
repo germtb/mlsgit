@@ -176,14 +176,28 @@ fn handle_fetch(root: &Path, real_url: &str, specs: &[String]) -> anyhow::Result
         fetch_args.push(format!("+{}:{}", EPOCH_REF, epoch_staging));
     }
 
-    let mut staged_refs: Vec<(String, String)> = Vec::new();
-    for (idx, (_sha, name)) in parsed_specs.iter().enumerate() {
+    let mut staged_refs: Vec<(String, String, String)> = Vec::new();
+    for (idx, (sha, name)) in parsed_specs.iter().enumerate() {
         let stage_ref = format!("{}ref-{}", STAGING_PREFIX, idx);
         fetch_args.push(format!("+{}:{}", name, stage_ref));
-        staged_refs.push((name.clone(), stage_ref));
+        staged_refs.push((sha.clone(), name.clone(), stage_ref));
     }
     let arg_refs: Vec<&str> = fetch_args.iter().map(String::as_str).collect();
     git::git_run(root, &arg_refs)?;
+
+    // Bug #1 fix: verify EVERY fetched staging ref resolves to the EXACT advertised `<sha>` Git requested
+    // (defeats malicious server advertising forged X then resolving mutable ref to honest Y during fetch!).
+    for (expected_sha, remote_ref, stage_ref) in &staged_refs {
+        let actual_sha = epoch_log::resolve_ref(root, stage_ref).unwrap_or_default();
+        if actual_sha != *expected_sha {
+            anyhow::bail!(
+                "git-remote-mlsgit blocked fetch of '{}': server advertised {}, but fetch returned {} (object-swap attack!)",
+                remote_ref,
+                &expected_sha[..8.min(expected_sha.len())],
+                &actual_sha[..8.min(actual_sha.len())]
+            );
+        }
+    }
 
     if !is_active_joined_member(root) {
         return Ok(());
@@ -216,7 +230,7 @@ fn handle_fetch(root: &Path, real_url: &str, specs: &[String]) -> anyhow::Result
     let main_ref = git::get_main_branch(root)
         .ok()
         .map(|m| format!("refs/heads/{}", m));
-    for (remote_ref, stage_ref) in &staged_refs {
+    for (_expected_sha, remote_ref, stage_ref) in &staged_refs {
         if remote_ref.starts_with("refs/mlsgit/") || remote_ref.starts_with("refs/heads/welcome/") {
             continue;
         }

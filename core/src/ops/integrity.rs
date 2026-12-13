@@ -493,8 +493,43 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
     Ok(())
 }
 
+/// Exact match for Git's default auto-generated merge subjects (forbids arbitrary trailing plaintext!).
+fn is_exact_git_auto_merge(msg: &str) -> bool {
+    if msg.contains('\n') {
+        return false;
+    }
+    let valid_quoted_branch = |rest: &str| -> bool {
+        let Some((branch, tail)) = rest.split_once('\'') else { return false };
+        if branch.is_empty() {
+            return false;
+        }
+        tail.is_empty()
+            || tail
+                .strip_prefix(" into ")
+                .is_some_and(|b| !b.is_empty() && !b.contains(char::is_whitespace))
+    };
+    if let Some(r) = msg.strip_prefix("Merge branch '") {
+        return valid_quoted_branch(r);
+    }
+    if let Some(r) = msg.strip_prefix("Merge remote-tracking branch '") {
+        return valid_quoted_branch(r);
+    }
+    if let Some(r) = msg.strip_prefix("Merge tag '") {
+        return valid_quoted_branch(r);
+    }
+    if let Some(r) = msg.strip_prefix("Merge pull request #") {
+        if let Some((num, rest)) = r.split_once(" from ") {
+            return !num.is_empty()
+                && num.bytes().all(|b| b.is_ascii_digit())
+                && !rest.is_empty()
+                && !rest.contains(char::is_whitespace);
+        }
+    }
+    false
+}
+
 /// Validate that a commit's message is a valid `mlsgit:box:` envelope (with `context == COMMIT_MSG_CONTEXT`
-/// and no `prev` smuggling), a validated `Revert "mlsgit:box:..."`, or a real multi-parent Git auto-merge subject.
+/// and no `prev` smuggling), a validated `Revert "mlsgit:box:..."`, or an exact multi-parent Git auto-merge subject.
 fn validate_commit_message(
     unsigned_payload: &[u8],
     expected_group_id: &str,
@@ -505,12 +540,7 @@ fn validate_commit_message(
         let msg = std::str::from_utf8(&unsigned_payload[msg_pos + 2..])
             .unwrap_or("")
             .trim();
-        let is_git_auto_merge = is_merge_commit
-            && !msg.contains('\n')
-            && (msg.starts_with("Merge branch '")
-                || msg.starts_with("Merge remote-tracking branch '")
-                || msg.starts_with("Merge pull request #")
-                || msg.starts_with("Merge tag '"));
+        let is_git_auto_merge = is_merge_commit && is_exact_git_auto_merge(msg);
         if let Some(env_raw) = msg.strip_prefix(super::hooks::COMMIT_MSG_PREFIX) {
             let env = crate::box_env::validate_structure(
                 env_raw.trim().as_bytes(),

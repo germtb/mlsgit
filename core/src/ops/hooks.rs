@@ -186,6 +186,18 @@ pub(crate) fn pre_push_inner(
         }
         let (local_sha, remote_ref, remote_sha) = (parts[1], parts[2], parts[3]);
 
+        // Bug #3 fix: block annotated tags (their tagger message body is plaintext and never sealed!).
+        if git::git_run(root, &["cat-file", "-t", local_sha])
+            .map(|t| t.trim() == "tag")
+            .unwrap_or(false)
+        {
+            anyhow::bail!(
+                "pre-push blocked annotated tag '{}' ({}): annotated tag messages are plaintext; use lightweight tags instead",
+                remote_ref,
+                &local_sha[..8.min(local_sha.len())]
+            );
+        }
+
         if remote_ref == EPOCH_REF {
             pushed_epoch_ref = true;
             let config = RepoConfig::read(&MlsGitPaths::new(root).config_toml())?;
@@ -224,15 +236,23 @@ pub(crate) fn pre_push_inner(
                     &["diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--root", sha],
                 )?;
                 for path in changed.lines().map(str::trim).filter(|s| !s.is_empty()) {
-                    let allowed = (path.starts_with(".mlsgit/pending/") && path.ends_with(".kp"))
-                        || (path.starts_with(".mlsgit/welcome/") && path.ends_with(".mls"));
+                    let allowed = path.starts_with(".mlsgit/pending/") && path.ends_with(".kp");
                     if !allowed {
                         anyhow::bail!(
-                            "pre-push blocked: welcome branch may only modify pending/*.kp or welcome/*.mls, found '{}' in {}",
+                            "pre-push blocked: welcome branch may only modify .mlsgit/pending/*.kp, found '{}' in {}",
                             path,
                             &sha[..8.min(sha.len())]
                         );
                     }
+                    let kp_blob = git::show_rev_blob(root, sha, path)?;
+                    crate::mls::inspect_key_package(&kp_blob).map_err(|e| {
+                        anyhow::anyhow!(
+                            "pre-push blocked: invalid MLS KeyPackage '{}' in {} ({})",
+                            path,
+                            &sha[..8.min(sha.len())],
+                            e
+                        )
+                    })?;
                 }
             }
             continue;
@@ -251,6 +271,24 @@ pub(crate) fn pre_push_inner(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
+                // Bug #3 fix: validate commit message on `refs/mlsgit/*` (forbid arbitrary plaintext smuggling).
+                let raw_commit = git::cat_file_commit(root, sha)?;
+                if let Some(pos) = raw_commit.windows(2).position(|w| w == b"\n\n") {
+                    let msg = std::str::from_utf8(&raw_commit[pos + 2..]).unwrap_or("").trim();
+                    let ok = msg.is_empty()
+                        || msg == "collab"
+                        || msg == "mlsgit: collab"
+                        || msg.strip_prefix(COMMIT_MSG_PREFIX).is_some_and(|e| {
+                            super::session::validate_box_envelope(e.trim().as_bytes(), &config.group_id).is_ok()
+                        });
+                    if !ok {
+                        anyhow::bail!(
+                            "pre-push blocked plaintext commit message on {} ({})",
+                            remote_ref,
+                            &sha[..8.min(sha.len())]
+                        );
+                    }
+                }
                 let listing = git::git_run(root, &["ls-tree", "-r", "-z", sha])?;
                 for entry in listing.split('\0').filter(|s| !s.is_empty()) {
                     let (meta, path) = entry

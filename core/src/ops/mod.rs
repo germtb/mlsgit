@@ -35,13 +35,22 @@ pub(crate) fn open_group_state(root: &Path) -> anyhow::Result<GroupState> {
     let paths = MlsGitPaths::new(root);
     let config = RepoConfig::read(&paths.config_toml())?;
     let group_id = config.group_id_bytes()?;
-    let identity = LocalIdentity::read(&paths.identity_toml())?;
+    let mut identity = LocalIdentity::read(&paths.identity_toml())?;
     if identity.group_id != config.group_id {
         anyhow::bail!("local identity group_id does not match .mlsgit/config.toml");
     }
     let storage_key = crate::keychain::resolve_storage_key(&identity)?;
     let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
     let group = mls::load_group(&provider, &group_id)?;
+    // Crash-atomic self-heal (Bug #6): if a crash occurred between SQLite commit and `identity.toml`
+    // update during `mlsgit update`, reconcile `identity.public_key` from OpenMLS's own leaf!
+    if let Some(leaf) = group.own_leaf() {
+        let leaf_pk_b64 = B64.encode(leaf.signature_key().as_slice());
+        if identity.public_key != leaf_pk_b64 {
+            identity.public_key = leaf_pk_b64;
+            let _ = identity.write(&paths.identity_toml());
+        }
+    }
     Ok(GroupState {
         paths,
         config,
@@ -253,12 +262,14 @@ where
         }
     }
 
-    guard.commit();
-    epoch_log::save_local_secret(&paths, &storage_key, &group_id, new_epoch, &new_secret);
+    // Bug #6 fix: update `identity.toml` BEFORE `guard.commit()` deletes rollback backups,
+    // AND reconcile `identity.public_key` from `group.own_leaf()` on open if crashed mid-write!
     if let Some(new_pk) = new_public_key {
         identity.public_key = B64.encode(&new_pk);
         identity.write(&paths.identity_toml())?;
     }
+    guard.commit();
+    epoch_log::save_local_secret(&paths, &storage_key, &group_id, new_epoch, &new_secret);
     filter::cache_invalidate_all(&paths)?;
     let _ = lock_file.unlock();
 

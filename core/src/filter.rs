@@ -400,6 +400,10 @@ pub fn run_process(
             if command == "smudge" && is_unjoined_clone(paths)? {
                 return Ok(content.clone());
             }
+            let latest_ep = latest_repo_epoch(paths);
+            if cached_ctx.as_ref().is_some_and(|c| c.epoch != latest_ep) {
+                cached_ctx = None;
+            }
             if cached_ctx.is_none() {
                 cached_ctx = Some(load_context(paths)?);
             }
