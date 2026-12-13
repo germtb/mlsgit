@@ -231,7 +231,14 @@ fn handle_fetch(root: &Path, real_url: &str, specs: &[String]) -> anyhow::Result
         .ok()
         .map(|m| format!("refs/heads/{}", m));
     for (_expected_sha, remote_ref, stage_ref) in &staged_refs {
-        if remote_ref.starts_with("refs/mlsgit/") || remote_ref.starts_with("refs/heads/welcome/") {
+        if remote_ref.starts_with("refs/mlsgit/") {
+            continue;
+        }
+        if remote_ref.starts_with("refs/heads/welcome/") {
+            // Bug #1 fix: verify welcome branches strictly (valid KeyPackage + verified parent, no rogue code!).
+            crate::ops::hooks::verify_welcome_commit(root, stage_ref).map_err(|e| {
+                anyhow::anyhow!("git-remote-mlsgit blocked forged welcome branch '{}': {}", remote_ref, e)
+            })?;
             continue;
         }
         if git::show_rev_blob(root, stage_ref, ".mlsgit/config.toml").is_err() {

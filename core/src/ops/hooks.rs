@@ -109,10 +109,75 @@ pub fn post_checkout(root: &Path, args: &[String]) -> anyhow::Result<()> {
     }
     if let Ok(branch) = git::get_current_branch(root) {
         if branch.starts_with("welcome/") {
-            return Ok(());
+            // Bug #1 fix: on `welcome/*`, HEAD must be EITHER a fully verified CommitSeal commit
+            // OR a valid `.mlsgit/pending/*.kp`-only join commit atop a verified parent!
+            return super::integrity::verify_revision(root, "HEAD", false, false)
+                .or_else(|_| verify_welcome_commit(root, "HEAD"));
         }
     }
     super::integrity::verify_revision(root, "HEAD", false, false)
+}
+
+/// Verify that a commit on `welcome/*` ONLY adds valid TLS `.mlsgit/pending/*.kp` files with a standard
+/// single-line join subject, and (if a joined member is verifying) that its parent is verified.
+pub(crate) fn verify_welcome_commit(root: &Path, rev: &str) -> anyhow::Result<()> {
+    let sha = git::git_run(root, &["rev-parse", "--verify", rev])?.trim().to_string();
+    let raw_commit = git::cat_file_commit(root, &sha)?;
+    let msg = raw_commit
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .and_then(|pos| std::str::from_utf8(&raw_commit[pos + 2..]).ok())
+        .unwrap_or("")
+        .trim();
+    if msg.contains('\n') || !msg.starts_with("mlsgit: join request for ") {
+        anyhow::bail!(
+            "welcome branch commit {} has invalid commit message (expected single-line 'mlsgit: join request for <name>')",
+            &sha[..8.min(sha.len())]
+        );
+    }
+    let changed = git::git_run(
+        root,
+        &["diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--root", &sha],
+    )?;
+    let paths: Vec<&str> = changed.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+    if paths.is_empty() {
+        anyhow::bail!(
+            "welcome branch commit {} modifies no files (empty commit rejected)",
+            &sha[..8.min(sha.len())]
+        );
+    }
+    for path in paths {
+        if !(path.starts_with(".mlsgit/pending/") && path.ends_with(".kp")) {
+            anyhow::bail!(
+                "welcome branch may only modify .mlsgit/pending/*.kp, found '{}' in {}",
+                path,
+                &sha[..8.min(sha.len())]
+            );
+        }
+        let kp_blob = git::show_rev_blob(root, &sha, path)?;
+        crate::mls::inspect_key_package(&kp_blob).map_err(|e| {
+            anyhow::anyhow!(
+                "invalid MLS KeyPackage '{}' in {} ({})",
+                path,
+                &sha[..8.min(sha.len())],
+                e
+            )
+        })?;
+    }
+    // If the local user is an active joined member, also verify parent commit(s)!
+    let mpaths = MlsGitPaths::new(root);
+    if mpaths.identity_toml().exists() {
+        if let Ok(id) = crate::config::LocalIdentity::read(&mpaths.identity_toml()) {
+            if !id.group_id.is_empty() {
+                for parent in git::commit_parents(root, &sha)? {
+                    if git::show_rev_blob(root, &parent, ".mlsgit/config.toml").is_ok() {
+                        super::integrity::verify_revision(root, &parent, false, false)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Pre-commit hook: transparently re-encrypts staged `git mv` renamed content files under their new path.
@@ -186,15 +251,16 @@ pub(crate) fn pre_push_inner(
         }
         let (local_sha, remote_ref, remote_sha) = (parts[1], parts[2], parts[3]);
 
-        // Bug #3 fix: block annotated tags (their tagger message body is plaintext and never sealed!).
-        if git::git_run(root, &["cat-file", "-t", local_sha])
-            .map(|t| t.trim() == "tag")
-            .unwrap_or(false)
-        {
+        // Bug #2 fix: ONLY allow pushing `commit` objects — reject annotated tags, raw blobs, and raw trees!
+        let obj_type = git::git_run(root, &["cat-file", "-t", local_sha])
+            .map(|t| t.trim().to_string())
+            .unwrap_or_default();
+        if obj_type != "commit" {
             anyhow::bail!(
-                "pre-push blocked annotated tag '{}' ({}): annotated tag messages are plaintext; use lightweight tags instead",
-                remote_ref,
-                &local_sha[..8.min(local_sha.len())]
+                "pre-push blocked non-commit object '{}' of type '{}' on '{}' (annotated tags, raw blobs, and raw trees cannot bypass the commit airlock)",
+                &local_sha[..8.min(local_sha.len())],
+                obj_type,
+                remote_ref
             );
         }
 
@@ -231,29 +297,9 @@ pub(crate) fn pre_push_inner(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let changed = git::git_run(
-                    root,
-                    &["diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--root", sha],
-                )?;
-                for path in changed.lines().map(str::trim).filter(|s| !s.is_empty()) {
-                    let allowed = path.starts_with(".mlsgit/pending/") && path.ends_with(".kp");
-                    if !allowed {
-                        anyhow::bail!(
-                            "pre-push blocked: welcome branch may only modify .mlsgit/pending/*.kp, found '{}' in {}",
-                            path,
-                            &sha[..8.min(sha.len())]
-                        );
-                    }
-                    let kp_blob = git::show_rev_blob(root, sha, path)?;
-                    crate::mls::inspect_key_package(&kp_blob).map_err(|e| {
-                        anyhow::anyhow!(
-                            "pre-push blocked: invalid MLS KeyPackage '{}' in {} ({})",
-                            path,
-                            &sha[..8.min(sha.len())],
-                            e
-                        )
-                    })?;
-                }
+                verify_welcome_commit(root, sha).map_err(|e| {
+                    anyhow::anyhow!("pre-push blocked welcome branch commit: {}", e)
+                })?;
             }
             continue;
         }

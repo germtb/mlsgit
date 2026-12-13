@@ -282,17 +282,21 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
     let ctx = filter::load_context(&paths)?;
     let (root_hash, content_count) = inspect_tree(root, &parsed.tree, TreeValidation::Full(&ctx))?;
 
-    // Enforce encrypted commit messages via single shared validator (closes `Revert` & non-merge `Merge` leaks!).
-    validate_commit_message(
-        &parsed.unsigned_payload,
-        &config.group_id,
-        Some(&identity.member_id),
-        parsed.parents.len() > 1,
-    )?;
-
     let storage_key = crate::keychain::resolve_storage_key(&identity)?;
     let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
     let keys = mls::load_signing_keys(&provider, &identity.public_key_bytes()?)?;
+
+    // Bug #3 fix: cryptographically verify BOTH Ed25519 signature AND AEAD tag of `mlsgit:box:`
+    // commit messages before signing (blocks fake `ct = base64(secret)` + zero-sig smuggling!).
+    validate_commit_message(
+        &parsed.unsigned_payload,
+        &config.group_id,
+        &group_id,
+        Some(&identity.member_id),
+        Some(&identity.public_key_bytes()?),
+        Some(&ctx),
+        parsed.parents.len() > 1,
+    )?;
 
     let payload = seal_payload_v2(
         PROTOCOL_VERSION,
@@ -435,10 +439,18 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
         group.epoch().as_u64(),
         &live_roster,
     )?;
+    let signer_key = epoch_chain
+        .iter()
+        .find(|(_, m)| m.epoch == seal.epoch)
+        .and_then(|(_, m)| m.roster.iter().find(|r| r.member_id == seal.author_id))
+        .map(|r| r.signature_key.as_slice());
     validate_commit_message(
         &parsed.unsigned_payload,
         &config.group_id,
+        &local_group_id,
         Some(&seal.author_id),
+        signer_key,
+        Some(&ctx),
         parsed.parents.len() > 1,
     )?;
 
@@ -528,12 +540,15 @@ fn is_exact_git_auto_merge(msg: &str) -> bool {
     false
 }
 
-/// Validate that a commit's message is a valid `mlsgit:box:` envelope (with `context == COMMIT_MSG_CONTEXT`
-/// and no `prev` smuggling), a validated `Revert "mlsgit:box:..."`, or an exact multi-parent Git auto-merge subject.
+/// Cryptographically validate a commit's message (`mlsgit:box:` Ed25519 signature + optional AEAD tag,
+/// validated `Revert "mlsgit:box:..."`, or exact multi-parent Git auto-merge subject).
 fn validate_commit_message(
     unsigned_payload: &[u8],
-    expected_group_id: &str,
+    expected_group_id_b64: &str,
+    expected_group_id_bytes: &[u8],
     expected_sender_id: Option<&str>,
+    expected_sender_sig_key: Option<&[u8]>,
+    ctx: Option<&FilterContext>,
     is_merge_commit: bool,
 ) -> anyhow::Result<()> {
     if let Some(msg_pos) = unsigned_payload.windows(2).position(|w| w == b"\n\n") {
@@ -545,7 +560,7 @@ fn validate_commit_message(
             let env = crate::box_env::validate_structure(
                 env_raw.trim().as_bytes(),
                 PROTOCOL_VERSION,
-                expected_group_id,
+                expected_group_id_b64,
                 expected_sender_id,
             )
             .map_err(|e| {
@@ -553,6 +568,25 @@ fn validate_commit_message(
             })?;
             if env.context != super::hooks::COMMIT_MSG_CONTEXT || env.prev.is_some() {
                 anyhow::bail!("mlsgit blocked commit message with invalid box context or prev field");
+            }
+            // Verify real Ed25519 signature (defeats zero-sig fake envelopes even in stateless `audit`!).
+            if let Some(sig_key) = expected_sender_sig_key {
+                if !crate::box_env::verify_envelope_sig(&env, expected_group_id_bytes, sig_key)? {
+                    anyhow::bail!("mlsgit blocked commit message with invalid box Ed25519 signature");
+                }
+            }
+            // Verify real AEAD tag when decryption context is available (defeats plaintext-in-ct smuggling!).
+            if let Some(c) = ctx {
+                let sec = if env.epoch == c.epoch {
+                    Some(c.epoch_secret.as_slice())
+                } else {
+                    c.archive.get(env.epoch)
+                };
+                if let Some(s) = sec {
+                    crate::box_env::decrypt_envelope(&env, expected_group_id_bytes, s).map_err(|e| {
+                        anyhow::anyhow!("mlsgit blocked commit message failing AEAD authentication: {}", e)
+                    })?;
+                }
             }
         } else if let Some(rest) = msg.strip_prefix(&format!("Revert \"{}", super::hooks::COMMIT_MSG_PREFIX)) {
             let (first_line, tail) = rest.split_once('\n').unwrap_or((rest, ""));
@@ -562,7 +596,7 @@ fn validate_commit_message(
             let env = crate::box_env::validate_structure(
                 inner_env.trim().as_bytes(),
                 PROTOCOL_VERSION,
-                expected_group_id,
+                expected_group_id_b64,
                 None,
             )?;
             if env.context != super::hooks::COMMIT_MSG_CONTEXT || env.prev.is_some() {
@@ -714,10 +748,18 @@ pub fn audit_with_pins(
             )
             .map_err(|e| anyhow::anyhow!("audit failed on {}: {}", short, e))?;
         }
+        let audit_signer_key = epoch_chain
+            .iter()
+            .find(|(_, m)| m.epoch == seal.epoch)
+            .and_then(|(_, m)| m.roster.iter().find(|r| r.member_id == seal.author_id))
+            .map(|r| r.signature_key.as_slice());
         validate_commit_message(
             &parsed.unsigned_payload,
             &cfg.group_id,
+            &gid,
             Some(&seal.author_id),
+            audit_signer_key,
+            None,
             parsed.parents.len() > 1,
         )
         .map_err(|e| anyhow::anyhow!("audit failed on {}: {}", short, e))?;

@@ -265,8 +265,11 @@ pub fn attach(root: &Path) -> anyhow::Result<()> {
     epoch_log::fetch_epoch_ref(root);
 
     let _ctx = crate::filter::load_context(&paths)?;
+    // Bug #5 fix: verify HEAD cryptographically BEFORE smudging plaintext files to disk!
+    if !git::head_commit(root).is_empty() {
+        super::integrity::verify(root)?;
+    }
     git::recheckout_content_files(root)?;
-    super::integrity::verify(root)?;
     println!("Attached checkout to existing MLS identity '{}' ({})", identity.name, identity.member_id);
     Ok(())
 }

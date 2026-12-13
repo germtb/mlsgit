@@ -191,7 +191,7 @@ where
     // BEFORE `EpochRollbackGuard::drop` restores `mls.sqlite.bak` on any early `?` error!
     let guard = EpochRollbackGuard::begin(root, &paths, &parent_oid)?;
     let mut identity = LocalIdentity::read(&paths.identity_toml())?;
-    let (new_epoch, new_secret, own_pk, new_public_key, extra) = {
+    let (new_oid, new_epoch, new_secret, own_pk, new_public_key, extra) = {
         let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
         let mut group = mls::load_group(&provider, &group_id)?;
         let keys = mls::load_signing_keys(&provider, &identity.public_key_bytes()?)?;
@@ -225,7 +225,7 @@ where
             .welcomed_member_id
             .as_deref()
             .zip(mut_out.welcome_mls.as_deref());
-        epoch_log::build_and_write_epoch_commit(
+        let new_oid = epoch_log::build_and_write_epoch_commit(
             root,
             Some(&parent_oid),
             &group_id,
@@ -241,7 +241,7 @@ where
             Some(&prev_key_enc),
             heal_keys_enc.as_deref(),
         )?;
-        (new_epoch, new_secret, keys.to_public_vec(), mut_out.new_public_key, mut_out.extra)
+        (new_oid, new_epoch, new_secret, keys.to_public_vec(), mut_out.new_public_key, mut_out.extra)
     }; // `provider` & `group` cleanly closed here BEFORE push or rollback!
 
     if has_origin(root) {
@@ -249,13 +249,21 @@ where
             root,
             &["push", "origin", &format!("{}:{}", EPOCH_REF, EPOCH_REF)],
         ) {
-            guard.rollback();
-            let _ = lock_file.unlock();
-            anyhow::bail!(
-                "push to origin {} rejected (concurrent update?): {}\nRolled back local state; run `mlsgit sync` and retry.",
-                EPOCH_REF,
-                e
-            );
+            // Bug #6 fix: check if the server ACTUALLY accepted `new_oid` before dropping the ACK!
+            // Rolling back after server acceptance would leave the publisher unable to replay their own commit.
+            let already_on_remote = git::git_run(root, &["ls-remote", "origin", EPOCH_REF])
+                .ok()
+                .and_then(|out| out.split_whitespace().next().map(ToString::to_string))
+                .is_some_and(|oid| oid == new_oid);
+            if !already_on_remote {
+                guard.rollback();
+                let _ = lock_file.unlock();
+                anyhow::bail!(
+                    "push to origin {} rejected (concurrent update?): {}\nRolled back local state; run `mlsgit sync` and retry.",
+                    EPOCH_REF,
+                    e
+                );
+            }
         }
         if let Some(cur_oid) = epoch_log::resolve_ref(root, EPOCH_REF) {
             let _ = git::git_run(root, &["update-ref", epoch_log::REMOTE_EPOCH_REF, &cur_oid]);

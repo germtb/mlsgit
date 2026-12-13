@@ -441,6 +441,13 @@ pub fn decrypt_chain(
         BlockKind::Binary => Ok(first_plain),
         BlockKind::Delta => anyhow::bail!("chain '{}' cannot start with delta", file_path),
         BlockKind::Base => {
+            if first_plain.len() > MAX_RECONSTRUCTED_BYTES {
+                anyhow::bail!(
+                    "base block for '{}' exceeds maximum allowed text size ({} bytes)",
+                    file_path,
+                    MAX_RECONSTRUCTED_BYTES
+                );
+            }
             std::str::from_utf8(&first_plain)?;
             let mut cur = first_plain;
             let mut prev_epoch = first_epoch;
