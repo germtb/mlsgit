@@ -274,6 +274,15 @@ pub fn install_git_config(root: &Path, binary: &str) -> anyhow::Result<()> {
 /// Install pre-commit, commit-msg, pre-push, post-merge, post-checkout, and post-rewrite hooks
 /// (worktree-safe via `paths.git_dir().join("hooks")`).
 pub fn install_hooks(root: &Path, binary: &str) -> anyhow::Result<()> {
+    if let Ok(hp) = git_run(root, &["config", "--get", "core.hooksPath"]) {
+        let hp = hp.trim();
+        if !hp.is_empty() {
+            eprintln!(
+                "mlsgit warning: Git `core.hooksPath` is set to '{}' — hooks installed in .git/hooks/ will be skipped unless you unset `core.hooksPath` or invoke mlsgit hooks from your hook runner!",
+                hp
+            );
+        }
+    }
     let paths = crate::paths::MlsGitPaths::new(root);
     let hooks_dir = paths.git_dir().join("hooks");
     if !hooks_dir.exists() {

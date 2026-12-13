@@ -361,6 +361,13 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
         .ok_or_else(|| anyhow::anyhow!("commit {} is missing mlsgit signature (gpgsig)", rev))?;
     let seal = CommitSeal::from_pgp_armor(armor)?;
 
+    // Validate `rev:.mlsgit/config.toml` directly from the target commit (NOT just working tree)
+    // so pre-checkout verification catches tampered config/genesis/ciphersuite BEFORE checkout!
+    let rev_cfg_blob = git::show_rev_blob(root, rev, ".mlsgit/config.toml")
+        .map_err(|_| anyhow::anyhow!("commit {} is missing .mlsgit/config.toml", rev))?;
+    let rev_cfg = RepoConfig::parse_bytes(&rev_cfg_blob)?;
+    identity.verify_against_config(&rev_cfg)?;
+
     if seal.v != PROTOCOL_VERSION {
         anyhow::bail!("unsupported mlsgit seal version: {}", seal.v);
     }
@@ -555,6 +562,27 @@ pub fn verify_commit_range(
                                         seal.epoch,
                                         req_ep
                                     );
+                                }
+                            }
+                        }
+                        // Also block rebased commits whose `mlsgit:box:` commit message was encrypted at a stale epoch!
+                        if let Some(pos) = parsed.unsigned_payload.windows(2).position(|w| w == b"\n\n") {
+                            let body = std::str::from_utf8(&parsed.unsigned_payload[pos + 2..])
+                                .unwrap_or("")
+                                .trim();
+                            if let Some(env_raw) = body.strip_prefix(super::hooks::COMMIT_MSG_PREFIX) {
+                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(env_raw.trim()) {
+                                    if let Some(msg_ep) = v.get("epoch").and_then(|e| e.as_u64()) {
+                                        if msg_ep < req_ep {
+                                            anyhow::bail!(
+                                                "{} blocked commit {}: encrypted commit message is still at stale epoch {} < current epoch {} (rebased message reuse — removed members could read it!); re-encrypt via `git commit --amend` before pushing",
+                                                label,
+                                                short,
+                                                msg_ep,
+                                                req_ep
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }

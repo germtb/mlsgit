@@ -371,8 +371,8 @@ pub fn box_message_chained(
     )
 }
 
-/// Verify Ed25519 sender signature against the MLS roster (live or archived) and decrypt a general
-/// `box` envelope. ALWAYS enforces fail-closed `EpochMeta.checkpoints` for removed/rotated keys.
+/// Verify Ed25519 sender signature against the MLS roster (live or historical) and decrypt a
+/// stateless Layer-4 `box` envelope (requires `--allow-removed` for retired/removed keys).
 pub fn unbox_message(
     root: &Path,
     expected_context: Option<&str>,
