@@ -259,7 +259,6 @@ pub fn pre_commit(root: &Path) -> anyhow::Result<()> {
             root,
             &["update-index", "--cacheinfo", &format!("{},{},{}", mode, oid, path)],
         )?;
-        filter::cache_put(&paths, path, &plaintext, &ct, &ctx.epoch_secret, &ctx.group_id, ctx.epoch)?;
     }
     Ok(())
 }
@@ -470,57 +469,13 @@ pub(crate) fn pre_push_inner(
         if remote_sha == ZERO_SHA && !shas.iter().any(|s| s == local_sha) {
             shas.push(local_sha.to_string());
         }
-        for sha in &shas {
-            let sha = sha.as_str();
-            if git::show_rev_blob(root, sha, ".mlsgit/config.toml").is_err() {
-                // §2C fix: ONLY skip legitimate pre-mlsgit migrated ancestors that NEVER had `.mlsgit/config.toml`
-                // and are ancestors of an initialized commit — reject orphan plaintext branches & stripped configs!
-                let ever_had = git::git_run(root, &["log", "-1", "--format=%H", sha, "--", ".mlsgit/config.toml"])
-                    .is_ok_and(|s| !s.trim().is_empty());
-                let is_pre_init_ancestor = !ever_had
-                    && git::show_rev_blob(root, local_sha, ".mlsgit/config.toml").is_ok()
-                    && sha != local_sha;
-                if is_pre_init_ancestor {
-                    continue;
-                }
-                anyhow::bail!(
-                    "pre-push blocked commit {}: missing .mlsgit/config.toml (possible strip or orphan plaintext branch)",
-                    &sha[..8.min(sha.len())]
-                );
-            }
-            super::integrity::verify_revision(root, sha, false, false).map_err(|e| {
-                anyhow::anyhow!(
-                    "pre-push blocked commit {}: {}\n\
-                     (if committed with --no-gpg-sign, re-sign via `git commit --amend --no-edit`)",
-                    &sha[..8.min(sha.len())],
-                    e
-                )
-            })?;
-            // Reject outgoing brand-new commits that were encrypted under a stale pre-removal epoch
-            // (e.g. created offline before another member was removed) so removed members cannot read them!
-            if let Some(req_ep) = required_push_epoch {
-                let already_on_origin = git::git_run(root, &["branch", "-r", "--contains", sha])
-                    .is_ok_and(|out| out.lines().any(|l| l.trim().starts_with("origin/")));
-                if !already_on_origin {
-                    if let Ok(raw_commit) = git::cat_file_commit(root, sha) {
-                        if let Ok(parsed) = crate::seal::parse_git_commit(&raw_commit) {
-                            if let Some(armor) = parsed.gpgsig.as_deref() {
-                                if let Ok(seal) = crate::seal::CommitSeal::from_pgp_armor(armor) {
-                                    if seal.epoch < req_ep {
-                                        anyhow::bail!(
-                                            "pre-push blocked commit {}: encrypted at stale epoch {} < current epoch {} (removed members could read it); re-encrypt/rebase after `mlsgit sync` before pushing",
-                                            &sha[..8.min(sha.len())],
-                                            seal.epoch,
-                                            req_ep
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        super::integrity::verify_commit_range(
+            root,
+            &shas,
+            true,
+            required_push_epoch,
+            "pre-push",
+        )?;
     }
 
     // Auto-publish genesis `refs/mlsgit/epoch` on first `git push -u origin main` after `mlsgit init`.

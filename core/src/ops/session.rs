@@ -16,17 +16,13 @@ use crate::paths::MlsGitPaths;
 /// Fetch remote (`refs/mlsgit/epoch` + branches), process new MLS commits in strict order,
 /// verify `origin/<main>`, fast-forward merge if on main, verify, and decrypt.
 pub fn sync(root: &Path) -> anyhow::Result<()> {
-    let paths = MlsGitPaths::new(root);
-    let config = RepoConfig::read(&paths.config_toml())?;
-    let group_id = config.group_id_bytes()?;
-    let identity = LocalIdentity::read(&paths.identity_toml())?;
-    if let Some(ep) = identity.evicted_at_epoch {
+    let sess = super::RepoSession::open(root)?;
+    if let Some(ep) = sess.identity.evicted_at_epoch {
         return Err(mls::EvictedError(ep).into());
     }
-    let storage_key = keychain::resolve_storage_key(&identity)?;
     let before_epoch = {
-        let p = mls::SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
-        mls::load_group(&p, &group_id)?.epoch().as_u64()
+        let p = mls::SqliteProvider::open(&sess.paths.mls_sqlite(), &sess.storage_key)?;
+        mls::load_group(&p, &sess.group_id)?.epoch().as_u64()
     };
 
     let main_branch = git::get_main_branch(root)?;
@@ -39,47 +35,42 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
         false
     };
 
-    let genesis = identity.verify_against_config(&config)?;
+    let genesis = sess.genesis();
     if epoch_fetched {
-        epoch_log::recover_crashed_epoch_backup_online(&paths, &storage_key, &group_id, genesis);
+        epoch_log::recover_crashed_epoch_backup_online(
+            &sess.paths,
+            &sess.storage_key,
+            &sess.group_id,
+            genesis,
+        );
     }
     let (provider, group, _, _) =
-        epoch_log::sync_locked(&paths, &storage_key, &group_id, genesis, false)?;
+        epoch_log::sync_locked(&sess.paths, &sess.storage_key, &sess.group_id, genesis, false)?;
     let after_epoch = group.epoch().as_u64();
     let active_members = mls::roster(&group)?.len();
     drop(group);
     drop(provider);
 
-    if after_epoch > before_epoch {
-        crate::filter::cache_invalidate_all(&paths)?;
-    }
     let remote_main = format!("origin/{}", main_branch);
     if has_remote
         && current_branch == main_branch
         && git::git_run(root, &["rev-parse", "--verify", &remote_main]).is_ok()
     {
-        // Enforce signed `EpochMeta.checkpoints["refs/heads/<main>"]` ancestry so a malicious host
-        // cannot roll back `origin/main` for lagging members either!
         if let Ok(remote_main_oid) = git::git_run(root, &["rev-parse", "--verify", &remote_main]) {
-            if let Some(ep_tip) = epoch_log::latest_epoch_ref(root) {
-                if let Ok(ep_chain) = epoch_log::verify_epoch_chain(root, &ep_tip, &group_id, genesis) {
-                    epoch_log::verify_ref_against_signed_checkpoints(
-                        root,
-                        &ep_chain,
-                        &format!("refs/heads/{}", main_branch),
-                        remote_main_oid.trim(),
-                    )?;
-                }
-            }
+            super::integrity::verify_branch_against_checkpoints(
+                root,
+                &format!("refs/heads/{}", main_branch),
+                remote_main_oid.trim(),
+            )?;
         }
-        // Verify ALL new incoming commits in `HEAD..origin/<main>` (not just tip!) before merging.
+        // Verify ALL new incoming commits in `HEAD..origin/<main>` via unified `verify_commit_range`.
         let head = git::head_commit(root);
         let range = if head.is_empty() {
             remote_main.clone()
         } else {
             format!("{}..{}", head, remote_main)
         };
-        let mut incoming: Vec<String> = git::git_run(root, &["rev-list", &range])
+        let mut incoming: Vec<String> = git::git_run(root, &["rev-list", "--reverse", &range])
             .unwrap_or_default()
             .lines()
             .map(str::trim)
@@ -89,25 +80,10 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
         if incoming.is_empty() {
             super::integrity::verify_revision(root, &remote_main, false, false)?;
         } else {
-            incoming.reverse();
-            for sha in &incoming {
-                if git::show_rev_blob(root, sha, ".mlsgit/config.toml").is_err() {
-                    // ONLY skip legitimate pre-mlsgit migrated ancestors that NEVER had `.mlsgit/config.toml`;
-                    // reject stripped-config `C_bridge` commits injected after init!
-                    let ever_had = git::git_run(root, &["log", "-1", "--format=%H", sha, "--", ".mlsgit/config.toml"])
-                        .is_ok_and(|s| !s.trim().is_empty());
-                    if !ever_had {
-                        continue;
-                    }
-                    anyhow::bail!(
-                        "sync blocked intermediate commit {}: missing .mlsgit/config.toml (stripped config bridge attack)",
-                        &sha[..8.min(sha.len())]
-                    );
-                }
-                super::integrity::verify_revision(root, sha, false, false)?;
-            }
+            super::integrity::verify_commit_range(root, &incoming, false, None, "sync")?;
             super::integrity::verify_revision(root, &remote_main, false, false)?;
         }
+        let _ = &mut incoming;
         git::git_run(root, &["merge", "--ff-only", &remote_main])?;
     }
     if !git::head_commit(root).is_empty() {
@@ -311,7 +287,7 @@ pub fn attach(root: &Path) -> anyhow::Result<()> {
         anyhow::bail!("local identity is incomplete (run `mlsgit join` to complete onboarding)");
     }
 
-    std::fs::create_dir_all(paths.cache_dir())?;
+    std::fs::create_dir_all(paths.local_dir())?;
     paths.pin_local_group_id(&config.group_id)?;
     let binary = git::resolve_binary()?;
     git::install_git_config(root, &binary)?;

@@ -11,15 +11,41 @@ use openmls_basic_credential::SignatureKeyPair;
 
 use crate::archive::{wrap_prev_epoch_secret, ArchivedMember, EpochKeyArchive};
 use crate::config::{LocalIdentity, RepoConfig};
-use crate::epoch_log::{self, EPOCH_REF};
-use crate::filter;
+use crate::epoch_log::{self, EpochTx, EPOCH_REF};
 use crate::git;
+use crate::keychain::StorageKey;
 use crate::mls::{self, SqliteProvider};
 use crate::paths::MlsGitPaths;
 
 /// True if the repo has a configured `origin` remote.
 pub(crate) fn has_origin(root: &Path) -> bool {
     git::git_run(root, &["remote", "get-url", "origin"]).is_ok()
+}
+
+/// Unified repo startup handle: reads `.mlsgit/config.toml` + `identity.toml`, enforces
+/// BOTH `group_id` and `genesis_oid` pins, and resolves the OS Keychain / agent storage key.
+pub(crate) struct RepoSession {
+    pub paths: MlsGitPaths,
+    pub config: RepoConfig,
+    pub group_id: Vec<u8>,
+    pub identity: LocalIdentity,
+    pub storage_key: StorageKey,
+}
+
+impl RepoSession {
+    pub fn open(root: &Path) -> anyhow::Result<Self> {
+        let paths = MlsGitPaths::new(root);
+        let config = RepoConfig::read(&paths.config_toml())?;
+        let group_id = config.group_id_bytes()?;
+        let identity = LocalIdentity::read(&paths.identity_toml())?;
+        identity.verify_against_config(&config)?;
+        let storage_key = crate::keychain::resolve_storage_key(&identity)?;
+        Ok(Self { paths, config, group_id, identity, storage_key })
+    }
+
+    pub fn genesis(&self) -> Option<&str> {
+        (!self.identity.genesis_oid.is_empty()).then_some(self.identity.genesis_oid.as_str())
+    }
 }
 
 pub(crate) struct GroupState {
@@ -30,31 +56,23 @@ pub(crate) struct GroupState {
     pub group: MlsGroup,
 }
 
-/// Open repo config, local identity, OS Keychain storage key, SQLite provider, and OpenMLS group.
+/// Open repo config, pinned local identity, OS Keychain key, SQLite provider, and OpenMLS group.
 pub(crate) fn open_group_state(root: &Path) -> anyhow::Result<GroupState> {
-    let paths = MlsGitPaths::new(root);
-    let config = RepoConfig::read(&paths.config_toml())?;
-    let group_id = config.group_id_bytes()?;
-    let mut identity = LocalIdentity::read(&paths.identity_toml())?;
-    if identity.group_id != config.group_id {
-        anyhow::bail!("local identity group_id does not match .mlsgit/config.toml");
-    }
-    let storage_key = crate::keychain::resolve_storage_key(&identity)?;
-    let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
-    let group = mls::load_group(&provider, &group_id)?;
-    // Crash-atomic self-heal (Bug #6): if a crash occurred between SQLite commit and `identity.toml`
-    // update during `mlsgit update`, reconcile `identity.public_key` from OpenMLS's own leaf!
+    let mut sess = RepoSession::open(root)?;
+    let provider = SqliteProvider::open(&sess.paths.mls_sqlite(), &sess.storage_key)?;
+    let group = mls::load_group(&provider, &sess.group_id)?;
+    // Crash-atomic self-heal: reconcile `identity.public_key` from OpenMLS's own leaf if needed.
     if let Some(leaf) = group.own_leaf() {
         let leaf_pk_b64 = B64.encode(leaf.signature_key().as_slice());
-        if identity.public_key != leaf_pk_b64 {
-            identity.public_key = leaf_pk_b64;
-            let _ = identity.write(&paths.identity_toml());
+        if sess.identity.public_key != leaf_pk_b64 {
+            sess.identity.public_key = leaf_pk_b64;
+            let _ = sess.identity.write(&sess.paths.identity_toml());
         }
     }
     Ok(GroupState {
-        paths,
-        config,
-        identity,
+        paths: sess.paths,
+        config: sess.config,
+        identity: sess.identity,
         provider,
         group,
     })
@@ -123,19 +141,14 @@ where
         &[u8],
     ) -> anyhow::Result<EpochMutation<T>>,
 {
-    let paths = MlsGitPaths::new(root);
-    let config = RepoConfig::read(&paths.config_toml())?;
-    let group_id = config.group_id_bytes()?;
-    let identity = LocalIdentity::read(&paths.identity_toml())?;
-    let genesis = identity.verify_against_config(&config)?;
-    let storage_key = crate::keychain::resolve_storage_key(&identity)?;
+    let sess = RepoSession::open(root)?;
+    let paths = sess.paths;
+    let group_id = sess.group_id;
+    let storage_key = sess.storage_key;
+    let genesis_owned = sess.identity.genesis_oid.clone();
+    let genesis = (!genesis_owned.is_empty()).then_some(genesis_owned.as_str());
 
-    // Fetch only `refs/mlsgit/collab/*` (NOT untrusted remote `refs/heads/*` branches, preventing §2A
-    // untrusted branch harvesting, and NOT `refs/mlsgit/epoch`, preserving strict CAS rollback!).
     if has_origin(root) {
-        // Best-effort refresh of remote branches + collab refs (NOT `refs/mlsgit/epoch`, which is
-        // checked explicitly via CAS!) before snapshotting checkpoints so stale local `main` or
-        // peer/multi-device feature branches are included in `EpochMeta.checkpoints`.
         let _ = git::git_run(
             root,
             &["fetch", "--quiet", "origin", "refs/heads/*:refs/remotes/origin/*"],
@@ -146,43 +159,32 @@ where
         );
     }
 
-    // Hold `sync.lock` across BOTH sync and epoch mutation (closes concurrent filter.process lock gap!).
     let lock_file = std::fs::OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .open(paths.sync_lock())?;
     lock_file.lock()?;
-    // Bug #3 fix: run crash recovery ONLY while holding exclusive `sync.lock`!
     epoch_log::recover_crashed_epoch_backup(&paths, &storage_key, &group_id, genesis);
 
-    let (old_epoch, parent_oid) = {
-        let sync_bak = paths.state_dir().join("mls.sqlite.sync.bak");
-        epoch_log::atomic_copy_0600(&paths.mls_sqlite(), &sync_bak)?;
+    let sync_res = epoch_log::with_sync_backup(&paths, || {
         let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
         let mut group = mls::load_group(&provider, &group_id)?;
-        if let Err(err) = epoch_log::sync_and_resolve_archive(
-            root,
-            &paths,
-            &storage_key,
-            &provider,
-            &mut group,
-            &group_id,
-            genesis,
-        ) {
-            drop(group);
-            drop(provider);
-            let _ = epoch_log::atomic_copy_0600(&sync_bak, &paths.mls_sqlite());
-            let _ = std::fs::remove_file(&sync_bak);
-            let _ = lock_file.unlock();
-            return Err(err);
-        }
-        let _ = std::fs::remove_file(&sync_bak);
+        epoch_log::sync_and_resolve_archive(
+            root, &paths, &storage_key, &provider, &mut group, &group_id, genesis,
+        )?;
         let ep = group.epoch().as_u64();
         let p_oid = epoch_log::resolve_ref(root, EPOCH_REF)
             .or_else(|| epoch_log::resolve_ref(root, epoch_log::REMOTE_EPOCH_REF))
             .ok_or_else(|| anyhow::anyhow!("missing control plane ref `{}`", EPOCH_REF))?;
-        (ep, p_oid)
+        Ok((ep, p_oid))
+    });
+    let (old_epoch, parent_oid) = match sync_res {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = lock_file.unlock();
+            return Err(err);
+        }
     };
 
     let parent_meta = epoch_log::read_epoch_meta(root, &parent_oid)?;
@@ -197,8 +199,8 @@ where
     }
 
     // Declare `guard` BEFORE opening `provider` so Rust's drop order ALWAYS closes SQLite
-    // BEFORE `EpochRollbackGuard::drop` restores `mls.sqlite.bak` on any early `?` error!
-    let guard = EpochRollbackGuard::begin(root, &paths, &parent_oid)?;
+    // BEFORE `EpochTx::drop` restores `mls.sqlite.bak` on any early `?` error!
+    let guard = EpochTx::begin(root, &paths, &parent_oid)?;
     let mut identity = LocalIdentity::read(&paths.identity_toml())?;
     let (new_oid, new_epoch, new_secret, own_pk, new_public_key, extra) = {
         let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
@@ -308,7 +310,6 @@ where
         identity.write(&paths.identity_toml())?;
     }
     epoch_log::save_local_secret(&paths, &storage_key, &group_id, new_epoch, &new_secret);
-    filter::cache_invalidate_all(&paths)?;
     let _ = lock_file.unlock();
 
     let mut reencrypted_count = 0usize;
@@ -324,7 +325,6 @@ where
                     root,
                     &["update-index", "--cacheinfo", &format!("{},{},{}", mode, oid, f)],
                 )?;
-                filter::cache_put(&paths, &f, &pt, &ct, &new_secret, &group_id, new_epoch)?;
                 reencrypted_count += 1;
             }
         }
@@ -345,83 +345,4 @@ where
     }
 
     Ok((new_epoch, new_secret, own_pk, reencrypted_count, extra))
-}
-
-struct EpochRollbackGuard {
-    root: std::path::PathBuf,
-    db_path: std::path::PathBuf,
-    bak_path: std::path::PathBuf,
-    id_path: std::path::PathBuf,
-    id_bak_path: std::path::PathBuf,
-    oid_bak_path: std::path::PathBuf,
-    old_epoch_oid: String,
-    committed: bool,
-}
-
-impl EpochRollbackGuard {
-    fn begin(root: &Path, paths: &MlsGitPaths, old_epoch_oid: &str) -> anyhow::Result<Self> {
-        let db_path = paths.mls_sqlite();
-        let bak_path = paths.state_dir().join("mls.sqlite.bak");
-        let id_path = paths.identity_toml();
-        let id_bak_path = paths.state_dir().join("identity.toml.bak");
-        let oid_bak_path = paths.state_dir().join("epoch.parent.bak");
-        // Pass-8 Bug #2 fix: NEVER overwrite a preserved recovery backup from an unresolved push!
-        if bak_path.exists() {
-            anyhow::bail!(
-                "a previous epoch push outcome is still unresolved (recovery backup exists); run `mlsgit sync` once online before advancing another epoch"
-            );
-        }
-        epoch_log::atomic_copy_0600(&db_path, &bak_path)?;
-        epoch_log::atomic_copy_0600(&id_path, &id_bak_path)?;
-        std::fs::write(&oid_bak_path, old_epoch_oid)?;
-        Ok(Self {
-            root: root.to_path_buf(),
-            db_path,
-            bak_path,
-            id_path,
-            id_bak_path,
-            oid_bak_path,
-            old_epoch_oid: old_epoch_oid.to_string(),
-            committed: false,
-        })
-    }
-
-    fn commit(mut self) {
-        self.committed = true;
-        // Overwrite `mls.sqlite.bak` with zeros before unlinking (complements PRAGMA secure_delete = ON).
-        if let Ok(meta) = std::fs::metadata(&self.bak_path) {
-            let _ = std::fs::write(&self.bak_path, vec![0u8; meta.len() as usize]);
-        }
-        let _ = std::fs::remove_file(&self.bak_path);
-        let _ = std::fs::remove_file(&self.id_bak_path);
-        let _ = std::fs::remove_file(&self.oid_bak_path);
-    }
-
-    /// Disarm Drop rollback while preserving `.bak` files for deferred resolution once back online.
-    fn disarm_keep_backups(mut self) {
-        self.committed = true;
-    }
-
-    fn rollback(mut self) {
-        self.committed = true;
-        let _ = epoch_log::atomic_copy_0600(&self.bak_path, &self.db_path);
-        let _ = std::fs::remove_file(&self.bak_path);
-        let _ = epoch_log::atomic_copy_0600(&self.id_bak_path, &self.id_path);
-        let _ = std::fs::remove_file(&self.id_bak_path);
-        let _ = std::fs::remove_file(&self.oid_bak_path);
-        let _ = git::git_run(&self.root, &["update-ref", EPOCH_REF, &self.old_epoch_oid]);
-    }
-}
-
-impl Drop for EpochRollbackGuard {
-    fn drop(&mut self) {
-        if !self.committed {
-            let _ = epoch_log::atomic_copy_0600(&self.bak_path, &self.db_path);
-            let _ = std::fs::remove_file(&self.bak_path);
-            let _ = epoch_log::atomic_copy_0600(&self.id_bak_path, &self.id_path);
-            let _ = std::fs::remove_file(&self.id_bak_path);
-            let _ = std::fs::remove_file(&self.oid_bak_path);
-            let _ = git::git_run(&self.root, &["update-ref", EPOCH_REF, &self.old_epoch_oid]);
-        }
-    }
 }

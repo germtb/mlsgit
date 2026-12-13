@@ -8,7 +8,6 @@ use crate::config::{LocalIdentity, RepoConfig};
 use crate::crypto::{generate_member_id, random_bytes, short_fingerprint};
 use crate::delta;
 use crate::epoch_log::{self, EPOCH_REF};
-use crate::filter;
 use crate::git;
 use crate::keychain;
 use crate::mls::{self, MemberCredential, SqliteProvider};
@@ -119,7 +118,6 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
                     root,
                     &["update-index", "--cacheinfo", &format!("{},{},{}", mode, oid, f)],
                 )?;
-                filter::cache_put(&paths, f, &plaintext, &ct, &epoch_secret, &group_id, epoch)?;
                 migrated += 1;
             }
         } else if !f.starts_with(".mlsgit/") {
@@ -412,22 +410,11 @@ fn join_phase2(
         && git::git_run(root, &["rev-parse", "--verify", &remote_main]).is_ok()
     {
         if let Ok(remote_main_oid) = git::git_run(root, &["rev-parse", "--verify", &remote_main]) {
-            if let Some(ep_tip) = epoch_log::latest_epoch_ref(root) {
-                if let Ok(ep_chain) = epoch_log::verify_epoch_chain(
-                    root,
-                    &ep_tip,
-                    &config.group_id_bytes()?,
-                    Some(identity.genesis_oid.as_str()),
-                )
-                {
-                    epoch_log::verify_ref_against_signed_checkpoints(
-                        root,
-                        &ep_chain,
-                        &format!("refs/heads/{}", main_branch),
-                        remote_main_oid.trim(),
-                    )?;
-                }
-            }
+            super::integrity::verify_branch_against_checkpoints(
+                root,
+                &format!("refs/heads/{}", main_branch),
+                remote_main_oid.trim(),
+            )?;
         }
         super::integrity::verify_revision(root, &remote_main, false, false)?;
     }

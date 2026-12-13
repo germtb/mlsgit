@@ -920,13 +920,8 @@ fn attack_poisoned_prev_key_self_heals_on_remove_for_future_joiners() {
     assert_eq!(std::fs::read_to_string(carol.join("ep3.txt")).unwrap(), "epoch 3 post-heal\n");
     mlsgit(&carol, &["verify", "HEAD"]);
 
-    // Verify encrypted cache (`.git/mlsgit/cache/*.plain` never stores raw plaintext on disk!).
-    let cache_file = carol.join(".git/mlsgit/cache/ep0.txt.plain");
-    if cache_file.exists() {
-        let raw = std::fs::read(&cache_file).unwrap();
-        assert!(raw.starts_with(b"MLSC1"), "local cache must be encrypted with MLSC1");
-        assert!(!String::from_utf8_lossy(&raw).contains("epoch 0 history"));
-    }
+    // Verify stateless clean/smudge leaves zero plaintext or diff cache files under `.git/mlsgit/cache/`.
+    assert!(!carol.join(".git/mlsgit/cache").exists(), "no on-disk filter cache should exist");
 
     // Verify `mlsgit audit --expect-group-id --expect-genesis` enforces external CI trust pins!
     mlsgit(

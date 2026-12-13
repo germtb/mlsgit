@@ -4,7 +4,7 @@ use std::process::Command;
 use zeroize::Zeroizing;
 
 use crate::archive::EpochKeyArchive;
-use crate::config::{LocalIdentity, RepoConfig};
+use crate::config::LocalIdentity;
 use crate::delta;
 use crate::epoch_log;
 use crate::git;
@@ -21,129 +21,24 @@ pub struct FilterContext {
     pub evicted_at: Option<u64>,
 }
 
-// --- Encrypted local per-checkout diff cache (<git_dir>/mlsgit/cache/) ---
-
-const CACHE_MAGIC: &[u8; 5] = b"MLSC1";
-
-fn cache_key(epoch_secret: &[u8], group_id: &[u8], file_path: &str, epoch: u64) -> [u8; 32] {
-    let hk = hkdf::Hkdf::<sha2::Sha256>::new(Some(file_path.as_bytes()), epoch_secret);
-    let mut info = Vec::with_capacity(28 + group_id.len());
-    info.extend_from_slice(b"mlsgit-cache-v1");
-    crate::crypto::write_len_prefixed(&mut info, group_id);
-    info.extend_from_slice(&epoch.to_be_bytes());
-    let mut key = [0u8; 32];
-    hk.expand(&info, &mut key).expect("HKDF 32B expand");
-    key
-}
-
-fn cache_aad(group_id: &[u8], file_path: &str, epoch: u64) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(28 + group_id.len() + file_path.len());
-    aad.extend_from_slice(b"mlsgit-cache-v1");
-    crate::crypto::write_len_prefixed(&mut aad, group_id);
-    crate::crypto::write_len_prefixed(&mut aad, file_path.as_bytes());
-    aad.extend_from_slice(&epoch.to_be_bytes());
-    aad
-}
-
-pub fn cache_get(
-    paths: &MlsGitPaths,
-    file_path: &str,
-    epoch_secret: &[u8],
-    group_id: &[u8],
-    epoch: u64,
-) -> Option<(Vec<u8>, String)> {
-    let raw = std::fs::read(paths.cache_plain(file_path)).ok()?;
-    if raw.len() < CACHE_MAGIC.len() + crate::crypto::NONCE_SIZE + 16 || &raw[..5] != CACHE_MAGIC {
-        return None;
-    }
-    let key = cache_key(epoch_secret, group_id, file_path, epoch);
-    let aad = cache_aad(group_id, file_path, epoch);
-    let payload = crate::crypto::aead_decrypt(
-        &key,
-        &raw[5..5 + crate::crypto::NONCE_SIZE],
-        &raw[5 + crate::crypto::NONCE_SIZE..],
-        &aad,
-    )
-    .ok()?;
-    if payload.len() < 4 {
-        return None;
-    }
-    let plain_len = u32::from_be_bytes(payload[..4].try_into().ok()?) as usize;
-    let ct_start = 4usize.checked_add(plain_len)?;
-    if ct_start > payload.len() {
-        return None;
-    }
-    let plain = payload[4..ct_start].to_vec();
-    let ct = String::from_utf8(payload[ct_start..].to_vec()).ok()?;
-    Some((plain, ct))
-}
-
-pub fn cache_put(
-    paths: &MlsGitPaths,
-    file_path: &str,
-    plaintext: &[u8],
-    ciphertext: &str,
-    epoch_secret: &[u8],
-    group_id: &[u8],
-    epoch: u64,
-) -> anyhow::Result<()> {
-    let p_plain = paths.cache_plain(file_path);
-    if let Some(parent) = p_plain.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let plain_len: u32 = plaintext
-        .len()
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("cached plaintext exceeds u32::MAX"))?;
-    // Pack (plain_len || plaintext || ciphertext) into ONE authenticated MLSC1 file written atomically
-    // so an interrupted write can NEVER pair new plaintext with stale ciphertext!
-    let mut payload = Vec::with_capacity(4 + plaintext.len() + ciphertext.len());
-    payload.extend_from_slice(&plain_len.to_be_bytes());
-    payload.extend_from_slice(plaintext);
-    payload.extend_from_slice(ciphertext.as_bytes());
-    let key = cache_key(epoch_secret, group_id, file_path, epoch);
-    let aad = cache_aad(group_id, file_path, epoch);
-    let (nonce, enc) = crate::crypto::aead_encrypt(&key, &payload, &aad)?;
-    let mut buf = Vec::with_capacity(CACHE_MAGIC.len() + nonce.len() + enc.len());
-    buf.extend_from_slice(CACHE_MAGIC);
-    buf.extend_from_slice(&nonce);
-    buf.extend_from_slice(&enc);
-    crate::paths::write_file_0600(&p_plain, &buf)?;
-    Ok(())
-}
-
-pub fn cache_invalidate_all(paths: &MlsGitPaths) -> anyhow::Result<()> {
-    let dir = paths.cache_dir();
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir)?;
-    }
-    std::fs::create_dir_all(&dir)?;
-    Ok(())
-}
-
 /// Load MLS & verified backward-ladder archive exclusively from `refs/mlsgit/epoch`
 /// (auto-applying newer authenticated MLS commits under `sync.lock` with SQLite rollback protection).
 pub fn load_context(paths: &MlsGitPaths) -> anyhow::Result<FilterContext> {
     if !paths.mls_sqlite().exists() || !paths.identity_toml().exists() {
         anyhow::bail!("not an active mlsgit member (no local MLS state; run `mlsgit join`)");
     }
-    let config = RepoConfig::read(&paths.config_toml())?;
-    let group_id = config.group_id_bytes()?;
-    let identity = LocalIdentity::read(&paths.identity_toml())?;
-    let genesis = identity.verify_against_config(&config)?;
-    let storage_key = crate::keychain::resolve_storage_key(&identity)?;
-
+    let sess = crate::ops::RepoSession::open(&paths.root)?;
     let (provider, group, identity, archive) =
-        epoch_log::sync_locked(paths, &storage_key, &group_id, genesis, true)?;
+        epoch_log::sync_locked(paths, &sess.storage_key, &sess.group_id, sess.genesis(), true)?;
     let epoch = group.epoch().as_u64();
     let epoch_secret = Zeroizing::new(mls::export_epoch_secret(&provider, &group)?);
 
     Ok(FilterContext {
-        group_id,
+        group_id: sess.group_id,
         epoch,
         epoch_secret,
         archive,
-        compaction_threshold: config.compaction_threshold,
+        compaction_threshold: sess.config.compaction_threshold,
         evicted_at: identity.evicted_at_epoch,
     })
 }
@@ -188,39 +83,19 @@ fn clean_with_ctx(
     plaintext: &[u8],
     paths: &MlsGitPaths,
 ) -> anyhow::Result<Vec<u8>> {
-    let cached = cache_get(paths, file_path, &ctx.epoch_secret, &ctx.group_id, ctx.epoch);
-
-    // Check the current index blob first so racy-git stat ties and branch switches return
-    // the exact existing ciphertext verbatim (avoiding phantom `M <file>` in `git status`)
-    // while keeping randomized-nonce IND-CPA encryption.
+    // Stateless index-first clean: check Git's own immutable index blob so racy-git stat ties
+    // and branch switches return the exact existing ciphertext verbatim (zero on-disk cache state!).
     if let Ok(index_ct) = git::show_index_blob(&paths.root, file_path) {
-        if let Some((ref old_plain, ref old_ct)) = cached {
-            if old_plain == plaintext && old_ct.as_bytes() == index_ct.as_slice() {
-                return Ok(index_ct);
-            }
-        }
         if let Ok(index_plain) = decrypt_with_ctx(ctx, file_path, &index_ct) {
             if index_plain == plaintext {
-                if let Ok(ct_str) = std::str::from_utf8(&index_ct) {
-                    let _ = cache_put(paths, file_path, plaintext, ct_str, &ctx.epoch_secret, &ctx.group_id, ctx.epoch);
-                }
                 return Ok(index_ct);
             }
             if let Ok(old_ct_str) = std::str::from_utf8(&index_ct) {
-                let ciphertext = encrypt_next(ctx, file_path, &index_plain, old_ct_str, plaintext)?;
-                cache_put(paths, file_path, plaintext, &ciphertext, &ctx.epoch_secret, &ctx.group_id, ctx.epoch)?;
-                return Ok(ciphertext.into_bytes());
+                return Ok(encrypt_next(ctx, file_path, &index_plain, old_ct_str, plaintext)?.into_bytes());
             }
         }
     }
-
-    let ciphertext = match cached {
-        Some((old_plain, old_ct)) if old_plain == plaintext => old_ct,
-        Some((old_plain, old_ct)) => encrypt_next(ctx, file_path, &old_plain, &old_ct, plaintext)?,
-        None => delta::encrypt_full(plaintext, &ctx.epoch_secret, &ctx.group_id, file_path, ctx.epoch)?,
-    };
-    cache_put(paths, file_path, plaintext, &ciphertext, &ctx.epoch_secret, &ctx.group_id, ctx.epoch)?;
-    Ok(ciphertext.into_bytes())
+    Ok(delta::encrypt_full(plaintext, &ctx.epoch_secret, &ctx.group_id, file_path, ctx.epoch)?.into_bytes())
 }
 
 pub fn smudge(file_path: &str, ciphertext: &[u8], paths: &MlsGitPaths) -> anyhow::Result<Vec<u8>> {
@@ -257,7 +132,6 @@ fn smudge_with_ctx(
         }
         Err(err) => return Err(err),
     };
-    cache_put(paths, file_path, &plaintext, std::str::from_utf8(ciphertext)?, &ctx.epoch_secret, &ctx.group_id, ctx.epoch)?;
     Ok(plaintext)
 }
 
@@ -350,7 +224,6 @@ pub fn merge_driver(
 
     if output.status.success() {
         let ct = delta::encrypt_full(&output.stdout, &ctx.epoch_secret, &ctx.group_id, repo_file_path, ctx.epoch)?;
-        cache_put(paths, repo_file_path, &output.stdout, &ct, &ctx.epoch_secret, &ctx.group_id, ctx.epoch)?;
         std::fs::write(ours_path, ct.as_bytes())?;
         Ok(true)
     } else if output.status.code().is_some_and(|c| c > 0 && c < 128) {

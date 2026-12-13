@@ -62,19 +62,12 @@ impl MlsGitPaths {
         #[cfg(not(windows))]
         { self.local_dir().join("gpg-sign.sh") }
     }
-    pub fn cache_dir(&self) -> PathBuf { self.local_dir().join("cache") }
-    pub fn cache_plain(&self, file_path: &str) -> PathBuf {
-        self.cache_dir().join(format!("{}.plain", file_path))
-    }
-    pub fn cache_ct(&self, file_path: &str) -> PathBuf {
-        self.cache_dir().join(format!("{}.ct", file_path))
-    }
 
     pub fn root_gitattributes(&self) -> PathBuf { self.root.join(".gitattributes") }
     pub fn gitignore(&self) -> PathBuf { self.root.join(".gitignore") }
 
     pub fn ensure_dirs(&self) -> anyhow::Result<()> {
-        for dir in [self.mlsgit_dir(), self.state_dir(), self.local_dir(), self.cache_dir()] {
+        for dir in [self.mlsgit_dir(), self.state_dir(), self.local_dir()] {
             std::fs::create_dir_all(dir)?;
         }
         Ok(())

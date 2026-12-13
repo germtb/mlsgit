@@ -734,6 +734,103 @@ fn recover_crashed_epoch_backup_inner(
     let _ = std::fs::remove_file(&oid_bak);
 }
 
+/// Single unified transaction guard for epoch-advancing mutations (`mls.sqlite.bak` +
+/// `identity.toml.bak` + `epoch.parent.bak`). Paired directly with `recover_crashed_epoch_backup_inner`.
+pub struct EpochTx {
+    root: std::path::PathBuf,
+    db_path: std::path::PathBuf,
+    bak_path: std::path::PathBuf,
+    id_path: std::path::PathBuf,
+    id_bak_path: std::path::PathBuf,
+    oid_bak_path: std::path::PathBuf,
+    old_epoch_oid: String,
+    committed: bool,
+}
+
+impl EpochTx {
+    pub fn begin(root: &Path, paths: &MlsGitPaths, old_epoch_oid: &str) -> anyhow::Result<Self> {
+        let db_path = paths.mls_sqlite();
+        let bak_path = paths.state_dir().join("mls.sqlite.bak");
+        let id_path = paths.identity_toml();
+        let id_bak_path = paths.state_dir().join("identity.toml.bak");
+        let oid_bak_path = paths.state_dir().join("epoch.parent.bak");
+        if bak_path.exists() {
+            anyhow::bail!(
+                "a previous epoch push outcome is still unresolved (recovery backup exists); run `mlsgit sync` once online before advancing another epoch"
+            );
+        }
+        atomic_copy_0600(&db_path, &bak_path)?;
+        atomic_copy_0600(&id_path, &id_bak_path)?;
+        crate::paths::write_file_0600(&oid_bak_path, old_epoch_oid.as_bytes())?;
+        Ok(Self {
+            root: root.to_path_buf(),
+            db_path,
+            bak_path,
+            id_path,
+            id_bak_path,
+            oid_bak_path,
+            old_epoch_oid: old_epoch_oid.to_string(),
+            committed: false,
+        })
+    }
+
+    pub fn commit(mut self) {
+        self.committed = true;
+        if let Ok(meta) = std::fs::metadata(&self.bak_path) {
+            let _ = std::fs::write(&self.bak_path, vec![0u8; meta.len() as usize]);
+        }
+        let _ = std::fs::remove_file(&self.bak_path);
+        let _ = std::fs::remove_file(&self.id_bak_path);
+        let _ = std::fs::remove_file(&self.oid_bak_path);
+    }
+
+    pub fn disarm_keep_backups(mut self) {
+        self.committed = true;
+    }
+
+    fn restore(&mut self) {
+        self.committed = true;
+        let _ = atomic_copy_0600(&self.bak_path, &self.db_path);
+        let _ = std::fs::remove_file(&self.bak_path);
+        let _ = atomic_copy_0600(&self.id_bak_path, &self.id_path);
+        let _ = std::fs::remove_file(&self.id_bak_path);
+        let _ = std::fs::remove_file(&self.oid_bak_path);
+        let _ = git::git_run(&self.root, &["update-ref", EPOCH_REF, &self.old_epoch_oid]);
+    }
+
+    pub fn rollback(mut self) {
+        self.restore();
+    }
+}
+
+impl Drop for EpochTx {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.restore();
+        }
+    }
+}
+
+/// Run a closure against `mls.sqlite` under a crash-safe `mls.sqlite.sync.bak` snapshot.
+pub fn with_sync_backup<T>(
+    paths: &MlsGitPaths,
+    f: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let sync_bak = paths.state_dir().join("mls.sqlite.sync.bak");
+    atomic_copy_0600(&paths.mls_sqlite(), &sync_bak)?;
+    match f() {
+        Ok(val) => {
+            let _ = std::fs::remove_file(&sync_bak);
+            Ok(val)
+        }
+        Err(err) => {
+            let _ = atomic_copy_0600(&sync_bak, &paths.mls_sqlite());
+            let _ = std::fs::remove_file(&sync_bak);
+            Err(err)
+        }
+    }
+}
+
 /// Lock-protected, crash-safe sync helper shared by `filter`, `sync`, and `advance_epoch`.
 pub fn sync_locked(
     paths: &MlsGitPaths,

@@ -281,13 +281,11 @@ fn verify_parents_monotonic(
 }
 /// and verifying sealed parent commits so forged server branches cannot be laundered.
 pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String> {
-    let paths = MlsGitPaths::new(root);
-    let config = RepoConfig::read(&paths.config_toml())?;
-    let group_id = config.group_id_bytes()?;
-    let identity = LocalIdentity::read(&paths.identity_toml())?;
-    if identity.group_id != config.group_id {
-        anyhow::bail!("local identity group_id does not match .mlsgit/config.toml");
-    }
+    let sess = super::RepoSession::open(root)?;
+    let paths = &sess.paths;
+    let config = &sess.config;
+    let group_id = &sess.group_id;
+    let identity = &sess.identity;
 
     let parsed = parse_git_commit(commit_payload)?;
     for parent in &parsed.parents {
@@ -309,22 +307,20 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
         }
     }
 
-    let ctx = filter::load_context(&paths)?;
+    let ctx = filter::load_context(paths)?;
     let (root_hash, content_count) =
         inspect_tree(root, &parsed.tree, TreeValidation::Full(&ctx), Some(ctx.epoch))?;
 
-    let storage_key = crate::keychain::resolve_storage_key(&identity)?;
-    let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
+    let provider = SqliteProvider::open(&paths.mls_sqlite(), &sess.storage_key)?;
     let keys = mls::load_signing_keys(&provider, &identity.public_key_bytes()?)?;
 
-    let genesis = identity.verify_against_config(&config)?;
     let sign_chain = epoch_log::latest_epoch_ref(root)
-        .and_then(|tip| epoch_log::verify_epoch_chain(root, &tip, &group_id, genesis).ok())
+        .and_then(|tip| epoch_log::verify_epoch_chain(root, &tip, group_id, sess.genesis()).ok())
         .unwrap_or_default();
     validate_commit_message(
         &parsed.unsigned_payload,
         &config.group_id,
-        &group_id,
+        group_id,
         Some(&identity.member_id),
         Some(&identity.public_key_bytes()?),
         Some(ctx.epoch),
@@ -335,7 +331,7 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
 
     let payload = seal_payload_v2(
         PROTOCOL_VERSION,
-        &group_id,
+        group_id,
         ctx.epoch,
         &identity.member_id,
         &parsed.parents,
@@ -347,9 +343,9 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
 
     CommitSeal {
         v: PROTOCOL_VERSION,
-        group_id: config.group_id,
+        group_id: config.group_id.clone(),
         epoch: ctx.epoch,
-        author_id: identity.member_id,
+        author_id: identity.member_id.clone(),
         parents: parsed.parents,
         file_count: content_count,
         root_hash,
@@ -685,6 +681,91 @@ fn validate_commit_message(
         }
     }
     Ok(())
+}
+
+/// Single source of truth for verifying a range of commits across `pre_push`, `sync`,
+/// and `git-remote-mlsgit` (eliminates duplicate range loops & sibling bypass bugs!).
+/// - Rejects stripped-config `C_bridge` commits (only skips legitimate pre-`mlsgit init`
+///   ancestors that NEVER had `.mlsgit/config.toml`; when `require_init_ancestor` is true,
+///   also verifies the skipped commit is an ancestor of an initialized commit).
+/// - Calls `verify_revision(root, sha, false, false)` on every mlsgit commit.
+/// - When `min_new_commit_epoch` is `Some(req_ep)`, rejects any brand-new commit not already
+///   on `origin/*` whose `CommitSeal.epoch < req_ep` (stale-epoch push guard!).
+pub fn verify_commit_range(
+    root: &Path,
+    shas: &[String],
+    require_init_ancestor: bool,
+    min_new_commit_epoch: Option<u64>,
+    label: &str,
+) -> anyhow::Result<()> {
+    for sha in shas {
+        let short = &sha[..8.min(sha.len())];
+        if git::show_rev_blob(root, sha, ".mlsgit/config.toml").is_err() {
+            let ever_had = ever_had_mlsgit_config(root, sha);
+            let allowed_pre_init = !ever_had
+                && (!require_init_ancestor
+                    || git::git_run(root, &["log", "-1", "--format=%H", "--", ".mlsgit/config.toml"])
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .is_some_and(|init_sha| {
+                            git::git_run(root, &["merge-base", "--is-ancestor", sha, init_sha.trim()]).is_ok()
+                        }));
+            if allowed_pre_init {
+                continue;
+            }
+            anyhow::bail!(
+                "{} blocked commit {}: missing .mlsgit/config.toml (stripped config or orphan plaintext branch)",
+                label,
+                short
+            );
+        }
+        verify_revision(root, sha, false, false)
+            .map_err(|e| anyhow::anyhow!("{} blocked commit {}: {}", label, short, e))?;
+        if let Some(req_ep) = min_new_commit_epoch {
+            let already_on_origin = git::git_run(root, &["branch", "-r", "--contains", sha])
+                .is_ok_and(|out| out.lines().any(|l| l.trim().starts_with("origin/")));
+            if !already_on_origin {
+                if let Ok(raw) = git::cat_file_commit(root, sha) {
+                    if let Ok(parsed) = parse_git_commit(&raw) {
+                        if let Some(armor) = parsed.gpgsig.as_deref() {
+                            if let Ok(seal) = CommitSeal::from_pgp_armor(armor) {
+                                if seal.epoch < req_ep {
+                                    anyhow::bail!(
+                                        "{} blocked commit {}: encrypted at stale epoch {} < current epoch {} (removed members could read it); re-encrypt/rebase after `mlsgit sync` before pushing",
+                                        label,
+                                        short,
+                                        seal.epoch,
+                                        req_ep
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Single source of truth for enforcing signed `EpochMeta.checkpoints[canonical_ref]` ancestry
+/// across `join_phase2`, `sync`, and `git-remote-mlsgit`.
+pub fn verify_branch_against_checkpoints(
+    root: &Path,
+    canonical_ref: &str,
+    candidate_oid: &str,
+) -> anyhow::Result<()> {
+    if candidate_oid.is_empty() || !canonical_ref.starts_with("refs/heads/") {
+        return Ok(());
+    }
+    let Ok(sess) = super::RepoSession::open(root) else {
+        return Ok(());
+    };
+    let Some(ep_tip) = epoch_log::latest_epoch_ref(root) else {
+        return Ok(());
+    };
+    let ep_chain = epoch_log::verify_epoch_chain(root, &ep_tip, &sess.group_id, sess.genesis())?;
+    epoch_log::verify_ref_against_signed_checkpoints(root, &ep_chain, canonical_ref, candidate_oid)
 }
 
 /// Stateless audit for CI / bare Git servers (no private keys needed).
