@@ -280,8 +280,8 @@ fn handle_fetch(root: &Path, real_url: &str, specs: &[String]) -> anyhow::Result
             );
         }
         // §2B fix: enforce main rollback pins (`max_verified_epoch` + `last_verified_main_oid`) on staged main!
+        let staged_oid = epoch_log::resolve_ref(root, stage_ref).unwrap_or_default();
         if main_ref.as_deref() == Some(remote_ref.as_str()) {
-            let staged_oid = epoch_log::resolve_ref(root, stage_ref).unwrap_or_default();
             if !identity.last_verified_main_oid.is_empty() && staged_oid != identity.last_verified_main_oid {
                 if git::git_run(root, &["cat-file", "-e", &identity.last_verified_main_oid]).is_err()
                     || git::git_run(
@@ -299,24 +299,56 @@ fn handle_fetch(root: &Path, real_url: &str, specs: &[String]) -> anyhow::Result
                 }
             }
         }
-        // Verify ALL newly fetched commits (not just tip!) since the previous tracking ref!
+        // Enforce signed `EpochMeta.checkpoints[remote_ref]` ancestry on EVERY checkpointed branch
+        // (protects fresh joiners, lagging members, AND non-main checkpointed branches against rollback!).
+        if remote_ref.starts_with("refs/heads/") && !staged_oid.is_empty() {
+            if let Ok(cfg) = crate::config::RepoConfig::read(&paths.config_toml()) {
+                if let Ok(gid) = cfg.group_id_bytes() {
+                    let genesis = identity.verify_against_config(&cfg).ok().flatten();
+                    if let Some(ep_tip) = epoch_log::latest_epoch_ref(root) {
+                        if let Ok(ep_chain) = epoch_log::verify_epoch_chain(root, &ep_tip, &gid, genesis) {
+                            epoch_log::verify_ref_against_signed_checkpoints(
+                                root,
+                                &ep_chain,
+                                remote_ref,
+                                &staged_oid,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+        // Verify ALL newly fetched commits (not just tip!) — BOTH updates to existing branches AND
+        // brand-new remote branches (`prev_tracking == None`), rejecting stripped-config `C_bridge` commits!
         let prev_tracking = remote_ref
             .strip_prefix("refs/heads/")
             .and_then(|b| epoch_log::resolve_ref(root, &format!("refs/remotes/origin/{}", b)));
-        if let Some(prev) = prev_tracking {
-            if let Ok(list) = git::git_run(root, &["rev-list", "--reverse", &format!("{}..{}", prev, stage_ref)]) {
-                for sha in list.lines().map(str::trim).filter(|s| !s.is_empty()) {
-                    if git::show_rev_blob(root, sha, ".mlsgit/config.toml").is_ok() {
-                        crate::ops::integrity::verify_revision(root, sha, false, false).map_err(|e| {
-                            anyhow::anyhow!(
-                                "git-remote-mlsgit blocked intermediate commit {} on '{}' BEFORE checkout/merge: {}",
-                                &sha[..8.min(sha.len())],
-                                remote_ref,
-                                e
-                            )
-                        })?;
+        let range_list = match prev_tracking {
+            Some(prev) => git::git_run(root, &["rev-list", "--reverse", &format!("{}..{}", prev, stage_ref)]),
+            None => git::git_run(root, &["rev-list", "--reverse", stage_ref, "--not", "--remotes=origin"]),
+        };
+        if let Ok(list) = range_list {
+            for sha in list.lines().map(str::trim).filter(|s| !s.is_empty()) {
+                if git::show_rev_blob(root, sha, ".mlsgit/config.toml").is_err() {
+                    let ever_had = git::git_run(root, &["log", "-1", "--format=%H", sha, "--", ".mlsgit/config.toml"])
+                        .is_ok_and(|s| !s.trim().is_empty());
+                    if !ever_had {
+                        continue;
                     }
+                    anyhow::bail!(
+                        "git-remote-mlsgit blocked intermediate commit {} on '{}': missing .mlsgit/config.toml (stripped config bridge attack)",
+                        &sha[..8.min(sha.len())],
+                        remote_ref
+                    );
                 }
+                crate::ops::integrity::verify_revision(root, sha, false, false).map_err(|e| {
+                    anyhow::anyhow!(
+                        "git-remote-mlsgit blocked intermediate commit {} on '{}' BEFORE checkout/merge: {}",
+                        &sha[..8.min(sha.len())],
+                        remote_ref,
+                        e
+                    )
+                })?;
             }
         }
         crate::ops::integrity::verify_revision(root, stage_ref, false, false).map_err(|e| {
@@ -363,6 +395,20 @@ fn handle_push(
             .unwrap_or_else(|| ZERO_SHA.to_string());
         pre_push_stdin.push_str(&format!("{} {} {} {}\n", src, local_sha, dst, remote_sha));
         dsts.push(dst.to_string());
+    }
+
+    // Fetch current remote `refs/mlsgit/epoch` directly from `real_url` BEFORE running the push
+    // airlock so stale-epoch checks work identically on `mlsgit::<url>` remotes!
+    if remote_map.contains_key(EPOCH_REF) {
+        let fetch_spec = format!("{}:{}", EPOCH_REF, REMOTE_EPOCH_REF);
+        if let Err(e) = git::git_run(root, &["fetch", "--quiet", real_url, &fetch_spec]) {
+            let msg = format!("git-remote-mlsgit failed to refresh {}: {}", EPOCH_REF, e)
+                .replace('\n', " ");
+            for dst in &dsts {
+                writeln!(writer, "error {} {}", dst, msg)?;
+            }
+            return Ok(());
+        }
     }
 
     // Unconditional push airlock (cannot be bypassed with `git push --no-verify`).

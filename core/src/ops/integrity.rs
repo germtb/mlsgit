@@ -23,10 +23,13 @@ enum TreeValidation<'a> {
 
 /// Shared tree validator & domain-separated SHA-256 MerkleDAG builder for `sign`, `verify`, and `audit`.
 /// Every content file MUST be encrypted (only strict hardcoded metadata files are unencrypted).
+/// When `max_block_epoch` is `Some(ep)`, every encrypted block's epoch MUST satisfy `block.epoch <= ep`
+/// (prevents sealing future-epoch file blocks inside a backdated commit seal!).
 fn inspect_tree(
     root: &Path,
     tree_oid: &str,
     mode: TreeValidation<'_>,
+    max_block_epoch: Option<u64>,
 ) -> anyhow::Result<(String, usize)> {
     // Bug #1 fix: strict UTF-8 tree enumeration + read every blob directly by its exact Git OID
     // (eliminates lossy-UTF-8 filename aliasing attacks!).
@@ -81,6 +84,24 @@ fn inspect_tree(
                     })?;
                 }
             }
+            if let Some(max_ep) = max_block_epoch {
+                let text = std::str::from_utf8(&blob)
+                    .map_err(|_| anyhow::anyhow!("non-UTF8 encrypted file '{}'", path))?;
+                for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                        if let Some(b_ep) = v.get("epoch").and_then(|e| e.as_u64()) {
+                            if b_ep > max_ep {
+                                anyhow::bail!(
+                                    "file '{}' contains block encrypted at epoch {} > commit seal epoch {}",
+                                    path,
+                                    b_ep,
+                                    max_ep
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             leaves.push(compute_leaf_with_mode(LeafKind::File, file_mode, path, &blob));
             content_count += 1;
         } else if git::is_merkle_meta_file(path) {
@@ -126,9 +147,16 @@ pub(crate) fn verify_commit_seal_sig(
         .find(|(_, m)| m.epoch == seal.epoch)
         .and_then(|(_, m)| m.roster.iter().find(|r| r.member_id == seal.author_id));
 
+    // Live key can only authorize `seal.epoch` if that EXACT key was the author's key at `seal.epoch`
+    // (blocks a rotated key from backdating a new commit to claim an older pre-rotation `seal.epoch`!).
+    let live_key_matches_seal_epoch = match (live_member, hist_member) {
+        (Some(m), Some(hm)) => m.signature_key == hm.signature_key,
+        (Some(_), None) => seal.epoch == live_epoch && epoch_chain.is_empty(),
+        _ => false,
+    };
     let live_sig_ok = match live_member {
-        Some(m) => verify_ed25519(&m.signature_key, &payload, &sig_bytes)?,
-        None => false,
+        Some(m) if live_key_matches_seal_epoch => verify_ed25519(&m.signature_key, &payload, &sig_bytes)?,
+        _ => false,
     };
     let hist_sig_ok = match hist_member {
         Some(hm) => verify_ed25519(&hm.signature_key, &payload, &sig_bytes)?,
@@ -282,7 +310,8 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
     }
 
     let ctx = filter::load_context(&paths)?;
-    let (root_hash, content_count) = inspect_tree(root, &parsed.tree, TreeValidation::Full(&ctx))?;
+    let (root_hash, content_count) =
+        inspect_tree(root, &parsed.tree, TreeValidation::Full(&ctx), Some(ctx.epoch))?;
 
     let storage_key = crate::keychain::resolve_storage_key(&identity)?;
     let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
@@ -298,6 +327,7 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
         &group_id,
         Some(&identity.member_id),
         Some(&identity.public_key_bytes()?),
+        Some(ctx.epoch),
         &sign_chain,
         Some(&ctx),
         parsed.parents.len() > 1,
@@ -455,13 +485,14 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
         &local_group_id,
         Some(&seal.author_id),
         signer_key,
+        Some(seal.epoch),
         &epoch_chain,
         Some(&ctx),
         parsed.parents.len() > 1,
     )?;
 
     let (computed_root, content_count) =
-        inspect_tree(root, &parsed.tree, TreeValidation::Full(&ctx))?;
+        inspect_tree(root, &parsed.tree, TreeValidation::Full(&ctx), Some(seal.epoch))?;
     if computed_root != seal.root_hash || content_count != seal.file_count {
         anyhow::bail!(
             "Merkle mismatch on {}: computed=({}, {}), seal=({}, {})",
@@ -555,6 +586,7 @@ fn validate_commit_message(
     expected_group_id_bytes: &[u8],
     expected_sender_id: Option<&str>,
     expected_sender_sig_key: Option<&[u8]>,
+    expected_seal_epoch: Option<u64>,
     epoch_chain: &[(String, crate::archive::EpochMeta)],
     ctx: Option<&FilterContext>,
     is_merge_commit: bool,
@@ -610,6 +642,15 @@ fn validate_commit_message(
             })?;
             if env.context != super::hooks::COMMIT_MSG_CONTEXT || env.prev.is_some() {
                 anyhow::bail!("mlsgit blocked commit message with invalid box context or prev field");
+            }
+            if let Some(seal_ep) = expected_seal_epoch {
+                if env.epoch != seal_ep {
+                    anyhow::bail!(
+                        "mlsgit blocked commit message with epoch {} != commit seal epoch {}",
+                        env.epoch,
+                        seal_ep
+                    );
+                }
             }
             check_crypto(&env, expected_sender_sig_key)?;
         } else if let Some(rest) = msg.strip_prefix(&format!("Revert \"{}", super::hooks::COMMIT_MSG_PREFIX)) {
@@ -785,13 +826,14 @@ pub fn audit_with_pins(
             &gid,
             Some(&seal.author_id),
             audit_signer_key,
+            Some(seal.epoch),
             &epoch_chain,
             None,
             parsed.parents.len() > 1,
         )
         .map_err(|e| anyhow::anyhow!("audit failed on {}: {}", short, e))?;
         let (computed_root, content_count) =
-            inspect_tree(root, &parsed.tree, TreeValidation::Stateless)
+            inspect_tree(root, &parsed.tree, TreeValidation::Stateless, Some(seal.epoch))
                 .map_err(|e| anyhow::anyhow!("audit failed on {}: {}", short, e))?;
         if computed_root != seal.root_hash || content_count != seal.file_count {
             anyhow::bail!(

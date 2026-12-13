@@ -32,13 +32,15 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
     let main_branch = git::get_main_branch(root)?;
     let current_branch = git::get_current_branch(root)?;
     let has_remote = super::has_origin(root);
-    if has_remote {
+    let epoch_fetched = if has_remote {
         git::git_run(root, &["fetch", "--prune", "origin"])?;
-        epoch_log::fetch_epoch_ref(root);
-    }
+        epoch_log::fetch_epoch_ref(root)
+    } else {
+        false
+    };
 
     let genesis = identity.verify_against_config(&config)?;
-    if has_remote {
+    if epoch_fetched {
         epoch_log::recover_crashed_epoch_backup_online(&paths, &storage_key, &group_id, genesis);
     }
     let (provider, group, _, _) =
@@ -56,6 +58,20 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
         && current_branch == main_branch
         && git::git_run(root, &["rev-parse", "--verify", &remote_main]).is_ok()
     {
+        // Enforce signed `EpochMeta.checkpoints["refs/heads/<main>"]` ancestry so a malicious host
+        // cannot roll back `origin/main` for lagging members either!
+        if let Ok(remote_main_oid) = git::git_run(root, &["rev-parse", "--verify", &remote_main]) {
+            if let Some(ep_tip) = epoch_log::latest_epoch_ref(root) {
+                if let Ok(ep_chain) = epoch_log::verify_epoch_chain(root, &ep_tip, &group_id, genesis) {
+                    epoch_log::verify_ref_against_signed_checkpoints(
+                        root,
+                        &ep_chain,
+                        &format!("refs/heads/{}", main_branch),
+                        remote_main_oid.trim(),
+                    )?;
+                }
+            }
+        }
         // Verify ALL new incoming commits in `HEAD..origin/<main>` (not just tip!) before merging.
         let head = git::head_commit(root);
         let range = if head.is_empty() {
@@ -75,9 +91,20 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
         } else {
             incoming.reverse();
             for sha in &incoming {
-                if git::show_rev_blob(root, sha, ".mlsgit/config.toml").is_ok() {
-                    super::integrity::verify_revision(root, sha, false, false)?;
+                if git::show_rev_blob(root, sha, ".mlsgit/config.toml").is_err() {
+                    // ONLY skip legitimate pre-mlsgit migrated ancestors that NEVER had `.mlsgit/config.toml`;
+                    // reject stripped-config `C_bridge` commits injected after init!
+                    let ever_had = git::git_run(root, &["log", "-1", "--format=%H", sha, "--", ".mlsgit/config.toml"])
+                        .is_ok_and(|s| !s.trim().is_empty());
+                    if !ever_had {
+                        continue;
+                    }
+                    anyhow::bail!(
+                        "sync blocked intermediate commit {}: missing .mlsgit/config.toml (stripped config bridge attack)",
+                        &sha[..8.min(sha.len())]
+                    );
                 }
+                super::integrity::verify_revision(root, sha, false, false)?;
             }
             super::integrity::verify_revision(root, &remote_main, false, false)?;
         }

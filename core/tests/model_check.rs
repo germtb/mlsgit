@@ -648,7 +648,10 @@ enum RecoveryAction {
     ServerInjectsForgedTracking,
     /// Offline filter/command runs `recover_crashed_epoch_backup` (`remote_freshly_fetched = false`).
     OfflineRecover,
-    /// User comes online and runs `mlsgit sync`: fresh fetch pulls the real remote tip
+    /// `mlsgit sync` runs when `fetch_epoch_ref(root)` transiently fails (`epoch_fetched = false`):
+    /// MUST NOT pass `remote_freshly_fetched = true` (keeps `.bak` safe instead of bricking accepted commit!).
+    OnlineSyncFailedEpochFetch,
+    /// User comes online and runs `mlsgit sync` with `fetch_epoch_ref(root) == true`
     /// (explicit scope: models crash/network-partition/forged-ref recovery against a non-equivocating
     /// remote; a hostile host replaying an authentic old ancestor after a lost push ACK is equivalent
     /// to split-view equivocation, which is an explicit non-goal in README.md / docs/design.md).
@@ -735,6 +738,7 @@ impl Model for CrashPartitionRecoveryModel {
         }
         if s.backup.is_some() {
             actions.push(RecoveryAction::OfflineRecover);
+            actions.push(RecoveryAction::OnlineSyncFailedEpochFetch);
             actions.push(RecoveryAction::AttemptSecondAdvance);
         }
         actions.push(RecoveryAction::OnlineSync);
@@ -777,7 +781,9 @@ impl Model for CrashPartitionRecoveryModel {
             RecoveryAction::ServerInjectsForgedTracking => {
                 n.remote_tracking = RefNode::Forged;
             }
-            RecoveryAction::OfflineRecover => {
+            RecoveryAction::OfflineRecover | RecoveryAction::OnlineSyncFailedEpochFetch => {
+                // `fetch_epoch_ref` failed (or offline): `remote_tracking` is stale, so MUST run with
+                // `remote_freshly_fetched = false` so an accepted lost-ACK push is NEVER rolled back!
                 run_recovery(&mut n, false);
             }
             RecoveryAction::AttemptSecondAdvance => {

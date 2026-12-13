@@ -97,24 +97,46 @@ pub fn mlsgit_home_dir() -> PathBuf {
     PathBuf::from(".mlsgit-home")
 }
 
-/// Atomically create/write a sensitive file with `0600` owner-only permissions from birth
-/// (Unix `OpenOptionsExt::mode(0o600)` — eliminates pre-chmod umask race window!).
+/// Atomically create/replace a sensitive file with `0600` owner-only permissions from birth:
+/// writes to a unique sibling temp file (`mode(0o600)`), calls `sync_all()`, then atomically
+/// `rename()`s into place so a mid-write crash or `SIGKILL` can NEVER truncate or delete `path`!
 pub fn write_file_0600(path: &Path, data: &[u8]) -> anyhow::Result<()> {
     use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let _ = std::fs::remove_file(path);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).write(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("mlsgit");
+    let tmp_path = path.with_file_name(format!(".{}.tmp.{}.{}", fname, std::process::id(), seq));
+
+    let write_res = (|| -> anyhow::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
     }
-    let mut f = opts.open(path)?;
-    f.write_all(data)?;
-    set_mode_0600(path);
+    set_mode_0600(&tmp_path);
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
     Ok(())
 }
 

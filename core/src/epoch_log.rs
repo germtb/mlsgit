@@ -42,18 +42,24 @@ fn to_arr_32(bytes: &[u8]) -> [u8; 32] {
     }
 }
 
-/// Fetch `refs/mlsgit/epoch` from `origin` (strictly fast-forward — NO `+` force-fetch; warns on real errors).
-pub fn fetch_epoch_ref(root: &Path) {
+/// Fetch `refs/mlsgit/epoch` from `origin` (strictly fast-forward — NO `+` force-fetch).
+/// Returns `true` ONLY when `git fetch` genuinely succeeded (callers MUST NOT treat a failed
+/// fetch as fresh remote state during crash-backup recovery!).
+pub fn fetch_epoch_ref(root: &Path) -> bool {
     if !crate::ops::has_origin(root) {
-        return;
+        return false;
     }
-    if let Err(e) = git::git_run(
+    match git::git_run(
         root,
         &["fetch", "--prune", "origin", &format!("{}:{}", EPOCH_REF, REMOTE_EPOCH_REF)],
     ) {
-        let msg = e.to_string();
-        if !msg.contains("couldn't find remote ref") {
-            eprintln!("mlsgit warning: failed to fetch {} from origin: {}", EPOCH_REF, msg);
+        Ok(_) => true,
+        Err(e) => {
+            let msg = e.to_string();
+            if !msg.contains("couldn't find remote ref") {
+                eprintln!("mlsgit warning: failed to fetch {} from origin: {}", EPOCH_REF, msg);
+            }
+            false
         }
     }
 }
@@ -809,9 +815,41 @@ fn snapshot_refs_ff(
     map
 }
 
+/// Enforce that `candidate_oid` on `canonical_ref` (e.g. `"refs/heads/main"`) descends from
+/// the latest signed `EpochMeta.checkpoints[canonical_ref]` in the authenticated `refs/mlsgit/epoch`
+/// chain — protects fresh joiners, lagging members, and ALL checkpointed branches from host rollback!
+pub fn verify_ref_against_signed_checkpoints(
+    root: &Path,
+    chain: &[(String, EpochMeta)],
+    canonical_ref: &str,
+    candidate_oid: &str,
+) -> anyhow::Result<()> {
+    let latest_chk = chain
+        .iter()
+        .rev()
+        .find_map(|(_, meta)| meta.checkpoints.get(canonical_ref).map(|oid| (meta.epoch, oid.as_str())));
+    let Some((chk_ep, chk_oid)) = latest_chk else {
+        return Ok(());
+    };
+    if chk_oid == candidate_oid {
+        return Ok(());
+    }
+    if git::git_run(root, &["merge-base", "--is-ancestor", chk_oid, candidate_oid]).is_err() {
+        anyhow::bail!(
+            "rollback blocked on '{}': candidate {} is NOT a descendant of signed epoch-{} checkpoint {}",
+            canonical_ref,
+            &candidate_oid[..8.min(candidate_oid.len())],
+            chk_ep,
+            &chk_oid[..8.min(chk_oid.len())]
+        );
+    }
+    Ok(())
+}
+
 /// Unified ref checkpoint snapshotter (Layer 2 — §2A defense!):
-/// Snapshots ONLY locally present `refs/heads/*` (never blind-harvesting arbitrary untrusted remote
-/// `origin/*` branches the caller never reviewed!) and verified `refs/mlsgit/collab/*` tips.
+/// Snapshots cryptographically verified `refs/heads/*`, `refs/remotes/origin/*` (so stale local
+/// `main` or remote peer/multi-device feature branches are NEVER omitted and bricked on `remove`/`update`!),
+/// and verified `refs/mlsgit/collab/*` tips. Never leaks private unpushed local WIP branch names.
 pub fn snapshot_checkpoints(
     root: &Path,
     group_id: &[u8],
@@ -825,6 +863,7 @@ pub fn snapshot_checkpoints(
         &[
             "refs/remotes/origin/mlsgit/collab/",
             "refs/mlsgit/collab/",
+            "refs/remotes/origin/",
             "refs/heads/",
         ],
         |refname, oid| {
@@ -840,13 +879,21 @@ pub fn snapshot_checkpoints(
                 }
                 return Some(format!("refs/mlsgit/collab/{}", sub));
             }
-            let branch = refname.strip_prefix("refs/heads/")?;
+            let (branch, from_remote) = if let Some(b) = refname.strip_prefix("refs/remotes/origin/") {
+                (b, true)
+            } else if let Some(b) = refname.strip_prefix("refs/heads/") {
+                (b, false)
+            } else {
+                return None;
+            };
             if branch == "HEAD" || branch.starts_with("welcome/") || branch.starts_with("mlsgit/") {
                 return None;
             }
             // Never leak private unpushed local WIP branch names to `refs/mlsgit/epoch`!
-            // Only checkpoint `main`/`master` or local branches that already exist on `origin` (or when no origin exists).
-            let is_shared_branch = branch == "main"
+            // Remote tracking branches (`from_remote == true`), `main`/`master`, and local branches
+            // already pushed to `origin` are shared and verified cryptographically below.
+            let is_shared_branch = from_remote
+                || branch == "main"
                 || branch == "master"
                 || !crate::ops::has_origin(root)
                 || resolve_ref(root, &format!("refs/remotes/origin/{}", branch)).is_some();

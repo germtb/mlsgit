@@ -398,7 +398,7 @@ fn join_phase2(
 
     // §2D fix: write identity & verify `origin/<main>` BEFORE fast-forwarding or smudging plaintext to disk!
     identity.group_id = config.group_id.clone();
-    identity.genesis_oid = config.genesis_oid;
+    identity.genesis_oid = config.genesis_oid.clone();
     identity.write(&paths.identity_toml())?;
     paths.pin_local_group_id(&config.group_id)?;
     drop(group);
@@ -411,6 +411,24 @@ fn join_phase2(
     if super::has_origin(root)
         && git::git_run(root, &["rev-parse", "--verify", &remote_main]).is_ok()
     {
+        if let Ok(remote_main_oid) = git::git_run(root, &["rev-parse", "--verify", &remote_main]) {
+            if let Some(ep_tip) = epoch_log::latest_epoch_ref(root) {
+                if let Ok(ep_chain) = epoch_log::verify_epoch_chain(
+                    root,
+                    &ep_tip,
+                    &config.group_id_bytes()?,
+                    Some(identity.genesis_oid.as_str()),
+                )
+                {
+                    epoch_log::verify_ref_against_signed_checkpoints(
+                        root,
+                        &ep_chain,
+                        &format!("refs/heads/{}", main_branch),
+                        remote_main_oid.trim(),
+                    )?;
+                }
+            }
+        }
         super::integrity::verify_revision(root, &remote_main, false, false)?;
     }
     if git::get_current_branch(root)? != main_branch {

@@ -391,10 +391,30 @@ pub(crate) fn pre_push_inner(
                     let text = std::str::from_utf8(&blob).map_err(|_| {
                         anyhow::anyhow!("pre-push blocked non-UTF8 blob '{}' on {}", path, remote_ref)
                     })?;
+                    // Lines ALREADY present on the remote ref are historical (may have been signed by a
+                    // rotated/retired key before `mlsgit update`); verify those with `allow_removed = true`,
+                    // while EVERY newly appended line MUST be signed by an active live key (`allow_removed = false`)!
+                    let existing_remote_lines: std::collections::HashSet<String> =
+                        if remote_sha != ZERO_SHA {
+                            git::show_rev_blob(root, remote_sha, path)
+                                .ok()
+                                .and_then(|b| String::from_utf8(b).ok())
+                                .map(|s| {
+                                    s.lines()
+                                        .map(str::trim)
+                                        .filter(|l| !l.is_empty())
+                                        .map(ToString::to_string)
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        } else {
+                            std::collections::HashSet::new()
+                        };
                     let mut count = 0usize;
                     for env_line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                        let allow_hist = existing_remote_lines.contains(env_line);
                         // Bug #1 fix: verify REAL Ed25519 signature + AEAD tag (not just JSON structure!).
-                        super::session::unbox_message(root, None, false, env_line.as_bytes())
+                        super::session::unbox_message(root, None, allow_hist, env_line.as_bytes())
                             .map_err(|e| {
                                 anyhow::anyhow!(
                                     "pre-push blocked unauthenticated envelope in '{}' on {}: {}",
@@ -415,25 +435,18 @@ pub(crate) fn pre_push_inner(
 
         // For new branches (`remote_sha == ZERO_SHA`), scan only commits not yet on origin (O(new), not O(history))
         // and skip pre-mlsgit commits in migrated repositories.
-        // Honest-server stale-epoch guard: fetch `refs/mlsgit/epoch` before pushing code commits and
-        // record `current_epoch` so we reject pushing BOTH out-of-date local state AND offline-created
-        // outgoing commits sealed under a stale pre-removal epoch (`commit_epoch < current_epoch`)!
+        // Honest-server stale-epoch guard (applies UNCONDITIONALLY on both plain HTTPS and `git-remote-mlsgit`!):
+        // Refresh `refs/mlsgit/epoch` when called from plain HTTPS (remote-helper already refreshed it from `real_url`),
+        // then record `required_push_epoch` so EVERY outgoing brand-new commit sealed at `< current_epoch` is blocked!
         let mut required_push_epoch: Option<u64> = None;
-        if auto_publish_epoch && super::has_origin(root) {
-            epoch_log::fetch_epoch_ref(root);
-            let remote_ep = epoch_log::latest_epoch_number(root);
-            let paths = MlsGitPaths::new(root);
-            if paths.mls_sqlite().exists() && paths.identity_toml().exists() {
-                if let Ok(ctx) = filter::load_context(&paths) {
-                    if remote_ep > ctx.epoch {
-                        anyhow::bail!(
-                            "pre-push blocked: remote refs/mlsgit/epoch is at epoch {} (local is epoch {}); run `mlsgit sync` before pushing so new commits are not encrypted under a pre-removal epoch",
-                            remote_ep,
-                            ctx.epoch
-                        );
-                    }
-                    required_push_epoch = Some(ctx.epoch.max(remote_ep));
-                }
+        let paths = MlsGitPaths::new(root);
+        if paths.mls_sqlite().exists() && paths.identity_toml().exists() {
+            if auto_publish_epoch && super::has_origin(root) {
+                let _ = epoch_log::fetch_epoch_ref(root);
+            }
+            let latest_ep = epoch_log::latest_epoch_number(root);
+            if let Ok(ctx) = filter::load_context(&paths) {
+                required_push_epoch = Some(ctx.epoch.max(latest_ep));
             }
         }
 

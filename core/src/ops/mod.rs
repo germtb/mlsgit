@@ -133,6 +133,13 @@ where
     // Fetch only `refs/mlsgit/collab/*` (NOT untrusted remote `refs/heads/*` branches, preventing §2A
     // untrusted branch harvesting, and NOT `refs/mlsgit/epoch`, preserving strict CAS rollback!).
     if has_origin(root) {
+        // Best-effort refresh of remote branches + collab refs (NOT `refs/mlsgit/epoch`, which is
+        // checked explicitly via CAS!) before snapshotting checkpoints so stale local `main` or
+        // peer/multi-device feature branches are included in `EpochMeta.checkpoints`.
+        let _ = git::git_run(
+            root,
+            &["fetch", "--quiet", "origin", "refs/heads/*:refs/remotes/origin/*"],
+        );
         let _ = git::git_run(
             root,
             &["fetch", "origin", "refs/mlsgit/collab/*:refs/remotes/origin/mlsgit/collab/*"],
@@ -326,7 +333,12 @@ where
             git::git_run(root, &["commit", "-m", &msg])?;
             if has_origin(root) {
                 if let Ok(branch) = git::get_current_branch(root) {
-                    let _ = git::git_run(root, &["push", "origin", &branch]);
+                    if let Err(e) = git::git_run(root, &["push", "origin", &branch]) {
+                        eprintln!(
+                            "mlsgit warning: re-encryption commit created locally on '{}', but push to origin failed (protected branch?): {}",
+                            branch, e
+                        );
+                    }
                 }
             }
         }
