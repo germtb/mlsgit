@@ -989,3 +989,194 @@ fn attack_poisoned_prev_key_self_heals_on_remove_for_future_joiners() {
     );
     assert!(!carol.join("pwned.txt").exists(), "attacker file must NEVER touch disk!");
 }
+
+/// Broad end-to-end regression suite covering real Git edge cases:
+///   1. Migrated repo pre-init commit pushed directly to a new branch (`<pre-init-sha>:refs/heads/leaked`) MUST fail.
+///   2. Rebased offline commit after member removal: stale `mlsgit:box:` commit message AND stale reused file blob
+///      OID MUST BOTH be caught by `pre-push`, succeeding only once both are re-encrypted at the live epoch.
+///   3. Merge commit introducing a stale-epoch file MUST be caught via `git diff-tree -m`.
+///   4. Tampered `rev:.mlsgit/config.toml` (wrong `cipher_suite`) inside an un-checked-out commit MUST fail `verify`.
+///   5. Unresolved `mls.sqlite.bak` MUST fail-closed on `box` / `clean` while read-only `verify` / `log` keep working.
+#[test]
+fn attack_post_removal_rebase_merge_preinit_config_and_bak_guards() {
+    let tmp = TempDir::new().unwrap();
+    let bare = tmp.path().join("bare.git");
+    let alice = tmp.path().join("alice");
+    git(tmp.path(), &["init", "--bare", &bare.to_string_lossy()]);
+    git(tmp.path(), &["init", "-b", "main", &alice.to_string_lossy()]);
+    git(&alice, &["config", "user.name", "Alice"]);
+    git(&alice, &["config", "user.email", "alice@test"]);
+    git(&alice, &["remote", "add", "origin", &bare.to_string_lossy()]);
+
+    // 1. Pre-init migrated commit `P0`: pushing `main` after `mlsgit init` succeeds,
+    //    but pushing `P0` directly to `refs/heads/leaked` MUST be blocked even while HEAD is on `main`!
+    std::fs::write(alice.join("legacy.txt"), "pre-init plaintext\n").unwrap();
+    git(&alice, &["add", "legacy.txt"]);
+    git(&alice, &["commit", "-m", "pre-init commit"]);
+    let pre_init_sha = git(&alice, &["rev-parse", "HEAD"]);
+
+    mlsgit(&alice, &["init", "--name", "alice"]);
+    git(&alice, &["add", "-A"]);
+    git(&alice, &["commit", "-m", "init mlsgit"]);
+    git(&alice, &["push", "-u", "origin", "main"]);
+
+    let leak_err = git_try(&alice, &["push", "origin", &format!("{pre_init_sha}:refs/heads/leaked")])
+        .expect_err("pushing pre-init commit directly to a new branch must be rejected");
+    assert!(
+        leak_err.contains("missing .mlsgit/config.toml"),
+        "unexpected error: {leak_err}"
+    );
+
+    let join_member = |dir_name: &str, display: &str| -> (PathBuf, String) {
+        let m = tmp.path().join(dir_name);
+        git(tmp.path(), &["clone", &bare.to_string_lossy(), dir_name]);
+        git(&m, &["config", "user.name", display]);
+        git(&m, &["config", "user.email", &format!("{display}@test")]);
+        mlsgit(&m, &["join", "--name", display]);
+        let mid = read_member_id(&m);
+        git(&m, &["push", "-u", "origin", &format!("welcome/{mid}")]);
+        mlsgit(&alice, &["welcome", &mid]);
+        mlsgit(&m, &["join"]);
+        (m, mid)
+    };
+    let (bob, _bob_id) = join_member("bob", "bob");
+    let (_carol, carol_id) = join_member("carol", "carol");
+    git(&bob, &["pull", "--ff-only"]);
+    mlsgit(&bob, &["sync"]);
+
+    // Bob creates an offline feature branch AND an old-merge branch at epoch 2.
+    git(&bob, &["checkout", "-b", "feat"]);
+    std::fs::write(bob.join("late.txt"), "secret written before carol removed\n").unwrap();
+    git(&bob, &["add", "late.txt"]);
+    git(&bob, &["commit", "-m", "secret feat commit msg"]);
+    git(&bob, &["checkout", "-b", "old-merge", "main"]);
+    std::fs::write(bob.join("merged_secret.txt"), "secret in merge branch\n").unwrap();
+    git(&bob, &["add", "merged_secret.txt"]);
+    git(&bob, &["commit", "-m", "old merge branch commit"]);
+
+    // Alice removes Carol (epoch 3) and advances main so Bob must rebase/merge.
+    mlsgit(&alice, &["remove", &carol_id]);
+    std::fs::write(alice.join("main_post.txt"), "post removal on main\n").unwrap();
+    git(&alice, &["add", "main_post.txt"]);
+    git(&alice, &["commit", "-m", "post removal main"]);
+    git(&alice, &["push", "origin", "main"]);
+
+    // 2. Bob syncs to epoch 3 and rebases `feat` onto `origin/main` (CommitSeal becomes epoch 3,
+    //    but BOTH `mlsgit:box:` commit message AND `late.txt` blob stay epoch 2!).
+    git(&bob, &["checkout", "feat"]);
+    git(&bob, &["fetch", "origin"]);
+    mlsgit(&bob, &["sync"]);
+    git(&bob, &["rebase", "origin/main"]);
+
+    let msg_err = git_try(&bob, &["push", "-u", "origin", "feat"])
+        .expect_err("rebased commit with stale epoch-2 box commit message must be blocked");
+    assert!(
+        msg_err.contains("encrypted commit message is still at stale epoch"),
+        "expected stale commit-msg error, got: {msg_err}"
+    );
+
+    // Re-encrypt ONLY the commit message; stale `late.txt` blob MUST STILL block push!
+    git(&bob, &["commit", "--amend", "-m", "re-encrypted epoch-3 commit msg"]);
+    let blob_err = git_try(&bob, &["push", "-u", "origin", "feat"])
+        .expect_err("rebased commit reusing stale epoch-2 blob OID must be blocked");
+    assert!(
+        blob_err.contains("modified file 'late.txt' is still encrypted at stale epoch"),
+        "expected stale blob error, got: {blob_err}"
+    );
+
+    // Re-encrypt `late.txt` at epoch 3 and amend -> push MUST now succeed!
+    git(&bob, &["rm", "--cached", "-f", "--", "late.txt"]);
+    git(&bob, &["add", "late.txt"]);
+    git(&bob, &["commit", "--amend", "-m", "fresh epoch-3 commit"]);
+    git(&bob, &["push", "-u", "origin", "feat"]);
+
+    // 3. Merge commit introducing a stale-epoch file MUST be caught via `git diff-tree -m`!
+    git(&bob, &["checkout", "-b", "merged", "origin/main"]);
+    git(&bob, &["merge", "--no-ff", "old-merge", "-m", "merge old branch"]);
+    let merge_err = git_try(&bob, &["push", "-u", "origin", "merged"])
+        .expect_err("merge commit introducing stale epoch-2 blob must be blocked");
+    assert!(
+        merge_err.contains("stale epoch"),
+        "expected stale epoch error on merge commit, got: {merge_err}"
+    );
+
+    // 4. Tampered `rev:.mlsgit/config.toml` (wrong `cipher_suite = 1`) inside an un-checked-out commit
+    //    MUST fail `mlsgit verify <bad_sha>` even while working tree `.mlsgit/config.toml` is valid!
+    git(&alice, &["checkout", "main"]);
+    let good_sha = git(&alice, &["rev-parse", "HEAD"]);
+    let good_cfg = std::fs::read_to_string(alice.join(".mlsgit/config.toml")).unwrap();
+    let bad_cfg = good_cfg.replace("cipher_suite = 77", "cipher_suite = 1");
+    assert_ne!(good_cfg, bad_cfg);
+    let bad_cfg_blob = git_stdin(&alice, &["hash-object", "-w", "--stdin"], bad_cfg.as_bytes());
+    let mlsgit_sub = git(&alice, &["ls-tree", &format!("{good_sha}:.mlsgit")]);
+    let mut new_mlsgit_sub = String::new();
+    for line in mlsgit_sub.lines() {
+        if line.ends_with("\tconfig.toml") {
+            new_mlsgit_sub.push_str(&format!("100644 blob {bad_cfg_blob}\tconfig.toml\n"));
+        } else {
+            new_mlsgit_sub.push_str(line);
+            new_mlsgit_sub.push('\n');
+        }
+    }
+    let bad_mlsgit_tree = git_stdin(&alice, &["mktree"], new_mlsgit_sub.as_bytes());
+    let orig_root = git(&alice, &["ls-tree", &good_sha]);
+    let mut new_root = String::new();
+    for line in orig_root.lines() {
+        if line.ends_with("\t.mlsgit") {
+            new_root.push_str(&format!("040000 tree {bad_mlsgit_tree}\t.mlsgit\n"));
+        } else {
+            new_root.push_str(line);
+            new_root.push('\n');
+        }
+    }
+    let bad_tree = git_stdin(&alice, &["mktree"], new_root.as_bytes());
+    let bad_commit = forge_commit_with_stolen_gpgsig(&alice, &good_sha, &bad_tree);
+    let cfg_err = mlsgit_try(&alice, &["verify", &bad_commit])
+        .expect_err("verify must reject commit whose rev:.mlsgit/config.toml has unsupported cipher_suite");
+    assert!(
+        cfg_err.contains("unsupported MLS ciphersuite"),
+        "expected ciphersuite error, got: {cfg_err}"
+    );
+
+    // 5. Unresolved `mls.sqlite.bak` MUST fail-closed on `box` & `clean`, while read-only `verify` & `log` keep working!
+    let group_dir = std::fs::read_dir(user_home(&bob).join("groups"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let bak_path = group_dir.join("mls.sqlite.bak");
+    std::fs::copy(group_dir.join("mls.sqlite"), &bak_path).unwrap();
+    // Simulate unresolved push where local ref is ahead of remote tracking ref (so offline recovery preserves `.bak`).
+    let cur_ep_oid = git(&bob, &["rev-parse", "refs/mlsgit/epoch"]);
+    let prev_ep_oid = git(&bob, &["rev-parse", "refs/mlsgit/epoch~1"]);
+    git(&bob, &["update-ref", "refs/remotes/origin/mlsgit/epoch", &prev_ep_oid]);
+
+    let box_blocked = Command::new(MLSGIT_BIN)
+        .args(["box", "--context", "test"])
+        .current_dir(&bob)
+        .env("MLSGIT_HOME", user_home(&bob))
+        .env("MLSGIT_MOCK_KEYCHAIN_DIR", tmp.path().join(".mock-keychain"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut c| {
+            use std::io::Write;
+            c.stdin.take().unwrap().write_all(b"hi")?;
+            c.wait_with_output()
+        })
+        .unwrap();
+    assert!(!box_blocked.status.success(), "mlsgit box must fail closed while mls.sqlite.bak exists");
+    assert!(
+        String::from_utf8_lossy(&box_blocked.stderr).contains("mls.sqlite.bak"),
+        "stderr: {}",
+        String::from_utf8_lossy(&box_blocked.stderr)
+    );
+    // Read-only `verify` & `log` still work!
+    mlsgit(&bob, &["verify", "HEAD"]);
+    mlsgit(&bob, &["log", "--oneline", "-n", "1"]);
+    // Restore ref & clear `.bak` -> writes resume cleanly.
+    git(&bob, &["update-ref", "refs/remotes/origin/mlsgit/epoch", &cur_ep_oid]);
+    let _ = std::fs::remove_file(&bak_path);
+}

@@ -2445,4 +2445,204 @@ theorem unpad_pad_roundtrip
   step with hloop as ⟨r, out, hr_eq, hout_val⟩
   exact ⟨out, hr_eq, by rw [hout_val, hend_eq]; exact hslice_recover⟩
 
+
+private theorem verify_all_checkpoints_loop_spec
+    (checks : Slice protocol.CheckpointCheck) (i : Std.Usize)
+    (hi : i.val ≤ checks.length)
+    (hprev : ∀ (k : Nat), k < i.val → ∀ (hk : k < checks.length),
+      let c := checks.val[k]'(by simpa [Slice.length] using hk)
+      c.has_checkpoint = true → c.is_ancestor = true) :
+    protocol.verify_all_checkpoints_decision_loop checks i ⦃ res =>
+      res = core.result.Result.Ok () ↔
+        ∀ (k : Nat) (hk : k < checks.length),
+          let c := checks.val[k]'(by simpa [Slice.length] using hk)
+          c.has_checkpoint = true → c.is_ancestor = true ⦄ := by
+  unfold protocol.verify_all_checkpoints_decision_loop
+  apply loop.spec_decr_nat
+    (measure := fun cur => checks.length - cur.val)
+    (inv := fun cur =>
+      cur.val ≤ checks.length ∧
+      ∀ (k : Nat), k < cur.val → ∀ (hk : k < checks.length),
+        let c := checks.val[k]'(by simpa [Slice.length] using hk)
+        c.has_checkpoint = true → c.is_ancestor = true)
+  · intro cur ⟨hcur_le, hcur_prev⟩
+    unfold protocol.verify_all_checkpoints_decision_loop.body
+    step as ⟨n, hn⟩
+    by_cases hlt : cur < n
+    · simp only [hlt, ↓reduceIte]
+      have hcur_lt : cur.val < checks.length := by scalar_tac
+      step as ⟨c, _, hc_eq⟩
+      cases hhas : c.has_checkpoint
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        step as ⟨cur1, hcur1⟩
+        refine ⟨by omega, ?_, by omega⟩
+        intro k hk hk_len hck
+        by_cases hkeq : k = cur.val
+        · subst hkeq; rw [← hc_eq, hhas] at hck; cases hck
+        · exact hcur_prev k (by omega) hk_len hck
+      · simp only [↓reduceIte]
+        cases hanc : c.is_ancestor
+        · simp only [Bool.false_eq_true, ↓reduceIte]
+          apply (WP.spec_ok _).mpr
+          refine ⟨(fun h => by cases h), fun hall => ?_⟩
+          have ha := hall cur.val hcur_lt (by rw [← hc_eq]; exact hhas)
+          rw [← hc_eq, hanc] at ha; cases ha
+        · simp only [↓reduceIte]
+          step as ⟨cur1, hcur1⟩
+          refine ⟨by omega, ?_, by omega⟩
+          intro k hk hk_len hck
+          by_cases hkeq : k = cur.val
+          · subst hkeq; rw [← hc_eq]; exact hanc
+          · exact hcur_prev k (by omega) hk_len hck
+    · simp only [hlt, ↓reduceIte]
+      have hcur_eq : cur.val = checks.length := by scalar_tac
+      apply (WP.spec_ok _).mpr
+      refine ⟨fun _ k hk => hcur_prev k (by omega) hk, fun _ => rfl⟩
+  · exact ⟨hi, hprev⟩
+
+/-- HARD PROTOCOL THEOREM E (All-Historical-Checkpoints Monotonicity on ACTUAL extracted
+    `protocol::verify_all_checkpoints_decision`, called by `epoch_log::verify_ref_against_signed_checkpoints`):
+    Succeeds with `Ok ()` if and only if EVERY historical checkpoint in `checks` is an ancestor
+    of the candidate tip — makes the "only check the latest checkpoint" downgrade bug impossible! -/
+theorem verify_all_checkpoints_decision_soundness (checks : Slice protocol.CheckpointCheck) :
+    protocol.verify_all_checkpoints_decision checks ⦃ res =>
+      res = core.result.Result.Ok () ↔
+        ∀ (k : Nat) (hk : k < checks.length),
+          let c := checks.val[k]'(by simpa [Slice.length] using hk)
+          c.has_checkpoint = true → c.is_ancestor = true ⦄ := by
+  unfold protocol.verify_all_checkpoints_decision
+  exact verify_all_checkpoints_loop_spec checks 0#usize (by scalar_tac)
+    (fun _ hk _ _ => by have : (0#usize : Std.Usize).val = 0 := rfl; omega)
+
+private theorem verify_outgoing_epochs_loop0_spec
+    (required_epoch : Std.U64) (blobs : Slice Std.U64) (i : Std.Usize)
+    (hi : i.val ≤ blobs.length)
+    (hprev : ∀ (k : Nat), k < i.val → ∀ (hk : k < blobs.length),
+      required_epoch.val ≤ (blobs.val[k]'(by simpa [Slice.length] using hk)).val) :
+    protocol.verify_outgoing_epochs_decision_loop0 required_epoch blobs i ⦃ res =>
+      res = core.result.Result.Ok () ↔
+        ∀ (k : Nat) (hk : k < blobs.length),
+          required_epoch.val ≤ (blobs.val[k]'(by simpa [Slice.length] using hk)).val ⦄ := by
+  unfold protocol.verify_outgoing_epochs_decision_loop0
+  apply loop.spec_decr_nat
+    (measure := fun cur => blobs.length - cur.val)
+    (inv := fun cur =>
+      cur.val ≤ blobs.length ∧
+      ∀ (k : Nat), k < cur.val → ∀ (hk : k < blobs.length),
+        required_epoch.val ≤ (blobs.val[k]'(by simpa [Slice.length] using hk)).val)
+  · intro cur ⟨hcur_le, hcur_prev⟩
+    unfold protocol.verify_outgoing_epochs_decision_loop0.body
+    step as ⟨n, hn⟩
+    by_cases hlt : cur < n
+    · simp only [hlt, ↓reduceIte]
+      have hcur_lt : cur.val < blobs.length := by scalar_tac
+      step as ⟨ep, _, hep_eq⟩
+      by_cases hstale : ep < required_epoch
+      · simp only [hstale, ↓reduceIte]
+        apply (WP.spec_ok _).mpr
+        refine ⟨(fun h => by cases h), fun hall => ?_⟩
+        have hge := hall cur.val hcur_lt
+        rw [← hep_eq] at hge
+        have : ep.val < required_epoch.val := by scalar_tac
+        omega
+      · simp only [hstale, ↓reduceIte]
+        have hge_cur : required_epoch.val ≤ ep.val := by scalar_tac
+        step as ⟨cur1, hcur1⟩
+        refine ⟨by omega, ?_, by omega⟩
+        intro k hk hk_len
+        by_cases hkeq : k = cur.val
+        · subst hkeq; rw [← hep_eq]; exact hge_cur
+        · exact hcur_prev k (by omega) hk_len
+    · simp only [hlt, ↓reduceIte]
+      have hcur_eq : cur.val = blobs.length := by scalar_tac
+      apply (WP.spec_ok _).mpr
+      refine ⟨fun _ k hk => hcur_prev k (by omega) hk, fun _ => rfl⟩
+  · exact ⟨hi, hprev⟩
+
+private theorem verify_outgoing_epochs_loop1_spec
+    (required_epoch : Std.U64) (blobs : Slice Std.U64) (i : Std.Usize)
+    (hi : i.val ≤ blobs.length)
+    (hprev : ∀ (k : Nat), k < i.val → ∀ (hk : k < blobs.length),
+      required_epoch.val ≤ (blobs.val[k]'(by simpa [Slice.length] using hk)).val) :
+    protocol.verify_outgoing_epochs_decision_loop1 required_epoch blobs i ⦃ res =>
+      res = core.result.Result.Ok () ↔
+        ∀ (k : Nat) (hk : k < blobs.length),
+          required_epoch.val ≤ (blobs.val[k]'(by simpa [Slice.length] using hk)).val ⦄ := by
+  unfold protocol.verify_outgoing_epochs_decision_loop1
+  apply loop.spec_decr_nat
+    (measure := fun cur => blobs.length - cur.val)
+    (inv := fun cur =>
+      cur.val ≤ blobs.length ∧
+      ∀ (k : Nat), k < cur.val → ∀ (hk : k < blobs.length),
+        required_epoch.val ≤ (blobs.val[k]'(by simpa [Slice.length] using hk)).val)
+  · intro cur ⟨hcur_le, hcur_prev⟩
+    unfold protocol.verify_outgoing_epochs_decision_loop1.body
+    step as ⟨n, hn⟩
+    by_cases hlt : cur < n
+    · simp only [hlt, ↓reduceIte]
+      have hcur_lt : cur.val < blobs.length := by scalar_tac
+      step as ⟨ep, _, hep_eq⟩
+      by_cases hstale : ep < required_epoch
+      · simp only [hstale, ↓reduceIte]
+        apply (WP.spec_ok _).mpr
+        refine ⟨(fun h => by cases h), fun hall => ?_⟩
+        have hge := hall cur.val hcur_lt
+        rw [← hep_eq] at hge
+        have : ep.val < required_epoch.val := by scalar_tac
+        omega
+      · simp only [hstale, ↓reduceIte]
+        have hge_cur : required_epoch.val ≤ ep.val := by scalar_tac
+        step as ⟨cur1, hcur1⟩
+        refine ⟨by omega, ?_, by omega⟩
+        intro k hk hk_len
+        by_cases hkeq : k = cur.val
+        · subst hkeq; rw [← hep_eq]; exact hge_cur
+        · exact hcur_prev k (by omega) hk_len
+    · simp only [hlt, ↓reduceIte]
+      have hcur_eq : cur.val = blobs.length := by scalar_tac
+      apply (WP.spec_ok _).mpr
+      refine ⟨fun _ k hk => hcur_prev k (by omega) hk, fun _ => rfl⟩
+  · exact ⟨hi, hprev⟩
+
+/-- HARD PROTOCOL THEOREM F (Push-Freshness Guard on ACTUAL extracted `protocol::verify_outgoing_epochs_decision`,
+    called by `integrity::verify_commit_range`):
+    Succeeds with `Ok ()` if and only if `seal_epoch >= required_epoch`, any encrypted commit message
+    has `msg_epoch >= required_epoch`, AND EVERY modified/merged content blob has `epoch >= required_epoch`! -/
+theorem verify_outgoing_epochs_decision_soundness
+    (required_epoch seal_epoch : Std.U64) (has_msg_epoch : Bool) (msg_epoch : Std.U64)
+    (blobs : Slice Std.U64) :
+    protocol.verify_outgoing_epochs_decision required_epoch seal_epoch has_msg_epoch msg_epoch blobs ⦃ res =>
+      res = core.result.Result.Ok () ↔
+        required_epoch.val ≤ seal_epoch.val ∧
+        (has_msg_epoch = true → required_epoch.val ≤ msg_epoch.val) ∧
+        ∀ (k : Nat) (hk : k < blobs.length),
+          required_epoch.val ≤ (blobs.val[k]'(by simpa [Slice.length] using hk)).val ⦄ := by
+  unfold protocol.verify_outgoing_epochs_decision
+  by_cases hs : seal_epoch < required_epoch
+  · simp only [hs, ↓reduceIte]; apply (WP.spec_ok _).mpr
+    refine ⟨(fun h => by cases h), fun ⟨hge, _, _⟩ => ?_⟩
+    have : seal_epoch.val < required_epoch.val := by scalar_tac
+    omega
+  · simp only [hs, ↓reduceIte]
+    have hseal_ge : required_epoch.val ≤ seal_epoch.val := by scalar_tac
+    cases has_msg_epoch
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      have hloop := verify_outgoing_epochs_loop1_spec required_epoch blobs 0#usize (by scalar_tac)
+        (fun _ hk _ => by have : (0#usize : Std.Usize).val = 0 := rfl; omega)
+      step with hloop as ⟨r, hr⟩
+      refine ⟨fun h => ⟨hseal_ge, (fun hf => by cases hf), hr.mp h⟩, fun ⟨_, _, hb⟩ => hr.mpr hb⟩
+    · simp only [↓reduceIte]
+      by_cases hm : msg_epoch < required_epoch
+      · simp only [hm, ↓reduceIte]; apply (WP.spec_ok _).mpr
+        refine ⟨(fun h => by cases h), fun ⟨_, hme, _⟩ => ?_⟩
+        have hge := hme trivial
+        have : msg_epoch.val < required_epoch.val := by scalar_tac
+        omega
+      · simp only [hm, ↓reduceIte]
+        have hmsg_ge : required_epoch.val ≤ msg_epoch.val := by scalar_tac
+        have hloop := verify_outgoing_epochs_loop0_spec required_epoch blobs 0#usize (by scalar_tac)
+          (fun _ hk _ => by have : (0#usize : Std.Usize).val = 0 := rfl; omega)
+        step with hloop as ⟨r, hr⟩
+        refine ⟨fun h => ⟨hseal_ge, hmsg_ge, hr.mp h⟩, fun ⟨_, _, hb⟩ => hr.mpr hb⟩
+
 end MlsgitTcb.Verification

@@ -262,3 +262,51 @@ pub fn validate_roster_unique(member_id_hashes: &[[u8; 32]]) -> bool {
     }
     true
 }
+
+/// Per-epoch checkpoint ancestry record for a protected ref (`main`/`master`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckpointCheck {
+    pub epoch: u64,
+    pub has_checkpoint: bool,
+    pub is_ancestor: bool,
+}
+
+/// Pure, Lean-verified checkpoint monotonicity guard: succeeds iff EVERY historical checkpoint
+/// in `checks` (not just the latest!) is an ancestor of the candidate tip — eliminates lagging-member
+/// checkpoint downgrade bugs completely!
+pub fn verify_all_checkpoints_decision(checks: &[CheckpointCheck]) -> Result<(), u64> {
+    let mut i: usize = 0;
+    while i < checks.len() {
+        let c = &checks[i];
+        if c.has_checkpoint && !c.is_ancestor {
+            return Err(c.epoch);
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Pure, Lean-verified push-freshness decision: succeeds iff the commit's `CommitSeal`, optional
+/// encrypted commit message, AND every added/modified file blob's latest block are ALL at `>= required_epoch`.
+pub fn verify_outgoing_epochs_decision(
+    required_epoch: u64,
+    seal_epoch: u64,
+    has_msg_epoch: bool,
+    msg_epoch: u64,
+    changed_blob_epochs: &[u64],
+) -> Result<(), u8> {
+    if seal_epoch < required_epoch {
+        return Err(1);
+    }
+    if has_msg_epoch && msg_epoch < required_epoch {
+        return Err(2);
+    }
+    let mut i: usize = 0;
+    while i < changed_blob_epochs.len() {
+        if changed_blob_epochs[i] < required_epoch {
+            return Err(3);
+        }
+        i += 1;
+    }
+    Ok(())
+}

@@ -1167,6 +1167,138 @@ def protocol.validate_roster_unique
   (member_id_hashes : Slice (Array Std.U8 32#usize)) : RustM Bool := do
   protocol.validate_roster_unique_loop member_id_hashes 0#usize
 
+/-- [mlsgit_tcb::protocol::verify_all_checkpoints_decision]: loop body 0:
+    Source: 'tcb/src/protocol.rs', lines 279:4-287:1
+    Visibility: public -/
+@[rust_loop_body]
+def protocol.verify_all_checkpoints_decision_loop.body
+  (checks : Slice protocol.CheckpointCheck) (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize (core.result.Result Unit Std.U64))
+  := do
+  let i1 ← core.slice.Slice.len checks
+  if i < i1
+  then
+    let c ← Slice.index_usize checks i
+    if c.has_checkpoint
+    then
+      if c.is_ancestor
+      then let i2 ← i + 1#usize
+           ok (cont i2)
+      else ok (done (core.result.Result.Err c.epoch))
+    else let i2 ← i + 1#usize
+         ok (cont i2)
+  else ok (done (core.result.Result.Ok ()))
+
+/-- [mlsgit_tcb::protocol::verify_all_checkpoints_decision]: loop 0:
+    Source: 'tcb/src/protocol.rs', lines 279:4-287:1
+    Visibility: public -/
+@[rust_loop]
+def protocol.verify_all_checkpoints_decision_loop
+  (checks : Slice protocol.CheckpointCheck) (i : Std.Usize) :
+  RustM (core.result.Result Unit Std.U64)
+  := do
+  loop
+    (fun i1 => protocol.verify_all_checkpoints_decision_loop.body checks i1)
+    i
+
+/-- [mlsgit_tcb::protocol::verify_all_checkpoints_decision]:
+    Source: 'tcb/src/protocol.rs', lines 277:0-287:1
+    Visibility: public -/
+@[reducible]
+def protocol.verify_all_checkpoints_decision
+  (checks : Slice protocol.CheckpointCheck) :
+  RustM (core.result.Result Unit Std.U64)
+  := do
+  protocol.verify_all_checkpoints_decision_loop checks 0#usize
+
+/-- [mlsgit_tcb::protocol::verify_outgoing_epochs_decision]: loop body 0:
+    Source: 'tcb/src/protocol.rs', lines 305:4-312:1
+    Visibility: public -/
+@[rust_loop_body]
+def protocol.verify_outgoing_epochs_decision_loop0.body
+  (required_epoch : Std.U64) (changed_blob_epochs : Slice Std.U64)
+  (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize (core.result.Result Unit Std.U8))
+  := do
+  let i1 ← core.slice.Slice.len changed_blob_epochs
+  if i < i1
+  then
+    let i2 ← Slice.index_usize changed_blob_epochs i
+    if i2 < required_epoch
+    then ok (done (core.result.Result.Err 3#u8))
+    else let i3 ← i + 1#usize
+         ok (cont i3)
+  else ok (done (core.result.Result.Ok ()))
+
+/-- [mlsgit_tcb::protocol::verify_outgoing_epochs_decision]: loop 0:
+    Source: 'tcb/src/protocol.rs', lines 305:4-312:1
+    Visibility: public -/
+@[rust_loop]
+def protocol.verify_outgoing_epochs_decision_loop0
+  (required_epoch : Std.U64) (changed_blob_epochs : Slice Std.U64)
+  (i : Std.Usize) :
+  RustM (core.result.Result Unit Std.U8)
+  := do
+  loop
+    (fun i1 => protocol.verify_outgoing_epochs_decision_loop0.body
+      required_epoch changed_blob_epochs i1)
+    i
+
+/-- [mlsgit_tcb::protocol::verify_outgoing_epochs_decision]: loop body 1:
+    Source: 'tcb/src/protocol.rs', lines 305:4-312:1
+    Visibility: public -/
+@[rust_loop_body]
+def protocol.verify_outgoing_epochs_decision_loop1.body
+  (required_epoch : Std.U64) (changed_blob_epochs : Slice Std.U64)
+  (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize (core.result.Result Unit Std.U8))
+  := do
+  let i1 ← core.slice.Slice.len changed_blob_epochs
+  if i < i1
+  then
+    let i2 ← Slice.index_usize changed_blob_epochs i
+    if i2 < required_epoch
+    then ok (done (core.result.Result.Err 3#u8))
+    else let i3 ← i + 1#usize
+         ok (cont i3)
+  else ok (done (core.result.Result.Ok ()))
+
+/-- [mlsgit_tcb::protocol::verify_outgoing_epochs_decision]: loop 1:
+    Source: 'tcb/src/protocol.rs', lines 305:4-312:1
+    Visibility: public -/
+@[rust_loop]
+def protocol.verify_outgoing_epochs_decision_loop1
+  (required_epoch : Std.U64) (changed_blob_epochs : Slice Std.U64)
+  (i : Std.Usize) :
+  RustM (core.result.Result Unit Std.U8)
+  := do
+  loop
+    (fun i1 => protocol.verify_outgoing_epochs_decision_loop1.body
+      required_epoch changed_blob_epochs i1)
+    i
+
+/-- [mlsgit_tcb::protocol::verify_outgoing_epochs_decision]:
+    Source: 'tcb/src/protocol.rs', lines 291:0-312:1
+    Visibility: public -/
+def protocol.verify_outgoing_epochs_decision
+  (required_epoch : Std.U64) (seal_epoch : Std.U64) (has_msg_epoch : Bool)
+  (msg_epoch : Std.U64) (changed_blob_epochs : Slice Std.U64) :
+  RustM (core.result.Result Unit Std.U8)
+  := do
+  if seal_epoch < required_epoch
+  then ok (core.result.Result.Err 1#u8)
+  else
+    if has_msg_epoch
+    then
+      if msg_epoch < required_epoch
+      then ok (core.result.Result.Err 2#u8)
+      else
+        protocol.verify_outgoing_epochs_decision_loop0 required_epoch
+          changed_blob_epochs 0#usize
+    else
+      protocol.verify_outgoing_epochs_decision_loop1 required_epoch
+        changed_blob_epochs 0#usize
+
 /-- [mlsgit_tcb::seal::{mlsgit_tcb::seal::LeafKind}::tag]:
     Source: 'tcb/src/seal.rs', lines 29:4-34:5 -/
 def seal.LeafKind.tag (self : seal.LeafKind) : RustM Std.U8 := do

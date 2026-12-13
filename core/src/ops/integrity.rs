@@ -550,69 +550,62 @@ pub fn verify_commit_range(
             let already_on_origin = git::git_run(root, &["branch", "-r", "--contains", sha])
                 .is_ok_and(|out| out.lines().any(|l| l.trim().starts_with("origin/")));
             if !already_on_origin {
-                if let Ok(raw) = git::cat_file_commit(root, sha) {
-                    if let Ok(parsed) = parse_git_commit(&raw) {
-                        if let Some(armor) = parsed.gpgsig.as_deref() {
-                            if let Ok(seal) = CommitSeal::from_pgp_armor(armor) {
-                                if seal.epoch < req_ep {
-                                    anyhow::bail!(
-                                        "{} blocked commit {}: encrypted at stale epoch {} < current epoch {} (removed members could read it); re-encrypt/rebase after `mlsgit sync` before pushing",
-                                        label,
-                                        short,
-                                        seal.epoch,
-                                        req_ep
-                                    );
-                                }
-                            }
-                        }
-                        // Also block rebased commits whose `mlsgit:box:` commit message was encrypted at a stale epoch!
-                        if let Some(pos) = parsed.unsigned_payload.windows(2).position(|w| w == b"\n\n") {
-                            let body = std::str::from_utf8(&parsed.unsigned_payload[pos + 2..])
-                                .unwrap_or("")
-                                .trim();
-                            if let Some(env_raw) = body.strip_prefix(super::hooks::COMMIT_MSG_PREFIX) {
-                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(env_raw.trim()) {
-                                    if let Some(msg_ep) = v.get("epoch").and_then(|e| e.as_u64()) {
-                                        if msg_ep < req_ep {
-                                            anyhow::bail!(
-                                                "{} blocked commit {}: encrypted commit message is still at stale epoch {} < current epoch {} (rebased message reuse — removed members could read it!); re-encrypt via `git commit --amend` before pushing",
-                                                label,
-                                                short,
-                                                msg_ep,
-                                                req_ep
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                // 2A defense: even if a commit was rebased/amended/merged after `mlsgit sync` (bumping `seal.epoch`),
-                // Git reuses old blob OIDs without re-running `clean`. `-m` ensures merge commits are inspected too!
+                let raw = git::cat_file_commit(root, sha)?;
+                let parsed = parse_git_commit(&raw)?;
+                let seal_ep = parsed
+                    .gpgsig
+                    .as_deref()
+                    .and_then(|a| CommitSeal::from_pgp_armor(a).ok())
+                    .map(|s| s.epoch)
+                    .unwrap_or(0);
+                let msg_ep_opt = parsed
+                    .unsigned_payload
+                    .windows(2)
+                    .position(|w| w == b"\n\n")
+                    .and_then(|pos| std::str::from_utf8(&parsed.unsigned_payload[pos + 2..]).ok())
+                    .and_then(|b| b.trim().strip_prefix(super::hooks::COMMIT_MSG_PREFIX))
+                    .and_then(|raw_env| serde_json::from_str::<serde_json::Value>(raw_env.trim()).ok())
+                    .and_then(|v| v.get("epoch").and_then(|e| e.as_u64()));
+                let mut changed_files: Vec<(String, u64)> = Vec::new();
                 if let Ok(changed) = git::git_run(
                     root,
                     &["diff-tree", "-m", "--no-commit-id", "--name-only", "-r", "--diff-filter=AM", "--root", sha],
                 ) {
                     for fpath in changed.lines().map(str::trim).filter(|p| !p.is_empty() && git::is_content_file(p)) {
                         if let Ok(blob) = git::show_rev_blob(root, sha, fpath) {
-                            let latest_b_ep = delta::block_epochs(&blob)?
-                                .into_iter()
-                                .last()
-                                .unwrap_or(0);
-                            if latest_b_ep < req_ep {
-                                anyhow::bail!(
-                                    "{} blocked commit {}: modified file '{}' is still encrypted at stale epoch {} < current epoch {} (rebased/amended blob reuse — removed members could read it!)\n\
-                                     Re-encrypt before pushing: git rm --cached -f -- '{}' && git add -- '{}' && git commit --amend --no-edit",
-                                    label,
-                                    short,
-                                    fpath,
-                                    latest_b_ep,
-                                    req_ep,
-                                    fpath,
-                                    fpath
-                                );
-                            }
+                            let latest_b_ep = delta::block_epochs(&blob)?.into_iter().last().unwrap_or(0);
+                            changed_files.push((fpath.to_string(), latest_b_ep));
+                        }
+                    }
+                }
+                let blob_epochs: Vec<u64> = changed_files.iter().map(|(_, ep)| *ep).collect();
+                if let Err(code) = crate::protocol::verify_outgoing_epochs_decision(
+                    req_ep,
+                    seal_ep,
+                    msg_ep_opt.is_some(),
+                    msg_ep_opt.unwrap_or(0),
+                    &blob_epochs,
+                ) {
+                    match code {
+                        1 => anyhow::bail!(
+                            "{} blocked commit {}: encrypted at stale epoch {} < current epoch {} (removed members could read it); re-encrypt/rebase after `mlsgit sync` before pushing",
+                            label, short, seal_ep, req_ep
+                        ),
+                        2 => anyhow::bail!(
+                            "{} blocked commit {}: encrypted commit message is still at stale epoch {} < current epoch {} (rebased message reuse — removed members could read it!); re-encrypt via `git commit --amend` before pushing",
+                            label, short, msg_ep_opt.unwrap_or(0), req_ep
+                        ),
+                        _ => {
+                            let (fpath, b_ep) = changed_files
+                                .iter()
+                                .find(|(_, ep)| *ep < req_ep)
+                                .map(|(p, e)| (p.as_str(), *e))
+                                .unwrap_or(("?", 0));
+                            anyhow::bail!(
+                                "{} blocked commit {}: modified file '{}' is still encrypted at stale epoch {} < current epoch {} (rebased/amended/merged blob reuse — removed members could read it!)\n\
+                                 Re-encrypt before pushing: git rm --cached -f -- '{}' && git add -- '{}' && git commit --amend --no-edit",
+                                label, short, fpath, b_ep, req_ep, fpath, fpath
+                            );
                         }
                     }
                 }

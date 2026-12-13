@@ -86,6 +86,14 @@ structure protocol.HealCandidate where
   epoch : Std.U64
   commitment : Array Std.U8 32#usize
 
+/-- [mlsgit_tcb::protocol::CheckpointCheck]
+    Source: 'tcb/src/protocol.rs', lines 268:0-272:1
+    Visibility: public -/
+structure protocol.CheckpointCheck where
+  epoch : Std.U64
+  has_checkpoint : Bool
+  is_ancestor : Bool
+
 /-- [mlsgit_tcb::seal::LeafKind]
     Source: 'tcb/src/seal.rs', lines 23:0-26:1
     Visibility: public -/

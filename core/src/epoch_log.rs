@@ -921,22 +921,36 @@ pub fn verify_ref_against_signed_checkpoints(
     canonical_ref: &str,
     candidate_oid: &str,
 ) -> anyhow::Result<()> {
-    for (_, meta) in chain {
-        let Some(chk_oid) = meta.checkpoints.get(canonical_ref).map(String::as_str) else {
-            continue;
-        };
-        if chk_oid == candidate_oid {
-            continue;
-        }
-        if git::git_run(root, &["merge-base", "--is-ancestor", chk_oid, candidate_oid]).is_err() {
-            anyhow::bail!(
-                "rollback blocked on '{}': candidate {} is NOT a descendant of signed epoch-{} checkpoint {}",
-                canonical_ref,
-                &candidate_oid[..8.min(candidate_oid.len())],
-                meta.epoch,
-                &chk_oid[..8.min(chk_oid.len())]
-            );
-        }
+    let checks: Vec<crate::protocol::CheckpointCheck> = chain
+        .iter()
+        .map(|(_, meta)| match meta.checkpoints.get(canonical_ref).map(String::as_str) {
+            Some(chk_oid) => crate::protocol::CheckpointCheck {
+                epoch: meta.epoch,
+                has_checkpoint: true,
+                is_ancestor: chk_oid == candidate_oid
+                    || git::git_run(root, &["merge-base", "--is-ancestor", chk_oid, candidate_oid]).is_ok(),
+            },
+            None => crate::protocol::CheckpointCheck {
+                epoch: meta.epoch,
+                has_checkpoint: false,
+                is_ancestor: true,
+            },
+        })
+        .collect();
+    if let Err(failed_ep) = crate::protocol::verify_all_checkpoints_decision(&checks) {
+        let chk_oid = chain
+            .iter()
+            .find(|(_, m)| m.epoch == failed_ep)
+            .and_then(|(_, m)| m.checkpoints.get(canonical_ref))
+            .map(String::as_str)
+            .unwrap_or("?");
+        anyhow::bail!(
+            "rollback blocked on '{}': candidate {} is NOT a descendant of signed epoch-{} checkpoint {}",
+            canonical_ref,
+            &candidate_oid[..8.min(candidate_oid.len())],
+            failed_ep,
+            &chk_oid[..8.min(chk_oid.len())]
+        );
     }
     Ok(())
 }
