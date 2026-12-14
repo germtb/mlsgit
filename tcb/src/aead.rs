@@ -188,3 +188,10 @@ pub fn aead_decrypt(
         .decrypt(Nonce::from_slice(nonce), Payload { msg: ciphertext, aad })
         .map_err(|e| anyhow::anyhow!("AES-GCM decrypt: {}", e))
 }
+
+/// Derive an Ed25519 public key deterministically from a 32-byte seed.
+pub fn ed25519_public_from_seed(seed: &[u8; 32]) -> [u8; 32] {
+    ed25519_dalek::SigningKey::from_bytes(seed)
+        .verifying_key()
+        .to_bytes()
+}

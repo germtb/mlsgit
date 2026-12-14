@@ -517,7 +517,10 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
     mlsgit(&bob, &["join", "--name", "bob"]);
     let bob_id = read_member_id(&bob);
     let bob_kp_bytes = std::fs::read(bob.join(format!(".mlsgit/pending/{bob_id}.kp"))).unwrap();
-    let bob_kp_fp = mlsgit_core::crypto::short_fingerprint(&bob_kp_bytes);
+    let bob_rec_kp_bytes = std::fs::read(bob.join(format!(".mlsgit/pending/{bob_id}.rec.kp"))).unwrap();
+    let mut bob_combined = bob_kp_bytes.clone();
+    bob_combined.extend_from_slice(&bob_rec_kp_bytes);
+    let bob_kp_fp = mlsgit_core::crypto::short_fingerprint(&bob_combined);
     git(&bob, &["push", "-u", "origin", &format!("welcome/{bob_id}")]);
 
     // --- Break 1.3: review -> welcome TOCTOU KeyPackage substitution blocked by `--expect-fp` ---
@@ -722,7 +725,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
         &bob_keys,
         &mlsgit_core::crypto::seal_payload(
             &bob_gid,
-            1,
+            2,
             &bob_id,
             &[c2_sha.clone()],
             &"00".repeat(32),
@@ -733,7 +736,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
     let armor = mlsgit_core::crypto::CommitSeal {
         v: mlsgit_core::config::PROTOCOL_VERSION,
         group_id: bob_id_rec.group_id.clone(),
-        epoch: 1,
+        epoch: 2,
         author_id: bob_id.clone(),
         parents: vec![c2_sha.clone()],
         file_count: 1,
@@ -869,7 +872,7 @@ fn attack_poisoned_prev_key_self_heals_on_remove_for_future_joiners() {
     let (cm2, new_ep2, new_pk2) =
         mlsgit_core::mls::self_update_with_new_signer(&bob_p, &mut bob_g, &bob_keys, &bob_cred).unwrap();
     let bob_keys2 = mlsgit_core::mls::load_signing_keys(&bob_p, &new_pk2).unwrap();
-    assert_eq!(new_ep2, 2);
+    assert_eq!(new_ep2, 3);
     let new_sec2 = mlsgit_core::mls::export_epoch_secret(&bob_p, &bob_g).unwrap();
     let new_auth2 = mlsgit_core::mls::tree_hash(&bob_g);
     let roster2: Vec<_> = mlsgit_core::mls::roster(&bob_g)
@@ -883,14 +886,14 @@ fn attack_poisoned_prev_key_self_heals_on_remove_for_future_joiners() {
         .collect();
     // Wrap WRONG 32-byte secret [0xDE; 32] instead of real epoch_secret[1]!
     let poisoned_pk2 = mlsgit_core::archive::wrap_prev_epoch_secret(
-        &gid, 2, &prev_auth, &new_sec2, &[0xDE; 32],
+        &gid, new_ep2, &prev_auth, &new_sec2, &[0xDE; 32],
     )
     .unwrap();
     mlsgit_core::epoch_log::build_and_write_epoch_commit(
         &bob,
         Some(&parent_oid),
         &gid,
-        2,
+        new_ep2,
         &prev_auth,
         &new_auth2,
         &new_sec2,
@@ -905,15 +908,20 @@ fn attack_poisoned_prev_key_self_heals_on_remove_for_future_joiners() {
     let _ = bob_keys2;
     git(&bob, &["push", "origin", "refs/mlsgit/epoch:refs/mlsgit/epoch"]);
 
-    // 1. Honest Alice fetches Bob's poisoned epoch 2 and runs `mlsgit remove <bob>` (epoch 3):
-    //    poisoned `prev_key.enc` at epoch 2 MUST NOT brick `advance_epoch` or control-plane eviction!
+    // 1. Honest Alice fetches Bob's poisoned epoch 3 and runs `mlsgit remove <bob>` (epoch 4):
+    //    poisoned `prev_key.enc` at epoch 3 MUST NOT brick `advance_epoch` or control-plane eviction,
+    //    AND Decryption Monotonicity (`epoch_secrets.enc`) guarantees Alice STILL decrypts `ep0.txt`
+    //    and `ep1.txt` even across the poisoned `prev_key.enc`!
     git(&alice, &["fetch", "origin"]);
     mlsgit(&alice, &["remove", &bob_id]);
     let st: serde_json::Value = serde_json::from_str(&mlsgit(&alice, &["status", "--json"])).unwrap();
-    assert_eq!(st["epoch"], 3);
-    assert_eq!(st["members"], 1);
+    assert_eq!(st["epoch"], 4);
+    assert_eq!(st["members"], 2); // alice + recovery:alice (bob + recovery:bob atomically removed!)
+    git(&alice, &["pull", "--ff-only"]);
+    assert_eq!(std::fs::read_to_string(alice.join("ep0.txt")).unwrap(), "epoch 0 history\n");
+    assert_eq!(std::fs::read_to_string(alice.join("ep1.txt")).unwrap(), "epoch 1 history\n");
 
-    // Verify stateless clean/smudge leaves zero filter cache or secrets_cache.enc on disk.
+    // Verify stateless clean/smudge leaves zero filter cache on disk, while append-only `epoch_secrets.enc` exists.
     assert!(!alice.join(".git/mlsgit/cache").exists(), "no on-disk filter cache should exist");
     let group_dir = std::fs::read_dir(user_home(&alice).join("groups"))
         .unwrap()
@@ -921,7 +929,7 @@ fn attack_poisoned_prev_key_self_heals_on_remove_for_future_joiners() {
         .unwrap()
         .unwrap()
         .path();
-    assert!(!group_dir.join("secrets_cache.enc").exists(), "secrets_cache.enc must not exist");
+    assert!(group_dir.join("epoch_secrets.enc").exists(), "append-only epoch_secrets.enc must exist");
 
     // Verify `mlsgit audit --expect-group-id --expect-genesis` enforces external CI trust pins!
     let carol = alice.clone();

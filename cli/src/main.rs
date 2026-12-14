@@ -29,6 +29,12 @@ enum Commands {
     },
     /// Re-attach a fresh clone on this machine to your existing local MLS state (~/.mlsgit/)
     Attach,
+    /// Recover full repository access on a brand-new machine from a 32-byte `mlsgit-rec-...` recovery key
+    Recover {
+        /// Recovery key printed during `mlsgit init` / `mlsgit join` (or pass via `MLSGIT_RECOVERY_KEY` env / stdin)
+        #[arg(long)]
+        key: Option<String>,
+    },
     /// Show local mlsgit status (membership, epoch, keychain state, and next steps)
     Status {
         /// Output machine-readable JSON
@@ -170,6 +176,17 @@ fn main() -> anyhow::Result<()> {
             expect_member_fp,
         } => mlsgit_core::ops::group::join(&root, name.as_deref(), expect_member_fp.as_deref()),
         Commands::Attach => mlsgit_core::ops::session::attach(&root),
+        Commands::Recover { key } => {
+            let k = match key.or_else(|| std::env::var("MLSGIT_RECOVERY_KEY").ok()) {
+                Some(v) => v,
+                None => {
+                    let mut s = String::new();
+                    std::io::stdin().read_to_string(&mut s)?;
+                    s
+                }
+            };
+            mlsgit_core::ops::group::recover(&root, &k)
+        }
         Commands::Status { json } => mlsgit_core::ops::session::status(&root, json),
         Commands::Box { context, prev } => {
             let mut buf = Vec::new();

@@ -1238,6 +1238,66 @@ def protocol.verify_outgoing_epochs_decision
       protocol.verify_outgoing_epochs_decision_loop1 required_epoch
         changed_blob_epochs 0#usize
 
+/-- [mlsgit_tcb::protocol::merge_decryptable_epochs]: loop body 0:
+    Source: 'tcb/src/protocol.rs', lines 300:4-313:5
+    Visibility: public -/
+@[rust_loop_body]
+def protocol.merge_decryptable_epochs_loop.body
+  (known_before : Slice Bool) (newly_unwrapped : Slice Bool) (n : Std.Usize)
+  (out : alloc.vec.Vec Bool) (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec Bool) × Std.Usize) (alloc.vec.Vec Bool))
+  := do
+  if i < n
+  then
+    let i1 ← core.slice.Slice.len known_before
+    let a ← if i < i1
+              then Slice.index_usize known_before i
+              else ok false
+    let i2 ← core.slice.Slice.len newly_unwrapped
+    let b ← if i < i2
+              then Slice.index_usize newly_unwrapped i
+              else ok false
+    if a
+    then
+      let out1 ← alloc.vec.Vec.push out true
+      let i3 ← i + 1#usize
+      ok (cont (out1, i3))
+    else
+      let out1 ← alloc.vec.Vec.push out b
+      let i3 ← i + 1#usize
+      ok (cont (out1, i3))
+  else ok (done out)
+
+/-- [mlsgit_tcb::protocol::merge_decryptable_epochs]: loop 0:
+    Source: 'tcb/src/protocol.rs', lines 300:4-313:5
+    Visibility: public -/
+@[rust_loop]
+def protocol.merge_decryptable_epochs_loop
+  (known_before : Slice Bool) (newly_unwrapped : Slice Bool) (n : Std.Usize)
+  (out : alloc.vec.Vec Bool) (i : Std.Usize) :
+  RustM (alloc.vec.Vec Bool)
+  := do
+  loop
+    (fun (out1, i1) => protocol.merge_decryptable_epochs_loop.body known_before
+      newly_unwrapped n out1 i1)
+    (out, i)
+
+/-- [mlsgit_tcb::protocol::merge_decryptable_epochs]:
+    Source: 'tcb/src/protocol.rs', lines 292:0-315:1
+    Visibility: public -/
+def protocol.merge_decryptable_epochs
+  (known_before : Slice Bool) (newly_unwrapped : Slice Bool) :
+  RustM (alloc.vec.Vec Bool)
+  := do
+  let i ← core.slice.Slice.len known_before
+  let i1 ← core.slice.Slice.len newly_unwrapped
+  let n ← if i >= i1
+            then ok i
+            else ok i1
+  let out ← alloc.vec.Vec.with_capacity Bool n
+  protocol.merge_decryptable_epochs_loop known_before newly_unwrapped n out
+    0#usize
+
 /-- [mlsgit_tcb::seal::{mlsgit_tcb::seal::LeafKind}::tag]:
     Source: 'tcb/src/seal.rs', lines 29:4-34:5 -/
 def seal.LeafKind.tag (self : seal.LeafKind) : RustM Std.U8 := do

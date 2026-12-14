@@ -413,6 +413,125 @@ pub fn unwrap_key_ladder_counted(
     Ok((archive, accepted))
 }
 
+const SECRETS_JOURNAL_MAGIC: &[u8; 5] = b"MLSK1";
+const SECRETS_JOURNAL_AAD: &[u8] = b"mlsgit-epoch-secrets-v1";
+
+fn secrets_journal_path(paths: &MlsGitPaths) -> std::path::PathBuf {
+    paths.state_dir().join("epoch_secrets.enc")
+}
+
+/// Load the local append-only AES-256-GCM-SIV epoch-secret journal (`epoch_secrets.enc`).
+pub fn load_epoch_secrets_journal(
+    paths: &MlsGitPaths,
+    sk: &StorageKey,
+) -> std::collections::BTreeMap<u64, Vec<u8>> {
+    let p = secrets_journal_path(paths);
+    let Ok(raw) = std::fs::read(&p) else {
+        return std::collections::BTreeMap::new();
+    };
+    if raw.len() < 5 + 12 + 16 || &raw[..5] != SECRETS_JOURNAL_MAGIC {
+        return std::collections::BTreeMap::new();
+    }
+    let Ok(pt) = crate::aead::aead_siv_decrypt(sk, &raw[5..17], &raw[17..], SECRETS_JOURNAL_AAD)
+    else {
+        return std::collections::BTreeMap::new();
+    };
+    let Ok(encoded): Result<std::collections::BTreeMap<u64, String>, _> =
+        serde_json::from_slice(&pt)
+    else {
+        return std::collections::BTreeMap::new();
+    };
+    let mut out = std::collections::BTreeMap::new();
+    for (ep, b64) in encoded {
+        if let Ok(bytes) = B64.decode(b64.trim()) {
+            out.insert(ep, bytes);
+        }
+    }
+    out
+}
+
+/// Monotonically merge and atomically persist `(epoch -> secret)` into `epoch_secrets.enc`.
+/// Never removes previously persisted epochs (enforces Decryption Monotonicity `S_before ⊆ S_after`).
+pub fn persist_epoch_secrets_journal(
+    paths: &MlsGitPaths,
+    sk: &StorageKey,
+    additions: &std::collections::BTreeMap<u64, Vec<u8>>,
+) {
+    if additions.is_empty() {
+        return;
+    }
+    let mut merged = load_epoch_secrets_journal(paths, sk);
+    let before_len = merged.len();
+    for (&ep, sec) in additions {
+        merged.entry(ep).or_insert_with(|| sec.clone());
+    }
+    if merged.len() == before_len && secrets_journal_path(paths).exists() {
+        return;
+    }
+    let encoded: std::collections::BTreeMap<u64, String> =
+        merged.iter().map(|(&ep, s)| (ep, B64.encode(s))).collect();
+    if let Ok(json) = serde_json::to_vec(&encoded) {
+        if let Ok((nonce, ct)) = crate::aead::aead_siv_encrypt(sk, &json, SECRETS_JOURNAL_AAD) {
+            let mut buf = Vec::with_capacity(5 + 12 + ct.len());
+            buf.extend_from_slice(SECRETS_JOURNAL_MAGIC);
+            buf.extend_from_slice(&nonce);
+            buf.extend_from_slice(&ct);
+            let _ = crate::paths::write_file_0600(&secrets_journal_path(paths), &buf);
+        }
+    }
+}
+
+/// Merge commitment-verified cached journal secrets with the unwrapped ladder using the Lean-verified
+/// `merge_decryptable_epochs` decision so no poisoned `prev_key.enc` can shrink historical decryption.
+fn merge_archive_with_journal(
+    paths: &MlsGitPaths,
+    sk: &StorageKey,
+    chain: &[(String, EpochMeta)],
+    group_id: &[u8],
+    local_epoch: u64,
+    archive: &mut EpochKeyArchive,
+) {
+    let journal = load_epoch_secrets_journal(paths, sk);
+    let len = (local_epoch as usize) + 1;
+    let mut known_before = vec![false; len];
+    let mut newly_unwrapped = vec![false; len];
+    let mut verified_cached: std::collections::BTreeMap<u64, Vec<u8>> =
+        std::collections::BTreeMap::new();
+
+    for e in 0..len {
+        let ep = e as u64;
+        if archive.get(ep).is_some() {
+            newly_unwrapped[e] = true;
+        }
+        if let Some(sec) = journal.get(&ep) {
+            let commit_ok = chain.get(e).is_some_and(|(_, m)| {
+                m.secret_commitment.is_empty()
+                    || compute_secret_commitment(sec, group_id, ep) == m.secret_commitment
+            });
+            if commit_ok {
+                known_before[e] = true;
+                verified_cached.insert(ep, sec.clone());
+            }
+        }
+    }
+
+    let merged_mask = crate::protocol::merge_decryptable_epochs(&known_before, &newly_unwrapped);
+    let mut to_persist = std::collections::BTreeMap::new();
+    for (e, &keep) in merged_mask.iter().enumerate() {
+        if !keep {
+            continue;
+        }
+        let ep = e as u64;
+        if let Some(s) = archive.get(ep) {
+            to_persist.insert(ep, s.to_vec());
+        } else if let Some(s) = verified_cached.get(&ep) {
+            archive.insert(ep, s.clone());
+            to_persist.insert(ep, s.clone());
+        }
+    }
+    persist_epoch_secrets_journal(paths, sk, &to_persist);
+}
+
 pub fn sync_and_resolve_archive(
     root: &Path,
     paths: &MlsGitPaths,
@@ -450,12 +569,28 @@ pub fn sync_and_resolve_archive(
         Ok(())
     };
 
+    // Decryption Monotonicity guard: BEFORE OpenMLS advances past `cur` (destroying `epoch_secret[cur]`),
+    // unwrap and persist `0..=cur` into our append-only `epoch_secrets.enc` journal so even a poisoned
+    // `prev_key.enc` at `cur + 1` can NEVER revoke our ability to decrypt epochs `0..=cur`!
+    if tip_epoch > cur {
+        if let Ok(cur_sec) = mls::export_epoch_secret(provider, group) {
+            if let Ok((mut pre_archive, _)) =
+                unwrap_key_ladder_counted(root, &chain, cur, cur_sec, group_id)
+            {
+                merge_archive_with_journal(paths, sk, &chain, group_id, cur, &mut pre_archive);
+            }
+        }
+    }
+
     for (oid, meta) in &chain {
         if meta.epoch <= cur { continue; }
         let commit_bytes = git::show_rev_blob(root, oid, "commit.mls")?;
         mls::process_commit(provider, group, &commit_bytes)?;
         let stepped_sec = mls::export_epoch_secret(provider, group)?;
         check_live(group, meta, &stepped_sec)?;
+    }
+    if group.epoch().as_u64() > cur {
+        provider.flush()?;
     }
 
     let local_epoch = group.epoch().as_u64();
@@ -465,14 +600,14 @@ pub fn sync_and_resolve_archive(
     let live_secret = mls::export_epoch_secret(provider, group)?;
     check_live(group, local_meta, &live_secret)?;
     let _ = git::git_run(root, &["update-ref", EPOCH_REF, local_oid]);
-    let (archive, _) = unwrap_key_ladder_counted(root, &chain, local_epoch, live_secret, group_id)?;
-    let _ = (paths, sk);
+    let (mut archive, _) = unwrap_key_ladder_counted(root, &chain, local_epoch, live_secret, group_id)?;
+    merge_archive_with_journal(paths, sk, &chain, group_id, local_epoch, &mut archive);
     Ok((archive, tip_epoch))
 }
 
 fn evicted_archive(
     paths: &MlsGitPaths,
-    _sk: &StorageKey,
+    sk: &StorageKey,
     provider: &SqliteProvider,
     group: &MlsGroup,
     group_id: &[u8],
@@ -481,7 +616,9 @@ fn evicted_archive(
     let tip = latest_epoch_ref(&paths.root).ok_or_else(|| anyhow::anyhow!("missing refs/mlsgit/epoch"))?;
     let chain = verify_epoch_chain(&paths.root, &tip, group_id, genesis)?;
     let secret = mls::export_epoch_secret(provider, group)?;
-    let (archive, _) = unwrap_key_ladder_counted(&paths.root, &chain, group.epoch().as_u64(), secret, group_id)?;
+    let local_epoch = group.epoch().as_u64();
+    let (mut archive, _) = unwrap_key_ladder_counted(&paths.root, &chain, local_epoch, secret, group_id)?;
+    merge_archive_with_journal(paths, sk, &chain, group_id, local_epoch, &mut archive);
     Ok(archive)
 }
 

@@ -1,17 +1,18 @@
-use std::cell::RefCell;
-use std::path::Path;
+use std::cell::Cell;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
-use aes_gcm::aead::{Aead, Payload};
-use aes_gcm::KeyInit;
-use aes_gcm_siv::{Aes256GcmSiv, Nonce as SivNonce};
 use hkdf::Hkdf;
 use openmls::prelude::tls_codec::{Deserialize, Serialize as TlsSerialize};
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_libcrux_crypto::CryptoProvider as LibcruxCrypto;
 use openmls_sqlite_storage::{Codec, Connection, SqliteStorageProvider};
+use openmls_traits::random::OpenMlsRand;
 use openmls_traits::signatures::Signer;
 use openmls_traits::OpenMlsProvider;
+use rusqlite::MAIN_DB;
 use serde::{de::DeserializeOwned, Deserialize as SerdeDeserialize, Serialize};
 use sha2::Sha256;
 use zeroize::Zeroizing;
@@ -22,18 +23,8 @@ use crate::keychain::StorageKey;
 /// Defends the entire backward key ladder against harvest-now-decrypt-later (HNDL) quantum adversaries.
 pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
 pub const EPOCH_SECRET_LABEL: &str = "mlsgit-epoch-secret";
-const SQLITE_MAGIC_V2: &[u8; 5] = b"MLSE2";
-const SQLITE_AAD_V2: &[u8] = b"mlsgit-sqlite-v2";
-
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static NEXT_PROVIDER_ID: AtomicU64 = AtomicU64::new(1);
-
-thread_local! {
-    /// ID-tagged stack of active storage keys so out-of-order `SqliteProvider` drops NEVER
-    /// corrupt another live provider's key on the same thread (LIFO-independent!).
-    static ACTIVE_STORAGE_KEYS: RefCell<Vec<(u64, StorageKey)>> = const { RefCell::new(Vec::new()) };
-}
+const SQLITE_MAGIC_V3: &[u8; 5] = b"MLSE3";
+const SQLITE_AAD_V3: &[u8] = b"mlsgit-sqlite-v3";
 
 #[derive(Debug)]
 pub struct CodecError(String);
@@ -46,98 +37,40 @@ impl std::fmt::Display for CodecError {
 
 impl std::error::Error for CodecError {}
 
-/// RFC 8452 AES-256-GCM-SIV encrypted JSON codec for OpenMLS SQLite storage with HKDF key separation.
-/// Uses distinct HKDF-derived subkeys for deterministic lookup nonces vs. AES-256-GCM-SIV encryption,
-/// and remains backwards-compatible with legacy `MLSE1` databases.
+/// Plain JSON codec used strictly inside an in-memory SQLite DB; the entire serialized SQLite
+/// database is encrypted at rest as a single atomic AES-256-GCM-SIV file (`MLSE3`), completely
+/// eliminating global/thread-local key state and hiding even SQLite schema & row counts on disk.
 #[derive(Default)]
-pub struct EncryptedJsonCodec;
+pub struct PlainJsonCodec;
 
-impl EncryptedJsonCodec {
-    fn derive_subkey(master: &[u8; 32], info: &[u8]) -> Zeroizing<[u8; 32]> {
-        let hk = Hkdf::<Sha256>::new(Some(b"mlsgit-sqlite-kdf-v2"), master);
-        let mut out = Zeroizing::new([0u8; 32]);
-        hk.expand(info, &mut out[..]).expect("HKDF 32B expand");
-        out
-    }
-
-    fn derive_siv_nonce_v2(master: &[u8; 32], plaintext: &[u8]) -> [u8; 12] {
-        let nonce_key = Self::derive_subkey(master, b"nonce-key");
-        let hk = Hkdf::<Sha256>::new(Some(b"mlsgit-sqlite-nonce-v2"), &nonce_key[..]);
-        let mut nonce = [0u8; 12];
-        let pt_hash = <Sha256 as sha2::Digest>::digest(plaintext);
-        hk.expand(&pt_hash, &mut nonce).expect("HKDF 12B expand");
-        nonce
-    }
-}
-
-impl Codec for EncryptedJsonCodec {
+impl Codec for PlainJsonCodec {
     type Error = CodecError;
 
     fn to_vec<T: Serialize>(value: &T) -> Result<Vec<u8>, Self::Error> {
-        let json = serde_json::to_vec(value).map_err(|e| CodecError(e.to_string()))?;
-        ACTIVE_STORAGE_KEYS.with(|slot| {
-            let guard = slot.borrow();
-            let (_, master) = guard
-                .last()
-                .ok_or_else(|| CodecError("MLS SQLite store is locked".into()))?;
-            let aead_key = Self::derive_subkey(master, b"aead-key");
-            let nonce_bytes = Self::derive_siv_nonce_v2(master, &json);
-            let cipher = Aes256GcmSiv::new_from_slice(&aead_key[..])
-                .map_err(|e| CodecError(format!("AES-GCM-SIV key error: {}", e)))?;
-            let ct = cipher
-                .encrypt(
-                    SivNonce::from_slice(&nonce_bytes),
-                    Payload {
-                        msg: &json,
-                        aad: SQLITE_AAD_V2,
-                    },
-                )
-                .map_err(|e| CodecError(format!("SQLite encrypt error: {}", e)))?;
-            let mut out = Vec::with_capacity(SQLITE_MAGIC_V2.len() + 12 + ct.len());
-            out.extend_from_slice(SQLITE_MAGIC_V2);
-            out.extend_from_slice(&nonce_bytes);
-            out.extend_from_slice(&ct);
-            Ok(out)
-        })
+        serde_json::to_vec(value).map_err(|e| CodecError(e.to_string()))
     }
 
     fn from_slice<T: DeserializeOwned>(slice: &[u8]) -> Result<T, Self::Error> {
-        if slice.len() < 5 + 12 + 16 {
-            return Err(CodecError(
-                "unencrypted or corrupted MLS SQLite entry (wrong storage key?)".into(),
-            ));
-        }
-        let magic = &slice[..5];
-        let nonce = &slice[5..17];
-        let ct = &slice[17..];
-        let json = ACTIVE_STORAGE_KEYS.with(|slot| {
-            let guard = slot.borrow();
-            let (_, master) = guard
-                .last()
-                .ok_or_else(|| CodecError("MLS SQLite store is locked".into()))?;
-            if magic == SQLITE_MAGIC_V2 {
-                let aead_key = Self::derive_subkey(master, b"aead-key");
-                let cipher = Aes256GcmSiv::new_from_slice(&aead_key[..])
-                    .map_err(|e| CodecError(format!("AES-GCM-SIV key error: {}", e)))?;
-                cipher
-                    .decrypt(
-                        SivNonce::from_slice(nonce),
-                        Payload {
-                            msg: ct,
-                            aad: SQLITE_AAD_V2,
-                        },
-                    )
-                    .map_err(|_| {
-                        CodecError("failed to decrypt MLS SQLite entry (wrong keychain key)".into())
-                    })
-            } else {
-                Err(CodecError(
-                    "unencrypted or corrupted MLS SQLite entry (wrong storage key?)".into(),
-                ))
-            }
-        })?;
-        serde_json::from_slice(&json).map_err(|e| CodecError(e.to_string()))
+        serde_json::from_slice(slice).map_err(|e| CodecError(e.to_string()))
     }
+}
+
+fn encrypt_sqlite_blob(key: &[u8; 32], plain_db: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let (nonce, ct) = crate::aead::aead_siv_encrypt(key, plain_db, SQLITE_AAD_V3)?;
+    let mut out = Vec::with_capacity(SQLITE_MAGIC_V3.len() + nonce.len() + ct.len());
+    out.extend_from_slice(SQLITE_MAGIC_V3);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+fn decrypt_sqlite_blob(key: &[u8; 32], raw: &[u8]) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    if raw.len() < SQLITE_MAGIC_V3.len() + 12 + 16 || &raw[..5] != SQLITE_MAGIC_V3 {
+        anyhow::bail!("unencrypted or corrupted MLS SQLite store (wrong storage key?)");
+    }
+    let pt = crate::aead::aead_siv_decrypt(key, &raw[5..17], &raw[17..], SQLITE_AAD_V3)
+        .map_err(|_| anyhow::anyhow!("failed to decrypt MLS SQLite store (wrong keychain key)"))?;
+    Ok(Zeroizing::new(pt))
 }
 
 /// Returned when an MLS Commit removes the local member (local SQLite state is kept at last valid epoch).
@@ -158,11 +91,17 @@ impl std::fmt::Display for EvictedError {
 
 impl std::error::Error for EvictedError {}
 
-/// OpenMLS provider backed by formally verified libcrux crypto (HACL*/F*) and encrypted local SQLite storage.
+/// OpenMLS provider backed by formally verified libcrux crypto (HACL*/F*) and an isolated
+/// in-memory SQLite store persisted atomically as whole-file AES-256-GCM-SIV ciphertext (`MLSE3`).
+/// Completely stateless globally — any number of repos can be open concurrently on one thread.
 pub struct SqliteProvider {
     crypto: LibcruxCrypto,
-    storage: SqliteStorageProvider<EncryptedJsonCodec, Connection>,
-    provider_id: u64,
+    conn: Rc<Connection>,
+    storage: SqliteStorageProvider<PlainJsonCodec, Rc<Connection>>,
+    db_path: PathBuf,
+    storage_key: StorageKey,
+    initial_changes: u64,
+    existed_on_open: bool,
 }
 
 impl SqliteProvider {
@@ -171,53 +110,62 @@ impl SqliteProvider {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let provider_id = NEXT_PROVIDER_ID.fetch_add(1, Ordering::Relaxed);
-        ACTIVE_STORAGE_KEYS.with(|slot| {
-            slot.borrow_mut()
-                .push((provider_id, Zeroizing::new(**storage_key)));
-        });
-
-        let crypto = match LibcruxCrypto::new() {
-            Ok(c) => c,
-            Err(e) => {
-                ACTIVE_STORAGE_KEYS.with(|slot| slot.borrow_mut().retain(|(id, _)| *id != provider_id));
-                anyhow::bail!("libcrux crypto init failed: {:?}", e);
-            }
-        };
-        let conn = match Connection::open(db_path) {
-            Ok(c) => c,
-            Err(e) => {
-                ACTIVE_STORAGE_KEYS.with(|slot| slot.borrow_mut().retain(|(id, _)| *id != provider_id));
-                return Err(e.into());
-            }
-        };
-        crate::paths::set_mode_0600(db_path);
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.execute_batch("PRAGMA secure_delete = ON;")?;
-        let mut storage = SqliteStorageProvider::<EncryptedJsonCodec, Connection>::new(conn);
-        if let Err(e) = storage.run_migrations() {
-            ACTIVE_STORAGE_KEYS.with(|slot| slot.borrow_mut().retain(|(id, _)| *id != provider_id));
-            anyhow::bail!("MLS sqlite migration failed: {}", e);
+        let crypto = LibcruxCrypto::new().map_err(|e| anyhow::anyhow!("libcrux crypto init failed: {:?}", e))?;
+        let mut conn = Connection::open_in_memory()?;
+        let existed_on_open = db_path.exists() && std::fs::metadata(db_path).map(|m| m.len() > 0).unwrap_or(false);
+        if existed_on_open {
+            let raw = std::fs::read(db_path)?;
+            let plain_db = decrypt_sqlite_blob(storage_key, &raw)?;
+            conn.deserialize_read_exact(
+                MAIN_DB,
+                Cursor::new(plain_db.as_slice()),
+                plain_db.len(),
+                false,
+            )?;
         }
-        Ok(Self {
+        {
+            let mut mig = SqliteStorageProvider::<PlainJsonCodec, &mut Connection>::new(&mut conn);
+            mig.run_migrations()
+                .map_err(|e| anyhow::anyhow!("MLS sqlite migration failed: {}", e))?;
+        }
+        let initial_changes = conn.total_changes();
+        let conn = Rc::new(conn);
+        let storage = SqliteStorageProvider::<PlainJsonCodec, Rc<Connection>>::new(Rc::clone(&conn));
+        let provider = Self {
             crypto,
+            conn,
             storage,
-            provider_id,
-        })
+            db_path: db_path.to_path_buf(),
+            storage_key: Zeroizing::new(**storage_key),
+            initial_changes,
+            existed_on_open,
+        };
+        if !existed_on_open {
+            provider.flush()?;
+        }
+        Ok(provider)
+    }
+
+    /// Atomically encrypt and persist the entire SQLite database to disk (`temp + sync_all + rename`).
+    pub fn flush(&self) -> anyhow::Result<()> {
+        let data = self.conn.serialize(MAIN_DB)?;
+        let enc = encrypt_sqlite_blob(&self.storage_key, &data)?;
+        crate::paths::write_file_0600(&self.db_path, &enc)
     }
 }
 
 impl Drop for SqliteProvider {
     fn drop(&mut self) {
-        let pid = self.provider_id;
-        ACTIVE_STORAGE_KEYS.with(|slot| slot.borrow_mut().retain(|(id, _)| *id != pid));
+        if !self.existed_on_open || self.conn.total_changes() > self.initial_changes {
+            let _ = self.flush();
+        }
     }
 }
 
 impl OpenMlsProvider for SqliteProvider {
     type CryptoProvider = LibcruxCrypto;
     type RandProvider = LibcruxCrypto;
-    type StorageProvider = SqliteStorageProvider<EncryptedJsonCodec, Connection>;
+    type StorageProvider = SqliteStorageProvider<PlainJsonCodec, Rc<Connection>>;
 
     fn storage(&self) -> &Self::StorageProvider {
         &self.storage
@@ -376,19 +324,25 @@ pub fn inspect_key_package(kp_bytes: &[u8]) -> anyhow::Result<MemberCredential> 
     MemberCredential::from_credential(kp.leaf_node().credential())
 }
 
-/// Add a member to the group (rejects duplicate member_ids). Returns (commit_tls_bytes, welcome_tls_bytes, new_epoch).
-pub fn add_member(
+/// Add one or more members atomically (rejects duplicate member_ids). Returns (commit_tls_bytes, welcome_tls_bytes, new_epoch).
+pub fn add_members(
     provider: &SqliteProvider,
     group: &mut MlsGroup,
     keys: &SignatureKeyPair,
-    kp: KeyPackage,
+    kps: &[KeyPackage],
 ) -> anyhow::Result<(Vec<u8>, Vec<u8>, u64)> {
-    let new_cred = MemberCredential::from_credential(kp.leaf_node().credential())?;
-    if roster(group)?.iter().any(|m| m.member_id == new_cred.member_id) {
-        anyhow::bail!("member_id '{}' is already present in the MLS roster", new_cred.member_id);
+    let existing = roster(group)?;
+    let mut seen = std::collections::HashSet::new();
+    for kp in kps {
+        let new_cred = MemberCredential::from_credential(kp.leaf_node().credential())?;
+        if existing.iter().any(|m| m.member_id == new_cred.member_id)
+            || !seen.insert(new_cred.member_id.clone())
+        {
+            anyhow::bail!("member_id '{}' is already present in the MLS roster", new_cred.member_id);
+        }
     }
     let (commit_out, welcome_out, _group_info) = group
-        .add_members(provider, keys, &[kp])
+        .add_members(provider, keys, kps)
         .map_err(|e| anyhow::anyhow!("MLS add_members failed: {}", e))?;
     group
         .merge_pending_commit(provider)
@@ -403,15 +357,172 @@ pub fn add_member(
     Ok((commit_bytes, welcome_bytes, group.epoch().as_u64()))
 }
 
-/// Remove a member by leaf index. Returns (commit_tls_bytes, new_epoch).
-pub fn remove_member(
+/// Add a single member to the group (rejects duplicate member_ids).
+pub fn add_member(
     provider: &SqliteProvider,
     group: &mut MlsGroup,
     keys: &SignatureKeyPair,
-    index: LeafNodeIndex,
+    kp: KeyPackage,
+) -> anyhow::Result<(Vec<u8>, Vec<u8>, u64)> {
+    add_members(provider, group, keys, &[kp])
+}
+
+/// Deterministic HKDF-SHA256 DRBG implementing `OpenMlsRand` for offline Recovery Leaf derivation.
+/// Feeds standard unmodified OpenMLS + HACL*/F* `libcrux` X-Wing `KeyPackage` generation so a
+/// single 32-byte recovery key regenerates the exact bit-for-bit `KeyPackage` and private keys
+/// years later on a brand-new machine.
+struct DeterministicRand {
+    ikm: Zeroizing<Vec<u8>>,
+    counter: Cell<u64>,
+}
+
+impl DeterministicRand {
+    fn new(recovery_key: &[u8; 32], group_id: &[u8], member_id: &str) -> Self {
+        let mut ikm = Vec::with_capacity(32 + group_id.len() + member_id.len());
+        ikm.extend_from_slice(recovery_key);
+        ikm.extend_from_slice(group_id);
+        ikm.extend_from_slice(member_id.as_bytes());
+        Self {
+            ikm: Zeroizing::new(ikm),
+            counter: Cell::new(0),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct DeterministicRandError;
+
+impl std::fmt::Display for DeterministicRandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("deterministic RNG error")
+    }
+}
+
+impl std::error::Error for DeterministicRandError {}
+
+impl OpenMlsRand for DeterministicRand {
+    type Error = DeterministicRandError;
+
+    fn random_array<const N: usize>(&self) -> Result<[u8; N], Self::Error> {
+        let v = self.random_vec(N)?;
+        let mut out = [0u8; N];
+        out.copy_from_slice(&v);
+        Ok(out)
+    }
+
+    fn random_vec(&self, len: usize) -> Result<Vec<u8>, Self::Error> {
+        let hk = Hkdf::<Sha256>::new(Some(b"mlsgit-recovery-drbg-v1"), &self.ikm);
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            let c = self.counter.get();
+            self.counter.set(c + 1);
+            let mut block = [0u8; 32];
+            hk.expand(&c.to_be_bytes(), &mut block)
+                .map_err(|_| DeterministicRandError)?;
+            let take = (len - out.len()).min(32);
+            out.extend_from_slice(&block[..take]);
+        }
+        Ok(out)
+    }
+}
+
+struct SeededProvider<'a> {
+    inner: &'a SqliteProvider,
+    rand: DeterministicRand,
+}
+
+impl<'a> OpenMlsProvider for SeededProvider<'a> {
+    type CryptoProvider = LibcruxCrypto;
+    type RandProvider = DeterministicRand;
+    type StorageProvider = SqliteStorageProvider<PlainJsonCodec, Rc<Connection>>;
+
+    fn storage(&self) -> &Self::StorageProvider {
+        self.inner.storage()
+    }
+
+    fn crypto(&self) -> &Self::CryptoProvider {
+        self.inner.crypto()
+    }
+
+    fn rand(&self) -> &Self::RandProvider {
+        &self.rand
+    }
+}
+
+/// Format a 32-byte recovery key as `mlsgit-rec-<64 lowercase hex>`.
+pub fn format_recovery_key(key: &[u8; 32]) -> String {
+    let mut s = String::with_capacity(11 + 64);
+    s.push_str("mlsgit-rec-");
+    for b in key {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{:02x}", b);
+    }
+    s
+}
+
+/// Parse a `mlsgit-rec-<64 hex>` (or raw 64-hex) recovery key into 32 zeroizing bytes.
+pub fn parse_recovery_key(raw: &str) -> anyhow::Result<Zeroizing<[u8; 32]>> {
+    let hex = raw.trim().strip_prefix("mlsgit-rec-").unwrap_or(raw.trim());
+    let arr = crate::aead::parse_hex_32(hex.as_bytes())
+        .map_err(|_| anyhow::anyhow!("invalid recovery key (expected mlsgit-rec-<64 hex chars>)"))?;
+    Ok(Zeroizing::new(arr))
+}
+
+/// Deterministically derive the recovery leaf's Ed25519 signing keypair + X-Wing `KeyPackage`
+/// from `(recovery_key, group_id, cred, not_before)`, storing the private bundle in `provider`.
+pub fn generate_recovery_key_package(
+    provider: &SqliteProvider,
+    recovery_key: &[u8; 32],
+    group_id: &[u8],
+    cred: &MemberCredential,
+    not_before: u64,
+) -> anyhow::Result<(Vec<u8>, SignatureKeyPair)> {
+    let hk = Hkdf::<Sha256>::new(Some(b"mlsgit-recovery-ed25519-v1"), recovery_key);
+    let mut info = Vec::with_capacity(group_id.len() + cred.member_id.len());
+    info.extend_from_slice(group_id);
+    info.extend_from_slice(cred.member_id.as_bytes());
+    let mut sk_seed = Zeroizing::new([0u8; 32]);
+    hk.expand(&info, &mut sk_seed[..])
+        .map_err(|_| anyhow::anyhow!("HKDF expand failed for recovery signing key"))?;
+    let pk = crate::aead::ed25519_public_from_seed(&sk_seed);
+    let keys = SignatureKeyPair::from_raw(
+        CIPHERSUITE.signature_algorithm(),
+        sk_seed.to_vec(),
+        pk.to_vec(),
+    );
+    keys.store(provider.storage())
+        .map_err(|e| anyhow::anyhow!("failed to store recovery signing keys: {}", e))?;
+
+    let seeded = SeededProvider {
+        inner: provider,
+        rand: DeterministicRand::new(recovery_key, group_id, &cred.member_id),
+    };
+    let cwk = CredentialWithKey {
+        credential: cred.to_basic_credential()?.into(),
+        signature_key: keys.to_public_vec().into(),
+    };
+    // Deterministic 80-day lifetime window anchored at `not_before` (within OpenMLS's 84-day max range).
+    let lifetime = Lifetime::init(not_before, not_before.saturating_add(80 * 24 * 60 * 60));
+    let bundle = KeyPackage::builder()
+        .key_package_lifetime(lifetime)
+        .build(CIPHERSUITE, &seeded, &keys, cwk)
+        .map_err(|e| anyhow::anyhow!("failed to build deterministic recovery KeyPackage: {}", e))?;
+    let kp_bytes = bundle
+        .key_package()
+        .tls_serialize_detached()
+        .map_err(|e| anyhow::anyhow!("failed to serialize recovery KeyPackage: {}", e))?;
+    Ok((kp_bytes, keys))
+}
+
+/// Remove one or more members atomically by leaf indices. Returns (commit_tls_bytes, new_epoch).
+pub fn remove_members(
+    provider: &SqliteProvider,
+    group: &mut MlsGroup,
+    keys: &SignatureKeyPair,
+    indices: &[LeafNodeIndex],
 ) -> anyhow::Result<(Vec<u8>, u64)> {
     let (commit_out, _welcome, _group_info) = group
-        .remove_members(provider, keys, &[index])
+        .remove_members(provider, keys, indices)
         .map_err(|e| anyhow::anyhow!("MLS remove_members failed: {}", e))?;
     group
         .merge_pending_commit(provider)
@@ -420,6 +531,16 @@ pub fn remove_member(
         .to_bytes()
         .map_err(|e| anyhow::anyhow!("failed to serialize Commit: {}", e))?;
     Ok((commit_bytes, group.epoch().as_u64()))
+}
+
+/// Remove a member by leaf index. Returns (commit_tls_bytes, new_epoch).
+pub fn remove_member(
+    provider: &SqliteProvider,
+    group: &mut MlsGroup,
+    keys: &SignatureKeyPair,
+    index: LeafNodeIndex,
+) -> anyhow::Result<(Vec<u8>, u64)> {
+    remove_members(provider, group, keys, &[index])
 }
 
 /// Rotate BOTH the caller's HPKE leaf encryption key AND Ed25519 signing keypair (full PCS).
@@ -641,13 +762,35 @@ mod tests {
             k.to_public_vec()
         };
 
-        // Verify encrypted-at-rest: raw SQLite file must not contain plaintext identity and wrong key must fail.
+        // Verify encrypted-at-rest: whole DB is opaque MLSE3 ciphertext (no SQLite header, no plaintext)
+        // and opening with the wrong key fails immediately.
         let raw_db = std::fs::read(&alice_db).unwrap();
+        assert!(!raw_db.starts_with(b"SQLite format 3"));
         assert!(!raw_db.windows(7).any(|w| w == b"m-alice"));
         {
             let wrong_key = Zeroizing::new([0xffu8; 32]);
-            let p = SqliteProvider::open(&alice_db, &wrong_key).unwrap();
-            assert!(load_group(&p, &gid).is_err());
+            assert!(SqliteProvider::open(&alice_db, &wrong_key).is_err());
+        }
+
+        // Verify two independent SqliteProviders with DIFFERENT keys open concurrently on the SAME
+        // thread NEVER cross-encrypt or corrupt each other (zero global/thread-local key state!).
+        {
+            let repo_a = tmp.path().join("repo_a.sqlite");
+            let repo_b = tmp.path().join("repo_b.sqlite");
+            let key_a = Zeroizing::new([0x31u8; 32]);
+            let key_b = Zeroizing::new([0x42u8; 32]);
+            let pa = SqliteProvider::open(&repo_a, &key_a).unwrap();
+            let pb = SqliteProvider::open(&repo_b, &key_b).unwrap();
+            let ka = generate_signing_keys(&pa).unwrap();
+            let kb = generate_signing_keys(&pb).unwrap();
+            create_group(&pa, &ka, b"group-a", &alice_cred).unwrap();
+            create_group(&pb, &kb, b"group-b", &bob_cred).unwrap();
+            drop(pa);
+            drop(pb);
+            let pa2 = SqliteProvider::open(&repo_a, &key_a).unwrap();
+            let pb2 = SqliteProvider::open(&repo_b, &key_b).unwrap();
+            assert_eq!(load_group(&pa2, b"group-a").unwrap().epoch().as_u64(), 0);
+            assert_eq!(load_group(&pb2, b"group-b").unwrap().epoch().as_u64(), 0);
         }
 
         // Bob generates KeyPackage
@@ -747,5 +890,57 @@ mod tests {
         assert_eq!(process_commit(&cp, &mut cg, &c4).unwrap(), 4);
         assert_eq!(alice_secret, export_epoch_secret(&cp, &cg).unwrap());
         assert_eq!(roster(&cg).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn deterministic_recovery_key_package_recovers_across_epochs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let gid = [0x99u8; 16];
+        let alice_db = tmp.path().join("alice.sqlite");
+        let scratch_db = tmp.path().join("scratch.sqlite");
+        let recovered_db = tmp.path().join("recovered.sqlite");
+        let ak_store = Zeroizing::new([0x11u8; 32]);
+        let rec_key = [0xabu8; 32];
+        let rec_key_str = format_recovery_key(&rec_key);
+        assert_eq!(*parse_recovery_key(&rec_key_str).unwrap(), rec_key);
+
+        let not_before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .saturating_sub(60);
+        let alice_cred = MemberCredential { member_id: "m-alice".into(), name: "alice".into() };
+        let rec_cred = MemberCredential {
+            member_id: format!("rec-m-alice-{}", not_before),
+            name: "recovery:alice".into(),
+        };
+
+        // Laptop #1 generates recovery KP, welcomes it at epoch 1, then advances to epoch 2.
+        let (kp1, _) = {
+            let sp = SqliteProvider::open(&scratch_db, &ak_store).unwrap();
+            generate_recovery_key_package(&sp, &rec_key, &gid, &rec_cred, not_before).unwrap()
+        };
+        let (welcome1, commit2, secret_ep2) = {
+            let ap = SqliteProvider::open(&alice_db, &ak_store).unwrap();
+            let ak = generate_signing_keys(&ap).unwrap();
+            let mut ag = create_group(&ap, &ak, &gid, &alice_cred).unwrap();
+            let (kp, _) = parse_key_package(&ap, &kp1).unwrap();
+            let (_, w1, e1) = add_member(&ap, &mut ag, &ak, kp).unwrap();
+            assert_eq!(e1, 1);
+            let (c2, e2, _) = self_update_with_new_signer(&ap, &mut ag, &ak, &alice_cred).unwrap();
+            assert_eq!(e2, 2);
+            (w1, c2, export_epoch_secret(&ap, &ag).unwrap())
+        };
+
+        // Brand-new Laptop #2 has ZERO local DB — ONLY the 32-byte recovery key!
+        // Re-derives bit-for-bit identical X-Wing KP, decrypts welcome1, and replays commit2 -> epoch 2!
+        let rp = SqliteProvider::open(&recovered_db, &Zeroizing::new([0x77u8; 32])).unwrap();
+        let (kp2, _) = generate_recovery_key_package(&rp, &rec_key, &gid, &rec_cred, not_before).unwrap();
+        assert_eq!(kp1, kp2, "deterministic X-Wing KeyPackage must be bit-for-bit identical!");
+        let (mut rg, sender) = join_from_welcome(&rp, &welcome1).unwrap();
+        assert_eq!(sender.member_id, "m-alice");
+        assert_eq!(rg.epoch().as_u64(), 1);
+        assert_eq!(process_commit(&rp, &mut rg, &commit2).unwrap(), 2);
+        assert_eq!(export_epoch_secret(&rp, &rg).unwrap(), secret_ep2);
     }
 }

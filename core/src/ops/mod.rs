@@ -317,6 +317,9 @@ where
     // error can NEVER roll back an already-published epoch (open_group_state reconciles `public_key`
     // from OpenMLS's `own_leaf()` automatically if `identity.toml` write fails!).
     guard.commit();
+    let mut additions = std::collections::BTreeMap::new();
+    additions.insert(new_epoch, new_secret.clone());
+    epoch_log::persist_epoch_secrets_journal(&paths, &storage_key, &additions);
     if let Some(new_pk) = new_public_key {
         identity.public_key = B64.encode(&new_pk);
         identity.write(&paths.identity_toml())?;

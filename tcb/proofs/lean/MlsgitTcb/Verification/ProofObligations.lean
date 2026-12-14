@@ -2545,4 +2545,157 @@ theorem verify_outgoing_epochs_decision_soundness
         step with hloop as ⟨r, hr⟩
         refine ⟨fun h => ⟨hseal_ge, hmsg_ge, hr.mp h⟩, fun ⟨_, _, hb⟩ => hr.mpr hb⟩
 
+private theorem merge_decryptable_epochs_loop_spec
+    (known_before newly_unwrapped : Slice Bool) (n : Std.Usize)
+    (out : alloc.vec.Vec Bool) (i : Std.Usize)
+    (hn : n.val = max known_before.length newly_unwrapped.length)
+    (hi : i.val ≤ n.val)
+    (hout_len : out.val.length = i.val)
+    (hprev : ∀ (k : Nat) (hk : k < out.val.length),
+      let a := if h1 : k < known_before.length then known_before.val[k]'(by simpa [Slice.length] using h1) else false
+      let b := if h2 : k < newly_unwrapped.length then newly_unwrapped.val[k]'(by simpa [Slice.length] using h2) else false
+      out.val[k]'hk = (a || b)) :
+    protocol.merge_decryptable_epochs_loop known_before newly_unwrapped n out i ⦃ res =>
+      res.val.length = n.val ∧
+      ∀ (k : Nat) (hk : k < res.val.length),
+        let a := if h1 : k < known_before.length then known_before.val[k]'(by simpa [Slice.length] using h1) else false
+        let b := if h2 : k < newly_unwrapped.length then newly_unwrapped.val[k]'(by simpa [Slice.length] using h2) else false
+        res.val[k]'hk = (a || b) ⦄ := by
+  unfold protocol.merge_decryptable_epochs_loop
+  apply loop.spec_decr_nat
+    (measure := fun st => n.val - st.2.val)
+    (inv := fun st =>
+      st.2.val ≤ n.val ∧
+      st.1.val.length = st.2.val ∧
+      ∀ (k : Nat) (hk : k < st.1.val.length),
+        let a := if h1 : k < known_before.length then known_before.val[k]'(by simpa [Slice.length] using h1) else false
+        let b := if h2 : k < newly_unwrapped.length then newly_unwrapped.val[k]'(by simpa [Slice.length] using h2) else false
+        st.1.val[k]'hk = (a || b))
+  · intro ⟨cur_out, cur_i⟩ ⟨hci_le, hclen, hcprev⟩
+    dsimp only at hci_le hclen hcprev
+    unfold protocol.merge_decryptable_epochs_loop.body
+    by_cases hlt : cur_i < n
+    · simp only [hlt, ↓reduceIte]
+      have hci_lt : cur_i.val < n.val := by scalar_tac
+      have hpush_ok : cur_out.length + 1 ≤ Std.Usize.max := by
+        have hlen_eq : cur_out.length = cur_out.val.length := rfl
+        have : n.val ≤ Std.Usize.max := by scalar_tac
+        omega
+      step as ⟨i1, hi1⟩
+      have ha_spec :
+          (if cur_i < i1 then Slice.index_usize known_before cur_i else ok false) ⦃ a =>
+            a = if h1 : cur_i.val < known_before.length
+                then known_before.val[cur_i.val]'(by simpa [Slice.length] using h1)
+                else false ⦄ := by
+        by_cases h1 : cur_i < i1
+        · simp only [h1, ↓reduceIte]
+          have h1n : cur_i.val < known_before.length := by scalar_tac
+          step as ⟨va, _, hva⟩
+          simp [h1n, hva]
+        · simp only [h1, ↓reduceIte]
+          have h1n : ¬ (cur_i.val < known_before.length) := by scalar_tac
+          apply (WP.spec_ok _).mpr; simp [h1n]
+      step with ha_spec as ⟨a, ha⟩
+      step as ⟨i2, hi2⟩
+      have hb_spec :
+          (if cur_i < i2 then Slice.index_usize newly_unwrapped cur_i else ok false) ⦃ b =>
+            b = if h2 : cur_i.val < newly_unwrapped.length
+                then newly_unwrapped.val[cur_i.val]'(by simpa [Slice.length] using h2)
+                else false ⦄ := by
+        by_cases h2 : cur_i < i2
+        · simp only [h2, ↓reduceIte]
+          have h2n : cur_i.val < newly_unwrapped.length := by scalar_tac
+          step as ⟨vb, _, hvb⟩
+          simp [h2n, hvb]
+        · simp only [h2, ↓reduceIte]
+          have h2n : ¬ (cur_i.val < newly_unwrapped.length) := by scalar_tac
+          apply (WP.spec_ok _).mpr; simp [h2n]
+      step with hb_spec as ⟨b, hb⟩
+      cases ha_val : a
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        step as ⟨out1, _, hout1_val⟩
+        step as ⟨i3, hi3⟩
+        have hout1_vlen : out1.val.length = cur_i.val + 1 := by
+          rw [hout1_val, List.length_append, hclen]; simp
+        refine ⟨by omega, by omega, ?_, by omega⟩
+        intro k hk
+        by_cases hkeq : k = cur_i.val
+        · subst hkeq
+          have hget : out1.val[cur_i.val]'hk = b := by
+            simp only [hout1_val]
+            rw [List.getElem_append_right (by omega)]
+            simp [hclen]
+          rw [hget, ← ha, ← hb, ha_val]; simp
+        · have hklt : k < cur_out.val.length := by omega
+          have hget : out1.val[k]'hk = cur_out.val[k]'hklt := by
+            simp only [hout1_val]
+            rw [List.getElem_append_left hklt]
+          rw [hget]; exact hcprev k hklt
+      · simp only [↓reduceIte]
+        step as ⟨out1, _, hout1_val⟩
+        step as ⟨i3, hi3⟩
+        have hout1_vlen : out1.val.length = cur_i.val + 1 := by
+          rw [hout1_val, List.length_append, hclen]; simp
+        refine ⟨by omega, by omega, ?_, by omega⟩
+        intro k hk
+        by_cases hkeq : k = cur_i.val
+        · subst hkeq
+          have hget : out1.val[cur_i.val]'hk = true := by
+            simp only [hout1_val]
+            rw [List.getElem_append_right (by omega)]
+            simp [hclen]
+          rw [hget, ← ha, ha_val]; simp
+        · have hklt : k < cur_out.val.length := by omega
+          have hget : out1.val[k]'hk = cur_out.val[k]'hklt := by
+            simp only [hout1_val]
+            rw [List.getElem_append_left hklt]
+          rw [hget]; exact hcprev k hklt
+    · simp only [hlt, ↓reduceIte]
+      have hci_eq : cur_i.val = n.val := by scalar_tac
+      apply (WP.spec_ok _).mpr
+      exact ⟨by omega, hcprev⟩
+  · exact ⟨hi, hout_len, hprev⟩
+
+/-- HARD PROTOCOL THEOREM G (Decryption Monotonicity on ACTUAL extracted `protocol::merge_decryptable_epochs`,
+    called by `epoch_log::sync_and_resolve_archive` & `evicted_archive`):
+    No epoch advance, sync, crash, or poisoned `prev_key.enc` can EVER shrink an honest member's
+    set of decryptable epochs:
+      1. `∀ e < known_before.length, known_before[e] = true → res[e] = true`  (`S_before ⊆ S_after`)
+      2. `∀ e < newly_unwrapped.length, newly_unwrapped[e] = true → res[e] = true`  (`S_new ⊆ S_after`)
+    Even if `newly_unwrapped` has ZERO historical rungs due to a poisoned `prev_key.enc`, EVERY
+    previously-decryptable epoch `e ∈ S_before` remains 100% decryptable! -/
+theorem decryption_monotonicity
+    (known_before newly_unwrapped : Slice Bool) :
+    protocol.merge_decryptable_epochs known_before newly_unwrapped ⦃ res =>
+      res.val.length = max known_before.length newly_unwrapped.length ∧
+      (∀ (e : Nat) (he : e < known_before.length) (hre : e < res.val.length),
+        known_before.val[e]'(by simpa [Slice.length] using he) = true →
+        res.val[e]'hre = true) ∧
+      (∀ (e : Nat) (he : e < newly_unwrapped.length) (hre : e < res.val.length),
+        newly_unwrapped.val[e]'(by simpa [Slice.length] using he) = true →
+        res.val[e]'hre = true) ⦄ := by
+  unfold protocol.merge_decryptable_epochs
+  step as ⟨i, hi⟩
+  step as ⟨i1, hi1⟩
+  have hn_spec : (if i >= i1 then ok i else ok i1) ⦃ n =>
+      n.val = max known_before.length newly_unwrapped.length ⦄ := by
+    by_cases hge : i >= i1
+    · simp only [hge, ↓reduceIte]; apply (WP.spec_ok _).mpr; scalar_tac
+    · simp only [hge, ↓reduceIte]; apply (WP.spec_ok _).mpr; scalar_tac
+  step with hn_spec as ⟨n, hn⟩
+  step as ⟨out, hout_val, _⟩
+  have hloop := merge_decryptable_epochs_loop_spec known_before newly_unwrapped n out 0#usize
+    hn (by scalar_tac) (by simp [hout_val])
+    (fun _ hk => by simp [hout_val] at hk)
+  step with hloop as ⟨res, hres_len, hres_elem⟩
+  refine ⟨by omega, ?_, ?_⟩
+  · intro e he hre htrue
+    have h := hres_elem e hre
+    simp only [he, ↓reduceDIte, htrue, Bool.true_or] at h
+    exact h
+  · intro e he hre htrue
+    have h := hres_elem e hre
+    simp only [he, ↓reduceDIte, htrue, Bool.or_true] at h
+    exact h
+
 end MlsgitTcb.Verification

@@ -622,6 +622,12 @@ struct RecoveryState {
     local_db: RefNode,
     /// Preserved backup `(db_node, parent_ref_node)` if `mls.sqlite.bak` exists on disk.
     backup: Option<(RefNode, RefNode)>,
+    /// Stashed post-commit DB (`mls.sqlite.pending.<ep>.<oid>`) when push aborted while server stayed at E0.
+    pending_own_commit: Option<RefNode>,
+    /// True if a hostile server secretly retained our aborted `OursE1` packfile to publish later.
+    server_stole_aborted_ours: bool,
+    /// Append-only local epoch-secret journal bitmask (`[e0, e1, e2]`) updated via production `merge_decryptable_epochs`.
+    decryptable_epochs: [bool; 3],
     /// True once our `OursE1` was genuinely accepted by the remote server.
     ours_accepted_by_server: bool,
     /// Set if an invariant was violated!
@@ -629,6 +635,8 @@ struct RecoveryState {
     forged_ref_caused_rollback: bool,
     overwrote_unresolved_backup: bool,
     committed_under_unconfirmed_epoch: bool,
+    own_private_message_lockout: bool,
+    decryption_set_shrank: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -643,6 +651,11 @@ enum RecoveryAction {
     PushLostAck,
     /// Push never reaches server & verification fetch fails (`guard.disarm_keep_backups()`).
     PushDropped,
+    /// Hostile server steals our `OursE1` packfile, aborts push, and serves old `E0` during `tmp-push-check`
+    /// (client stashes `mls.sqlite.pending.1.OursE1` before rolling back!).
+    HostileServerAbortKeepingPack,
+    /// Hostile server later publishes the previously stolen `OursE1` onto `refs/mlsgit/epoch`.
+    HostileServerPublishesStolenOurs,
     /// Concurrent peer publishes competing authentic `PeerE1` on server (or `PeerOnOursE2` atop `OursE1`).
     PeerAdvancesServer,
     /// Malicious server injects an unsigned `Forged` ref into `remote_tracking`.
@@ -652,15 +665,35 @@ enum RecoveryAction {
     /// `mlsgit sync` runs when `fetch_epoch_ref(root)` transiently fails (`epoch_fetched = false`):
     /// MUST NOT pass `remote_freshly_fetched = true` (keeps `.bak` safe instead of bricking accepted commit!).
     OnlineSyncFailedEpochFetch,
-    /// User comes online and runs `mlsgit sync` with `fetch_epoch_ref(root) == true`
-    /// (explicit scope: models crash/network-partition/forged-ref recovery against a non-equivocating
-    /// remote; a hostile host replaying an authentic old ancestor after a lost push ACK is equivalent
-    /// to split-view equivocation, which is an explicit non-goal in README.md / docs/design.md).
+    /// User comes online and runs `mlsgit sync` with `fetch_epoch_ref(root) == true` (normal ladder).
     OnlineSync,
+    /// User comes online and runs `mlsgit sync` across a **poisoned `prev_key.enc`** (zero historical rungs
+    /// unwrap — only the live epoch secret is available from OpenMLS!).
+    OnlineSyncPoisonedPrevKey,
     /// User attempts a second `advance_epoch` while `backup` is still present (MUST refuse!).
     AttemptSecondAdvance,
     /// User attempts an offline data commit / `clean` / `box` while `backup` is still present (MUST refuse!).
     AttemptOfflineDataCommit,
+}
+
+fn apply_decryptable_merge(s: &mut RecoveryState, live_epoch: u8, poisoned_prev_key: bool) {
+    let before = s.decryptable_epochs;
+    let mut newly = [false; 3];
+    if poisoned_prev_key {
+        newly[live_epoch as usize] = true;
+    } else {
+        for e in 0..=(live_epoch as usize) {
+            newly[e] = true;
+        }
+    }
+    let merged = mlsgit_core::protocol::merge_decryptable_epochs(&before, &newly);
+    for e in 0..3 {
+        let after_e = merged.get(e).copied().unwrap_or(false);
+        if before[e] && !after_e {
+            s.decryption_set_shrank = true;
+        }
+        s.decryptable_epochs[e] = after_e;
+    }
 }
 
 struct CrashPartitionRecoveryModel;
@@ -716,16 +749,21 @@ impl Model for CrashPartitionRecoveryModel {
             local_ref: RefNode::E0,
             local_db: RefNode::E0,
             backup: None,
+            pending_own_commit: None,
+            server_stole_aborted_ours: false,
+            decryptable_epochs: [true, false, false],
             ours_accepted_by_server: false,
             lost_accepted_own_commit: false,
             forged_ref_caused_rollback: false,
             overwrote_unresolved_backup: false,
             committed_under_unconfirmed_epoch: false,
+            own_private_message_lockout: false,
+            decryption_set_shrank: false,
         }]
     }
 
     fn actions(&self, s: &Self::State, actions: &mut Vec<Self::Action>) {
-        if s.local_db == RefNode::E0 && s.backup.is_none() {
+        if s.local_db == RefNode::E0 && s.backup.is_none() && !s.server_stole_aborted_ours {
             actions.push(RecoveryAction::AdvanceNormal);
             actions.push(RecoveryAction::SigkillMidAdvance);
         }
@@ -733,8 +771,12 @@ impl Model for CrashPartitionRecoveryModel {
             if s.remote_server == RefNode::E0 {
                 actions.push(RecoveryAction::PushAcked);
                 actions.push(RecoveryAction::PushLostAck);
+                actions.push(RecoveryAction::HostileServerAbortKeepingPack);
             }
             actions.push(RecoveryAction::PushDropped);
+        }
+        if s.server_stole_aborted_ours && s.remote_server == RefNode::E0 {
+            actions.push(RecoveryAction::HostileServerPublishesStolenOurs);
         }
         if s.remote_server == RefNode::E0 || s.remote_server == RefNode::OursE1 {
             actions.push(RecoveryAction::PeerAdvancesServer);
@@ -749,6 +791,7 @@ impl Model for CrashPartitionRecoveryModel {
             actions.push(RecoveryAction::AttemptOfflineDataCommit);
         }
         actions.push(RecoveryAction::OnlineSync);
+        actions.push(RecoveryAction::OnlineSyncPoisonedPrevKey);
     }
 
     fn next_state(&self, s: &Self::State, action: Self::Action) -> Option<Self::State> {
@@ -769,6 +812,7 @@ impl Model for CrashPartitionRecoveryModel {
                 n.remote_tracking = RefNode::OursE1;
                 n.ours_accepted_by_server = true;
                 n.backup = None;
+                apply_decryptable_merge(&mut n, 1, false);
             }
             RecoveryAction::PushLostAck => {
                 n.remote_server = RefNode::OursE1;
@@ -777,6 +821,19 @@ impl Model for CrashPartitionRecoveryModel {
             }
             RecoveryAction::PushDropped => {
                 // Push never reached server, follow-up fetch failed: backup preserved!
+            }
+            RecoveryAction::HostileServerAbortKeepingPack => {
+                // Hostile server keeps OursE1 packfile, returns error, and serves E0 on tmp-push-check.
+                // Client stashes `mls.sqlite.pending.1.OursE1` BEFORE rolling back to E0!
+                n.server_stole_aborted_ours = true;
+                n.pending_own_commit = Some(RefNode::OursE1);
+                n.local_db = RefNode::E0;
+                n.local_ref = RefNode::E0;
+                n.backup = None;
+            }
+            RecoveryAction::HostileServerPublishesStolenOurs => {
+                n.remote_server = RefNode::OursE1;
+                n.ours_accepted_by_server = true;
             }
             RecoveryAction::PeerAdvancesServer => {
                 n.remote_server = match s.remote_server {
@@ -806,16 +863,36 @@ impl Model for CrashPartitionRecoveryModel {
                     n.committed_under_unconfirmed_epoch = true;
                 }
             }
-            RecoveryAction::OnlineSync => {
-                // Fresh online fetch pulls real server tip, then runs online recovery + fast-forward sync.
+            RecoveryAction::OnlineSync | RecoveryAction::OnlineSyncPoisonedPrevKey => {
+                let poisoned = action == RecoveryAction::OnlineSyncPoisonedPrevKey;
+                // Fresh online fetch pulls real server tip, then runs online recovery + pending-DB restore + sync.
                 n.remote_tracking = n.remote_server;
                 run_recovery(&mut n, true);
                 if n.remote_tracking.is_authentic()
                     && n.remote_tracking.descends_from(n.local_ref)
                     && n.backup.is_none()
                 {
+                    // If server published our own previously-aborted OursE1 while local_db is at E0,
+                    // `try_restore_pending_own_commit_db` MUST have `pending_own_commit == Some(OursE1)`
+                    // or OpenMLS would fail with `OwnPrivateMessage`!
+                    if n.local_db == RefNode::E0 && n.remote_tracking.descends_from(RefNode::OursE1) {
+                        if n.pending_own_commit == Some(RefNode::OursE1) {
+                            n.local_db = RefNode::OursE1;
+                            n.pending_own_commit = None;
+                        } else {
+                            n.own_private_message_lockout = true;
+                        }
+                    }
                     n.local_ref = n.remote_tracking;
                     n.local_db = n.remote_tracking;
+                    // Cleanup pending snapshots ONLY once `local_db.epoch() >= pending.epoch()`.
+                    if let Some(p) = n.pending_own_commit {
+                        if n.local_db.epoch() >= p.epoch() {
+                            n.pending_own_commit = None;
+                        }
+                    }
+                    let live_ep = n.local_db.epoch();
+                    apply_decryptable_merge(&mut n, live_ep, poisoned);
                 }
             }
         }
@@ -836,18 +913,32 @@ impl Model for CrashPartitionRecoveryModel {
             Property::always("never_commits_data_under_unconfirmed_epoch", |_, s: &RecoveryState| {
                 !s.committed_under_unconfirmed_epoch
             }),
+            Property::always("no_own_private_message_lockout", |_, s: &RecoveryState| {
+                !s.own_private_message_lockout
+            }),
+            Property::always("decryption_monotonicity_never_shrinks", |_, s: &RecoveryState| {
+                !s.decryption_set_shrank && s.decryptable_epochs[0]
+            }),
             // Liveness: from EVERY reachable state, one OnlineSync ALWAYS resolves backup & converges cleanly!
             Property::always("online_sync_always_resolves_without_deadlock", |m, s: &RecoveryState| {
                 let after = m.next_state(s, RecoveryAction::OnlineSync).unwrap();
                 after.backup.is_none()
                     && after.local_ref == after.remote_server
                     && after.local_db == after.remote_server
+                    && !after.own_private_message_lockout
             }),
             Property::sometimes("push_lost_ack_then_peer_advances_recovered", |_, s: &RecoveryState| {
                 s.ours_accepted_by_server
                     && s.remote_server == RefNode::PeerOnOursE2
                     && s.local_db == RefNode::PeerOnOursE2
                     && s.backup.is_none()
+            }),
+            Property::sometimes("hostile_abort_then_delayed_publish_recovered", |_, s: &RecoveryState| {
+                s.server_stole_aborted_ours
+                    && s.remote_server == RefNode::PeerOnOursE2
+                    && s.local_db == RefNode::PeerOnOursE2
+                    && !s.own_private_message_lockout
+                    && s.decryptable_epochs == [true, true, true]
             }),
         ]
     }

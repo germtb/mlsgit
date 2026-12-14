@@ -33,11 +33,11 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
     let (keychain_account, storage_key) = keychain::create_and_store_key()?;
     let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
     let keys = mls::generate_signing_keys(&provider)?;
-    let group = mls::create_group(&provider, &keys, &group_id, &cred)?;
-    let epoch = group.epoch().as_u64();
-    let epoch_secret = mls::export_epoch_secret(&provider, &group)?;
-    let auth = mls::tree_hash(&group);
-    let roster = super::snapshot_roster(&group)?;
+    let mut group = mls::create_group(&provider, &keys, &group_id, &cred)?;
+    let ep0 = group.epoch().as_u64();
+    let ep0_secret = mls::export_epoch_secret(&provider, &group)?;
+    let auth0 = mls::tree_hash(&group);
+    let roster0 = super::snapshot_roster(&group)?;
 
     let mut config = RepoConfig::new(&group_id);
     // Write genesis control-plane commit C_0 on `refs/mlsgit/epoch` and pin its OID in `.mlsgit/config.toml`!
@@ -45,17 +45,78 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
         root,
         None,
         &group_id,
-        epoch,
+        ep0,
         &[],
-        &auth,
-        &epoch_secret,
+        &auth0,
+        &ep0_secret,
         &member_id,
         &keys,
-        roster,
+        roster0,
         None,
         None,
         None,
     )?;
+
+    // Automatically enroll an offline deterministic X-Wing Recovery Leaf at epoch 1 so losing all
+    // devices / wiping OS Keychain can ALWAYS recover 100% of the repo across unlimited future epochs!
+    let recovery_key = random_bytes::<32>();
+    let rec_not_before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        .saturating_sub(60);
+    let rec_member_id = format!("rec-{}-{}", member_id, rec_not_before);
+    let rec_cred = MemberCredential {
+        member_id: rec_member_id.clone(),
+        name: format!("recovery:{}", name),
+    };
+    let rec_kp_bytes = {
+        let scratch_db = paths.tmp_dir().join("rec-kp.sqlite");
+        let scratch_sk = zeroize::Zeroizing::new(random_bytes::<32>());
+        let sp = SqliteProvider::open(&scratch_db, &scratch_sk)?;
+        let (kp, _) =
+            mls::generate_recovery_key_package(&sp, &recovery_key, &group_id, &rec_cred, rec_not_before)?;
+        drop(sp);
+        let _ = std::fs::remove_file(&scratch_db);
+        kp
+    };
+    let (rec_kp, _) = mls::parse_key_package(&provider, &rec_kp_bytes)?;
+    let (commit1, welcome1, epoch) = mls::add_member(&provider, &mut group, &keys, rec_kp)?;
+    let epoch_secret = mls::export_epoch_secret(&provider, &group)?;
+    let auth1 = mls::tree_hash(&group);
+    let roster1 = super::snapshot_roster(&group)?;
+    let prev_key1 = crate::archive::wrap_prev_epoch_secret(
+        &group_id,
+        epoch,
+        &auth0,
+        &epoch_secret,
+        &ep0_secret,
+    )?;
+    epoch_log::build_and_write_epoch_commit(
+        root,
+        Some(&config.genesis_oid),
+        &group_id,
+        epoch,
+        &auth0,
+        &auth1,
+        &epoch_secret,
+        &member_id,
+        &keys,
+        roster1,
+        Some(&commit1),
+        Some((&rec_member_id, &welcome1)),
+        Some(&prev_key1),
+    )?;
+    let mut init_journal = std::collections::BTreeMap::new();
+    init_journal.insert(ep0, ep0_secret);
+    init_journal.insert(epoch, epoch_secret.clone());
+    epoch_log::persist_epoch_secrets_journal(&paths, &storage_key, &init_journal);
+    let recovery_key_display = mls::format_recovery_key(&recovery_key);
+    let pub_key_bytes = keys.to_public_vec();
+    // Flush encrypted MLSE3 store to disk BEFORE spawning any git filter subprocesses (`update-index`).
+    drop(group);
+    drop(provider);
+
     config.write(&paths.config_toml())?;
 
     LocalIdentity {
@@ -63,7 +124,7 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
         name: name.to_string(),
         group_id: config.group_id.clone(),
         genesis_oid: config.genesis_oid.clone(),
-        public_key: B64.encode(keys.public()),
+        public_key: B64.encode(&pub_key_bytes),
         keychain_account,
         evicted_at_epoch: None,
         max_verified_epoch: epoch,
@@ -124,10 +185,12 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
     }
 
     println!("Initialized mlsgit for '{}'", name);
-    println!("  Member ID:   {}", member_id);
-    println!("  Fingerprint: {}", short_fingerprint(keys.public()));
-    println!("  Group ID:    {}", config.group_id);
-    println!("  Epoch:       {} (control plane: {})", epoch, EPOCH_REF);
+    println!("  Member ID:    {}", member_id);
+    println!("  Fingerprint:  {}", short_fingerprint(&pub_key_bytes));
+    println!("  Group ID:     {}", config.group_id);
+    println!("  Epoch:        {} (control plane: {})", epoch, EPOCH_REF);
+    println!("  Recovery key: {}", recovery_key_display);
+    println!("  (Save this recovery key offline / in 1Password — `mlsgit recover` restores the full repo if all devices are lost.)");
     if migrated > 0 {
         println!("  Migrated:    {} existing tracked file(s) encrypted in Git index", migrated);
     }
@@ -179,6 +242,8 @@ pub fn join(root: &Path, name: Option<&str>, expect_member_fp: Option<&str>) -> 
 fn join_phase1(root: &Path, paths: &MlsGitPaths, name: &str) -> anyhow::Result<()> {
     std::fs::create_dir_all(paths.state_dir())?;
     std::fs::create_dir_all(paths.pending_dir())?;
+    let config = RepoConfig::read(&paths.config_toml())?;
+    let gid = config.group_id_bytes()?;
 
     let member_id = generate_member_id();
     let cred = MemberCredential {
@@ -189,13 +254,39 @@ fn join_phase1(root: &Path, paths: &MlsGitPaths, name: &str) -> anyhow::Result<(
     let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
     let keys = mls::generate_signing_keys(&provider)?;
     let kp_bytes = mls::generate_key_package(&provider, &keys, &cred)?;
+    let pub_key_bytes = keys.to_public_vec();
+    drop(provider);
+
+    // Also generate a deterministic offline X-Wing Recovery Leaf KeyPackage so `mlsgit welcome`
+    // atomically enrolls BOTH the device AND personal recovery leaf in 1 MLS Commit!
+    let rec_key = random_bytes::<32>();
+    let rec_not_before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        .saturating_sub(60);
+    let rec_mid = format!("rec-{}-{}", member_id, rec_not_before);
+    let rec_cred = MemberCredential {
+        member_id: rec_mid,
+        name: format!("recovery:{}", name),
+    };
+    let rec_kp_bytes = {
+        let scratch_db = paths.tmp_dir().join("join-rec-kp.sqlite");
+        let scratch_sk = zeroize::Zeroizing::new(random_bytes::<32>());
+        let sp = SqliteProvider::open(&scratch_db, &scratch_sk)?;
+        let (kp, _) =
+            mls::generate_recovery_key_package(&sp, &rec_key, &gid, &rec_cred, rec_not_before)?;
+        drop(sp);
+        let _ = std::fs::remove_file(&scratch_db);
+        kp
+    };
 
     LocalIdentity {
         member_id: member_id.clone(),
         name: name.to_string(),
         group_id: String::new(),
         genesis_oid: String::new(),
-        public_key: B64.encode(keys.public()),
+        public_key: B64.encode(&pub_key_bytes),
         keychain_account,
         evicted_at_epoch: None,
         max_verified_epoch: 0,
@@ -206,7 +297,17 @@ fn join_phase1(root: &Path, paths: &MlsGitPaths, name: &str) -> anyhow::Result<(
     let branch = format!("welcome/{}", member_id);
     git::git_run(root, &["checkout", "-b", &branch])?;
     std::fs::write(paths.pending_kp(&member_id), &kp_bytes)?;
-    git::git_run(root, &["add", "-f", &format!(".mlsgit/pending/{}.kp", member_id)])?;
+    let rec_kp_path = paths.pending_dir().join(format!("{}.rec.kp", member_id));
+    std::fs::write(&rec_kp_path, &rec_kp_bytes)?;
+    git::git_run(
+        root,
+        &[
+            "add",
+            "-f",
+            &format!(".mlsgit/pending/{}.kp", member_id),
+            &format!(".mlsgit/pending/{}.rec.kp", member_id),
+        ],
+    )?;
     git::git_run(
         root,
         &[
@@ -218,11 +319,13 @@ fn join_phase1(root: &Path, paths: &MlsGitPaths, name: &str) -> anyhow::Result<(
         ],
     )?;
 
-    let fp = short_fingerprint(&kp_bytes);
+    let fp = join_request_fingerprint(&kp_bytes, Some(&rec_kp_bytes));
     println!("Join request created for '{}'", name);
-    println!("  Member ID:   {}", member_id);
-    println!("  Branch:      {}", branch);
-    println!("  Fingerprint: {}", fp);
+    println!("  Member ID:    {}", member_id);
+    println!("  Branch:       {}", branch);
+    println!("  Fingerprint:  {}", fp);
+    println!("  Recovery key: {}", mls::format_recovery_key(&rec_key));
+    println!("  (Save this recovery key offline / in 1Password — `mlsgit recover` restores the repo if your device is lost.)");
     println!();
     println!("Next steps:");
     println!("  1. git push -u origin {}", branch);
@@ -455,11 +558,135 @@ fn join_phase2(
     Ok(())
 }
 
-/// Approve a pending member's KeyPackage and deliver Welcome atomically on `refs/mlsgit/epoch`.
+/// Recover full repository access on a brand-new machine using only a 32-byte `mlsgit-rec-...` recovery key.
+/// Re-derives the deterministic X-Wing recovery leaf keypair, joins from its historical `welcome.mls` on
+/// `refs/mlsgit/epoch`, and replays every subsequent `commit.mls` up to the latest epoch.
+pub fn recover(root: &Path, recovery_key_raw: &str) -> anyhow::Result<()> {
+    let rec_key = mls::parse_recovery_key(recovery_key_raw)?;
+    let paths = MlsGitPaths::new(root);
+    if !paths.config_toml().exists() {
+        anyhow::bail!("this repository is not initialized with mlsgit (.mlsgit/config.toml missing)");
+    }
+    if paths.identity_toml().exists() && paths.mls_sqlite().exists() {
+        anyhow::bail!("this machine already has local mlsgit state for this group; run `mlsgit attach` or `mlsgit sync` instead");
+    }
+    let config = RepoConfig::read(&paths.config_toml())?;
+    let gid = config.group_id_bytes()?;
+    let genesis = (!config.genesis_oid.is_empty()).then_some(config.genesis_oid.as_str());
+    paths.ensure_dirs()?;
+
+    if super::has_origin(root) {
+        let _ = git::git_run(root, &["fetch", "--prune", "origin"]);
+        epoch_log::fetch_epoch_ref(root);
+    }
+    let tip = epoch_log::latest_epoch_ref(root)
+        .ok_or_else(|| anyhow::anyhow!("missing {} — fetch from origin first", EPOCH_REF))?;
+    let chain = epoch_log::verify_epoch_chain(root, &tip, &gid, genesis)?;
+
+    let (keychain_account, storage_key) = keychain::create_and_store_key()?;
+    let mut matched: Option<(String, String, Vec<u8>, u64)> = None;
+
+    // Scan verified control-plane commits carrying `welcome.mls` for any newly added `rec-<owner>-<not_before>` leaf.
+    for (idx, (oid, meta)) in chain.iter().enumerate() {
+        let Ok(welcome_bytes) = git::show_rev_blob(root, oid, "welcome.mls") else {
+            continue;
+        };
+        let prev_ids: HashSet<&str> = if idx > 0 {
+            chain[idx - 1].1.roster.iter().map(|m| m.member_id.as_str()).collect()
+        } else {
+            HashSet::new()
+        };
+        for roster_entry in &meta.roster {
+            if !roster_entry.member_id.starts_with("rec-")
+                || prev_ids.contains(roster_entry.member_id.as_str())
+            {
+                continue;
+            }
+            let Some(not_before) = roster_entry
+                .member_id
+                .rsplit('-')
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            let _ = std::fs::remove_file(paths.mls_sqlite());
+            let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
+            let rec_cred = MemberCredential {
+                member_id: roster_entry.member_id.clone(),
+                name: roster_entry.name.clone(),
+            };
+            let (_, rec_keys) = mls::generate_recovery_key_package(
+                &provider,
+                &rec_key,
+                &gid,
+                &rec_cred,
+                not_before,
+            )?;
+            if let Ok((mut group, _sender)) = mls::join_from_welcome(&provider, &welcome_bytes) {
+                if group.epoch().as_u64() != meta.epoch {
+                    continue;
+                }
+                let (_, tip_ep) = epoch_log::sync_and_resolve_archive(
+                    root,
+                    &paths,
+                    &storage_key,
+                    &provider,
+                    &mut group,
+                    &gid,
+                    genesis,
+                )?;
+                matched = Some((
+                    roster_entry.member_id.clone(),
+                    roster_entry.name.clone(),
+                    rec_keys.to_public_vec(),
+                    tip_ep,
+                ));
+                break;
+            }
+        }
+        if matched.is_some() {
+            break;
+        }
+    }
+
+    let Some((rec_mid, rec_name, rec_pk, epoch)) = matched else {
+        let _ = std::fs::remove_file(paths.mls_sqlite());
+        anyhow::bail!("recovery key did not match any active recovery leaf on {}", EPOCH_REF);
+    };
+
+    LocalIdentity {
+        member_id: rec_mid.clone(),
+        name: rec_name.clone(),
+        group_id: config.group_id.clone(),
+        genesis_oid: config.genesis_oid.clone(),
+        public_key: B64.encode(&rec_pk),
+        keychain_account,
+        evicted_at_epoch: None,
+        max_verified_epoch: epoch,
+        last_verified_main_oid: String::new(),
+    }
+    .write(&paths.identity_toml())?;
+    paths.pin_local_group_id(&config.group_id)?;
+
+    let binary = git::resolve_binary()?;
+    git::install_git_config(root, &binary)?;
+    git::install_hooks(root, &binary)?;
+    git::recheckout_content_files(root)?;
+    super::integrity::verify(root)?;
+
+    println!("Recovered mlsgit repository!");
+    println!("  Member ID: {}", rec_mid);
+    println!("  Identity:  {}", rec_name);
+    println!("  Epoch:     {}", epoch);
+    Ok(())
+}
+
+/// Approve a pending member's KeyPackage (and optional personal recovery KeyPackage) atomically on `refs/mlsgit/epoch`.
 pub fn welcome(root: &Path, member_id: &str, expect_fp: Option<&str>) -> anyhow::Result<()> {
     let paths = MlsGitPaths::new(root);
-    let kp_bytes = fetch_pending_kp(root, &paths, member_id)?;
-    let kp_fp = short_fingerprint(&kp_bytes);
+    let (kp_bytes, rec_kp_opt) = fetch_pending_kp(root, &paths, member_id)?;
+    let kp_fp = join_request_fingerprint(&kp_bytes, rec_kp_opt.as_deref());
     if let Some(expected) = expect_fp {
         if !kp_fp.eq_ignore_ascii_case(expected.trim()) {
             anyhow::bail!(
@@ -483,15 +710,34 @@ pub fn welcome(root: &Path, member_id: &str, expect_fp: Option<&str>) -> anyhow:
             member_id
         );
     }
+    if let Some(ref rkp) = rec_kp_opt {
+        let rec_preview = mls::inspect_key_package(rkp)?;
+        if !rec_preview.member_id.starts_with(&format!("rec-{}-", member_id)) {
+            anyhow::bail!(
+                "recovery KeyPackage member_id '{}' is not bound to '{}' (rejecting possible substitution)",
+                rec_preview.member_id,
+                member_id
+            );
+        }
+    }
 
     let mid = member_id.to_string();
     let (new_epoch, _secret, own_pk, _reenc, ()) =
         super::advance_epoch(root, false, |provider, group, keys, paths, _| {
             let (kp, _) = mls::parse_key_package(provider, &kp_bytes)?;
-            let (commit_mls, welcome_mls, new_epoch) = mls::add_member(provider, group, keys, kp)?;
+            let mut kps = vec![kp];
+            if let Some(ref rkp) = rec_kp_opt {
+                let (rec_kp, _) = mls::parse_key_package(provider, rkp)?;
+                kps.push(rec_kp);
+            }
+            let (commit_mls, welcome_mls, new_epoch) = mls::add_members(provider, group, keys, &kps)?;
             let local_kp = paths.pending_kp(&mid);
             if local_kp.exists() {
                 let _ = std::fs::remove_file(&local_kp);
+            }
+            let local_rec_kp = paths.pending_dir().join(format!("{}.rec.kp", mid));
+            if local_rec_kp.exists() {
+                let _ = std::fs::remove_file(&local_rec_kp);
             }
             Ok(EpochMutation {
                 commit_mls,
@@ -520,18 +766,28 @@ pub fn remove(root: &Path, member_id: &str, reencrypt: bool) -> anyhow::Result<(
 
     let (new_epoch, _secret, _pk, reencrypted, target_name) =
         super::advance_epoch(root, reencrypt, |provider, group, keys, _, _| {
-            let target = mls::roster(group)?
-                .into_iter()
+            let roster = mls::roster(group)?;
+            let target = roster
+                .iter()
                 .find(|m| m.member_id == member_id)
                 .ok_or_else(|| anyhow::anyhow!("member '{}' not found in MLS roster", member_id))?;
-            let (commit_mls, new_epoch) = mls::remove_member(provider, group, keys, target.index)?;
+            // Atomically remove BOTH `<member_id>` AND any personal recovery leaf `rec-<member_id>-*`
+            // in the same MLS Commit so a removed member NEVER retains a backdoor recovery leaf!
+            let rec_prefix = format!("rec-{}-", member_id);
+            let mut indices = vec![target.index];
+            for m in &roster {
+                if m.member_id.starts_with(&rec_prefix) && m.index != target.index {
+                    indices.push(m.index);
+                }
+            }
+            let (commit_mls, new_epoch) = mls::remove_members(provider, group, keys, &indices)?;
             Ok(EpochMutation {
                 commit_mls,
                 new_epoch,
                 welcome_mls: None,
                 welcomed_member_id: None,
                 new_public_key: None,
-                extra: target.name,
+                extra: target.name.clone(),
             })
         })?;
 
@@ -590,14 +846,16 @@ pub fn review(root: &Path, json: bool) -> anyhow::Result<()> {
     if paths.pending_dir().exists() {
         for entry in std::fs::read_dir(paths.pending_dir())? {
             let p = entry?.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("kp") {
+            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if fname.ends_with(".kp") && !fname.ends_with(".rec.kp") {
                 let kp = std::fs::read(&p)?;
                 let cred = mls::inspect_key_package(&kp)?;
+                let rec_kp = std::fs::read(paths.pending_dir().join(format!("{}.rec.kp", cred.member_id))).ok();
                 let is_welcomed = active_ids.contains(&cred.member_id);
                 entries.push(ReviewEntry {
                     member_id: cred.member_id,
                     name: cred.name,
-                    fingerprint: short_fingerprint(&kp),
+                    fingerprint: join_request_fingerprint(&kp, rec_kp.as_deref()),
                     status: if is_welcomed { "welcomed" } else { "pending" },
                     source: "local",
                     branch: None,
@@ -616,11 +874,12 @@ pub fn review(root: &Path, json: bool) -> anyhow::Result<()> {
             if let Some(id) = r.strip_prefix("origin/welcome/") {
                 if let Ok(kp) = git::show_rev_blob(root, r, &format!(".mlsgit/pending/{}.kp", id)) {
                     let cred = mls::inspect_key_package(&kp)?;
+                    let rec_kp = git::show_rev_blob(root, r, &format!(".mlsgit/pending/{}.rec.kp", id)).ok();
                     let is_welcomed = active_ids.contains(&cred.member_id);
                     entries.push(ReviewEntry {
                         member_id: cred.member_id,
                         name: cred.name,
-                        fingerprint: short_fingerprint(&kp),
+                        fingerprint: join_request_fingerprint(&kp, rec_kp.as_deref()),
                         status: if is_welcomed { "welcomed" } else { "pending" },
                         source: "remote",
                         branch: Some(format!("welcome/{}", id)),
@@ -711,10 +970,27 @@ pub fn ls(root: &Path, json: bool) -> anyhow::Result<()> {
 
 // --- Helpers ---
 
-fn fetch_pending_kp(root: &Path, paths: &MlsGitPaths, member_id: &str) -> anyhow::Result<Vec<u8>> {
+fn join_request_fingerprint(kp_bytes: &[u8], rec_kp: Option<&[u8]>) -> String {
+    match rec_kp {
+        Some(rkp) => {
+            let mut combined = Vec::with_capacity(kp_bytes.len() + rkp.len());
+            combined.extend_from_slice(kp_bytes);
+            combined.extend_from_slice(rkp);
+            short_fingerprint(&combined)
+        }
+        None => short_fingerprint(kp_bytes),
+    }
+}
+
+fn fetch_pending_kp(
+    root: &Path,
+    paths: &MlsGitPaths,
+    member_id: &str,
+) -> anyhow::Result<(Vec<u8>, Option<Vec<u8>>)> {
     let local = paths.pending_kp(member_id);
     if local.exists() {
-        return Ok(std::fs::read(&local)?);
+        let rec = std::fs::read(paths.pending_dir().join(format!("{}.rec.kp", member_id))).ok();
+        return Ok((std::fs::read(&local)?, rec));
     }
     let branch = format!("welcome/{}", member_id);
     if super::has_origin(root) {
@@ -724,9 +1000,14 @@ fn fetch_pending_kp(root: &Path, paths: &MlsGitPaths, member_id: &str) -> anyhow
         );
     }
     let rel = format!(".mlsgit/pending/{}.kp", member_id);
-    git::show_rev_blob(root, &format!("origin/{}", branch), &rel)
+    let rec_rel = format!(".mlsgit/pending/{}.rec.kp", member_id);
+    let kp = git::show_rev_blob(root, &format!("origin/{}", branch), &rel)
         .or_else(|_| git::show_rev_blob(root, &branch, &rel))
-        .map_err(|_| anyhow::anyhow!("no pending KeyPackage found for '{}'", member_id))
+        .map_err(|_| anyhow::anyhow!("no pending KeyPackage found for '{}'", member_id))?;
+    let rec = git::show_rev_blob(root, &format!("origin/{}", branch), &rec_rel)
+        .or_else(|_| git::show_rev_blob(root, &branch, &rec_rel))
+        .ok();
+    Ok((kp, rec))
 }
 
 fn load_active_member_ids(paths: &MlsGitPaths) -> HashSet<String> {

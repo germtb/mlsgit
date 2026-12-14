@@ -383,3 +383,108 @@ fn everyday_git_edge_cases_stash_spaces_unicode_empty_exec_revert_delimiter() {
     mlsgit_as(&repo, &home, &kc, &["audit", "HEAD"]);
 }
 
+/// 6. Automatic built-in Recovery Key on `init` & `join`:
+///    - Total laptop + Keychain wipe recovers 100% of the repo across multiple subsequent epochs (`update`,
+///      `welcome`, `remove`) using ONLY the 32-byte `mlsgit-rec-...` key printed during `mlsgit init`.
+///    - `mlsgit remove <bob>` atomically revokes BOTH Bob's device leaf AND Bob's `rec-<bob>-*` recovery leaf
+///      so Bob's recovery key CANNOT recover post-removal epochs (zero lingering backdoor!).
+#[test]
+fn automatic_recovery_key_total_laptop_wipe_and_atomic_revocation() {
+    let tmp = TempDir::new().unwrap();
+    let bare = tmp.path().join("remote.git");
+    let kc_a = tmp.path().join("kc-alice");
+    let kc_b = tmp.path().join("kc-bob");
+    let kc_new = tmp.path().join("kc-brand-new-mac");
+    let home_a = tmp.path().join("home-alice");
+    let home_b = tmp.path().join("home-bob");
+    let home_new = tmp.path().join("home-brand-new-mac");
+    let home_bob_new = tmp.path().join("home-bob-after-removal");
+    let kc_bob_new = tmp.path().join("kc-bob-after-removal");
+
+    git_as(tmp.path(), &home_a, &kc_a, &["init", "--bare", "-b", "main", &bare.to_string_lossy()]);
+
+    // Alice initializes repo -> automatic Recovery Key printed with zero extra commands!
+    let alice = tmp.path().join("alice");
+    git_as(tmp.path(), &home_a, &kc_a, &["clone", &bare.to_string_lossy(), "alice"]);
+    git_as(&alice, &home_a, &kc_a, &["config", "user.name", "Alice"]);
+    git_as(&alice, &home_a, &kc_a, &["config", "user.email", "alice@test"]);
+    let init_out = mlsgit_as(&alice, &home_a, &kc_a, &["init", "--name", "alice"]);
+    let alice_rec_key = init_out
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Recovery key:"))
+        .expect("mlsgit init must automatically print Recovery key")
+        .trim()
+        .to_string();
+    assert!(alice_rec_key.starts_with("mlsgit-rec-"));
+
+    std::fs::write(alice.join("v1.txt"), "epoch 1 secret\n").unwrap();
+    git_as(&alice, &home_a, &kc_a, &["add", "-A"]);
+    git_as(&alice, &home_a, &kc_a, &["commit", "-m", "init v1"]);
+    git_as(&alice, &home_a, &kc_a, &["push", "-u", "origin", "main"]);
+
+    // Bob joins -> automatically gets his own personal Recovery Key on Phase 2!
+    let bob = tmp.path().join("bob");
+    git_as(tmp.path(), &home_b, &kc_b, &["clone", &bare.to_string_lossy(), "bob"]);
+    git_as(&bob, &home_b, &kc_b, &["config", "user.name", "Bob"]);
+    git_as(&bob, &home_b, &kc_b, &["config", "user.email", "bob@test"]);
+    let join1_out = mlsgit_as(&bob, &home_b, &kc_b, &["join", "--name", "bob"]);
+    let bob_rec_key = join1_out
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Recovery key:"))
+        .expect("mlsgit join --name must automatically print personal Recovery key")
+        .trim()
+        .to_string();
+    assert!(bob_rec_key.starts_with("mlsgit-rec-"));
+    let bob_id: String = {
+        let g = std::fs::read_dir(home_b.join("groups")).unwrap().next().unwrap().unwrap().path();
+        let raw = std::fs::read_to_string(g.join("identity.toml")).unwrap();
+        raw.lines()
+            .find_map(|l| l.strip_prefix("member_id = \""))
+            .unwrap()
+            .trim_end_matches('"')
+            .to_string()
+    };
+    git_as(&bob, &home_b, &kc_b, &["push", "-u", "origin", &format!("welcome/{bob_id}")]);
+    mlsgit_as(&alice, &home_a, &kc_a, &["welcome", &bob_id]);
+    mlsgit_as(&bob, &home_b, &kc_b, &["join"]);
+
+    // Alice rotates keys (`mlsgit update`), removes Bob (atomically revoking Bob + Bob's recovery leaf!),
+    // and commits post-removal secret `v2.txt`!
+    mlsgit_as(&alice, &home_a, &kc_a, &["update"]);
+    mlsgit_as(&alice, &home_a, &kc_a, &["remove", &bob_id]);
+    std::fs::write(alice.join("v2.txt"), "post-removal secret\n").unwrap();
+    git_as(&alice, &home_a, &kc_a, &["add", "v2.txt"]);
+    git_as(&alice, &home_a, &kc_a, &["commit", "-m", "post removal v2"]);
+    git_as(&alice, &home_a, &kc_a, &["push", "origin", "main"]);
+
+    // 1. TOTAL LAPTOP + KEYCHAIN WIPE: brand-new machine with empty HOME & empty Keychain recovers 100%!
+    let alice_new = tmp.path().join("alice-brand-new");
+    git_as(tmp.path(), &home_new, &kc_new, &["clone", &bare.to_string_lossy(), "alice-brand-new"]);
+    git_as(&alice_new, &home_new, &kc_new, &["config", "user.name", "Alice New"]);
+    git_as(&alice_new, &home_new, &kc_new, &["config", "user.email", "alice@test"]);
+    mlsgit_as(&alice_new, &home_new, &kc_new, &["recover", "--key", &alice_rec_key]);
+    assert_eq!(std::fs::read_to_string(alice_new.join("v1.txt")).unwrap(), "epoch 1 secret\n");
+    assert_eq!(std::fs::read_to_string(alice_new.join("v2.txt")).unwrap(), "post-removal secret\n");
+
+    // Recovered machine can immediately author new commits & push!
+    std::fs::write(alice_new.join("v3.txt"), "written after disaster recovery\n").unwrap();
+    git_as(&alice_new, &home_new, &kc_new, &["add", "v3.txt"]);
+    git_as(&alice_new, &home_new, &kc_new, &["commit", "-m", "post recovery v3"]);
+    git_as(&alice_new, &home_new, &kc_new, &["push", "origin", "main"]);
+
+    // 2. ZERO BACKDOOR REVOCATION: removed Bob's recovery key MUST NOT recover post-removal epochs!
+    let bob_evil = tmp.path().join("bob-evil");
+    git_as(tmp.path(), &home_bob_new, &kc_bob_new, &["clone", &bare.to_string_lossy(), "bob-evil"]);
+    let bob_rec = run_as(
+        &bob_evil,
+        &home_bob_new,
+        &kc_bob_new,
+        MLSGIT_BIN,
+        &["recover", "--key", &bob_rec_key],
+    );
+    assert!(
+        !bob_rec.status.success(),
+        "removed member Bob's recovery key MUST be revoked atomically by `mlsgit remove`!"
+    );
+}
+

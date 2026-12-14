@@ -279,3 +279,37 @@ pub fn verify_outgoing_epochs_decision(
     }
     Ok(())
 }
+
+/// Pure, Lean-verified Decryption Monotonicity merger: combines commitment-verified epochs already
+/// known in the local append-only journal (`known_before`) with newly unwrapped epochs (`newly_unwrapped`)
+/// from `prev_key.enc` + live MLS state.
+///
+/// Formally proven in Lean 4 (`decryption_monotonicity`):
+///   - `∀ e < known_before.len(), known_before[e] = true → out[e] = true`
+///   - `∀ e < newly_unwrapped.len(), newly_unwrapped[e] = true → out[e] = true`
+/// Guaranteeing NO epoch sync, update, crash, or poisoned `prev_key.enc` can ever shrink an honest
+/// member's historical decryption capability (`S_before ⊆ S_after`).
+pub fn merge_decryptable_epochs(known_before: &[bool], newly_unwrapped: &[bool]) -> Vec<bool> {
+    let n = if known_before.len() >= newly_unwrapped.len() {
+        known_before.len()
+    } else {
+        newly_unwrapped.len()
+    };
+    let mut out = Vec::with_capacity(n);
+    let mut i: usize = 0;
+    while i < n {
+        let a = if i < known_before.len() {
+            known_before[i]
+        } else {
+            false
+        };
+        let b = if i < newly_unwrapped.len() {
+            newly_unwrapped[i]
+        } else {
+            false
+        };
+        out.push(a || b);
+        i += 1;
+    }
+    out
+}
