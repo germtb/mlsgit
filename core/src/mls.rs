@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -96,8 +97,8 @@ pub struct SqliteProvider {
     storage: SqliteStorageProvider<PlainJsonCodec, Rc<Connection>>,
     db_path: PathBuf,
     storage_key: StorageKey,
-    initial_changes: u64,
-    existed_on_open: bool,
+    flushed_changes: Cell<u64>,
+    existed_on_open: Cell<bool>,
 }
 
 impl SqliteProvider {
@@ -134,8 +135,8 @@ impl SqliteProvider {
             storage,
             db_path: db_path.to_path_buf(),
             storage_key: Zeroizing::new(**storage_key),
-            initial_changes,
-            existed_on_open,
+            flushed_changes: Cell::new(initial_changes),
+            existed_on_open: Cell::new(existed_on_open),
         };
         if !existed_on_open {
             provider.flush()?;
@@ -144,16 +145,20 @@ impl SqliteProvider {
     }
 
     /// Atomically encrypt and persist the entire SQLite database to disk (`temp + sync_all + rename`).
+    /// Updates `flushed_changes` on success so `Drop` never rewrites an already-flushed DB outside `sync.lock`.
     pub fn flush(&self) -> anyhow::Result<()> {
         let data = self.conn.serialize(MAIN_DB)?;
         let enc = encrypt_sqlite_blob(&self.storage_key, &data)?;
-        crate::paths::write_file_0600(&self.db_path, &enc)
+        crate::paths::write_file_0600(&self.db_path, &enc)?;
+        self.flushed_changes.set(self.conn.total_changes());
+        self.existed_on_open.set(true);
+        Ok(())
     }
 }
 
 impl Drop for SqliteProvider {
     fn drop(&mut self) {
-        if !self.existed_on_open || self.conn.total_changes() > self.initial_changes {
+        if !self.existed_on_open.get() || self.conn.total_changes() > self.flushed_changes.get() {
             let _ = self.flush();
         }
     }

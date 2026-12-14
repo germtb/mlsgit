@@ -83,14 +83,27 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
     .write(&paths.identity_toml())?;
     paths.pin_local_group_id(&config.group_id)?;
 
-    std::fs::write(
-        paths.root_gitattributes(),
-        "* -text filter=mlsgit diff=mlsgit merge=mlsgit\n\
-         .gitattributes -filter !diff !merge\n\
-         .gitignore -filter !diff !merge\n\
-         **/.gitattributes -filter !diff !merge\n\
-         **/.gitignore -filter !diff !merge\n",
-    )?;
+    // Preserve any existing user `.gitattributes` rules instead of truncating the file.
+    {
+        let existing = std::fs::read_to_string(paths.root_gitattributes()).unwrap_or_default();
+        let mut out = existing;
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        for rule in [
+            "* -text filter=mlsgit diff=mlsgit merge=mlsgit",
+            ".gitattributes -filter !diff !merge",
+            ".gitignore -filter !diff !merge",
+            "**/.gitattributes -filter !diff !merge",
+            "**/.gitignore -filter !diff !merge",
+        ] {
+            if !out.lines().any(|l| l.trim() == rule) {
+                out.push_str(rule);
+                out.push('\n');
+            }
+        }
+        std::fs::write(paths.root_gitattributes(), out)?;
+    }
     std::fs::write(paths.mlsgit_gitattributes(), "* -filter !diff !merge\n")?;
     std::fs::write(
         paths.mlsgit_dir().join("README.md"),
@@ -252,6 +265,16 @@ fn join_phase2(
     mut identity: LocalIdentity,
     expect_member_fp: Option<&str>,
 ) -> anyhow::Result<()> {
+    // Guard against silently discarding uncommitted edits during final `recheckout_content_files`.
+    if !git::git_run(root, &["status", "--porcelain", "--untracked-files=no"])
+        .unwrap_or_default()
+        .trim()
+        .is_empty()
+    {
+        anyhow::bail!(
+            "working tree has uncommitted changes; commit or stash them before completing `mlsgit join`"
+        );
+    }
     let member_id = identity.member_id.clone();
     let welcome_branch = format!("welcome/{}", member_id);
 
