@@ -602,9 +602,9 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
     // Verify `--json` on status, ls, verify.
     let st: serde_json::Value = serde_json::from_str(&mlsgit(&bob, &["status", "--json"])).unwrap();
     assert_eq!(st["status"], "active");
-    assert_eq!(st["members"], 4); // alice + recovery:alice + bob + recovery:bob
+    assert_eq!(st["members"], 2);
     let ls: serde_json::Value = serde_json::from_str(&mlsgit(&bob, &["ls", "--json"])).unwrap();
-    assert_eq!(ls["members"].as_array().unwrap().len(), 4);
+    assert_eq!(ls["members"].as_array().unwrap().len(), 2);
     let vr: serde_json::Value = serde_json::from_str(&mlsgit(&bob, &["verify", "--json"])).unwrap();
     assert_eq!(vr["ok"], true);
 

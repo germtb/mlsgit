@@ -517,10 +517,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
     mlsgit(&bob, &["join", "--name", "bob"]);
     let bob_id = read_member_id(&bob);
     let bob_kp_bytes = std::fs::read(bob.join(format!(".mlsgit/pending/{bob_id}.kp"))).unwrap();
-    let bob_rec_kp_bytes = std::fs::read(bob.join(format!(".mlsgit/pending/{bob_id}.rec.kp"))).unwrap();
-    let mut bob_combined = bob_kp_bytes.clone();
-    bob_combined.extend_from_slice(&bob_rec_kp_bytes);
-    let bob_kp_fp = mlsgit_core::crypto::short_fingerprint(&bob_combined);
+    let bob_kp_fp = mlsgit_core::crypto::short_fingerprint(&bob_kp_bytes);
     git(&bob, &["push", "-u", "origin", &format!("welcome/{bob_id}")]);
 
     // --- Break 1.3: review -> welcome TOCTOU KeyPackage substitution blocked by `--expect-fp` ---
@@ -726,7 +723,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
         &mlsgit_core::crypto::seal_payload_v2(
             mlsgit_core::config::PROTOCOL_VERSION,
             &bob_gid,
-            2,
+            1,
             &bob_id,
             &[c2_sha.clone()],
             1,
@@ -738,7 +735,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
     let armor = mlsgit_core::crypto::CommitSeal {
         v: mlsgit_core::config::PROTOCOL_VERSION,
         group_id: bob_id_rec.group_id.clone(),
-        epoch: 2,
+        epoch: 1,
         author_id: bob_id.clone(),
         parents: vec![c2_sha.clone()],
         file_count: 1,
@@ -874,7 +871,7 @@ fn attack_poisoned_prev_key_preserves_live_and_existing_member_history() {
     let (cm2, new_ep2, new_pk2) =
         mlsgit_core::mls::self_update_with_new_signer(&bob_p, &mut bob_g, &bob_keys, &bob_cred).unwrap();
     let bob_keys2 = mlsgit_core::mls::load_signing_keys(&bob_p, &new_pk2).unwrap();
-    assert_eq!(new_ep2, 3);
+    assert_eq!(new_ep2, 2);
     let new_sec2 = mlsgit_core::mls::export_epoch_secret(&bob_p, &bob_g).unwrap();
     let new_auth2 = mlsgit_core::mls::tree_hash(&bob_g);
     let roster2: Vec<_> = mlsgit_core::mls::roster(&bob_g)
@@ -917,8 +914,8 @@ fn attack_poisoned_prev_key_preserves_live_and_existing_member_history() {
     git(&alice, &["fetch", "origin"]);
     mlsgit(&alice, &["remove", &bob_id]);
     let st: serde_json::Value = serde_json::from_str(&mlsgit(&alice, &["status", "--json"])).unwrap();
-    assert_eq!(st["epoch"], 4);
-    assert_eq!(st["members"], 2); // alice + recovery:alice (bob + recovery:bob atomically removed!)
+    assert_eq!(st["epoch"], 3);
+    assert_eq!(st["members"], 1);
     git(&alice, &["pull", "--ff-only"]);
     assert_eq!(std::fs::read_to_string(alice.join("ep0.txt")).unwrap(), "epoch 0 history\n");
     assert_eq!(std::fs::read_to_string(alice.join("ep1.txt")).unwrap(), "epoch 1 history\n");

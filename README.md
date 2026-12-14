@@ -2,7 +2,7 @@
 
 End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://eprint.iacr.org/2025/1208)) with **post-quantum hybrid RFC 9420 MLS** (`openmls` + `libcrux-ml-kem`, X-Wing `ML-KEM-768 + X25519`).
 
-- **Layer 1 — Hybrid MLS (`refs/mlsgit/epoch`):** Standard unmodified OpenMLS (`0x004D`: X-Wing `ML-KEM-768 + X25519` for post-quantum confidentiality + classical Ed25519 for authenticity, ChaCha20-Poly1305, SHA-256) using Git itself as the Delivery Service (zero external servers). Local state stays in whole-file AES-256-GCM-SIV encrypted SQLite (`MLSE3`) + append-only `epoch_secrets.enc` keyed by OS Keychain or `~/.mlsgit/agent.sock`, with an automatic deterministic X-Wing offline Recovery Key printed on `init`/`join` (atomically revoked on `mlsgit remove`; device PCS via `mlsgit update` does not heal a leaked Recovery Key — revoke it explicitly with `mlsgit remove rec-...`).
+- **Layer 1 — Hybrid MLS (`refs/mlsgit/epoch`):** Standard unmodified OpenMLS (`0x004D`: X-Wing `ML-KEM-768 + X25519` for post-quantum confidentiality + classical Ed25519 for authenticity, ChaCha20-Poly1305, SHA-256) using Git itself as the Delivery Service (zero external servers). Local state stays in whole-file AES-256-GCM-SIV encrypted SQLite (`MLSE3`) + append-only `epoch_secrets.enc` keyed by OS Keychain or `~/.mlsgit/agent.sock`.
 - **Layer 2 — Backward key ladder (`prev_key.enc`):** Wraps `epoch_secret[E-1]` under `epoch_secret[E]` with signed `secret_commitment` and branch `checkpoints`, plus dual-key PCS (`mlsgit update` rotates both HPKE and Ed25519).
 - **Layer 3 — Padded `SGitChar` data plane (`mlsgit-tcb`, Lean 4 verified):** Every tracked content file is encrypted as `>= 256B` power-of-two bucket-padded, SHA-256 hash-chained **AES-256-GCM-SIV** (nonce-misuse resistant) deltas, sealed by a domain-separated SHA-256 `MerkleDAG` (including file modes) and Ed25519 `CommitSeal` v2.
 - **Layer 4 — Stateless payload crypto (`mlsgit box` / `unbox`):** One stateless encrypt/decrypt primitive (`>= 256B` bucket-padded, sender-separated AEAD + Ed25519) using Layer 2's keys. Zero custom collab refs, zero logs, zero DB.
@@ -80,17 +80,16 @@ echo "LGTM" | mlsgit box --context pr-comment-v1 | mlsgit unbox --context pr-com
 
 | Command | Description |
 |---|---|
-| `mlsgit init --name <name>` | Initialize mlsgit (encrypted OpenMLS store in `~/.mlsgit/`, `refs/mlsgit/epoch` genesis + automatic Recovery Key, `$GIT_DIR/info/attributes` + hooks) |
-| `mlsgit join --name <name>` | Publish device + recovery KeyPackages on `welcome/<member-id>` (phase 1) |
+| `mlsgit init --name <name>` | Initialize mlsgit (encrypted OpenMLS store in `~/.mlsgit/`, `refs/mlsgit/epoch` genesis + pinned `genesis_oid`, `$GIT_DIR/info/attributes` + hooks) |
+| `mlsgit join --name <name>` | Publish KeyPackage on `welcome/<member-id>` (phase 1) |
 | `mlsgit join [--expect-member-fp <fp>]` | Complete join from `refs/mlsgit/epoch` (phase 2), or re-attach a fresh clone on the same machine |
-| `mlsgit join --recovery-key <mlsgit-rec-...>` | Disaster recovery on a brand-new machine from the 32-byte offline Recovery Key printed at `init`/`join` |
 | `mlsgit status [--json]` | Show local membership, epoch, keychain status, and next steps |
 | `mlsgit box [--context <domain>] [--prev <hash>]` | Pad (`>=256B`), encrypt, and Ed25519-sign stdin bytes into an authenticated envelope |
 | `mlsgit unbox [--context <domain>] [--allow-removed] [--json]` | Verify sender against MLS roster and decrypt a stateless Layer-4 `box` envelope |
 | `mlsgit review [--json]` | List pending and welcomed join requests with KeyPackage fingerprints |
 | `mlsgit welcome <member-id> [--expect-fp <fp>]` | Approve pending KeyPackage and publish Commit + atomic Welcome on `refs/mlsgit/epoch` |
-| `mlsgit remove <member-id>` | Atomically remove member + recovery leaf, sign branch `checkpoints`, and advance epoch |
-| `mlsgit update` | Rotate own MLS HPKE leaf key and Ed25519 signing keypair (device PCS) |
+| `mlsgit remove <member-id>` | Remove member, sign branch `checkpoints`, and advance epoch |
+| `mlsgit update` | Rotate own MLS HPKE leaf key and Ed25519 signing keypair (full PCS) |
 | `mlsgit ls [--json]` | List active members from the OpenMLS roster |
 | `mlsgit sync` | Fetch, verify fast-forward `refs/mlsgit/epoch` chain + `origin/<main>`, pull, verify, decrypt |
 | `mlsgit log [git-log-args...]` | Display commit history with encrypted commit messages decrypted & seal-checked |
@@ -102,7 +101,7 @@ echo "LGTM" | mlsgit box --context pr-comment-v1 | mlsgit unbox --context pr-com
 ## Verification
 
 ```bash
-make test     # 47 Rust unit, proptest, 4 Stateright BFS models (Model 4 runs real policy.rs + tcb::protocol; Models 1-3 are abstract state machines), E2E & adversarial tests
+make test     # 46 Rust unit, proptest, 4 Stateright BFS models (Model 4 runs real policy.rs + tcb::protocol; Models 1-3 are abstract state machines), real-binary chaos fuzzer, E2E & adversarial tests
 make tamarin  # 9/9 untrusted-host 3-epoch symbolic control-plane theorems (formal/mlsgit.spthy, zero warnings)
 make lean     # hax -> Lean 4 extraction + zero-sorry proofs on 20 extracted pure Rust functions in mlsgit-tcb (does not cover core/ Git I/O glue)
 ```

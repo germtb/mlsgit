@@ -157,10 +157,3 @@ pub fn derive_box_key(
     hk.expand(&info, &mut key).expect("HKDF 32B expand");
     key
 }
-
-/// Derive an Ed25519 public key deterministically from a 32-byte seed.
-pub fn ed25519_public_from_seed(seed: &[u8; 32]) -> [u8; 32] {
-    ed25519_dalek::SigningKey::from_bytes(seed)
-        .verifying_key()
-        .to_bytes()
-}

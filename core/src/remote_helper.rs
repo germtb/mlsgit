@@ -329,11 +329,64 @@ fn handle_list(root: &Path, real_url: &str, for_push: bool, writer: &mut impl Wr
         }
     }
 
+    // Batch-fetch any not-yet-local non-protected side refs (`refs/heads/*` except `main`/`master`,
+    // `refs/tags/*`, etc.) into temporary staging refs so we can verify & omit unverified side refs
+    // BEFORE advertising them to Git (blocks unsigned side branches / annotated tags from DoS-ing
+    // `git pull`, `mlsgit update`, or `mlsgit remove <attacker>`, while NEVER exposing unverified refs!).
+    let mut unverified_side_refs = std::collections::HashSet::new();
+    if active_member {
+        let mut unknown_sides: Vec<(String, String, String)> = Vec::new();
+        for (symref, oid, name) in &parsed_rows {
+            if symref.is_some()
+                || name == "HEAD"
+                || name == EPOCH_REF
+                || crate::policy::is_protected_branch_ref(name)
+                || git::git_run(root, &["cat-file", "-e", oid]).is_ok()
+            {
+                continue;
+            }
+            let stg = format!("{}side-{}", STAGING_PREFIX, unknown_sides.len());
+            unknown_sides.push((oid.clone(), name.clone(), stg));
+        }
+        if !unknown_sides.is_empty() {
+            let _guard = StagingGuard(root.to_path_buf());
+            let mut fargs: Vec<String> = vec![
+                "fetch".into(),
+                "--no-write-fetch-head".into(),
+                "--no-tags".into(),
+                "--no-recurse-submodules".into(),
+                "--quiet".into(),
+                real_url.into(),
+            ];
+            for (_, name, stg) in &unknown_sides {
+                fargs.push(format!("+{}:{}", name, stg));
+            }
+            let frefs: Vec<&str> = fargs.iter().map(String::as_str).collect();
+            if git::git_run(root, &frefs).is_ok() {
+                for (adv_oid, name, stg) in &unknown_sides {
+                    let fetched = epoch_log::resolve_ref(root, stg).unwrap_or_default();
+                    let ok = fetched == *adv_oid
+                        && verify_advertised_branch_tip(root, name, stg, &fetched).is_ok();
+                    if !ok {
+                        eprintln!(
+                            "mlsgit warning: ignoring unverified remote ref '{}' (will not update local tracking ref)",
+                            name
+                        );
+                        unverified_side_refs.insert(name.clone());
+                    }
+                }
+            }
+        }
+    }
+
     let mut lines_to_emit = Vec::new();
     for (symref, oid, name) in parsed_rows {
         if let Some(target) = symref {
             lines_to_emit.push(format!("@{} {}", target, name));
         } else {
+            if unverified_side_refs.contains(&name) {
+                continue;
+            }
             // CRITICAL: when Git already has `oid` in local `.git/objects` (e.g. rollback to an old
             // commit OR hostile promotion of an already-fetched rejected PR branch onto `main`!),
             // Git skips sending `fetch` and fast-forwards locally. Verify any already-local advertised

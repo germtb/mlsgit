@@ -1,20 +1,16 @@
-use std::cell::Cell;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use hkdf::Hkdf;
 use openmls::prelude::tls_codec::{Deserialize, Serialize as TlsSerialize};
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_libcrux_crypto::CryptoProvider as LibcruxCrypto;
 use openmls_sqlite_storage::{Codec, Connection, SqliteStorageProvider};
-use openmls_traits::random::OpenMlsRand;
 use openmls_traits::signatures::Signer;
 use openmls_traits::OpenMlsProvider;
 use rusqlite::MAIN_DB;
 use serde::{de::DeserializeOwned, Deserialize as SerdeDeserialize, Serialize};
-use sha2::Sha256;
 use zeroize::Zeroizing;
 
 use crate::keychain::StorageKey;
@@ -329,25 +325,19 @@ pub fn inspect_key_package(kp_bytes: &[u8]) -> anyhow::Result<MemberCredential> 
     MemberCredential::from_credential(kp.leaf_node().credential())
 }
 
-/// Add one or more members atomically (rejects duplicate member_ids). Returns (commit_tls_bytes, welcome_tls_bytes, new_epoch).
-pub fn add_members(
+/// Add a member to the group (rejects duplicate member_ids). Returns (commit_tls_bytes, welcome_tls_bytes, new_epoch).
+pub fn add_member(
     provider: &SqliteProvider,
     group: &mut MlsGroup,
     keys: &SignatureKeyPair,
-    kps: &[KeyPackage],
+    kp: KeyPackage,
 ) -> anyhow::Result<(Vec<u8>, Vec<u8>, u64)> {
-    let existing = roster(group)?;
-    let mut seen = std::collections::HashSet::new();
-    for kp in kps {
-        let new_cred = MemberCredential::from_credential(kp.leaf_node().credential())?;
-        if existing.iter().any(|m| m.member_id == new_cred.member_id)
-            || !seen.insert(new_cred.member_id.clone())
-        {
-            anyhow::bail!("member_id '{}' is already present in the MLS roster", new_cred.member_id);
-        }
+    let new_cred = MemberCredential::from_credential(kp.leaf_node().credential())?;
+    if roster(group)?.iter().any(|m| m.member_id == new_cred.member_id) {
+        anyhow::bail!("member_id '{}' is already present in the MLS roster", new_cred.member_id);
     }
     let (commit_out, welcome_out, _group_info) = group
-        .add_members(provider, keys, kps)
+        .add_members(provider, keys, &[kp])
         .map_err(|e| anyhow::anyhow!("MLS add_members failed: {}", e))?;
     group
         .merge_pending_commit(provider)
@@ -362,172 +352,15 @@ pub fn add_members(
     Ok((commit_bytes, welcome_bytes, group.epoch().as_u64()))
 }
 
-/// Add a single member to the group (rejects duplicate member_ids).
-pub fn add_member(
+/// Remove a member by leaf index. Returns (commit_tls_bytes, new_epoch).
+pub fn remove_member(
     provider: &SqliteProvider,
     group: &mut MlsGroup,
     keys: &SignatureKeyPair,
-    kp: KeyPackage,
-) -> anyhow::Result<(Vec<u8>, Vec<u8>, u64)> {
-    add_members(provider, group, keys, &[kp])
-}
-
-/// Deterministic HKDF-SHA256 DRBG implementing `OpenMlsRand` for offline Recovery Leaf derivation.
-/// Feeds standard unmodified OpenMLS + HACL*/F* `libcrux` X-Wing `KeyPackage` generation so a
-/// single 32-byte recovery key regenerates the exact bit-for-bit `KeyPackage` and private keys
-/// years later on a brand-new machine.
-struct DeterministicRand {
-    ikm: Zeroizing<Vec<u8>>,
-    counter: Cell<u64>,
-}
-
-impl DeterministicRand {
-    fn new(recovery_key: &[u8; 32], group_id: &[u8], member_id: &str) -> Self {
-        let mut ikm = Vec::with_capacity(32 + group_id.len() + member_id.len());
-        ikm.extend_from_slice(recovery_key);
-        ikm.extend_from_slice(group_id);
-        ikm.extend_from_slice(member_id.as_bytes());
-        Self {
-            ikm: Zeroizing::new(ikm),
-            counter: Cell::new(0),
-        }
-    }
-}
-
-#[derive(Debug)]
-struct DeterministicRandError;
-
-impl std::fmt::Display for DeterministicRandError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("deterministic RNG error")
-    }
-}
-
-impl std::error::Error for DeterministicRandError {}
-
-impl OpenMlsRand for DeterministicRand {
-    type Error = DeterministicRandError;
-
-    fn random_array<const N: usize>(&self) -> Result<[u8; N], Self::Error> {
-        let v = self.random_vec(N)?;
-        let mut out = [0u8; N];
-        out.copy_from_slice(&v);
-        Ok(out)
-    }
-
-    fn random_vec(&self, len: usize) -> Result<Vec<u8>, Self::Error> {
-        let hk = Hkdf::<Sha256>::new(Some(b"mlsgit-recovery-drbg-v1"), &self.ikm);
-        let mut out = Vec::with_capacity(len);
-        while out.len() < len {
-            let c = self.counter.get();
-            self.counter.set(c + 1);
-            let mut block = [0u8; 32];
-            hk.expand(&c.to_be_bytes(), &mut block)
-                .map_err(|_| DeterministicRandError)?;
-            let take = (len - out.len()).min(32);
-            out.extend_from_slice(&block[..take]);
-        }
-        Ok(out)
-    }
-}
-
-struct SeededProvider<'a> {
-    inner: &'a SqliteProvider,
-    rand: DeterministicRand,
-}
-
-impl<'a> OpenMlsProvider for SeededProvider<'a> {
-    type CryptoProvider = LibcruxCrypto;
-    type RandProvider = DeterministicRand;
-    type StorageProvider = SqliteStorageProvider<PlainJsonCodec, Rc<Connection>>;
-
-    fn storage(&self) -> &Self::StorageProvider {
-        self.inner.storage()
-    }
-
-    fn crypto(&self) -> &Self::CryptoProvider {
-        self.inner.crypto()
-    }
-
-    fn rand(&self) -> &Self::RandProvider {
-        &self.rand
-    }
-}
-
-/// Format a 32-byte recovery key as `mlsgit-rec-<64 lowercase hex>`.
-pub fn format_recovery_key(key: &[u8; 32]) -> String {
-    let mut s = String::with_capacity(11 + 64);
-    s.push_str("mlsgit-rec-");
-    for b in key {
-        use std::fmt::Write;
-        let _ = write!(&mut s, "{:02x}", b);
-    }
-    s
-}
-
-/// Parse a `mlsgit-rec-<64 hex>` (or raw 64-hex) recovery key into 32 zeroizing bytes.
-pub fn parse_recovery_key(raw: &str) -> anyhow::Result<Zeroizing<[u8; 32]>> {
-    let hex = raw.trim().strip_prefix("mlsgit-rec-").unwrap_or(raw.trim());
-    let arr = crate::aead::parse_hex_32(hex.as_bytes())
-        .map_err(|_| anyhow::anyhow!("invalid recovery key (expected mlsgit-rec-<64 hex chars>)"))?;
-    Ok(Zeroizing::new(arr))
-}
-
-/// Deterministically derive the recovery leaf's Ed25519 signing keypair + X-Wing `KeyPackage`
-/// from `(recovery_key, group_id, cred)` with non-expiring `Lifetime::init(0, u64::MAX)`,
-/// storing the private bundle in `provider`.
-pub fn generate_recovery_key_package(
-    provider: &SqliteProvider,
-    recovery_key: &[u8; 32],
-    group_id: &[u8],
-    cred: &MemberCredential,
-) -> anyhow::Result<(Vec<u8>, SignatureKeyPair)> {
-    let hk = Hkdf::<Sha256>::new(Some(b"mlsgit-recovery-ed25519-v1"), recovery_key);
-    let mut info = Vec::with_capacity(group_id.len() + cred.member_id.len());
-    info.extend_from_slice(group_id);
-    info.extend_from_slice(cred.member_id.as_bytes());
-    let mut sk_seed = Zeroizing::new([0u8; 32]);
-    hk.expand(&info, &mut sk_seed[..])
-        .map_err(|_| anyhow::anyhow!("HKDF expand failed for recovery signing key"))?;
-    let pk = crate::aead::ed25519_public_from_seed(&sk_seed);
-    let keys = SignatureKeyPair::from_raw(
-        CIPHERSUITE.signature_algorithm(),
-        sk_seed.to_vec(),
-        pk.to_vec(),
-    );
-    keys.store(provider.storage())
-        .map_err(|e| anyhow::anyhow!("failed to store recovery signing keys: {}", e))?;
-
-    let seeded = SeededProvider {
-        inner: provider,
-        rand: DeterministicRand::new(recovery_key, group_id, &cred.member_id),
-    };
-    let cwk = CredentialWithKey {
-        credential: cred.to_basic_credential()?.into(),
-        signature_key: keys.to_public_vec().into(),
-    };
-    // Non-expiring lifetime so neither new joins nor multi-year commit replay ever hit wall-clock expiry!
-    let lifetime = Lifetime::init(0, u64::MAX);
-    let bundle = KeyPackage::builder()
-        .key_package_lifetime(lifetime)
-        .build(CIPHERSUITE, &seeded, &keys, cwk)
-        .map_err(|e| anyhow::anyhow!("failed to build deterministic recovery KeyPackage: {}", e))?;
-    let kp_bytes = bundle
-        .key_package()
-        .tls_serialize_detached()
-        .map_err(|e| anyhow::anyhow!("failed to serialize recovery KeyPackage: {}", e))?;
-    Ok((kp_bytes, keys))
-}
-
-/// Remove one or more members atomically by leaf indices. Returns (commit_tls_bytes, new_epoch).
-pub fn remove_members(
-    provider: &SqliteProvider,
-    group: &mut MlsGroup,
-    keys: &SignatureKeyPair,
-    indices: &[LeafNodeIndex],
+    index: LeafNodeIndex,
 ) -> anyhow::Result<(Vec<u8>, u64)> {
     let (commit_out, _welcome, _group_info) = group
-        .remove_members(provider, keys, indices)
+        .remove_members(provider, keys, &[index])
         .map_err(|e| anyhow::anyhow!("MLS remove_members failed: {}", e))?;
     group
         .merge_pending_commit(provider)
@@ -536,16 +369,6 @@ pub fn remove_members(
         .to_bytes()
         .map_err(|e| anyhow::anyhow!("failed to serialize Commit: {}", e))?;
     Ok((commit_bytes, group.epoch().as_u64()))
-}
-
-/// Remove a member by leaf index. Returns (commit_tls_bytes, new_epoch).
-pub fn remove_member(
-    provider: &SqliteProvider,
-    group: &mut MlsGroup,
-    keys: &SignatureKeyPair,
-    index: LeafNodeIndex,
-) -> anyhow::Result<(Vec<u8>, u64)> {
-    remove_members(provider, group, keys, &[index])
 }
 
 /// Rotate BOTH the caller's HPKE leaf encryption key AND Ed25519 signing keypair (full PCS).
@@ -898,55 +721,5 @@ mod tests {
         assert_eq!(process_commit(&cp, &mut cg, &c4).unwrap(), 4);
         assert_eq!(alice_secret, export_epoch_secret(&cp, &cg).unwrap());
         assert_eq!(roster(&cg).unwrap().len(), 2);
-    }
-
-    #[test]
-    fn deterministic_recovery_key_package_recovers_across_epochs() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let gid = [0x99u8; 16];
-        let alice_db = tmp.path().join("alice.sqlite");
-        let scratch_db = tmp.path().join("scratch.sqlite");
-        let recovered_db = tmp.path().join("recovered.sqlite");
-        let ak_store = Zeroizing::new([0x11u8; 32]);
-        let rec_key = [0xabu8; 32];
-        let rec_key_str = format_recovery_key(&rec_key);
-        assert_eq!(*parse_recovery_key(&rec_key_str).unwrap(), rec_key);
-
-        let alice_cred = MemberCredential { member_id: "m-alice".into(), name: "alice".into() };
-        let rec_cred = MemberCredential {
-            member_id: "rec-m-alice".into(),
-            name: "recovery:alice".into(),
-        };
-
-        // Laptop #1 generates recovery KP (non-expiring Lifetime 0..u64::MAX), welcomes it at epoch 1,
-        // then advances to epoch 2.
-        let (kp1, _) = {
-            let sp = SqliteProvider::open(&scratch_db, &ak_store).unwrap();
-            generate_recovery_key_package(&sp, &rec_key, &gid, &rec_cred).unwrap()
-        };
-        let (welcome1, commit2, secret_ep2) = {
-            let ap = SqliteProvider::open(&alice_db, &ak_store).unwrap();
-            let ak = generate_signing_keys(&ap).unwrap();
-            let mut ag = create_group(&ap, &ak, &gid, &alice_cred).unwrap();
-            let (kp, _) = parse_key_package(&ap, &kp1).unwrap();
-            assert_eq!(kp.life_time().not_before(), 0);
-            assert_eq!(kp.life_time().not_after(), u64::MAX);
-            let (_, w1, e1) = add_member(&ap, &mut ag, &ak, kp).unwrap();
-            assert_eq!(e1, 1);
-            let (c2, e2, _) = self_update_with_new_signer(&ap, &mut ag, &ak, &alice_cred).unwrap();
-            assert_eq!(e2, 2);
-            (w1, c2, export_epoch_secret(&ap, &ag).unwrap())
-        };
-
-        // Brand-new Laptop #2 has ZERO local DB — ONLY the 32-byte recovery key!
-        // Re-derives bit-for-bit identical X-Wing KP, decrypts welcome1, and replays commit2 -> epoch 2!
-        let rp = SqliteProvider::open(&recovered_db, &Zeroizing::new([0x77u8; 32])).unwrap();
-        let (kp2, _) = generate_recovery_key_package(&rp, &rec_key, &gid, &rec_cred).unwrap();
-        assert_eq!(kp1, kp2, "deterministic X-Wing KeyPackage must be bit-for-bit identical!");
-        let (mut rg, sender) = join_from_welcome(&rp, &welcome1).unwrap();
-        assert_eq!(sender.member_id, "m-alice");
-        assert_eq!(rg.epoch().as_u64(), 1);
-        assert_eq!(process_commit(&rp, &mut rg, &commit2).unwrap(), 2);
-        assert_eq!(export_epoch_secret(&rp, &rg).unwrap(), secret_ep2);
     }
 }

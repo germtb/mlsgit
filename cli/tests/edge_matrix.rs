@@ -147,17 +147,17 @@ fn feature_branch_behind_main_autosync_box_unbox_status_and_no_false_rollback() 
     assert!(unbox_ep1.status.success());
     assert_eq!(unbox_ep1.stdout, b"ep1 note");
 
-    // 3. `status --json` reports accurate repo_epoch == 4 (not stale disk epoch 2).
+    // 3. `status --json` reports accurate repo_epoch == 3 (not stale disk epoch 1).
     let st: serde_json::Value = serde_json::from_str(&mlsgit(&bob, &["status", "--json"])).unwrap();
-    assert_eq!(st["epoch"], 4);
-    assert_eq!(st["repo_epoch"], 4);
+    assert_eq!(st["epoch"], 3);
+    assert_eq!(st["repo_epoch"], 3);
 
-    // 4. `box` on feat/b uses synced epoch 4 (not stale epoch 2).
+    // 4. `box` on feat/b uses synced epoch 3 (not stale epoch 1).
     let bob_ep3_env: serde_json::Value = serde_json::from_slice(
         &mlsgit_stdin(&bob, &["box", "--context", "collab-v1"], b"from feat").stdout,
     )
     .unwrap();
-    assert_eq!(bob_ep3_env["epoch"], 4);
+    assert_eq!(bob_ep3_env["epoch"], 3);
 
     // 5. Plaintext diff against origin/main works from feat/b.
     let diff = git(&bob, &["diff", "origin/main", "--", "app.txt"]);
