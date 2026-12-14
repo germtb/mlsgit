@@ -139,26 +139,18 @@ fn recover_crashed_epoch_backup_inner(
 
     match decision {
         crate::policy::RecoveryDecision::RollbackAndClear => {
-            // Preserve the current post-commit DB as `mls.sqlite.pending.<ep>.<local_oid>` BEFORE
-            // restoring `.bak` if `local_oid` is an unconfirmed local commit whose parent is still on
-            // origin — defeats `OwnPrivateMessage` lockout even if killed mid-push while a hostile
-            // server kept the packfile and publishes `local_oid` later!
+            // Unconditionally stash the post-commit DB as `mls.sqlite.pending.<ep>.<local_oid>`
+            // BEFORE restoring `.bak` (if stashing fails, keep `.bak` rather than destroying our
+            // post-commit leaf key!).
             if let Some(ref l_oid) = local_oid {
-                let remote_behind_local = remote_oid.as_deref().is_none_or(|r| {
-                    r != l_oid.as_str()
-                        && git::git_run(&paths.root, &["merge-base", "--is-ancestor", r, l_oid]).is_ok()
-                });
-                if remote_behind_local {
-                    if let Ok(meta) = crate::epoch_log::read_epoch_meta(&paths.root, l_oid) {
-                        let new_pk = LocalIdentity::read(&paths.identity_toml())
-                            .ok()
-                            .and_then(|id| id.public_key_bytes().ok());
-                        let _ = save_pending_own_commit_db(
-                            paths,
-                            meta.epoch,
-                            l_oid,
-                            new_pk.as_deref(),
-                        );
+                if let Ok(meta) = crate::epoch_log::read_epoch_meta(&paths.root, l_oid) {
+                    let new_pk = LocalIdentity::read(&paths.identity_toml())
+                        .ok()
+                        .and_then(|id| id.public_key_bytes().ok());
+                    if save_pending_own_commit_db(paths, meta.epoch, l_oid, new_pk.as_deref())
+                        .is_err()
+                    {
+                        return;
                     }
                 }
             }
