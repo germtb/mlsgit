@@ -4,21 +4,21 @@ End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://epri
 
 ## 1. Core Contributions
 
-1. **Dynamic group key lifecycle (`sgit` §6 open problem):** Replaces `sgit`'s static owner-managed ACL (`f_acs`) with post-quantum hybrid RFC 9420 MLS (`0x004D` X-Wing `ML-KEM-768 + X25519`) — dynamic member add/remove, post-removal future-epoch confidentiality, and dual-key post-compromise security (PCS) via leaf key updates.
+1. **Dynamic group key lifecycle (`sgit` §6 open problem):** Replaces `sgit`'s static owner-managed ACL (`f_acs`) with hybrid RFC 9420 MLS (`0x004D`: X-Wing `ML-KEM-768 + X25519` for post-quantum confidentiality + classical Ed25519 for authenticity) — dynamic member add/remove, post-removal future-epoch confidentiality, and dual-key post-compromise security (PCS) via leaf key updates.
 2. **Zero external infrastructure (Git as Delivery Service):** MLS `KeyPackage`s, `Welcome`s, and `Commit`s travel as ordinary files/branches over standard `git push`/`git pull`.
-3. **Silent & agent-proof Git integration:** Standard `git` commands (`add`, `commit`, `commit --no-verify`, `diff`, `pull`, `merge`, `rebase`, `cherry-pick`, `push`) work natively while `gpg.program`, `pre-push`, and `git-remote-mlsgit` prevent plaintext **file** leaks (commit-message encryption is automatic via CLI Layer-5 `commit-msg` hook).
+3. **Silent & agent-proof Git integration:** Standard `git` commands (`add`, `commit`, `diff`, `pull`, `merge`, `rebase`, `cherry-pick`, `push`) work natively while `gpg.program`, `pre-push`, and `git-remote-mlsgit` block plaintext **file** and **commit-message** leaks (including `git commit --no-verify`; commit messages are encrypted automatically by the CLI Layer-5 `commit-msg` hook).
 
 **Four-layer decoupled protocol (+ Layer 5 clients/CLI):**
-1. **Layer 1 — Group Key Agreement (`openmls` over dumb queue `refs/mlsgit/epoch`):** All MLS state stays locally in `~/.mlsgit/groups/<gid>/mls.sqlite` (encrypted at rest with RFC 8452 `aes-gcm-siv`). Exports `(E, epoch_secret[E], live_roster)`.
+1. **Layer 1 — Group Key Agreement (`openmls` over dumb queue `refs/mlsgit/epoch`):** All MLS state stays locally in `~/.mlsgit/groups/<gid>/mls.sqlite` (whole-DB RFC 8452 `aes-gcm-siv`, `MLSE3`). Exports `(E, epoch_secret[E], live_roster)`.
 2. **Layer 2 — History Ladder (`prev_key.enc` + signed `epoch_meta.json` on `refs/mlsgit/epoch`):** Linearly chains `prev_meta_hash`, pins `genesis_oid` (`C_0`) in `.mlsgit/config.toml`, signs branch `checkpoints`, and wraps `epoch_secret[E-1]` under `epoch_secret[E]` with `secret_commitment`. Exports `(secrets[0..E], verified_rosters[0..E])`.
 3. **Layer 3 — SGitChar Data Plane (`mlsgit-tcb`, Lean 4 verified):** Pure zero-I/O TCB (`HKDF`/`AEAD` framing, `>= 256B` power-of-two bucket-padded `SGitChar` hash-chained deltas, SHA-256 `MerkleDAG` with file modes, non-malleable `CommitSeal` v2) — completely ignorant of MLS and commit messages.
 4. **Layer 4 — Stateless Payload Crypto (`tcb/src/box_env.rs` → `mlsgit box`/`unbox`):** One stateless encrypt/decrypt primitive (`>= 256B` bucket-padded, sender-separated AEAD + Ed25519 leaf sig + injective `box_aad`) using Layer 2's keys. Zero custom Git refs, zero logs, zero DB.
 5. **Layer 5 — Clients (`mlsgit` CLI hooks/`log`/`rebase -i`, `mlsgit-client`):** Our CLI's `commit-msg` hook automatically encrypts commit messages via Layer 4 `box` and `mlsgit log`/`rebase -i` decrypt via `unbox`; external clients build PR reviews/issues/chat on top of Layer 4 `box`/`unbox` or regular encrypted Git branches.
 
 **Crate split:**
-- **`tcb/` (`mlsgit-tcb`, ~1,770 LOC):** Pure, zero-I/O Trusted Computing Base. Zero Git, filesystem, SQLite, or OS Keychain dependencies.
-- **`core/` (`mlsgit-core`):** OpenMLS + `libcrux` SQLite adapter, pure Git plumbing for `refs/mlsgit/epoch`, Git filter/merge/hook plumbing (`$GIT_DIR/info/attributes`), OS Keychain + optional `~/.mlsgit/agent.sock` lookup, and ops (`group`, `integrity`, `session`, `hooks`). Biometrics, vault UX, and disaster-recovery enrollment are decoupled into external clients.
-- **`cli/` (`mlsgit`, ~340 LOC):** Thin Clap CLI entrypoint (`--json`, `box`/`unbox`, `mlsgit log`, `mlsgit rebase`, stateless Ed25519 `mlsgit audit`).
+- **`tcb/` (`mlsgit-tcb`, ~1,810 LOC):** Pure, zero-I/O Trusted Computing Base. Zero Git, filesystem, SQLite, or OS Keychain dependencies.
+- **`core/` (`mlsgit-core`):** OpenMLS + `libcrux` SQLite adapter (plus deterministic offline Recovery Key derivation), pure Git plumbing for `refs/mlsgit/epoch`, Git filter/merge/hook plumbing (`$GIT_DIR/info/attributes`), OS Keychain + optional `~/.mlsgit/agent.sock` lookup, and ops (`group`, `integrity`, `session`, `hooks`). Biometrics and desktop vault UX are decoupled into external clients (`mlsgit-client`).
+- **`cli/` (`mlsgit`, ~355 LOC):** Thin Clap CLI entrypoint (`--json`, `box`/`unbox`, `mlsgit log`, `mlsgit rebase`, `mlsgit recover`, stateless Ed25519 `mlsgit audit`).
 
 ### System Architecture
 
@@ -78,15 +78,18 @@ These are intentional protocol choices (not accidental gaps):
 - **Active first-join MITM & split-view equivocation require out-of-band comparison (inherent E2EE boundary):** Like Signal/WhatsApp without a trusted PKI, `mlsgit` cannot prevent an active Git host from MITMing unverified onboarding or serving partitioned views on its own; security against active MITM relies on users comparing fingerprints out-of-band (`mlsgit welcome <id> --expect-fp <kp-fp>`, `mlsgit join --expect-member-fp <welcomer-fp>`, or comparing commit SHAs / `epoch_authenticator`s).
 
 ### Security Guarantees
-- **Confidentiality:** IND-CPA `>= 256B` bucket-padded `SGitChar` hash-chained (`prev` SHA-256) file encryption (Layer 3) + Layer-4 stateless `box`/`unbox` (`>= 256B` padded, used automatically by CLI `commit-msg` hook & `mlsgit log`/`rebase -i`), protected against harvest-now-decrypt-later by Layer 1 X-Wing (`ML-KEM-768 + X25519`).
+- **Post-quantum confidentiality / classical authenticity:** IND-CPA `>= 256B` bucket-padded `SGitChar` hash-chained (`prev` SHA-256) file encryption (Layer 3) + Layer-4 stateless `box`/`unbox` (`>= 256B` padded, used automatically by CLI `commit-msg` hook & `mlsgit log`/`rebase -i`). Layer 1 X-Wing (`ML-KEM-768 + X25519`) + 256-bit AEAD protects the backward key ladder against harvest-now-decrypt-later (HNDL) quantum adversaries; signatures (`MLS`, `EpochMeta`, `CommitSeal`, `box`) remain classical Ed25519 (forging signatures requires an active real-time CRQC, not HNDL).
 - **Repository unforgeability & integrity:** Only authenticated MLS group members can produce valid signed commits or `box` envelopes; signed branch `checkpoints` in `EpochMeta` prevent removed or key-rotated members from forging or backdating commits; pinned `genesis_oid` (in both `.mlsgit/config.toml` and `LocalIdentity`) + `prev_meta_hash` + fast-forward `refs/mlsgit/epoch` + transitive `welcome_sender` join verification block history rewrites and external-server joiner hijacks; stateless `mlsgit audit` verifies real Ed25519 signatures without private keys.
-- **Post-removal confidentiality for future epochs:** Removed members cannot derive future epoch secrets or decrypt new epochs.
-- **Full post-compromise security (PCS):** `mlsgit update` rotates **both** HPKE leaf encryption keys AND Ed25519 signing keys atomically (`self_update_with_new_signer`), deletes retired signing keys from the in-memory SQLite store, and atomically rewrites the whole-DB `MLSE3` file.
+- **Post-removal confidentiality for future epochs:** `mlsgit remove <member>` atomically removes both `<member>` and any owned recovery leaf (`rec-<member>-*`) in a single MLS Commit; removed members cannot derive future epoch secrets or decrypt new epochs.
+- **Post-compromise security (PCS) & Recovery Key boundary:** `mlsgit update` rotates **both** the device's HPKE leaf encryption key AND Ed25519 signing key atomically (`self_update_with_new_signer`), deletes retired signing keys from the in-memory SQLite store, and atomically rewrites the whole-DB `MLSE3` file — providing full PCS against **device compromise** (since the offline Recovery Key is never stored on disk). Compromise of the **offline Recovery Key itself** is *not* healed by `mlsgit update` and requires explicit revocation via `mlsgit remove rec-<member_id>-<ts>`.
 
-### Explicit Boundaries
+### Explicit Boundaries & Known Limitations
 - **Metadata:** File paths, directory structure, pushed branch names, Git author/committer headers, timestamps, and bucketed sizes remain visible to the Git host (`SGitChar` file blocks, commit messages, and `mlsgit box` payloads are all `>= 256B` power-of-two bucket-padded).
-- **Read boundary on `git pull`/`checkout`:** Use `mlsgit::<url>` remotes (`git-remote-mlsgit`) to verify `refs/mlsgit/epoch`, `CommitSeal`, and MerkleDAG *before* updating remote-tracking refs or smudging files to disk; `mlsgit sync` fetches remote refs and verifies `origin/<main>` *before* fast-forwarding the working tree; raw `git pull`/`git checkout` on plain URLs invoke `smudge` before `post-merge`/`post-checkout` run `mlsgit verify HEAD`.
-- **Fresh unjoined clones:** Plaintext airlocks (`$GIT_DIR/info/attributes`, hooks, `gpg.program`, `<git_dir>/mlsgit/group_id`) activate once `mlsgit init`, `join`, or `attach` initializes a checkout.
+- **Stateless Layer 4 (`box`/`unbox`) `--allow-removed` trade-off:** Layer 4 has no checkpoints or collab refs. Reading historical `box` envelopes signed by a rotated or removed member requires `--allow-removed`, which disables post-removal/post-PCS anti-backdating for standalone Layer 4 envelopes; anchor envelopes inside `CommitSeal`-signed commits if historical anti-backdating is required.
+- **Git commit-OID hash in `checkpoints` (SHA-1 vs. SHA-256):** `MerkleDAG` and `EpochMeta` use SHA-256, but branch `checkpoints` and `merge-base --is-ancestor` rely on the repository's Git object hash (SHA-1 by default). A malicious insider with SHA-1 chosen-prefix collision capability before removal, colluding with a hostile host, could swap two pre-computed commits unless using a Git SHA-256 repository (`git init --object-format=sha256`).
+- **Protected-branch & remote scope:** Checkpoint anti-rollback and Break-3 retired-key scoping currently apply to `refs/heads/main` and `refs/heads/master` on `origin` (custom protected branch names such as `trunk`/`develop` and secondary remotes are not yet configurable). Running `mlsgit init` before `git remote add origin <url>` requires running `mlsgit attach` (or adding `+refs/mlsgit/epoch:refs/remotes/origin/mlsgit/epoch` and `mlsgit::<url>` manually) once `origin` exists.
+- **Read boundary on `git pull`/`checkout`:** Use `mlsgit::<url>` remotes (`git-remote-mlsgit`, auto-configured when on `PATH`) to verify `refs/mlsgit/epoch`, `CommitSeal`, and MerkleDAG *before* updating remote-tracking refs or smudging files to disk; `mlsgit sync` fetches remote refs and verifies `origin/<main>` *before* fast-forwarding the working tree; raw `git pull`/`git checkout` on plain URLs invoke `smudge` before `post-merge`/`post-checkout` run `mlsgit verify HEAD`.
+- **Fresh unjoined clones & server-generated commits:** Plaintext airlocks (`$GIT_DIR/info/attributes`, hooks, `gpg.program`, `<git_dir>/mlsgit/group_id`) activate once `mlsgit init`, `join`, `recover`, or `attach` initializes a checkout. Server-side web-UI commits (GitHub/GitLab web merges/edits) lack `CommitSeal` and are intentionally rejected; merges must be performed locally.
 
 ---
 
@@ -124,7 +127,8 @@ Private keys and MLS `GroupState` are **never** committed to Git.
   README.md                 # plaintext onboarding instructions for unjoined clones
   config.toml               # version, group_id, cipher_suite, compaction_threshold, genesis_oid
   pending/                  # transient, lives on welcome/<member_id> branch only
-    <member_id>.kp          # TLS-encoded MLS KeyPackage
+    <member_id>.kp          # TLS-encoded MLS KeyPackage (device leaf)
+    <member_id>.rec.kp      # TLS-encoded deterministic offline Recovery Leaf KeyPackage
 ```
 
 ### Dedicated Control-Plane Ref (`refs/mlsgit/epoch`, linear orphan chain `C_0 → C_1 → … → C_E`)
@@ -168,19 +172,20 @@ Local `$GIT_DIR/info/attributes` (non-overridable by tracked `.gitattributes`) l
    `epoch_secret[E] = MlsGroup::export_secret("mlsgit-epoch-secret", &[], 32)`
 2. **Per-file key:** `HKDF-SHA256(ikm=epoch_secret[E], salt=file_path, info="mlsgit-file-key" || lp(group_id) || E_be64)`
 3. **Backward key ladder (`prev_key.enc`):** `HKDF-SHA256(ikm=epoch_secret[E], salt=group_id, info="mlsgit-prev-key-v1" || E_be64)` with `prev_epoch_authenticator` bound in AEAD AAD.
-4. **Standalone `box` key:** `HKDF-SHA256(ikm=epoch_secret[E], salt=context, info="mlsgit-box-key-v2" || lp(group_id) || lp(sender_id) || E_be64)` (sender-separated AES-GCM nonce space).
+4. **Standalone `box` key:** `HKDF-SHA256(ikm=epoch_secret[E], salt=context, info="mlsgit-box-key-v2" || lp(group_id) || lp(sender_id) || E_be64)` (sender-separated AES-256-GCM-SIV key).
 
 ### Ciphertext Chain Format (`SGitChar`)
 
 Blocks are URL-safe base64 JSON separated by `\n---MLSGIT-DELTA---\n`:
 
 ```json
-{ "v": 1, "kind": "base|delta|binary", "path": "src/main.rs", "epoch": 3, "seq": 1, "prev": "<sha256-hex>", "iv": "...", "ct": "..." }
+{ "v": 1, "kind": "base|delta|binary", "path": "src/main.rs", "epoch": 3, "seq": 1, "iv": "...", "ct": "...", "prev": "<b64url-sha256>" }
 ```
 
-- **AEAD AAD:** `"mlsgit-block-v1\0" || v || kind || lp(group_id) || lp(file_path) || epoch_be64 || seq_be64 || prev_opt`.
-- **Mandatory hash chaining:** Every `seq > 0` delta MUST carry `prev = SHA-256(previous_block_wire_bytes)` (validated in both `decode_block` and `validate_wire_fields`, defeating cross-branch delta splicing).
-- **UTF-8 text files:** base block + appended exact char-level `EditOp` deltas (`similar`), compacted after `compaction_threshold` deltas; hard 64 MiB output cap.
+- **AEAD AAD:** `"mlsgit-block-v1" || v_be32 || lp(kind) || lp(group_id) || lp(file_path) || epoch_be64 || seq_be64 || [lp(prev)]` (where `lp(prev)` is included iff `prev` is present).
+- **Padding & AEAD:** Every block payload is padded via `pad_plaintext_bytes` (`4B big-endian length || payload || 0x00*` to power-of-two bucket `>= 256B`) before RFC 8452 `AES-256-GCM-SIV` encryption.
+- **Mandatory hash chaining:** Every `seq > 0` delta MUST carry `prev = B64URL(SHA-256(previous_block_wire_bytes))` (validated in both `decode_block` and `validate_wire_fields`, defeating cross-branch delta splicing).
+- **UTF-8 text files:** base block + appended exact char-level `EditOp` deltas (`similar`), compacted after `compaction_threshold` deltas (or automatically compacted to a full base block above 256 KiB); hard 64 MiB output cap.
 - **Binary files (non-UTF-8):** encrypted whole as `kind = "binary", seq = 0`.
 - **Layer-4 stateless `box`/`unbox` & CLI commit messages:** Encrypt-then-Sign JSON `{ v, group_id, epoch, context, sender_id, pad, prev?, nonce, ct, sig }` with power-of-two bucket padding (`>= 256B`, AAD-bound) + Ed25519 over `mlsgit-box-sig-v1 || lp(aad) || lp(nonce) || lp(ct)`. CLI Layer 5 (`commit-msg` hook) automatically encrypts commit messages as `mlsgit:box:...`, decrypted transparently by `mlsgit log` / `mlsgit rebase -i`. Layer 3 stays completely decoupled from commit messages.
 
@@ -193,19 +198,20 @@ Mirrors `sgit`'s `MerkleDAG(f_ct, f_acs)` embedded in every commit's `gpgsig` he
 - **Content leaves:** `SHA-256(0x00 || 0x01 || lp("mode:path") || SHA-256(ciphertext_blob))`
 - **Metadata leaves** (strict hardcoded whitelist: `.mlsgit/{config.toml,.gitattributes,README.md}`, `.gitattributes`, `.gitignore`): `SHA-256(0x00 || 0x02 || lp("mode:path") || SHA-256(blob))`
 - **Internal nodes:** `SHA-256(0x01 || left || right)` (odd node duplicated).
-- **Commit-time airlock (`mlsgit filter gpg`):** Blocks plaintext files, symlinks/submodules, and unwhitelisted `.mlsgit/*` files even on `git commit --no-verify`, `merge`, `rebase`, `cherry-pick`, and `amend`.
+- **Commit-time airlock (`mlsgit filter gpg`):** Blocks plaintext files, plaintext commit messages (allowing `mlsgit:box:` and `Revert "mlsgit:box:...` boilerplate), symlinks/submodules, and unwhitelisted `.mlsgit/*` files even on `git commit --no-verify`, `merge`, `rebase`, `cherry-pick`, and `amend`.
 - **Read-boundary protection:** `$GIT_DIR/info/attributes` overrides tracked `.gitattributes`, and `post-checkout` / `post-rewrite` hooks run `mlsgit verify HEAD` (use `mlsgit::<url>` for strict verify-before-decrypt).
-- **Historical commit boundary (branch `checkpoints`):** Removed or rotated members' keys may ONLY verify historical commits (`seal.epoch < current_epoch`) that are ancestors of a signed branch checkpoint recorded on `refs/mlsgit/epoch`.
-- **Push-time airlock (`pre-push`) & stateless CI (`mlsgit audit [--history]`):** `pre-push` scans new commits (`--not --remotes=origin`), rejects stale-epoch commits & rebased/amended stale-epoch blobs, and validates `refs/mlsgit/epoch`; stateless `mlsgit audit` verifies the `refs/mlsgit/epoch` chain + pinned `genesis_oid`, signed `main` checkpoints, Merkle roots, ciphertext headers, AND real Ed25519 `CommitSeal` signatures without needing private keys.
+- **Historical commit boundary (branch `checkpoints`):** Removed or rotated members' keys may ONLY verify historical commits (`seal.epoch < current_epoch`) that are ancestors of a signed branch checkpoint recorded on `refs/mlsgit/epoch`. For protected tips (`refs/heads/main`, `refs/heads/master`), retired keys are scoped strictly to that ref's own checkpoint (blocking hostile fast-forward onto a rejected PR branch), while interior merged-PR ancestors endorsed by an active member's signed merge commit may match their PR branch checkpoint.
+- **Push-time airlock (`pre-push`) & stateless CI (`mlsgit audit [--history]`):** `pre-push` scans new commits (`--not --remotes=origin`), rejects plaintext commit messages, stale-epoch commits, and uninherited stale-epoch blobs (`git rev-list --boundary`), and validates `refs/mlsgit/epoch`; stateless `mlsgit audit` verifies the `refs/mlsgit/epoch` chain + pinned `genesis_oid`, signed `main` checkpoints, Merkle roots, ciphertext headers, AND real Ed25519 `CommitSeal` signatures without needing private keys.
 
 ---
 
 ## 8. Protocol Flows & Concurrency
 
-- **Decoupled control plane (`refs/mlsgit/epoch`):** `welcome`, `remove [--reencrypt]`, and `update` share `advance_epoch` (uses shared `sync_locked` + `build_and_write_epoch_commit`, snapshots `mls.sqlite` + `refs/mlsgit/epoch` OID, writes commit via pure Git plumbing without touching `HEAD`/index/worktree, CAS-pushes `refs/mlsgit/epoch`, rolls back cleanly after dropping SQLite connection on conflict). Compatible with strict branch protection on `main`.
-- **Silent `git pull`:** `remote.origin.fetch` fast-forward fetches `refs/mlsgit/epoch` (no `+` force-fetch). Filter context acquires `sync.lock`, enforces `merge-base --is-ancestor` fast-forward ancestry + pinned `genesis_oid`, cross-checks `epoch_authenticator` and roster against OpenMLS at every intermediate step, and unwraps `prev_key.enc`. Evicted members persist `evicted_at_epoch` and fail closed.
+- **Decoupled control plane (`refs/mlsgit/epoch`):** `welcome`, `remove [--reencrypt]`, and `update` share `advance_epoch` (fetches origin branch refs fail-closed for accurate checkpoints, uses `sync_locked` + `build_and_write_epoch_commit`, snapshots `mls.sqlite` + `refs/mlsgit/epoch` OID, writes commit via pure Git plumbing without touching `HEAD`/index/worktree, and CAS-pushes `refs/mlsgit/epoch`). If push fails while the remote still serves our parent epoch, the post-commit DB is stashed as `mls.sqlite.pending.<epoch>.<oid>` before rolling back — defeating hostile-server `OwnPrivateMessage` lockout if the server kept our packfile and publishes it later. Compatible with strict branch protection on `main`.
+- **Silent `git pull`:** `remote.origin.fetch` fast-forward fetches `refs/mlsgit/epoch` (no `+` force-fetch). Filter context acquires `sync.lock`, enforces `merge-base --is-ancestor` fast-forward ancestry + pinned `genesis_oid`, cross-checks `epoch_authenticator` and roster against OpenMLS at every intermediate step, persists verified secrets to `epoch_secrets.enc` before advancing, and merges `prev_key.enc`. Evicted members persist `evicted_at_epoch` and fail closed.
 - **Encrypted 3-way merges:** `merge.mlsgit.driver` decrypts `base`/`ours`/`theirs` into `0600` temp files under `<git_dir>/mlsgit/tmp/`, runs `git merge-file`, and re-encrypts the result (including encrypted conflict markers).
-- **Onboarding (`welcome/<member_id>` + atomic `refs/mlsgit/epoch`):** Joiner pushes `.mlsgit/pending/<id>.kp` (`--no-gpg-sign`); member runs `mlsgit review` + `mlsgit welcome <id> --expect-fp <kp-fp>` (publishes `commit.mls` + atomic `welcome.mls` in a single `refs/mlsgit/epoch` commit); joiner runs `mlsgit join --expect-member-fp <welcomer-fp>` (verifies `staged.welcome_sender()`, `genesis_oid`, and full epoch chain), deletes `welcome/<id>`, installs `$GIT_DIR/info/attributes` + hooks, decrypts working tree, and verifies `HEAD`.
+- **Onboarding (`welcome/<member_id>` + atomic `refs/mlsgit/epoch`):** Joiner pushes `.mlsgit/pending/<id>.kp` + `.mlsgit/pending/<id>.rec.kp` (`--no-gpg-sign`) and records their printed 32-byte Recovery Key; member runs `mlsgit review` + `mlsgit welcome <id> --expect-fp <fp>` (where `<fp>` hashes `kp || rec_kp` together, publishing `commit.mls` + atomic `welcome.mls` adding both leaves in one `refs/mlsgit/epoch` commit); joiner runs `mlsgit join --expect-member-fp <welcomer-fp>` (verifies `staged.welcome_sender()`, `genesis_oid`, and full epoch chain), deletes `welcome/<id>`, installs `$GIT_DIR/info/attributes` + hooks, decrypts working tree, and verifies `HEAD`.
+- **Recovery (`mlsgit recover`):** Deterministic HKDF-SHA256 `OpenMlsRand` (used solely for offline recovery leaves) feeds unmodified OpenMLS + `libcrux` `KeyPackage` generation with an 80-day `Lifetime` anchored at `<not_before>` (validated at enrollment; OpenMLS does not re-check `KeyPackage` lifetime when replaying historical `welcome.mls`). `mlsgit recover --key <key>` scans verified `refs/mlsgit/epoch` commits for any newly-added `rec-<id>-<not_before>` leaf whose `welcome.mls` decrypts, then replays all subsequent `commit.mls` up to `HEAD`.
 
 ---
 
