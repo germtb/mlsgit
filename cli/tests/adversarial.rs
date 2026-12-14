@@ -1551,4 +1551,25 @@ fn attack_pr_merge_multicommit_stale_list_and_own_private_message_bricking() {
         std::fs::read_to_string(carol.join("after_recovery.txt")).unwrap(),
         "alive after hostile abort!\n"
     );
+
+    // --- BUG 5: Unsigned rogue side branch (`refs/heads/spam`) MUST NOT DoS `mlsgit update`/`remove` under `mlsgit::<url>`! ---
+    let spam_tree = git(&bare, &["mktree"]);
+    let spam_commit = Command::new("git")
+        .args(["commit-tree", &spam_tree, "-m", "unsigned rogue web-ui branch"])
+        .current_dir(&bare)
+        .env("GIT_AUTHOR_NAME", "Evil")
+        .env("GIT_AUTHOR_EMAIL", "e@e")
+        .env("GIT_COMMITTER_NAME", "Evil")
+        .env("GIT_COMMITTER_EMAIL", "e@e")
+        .output()
+        .unwrap();
+    let spam_oid = String::from_utf8_lossy(&spam_commit.stdout).trim().to_string();
+    git(&bare, &["update-ref", "refs/heads/spam", &spam_oid]);
+    // Carol is on `mlsgit::<bare>` — running `mlsgit update` MUST STILL SUCCEED despite `refs/heads/spam`!
+    let carol_upd = run_with_helper(&carol, MLSGIT_BIN, &["update"]);
+    assert!(
+        carol_upd.status.success(),
+        "unsigned side branch refs/heads/spam MUST NOT DoS `mlsgit update` / `remove`! stderr={}",
+        String::from_utf8_lossy(&carol_upd.stderr)
+    );
 }

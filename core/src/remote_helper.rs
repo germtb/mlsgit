@@ -16,7 +16,15 @@ use crate::git;
 use crate::paths::MlsGitPaths;
 
 const STAGING_PREFIX: &str = "refs/mlsgit/remote-staging/";
-const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
+fn zero_oid_for_repo(root: &Path) -> String {
+    let is_sha256 = git::git_run(root, &["rev-parse", "--show-object-format"])
+        .is_ok_and(|s| s.trim().eq_ignore_ascii_case("sha256"));
+    if is_sha256 {
+        "0".repeat(64)
+    } else {
+        "0".repeat(40)
+    }
+}
 
 fn resolve_repo_root() -> anyhow::Result<PathBuf> {
     if let Ok(wt) = std::env::var("GIT_WORK_TREE") {
@@ -330,11 +338,23 @@ fn handle_list(root: &Path, real_url: &str, for_push: bool, writer: &mut impl Wr
             // commit OR hostile promotion of an already-fetched rejected PR branch onto `main`!),
             // Git skips sending `fetch` and fast-forwards locally. Verify any already-local advertised
             // ref RIGHT HERE against the freshly updated `refs/mlsgit/epoch` before emitting to Git!
+            // Fail closed on `refs/mlsgit/epoch` and protected branches (`main`/`master`); for other
+            // side refs/tags, omit unverified refs with a warning instead of DoS-ing `git pull main`
+            // or `mlsgit remove <attacker>`!
             if active_member
                 && name != "HEAD"
                 && git::git_run(root, &["cat-file", "-e", &oid]).is_ok()
             {
-                verify_advertised_branch_tip(root, &name, &oid, &oid)?;
+                if let Err(e) = verify_advertised_branch_tip(root, &name, &oid, &oid) {
+                    if name == EPOCH_REF || crate::policy::is_protected_branch_ref(&name) {
+                        return Err(e);
+                    }
+                    eprintln!(
+                        "mlsgit warning: hiding unverified remote ref '{}' during list ({})",
+                        name, e
+                    );
+                    continue;
+                }
             }
             lines_to_emit.push(format!("{} {}", oid, name));
         }
@@ -457,6 +477,7 @@ fn handle_push(
         }
     }
 
+    let zero_oid = zero_oid_for_repo(root);
     let mut pre_push_stdin = String::new();
     let mut dsts = Vec::new();
     for spec in specs {
@@ -465,7 +486,7 @@ fn handle_push(
             .split_once(':')
             .ok_or_else(|| anyhow::anyhow!("invalid push refspec: {}", spec))?;
         let local_sha = if src.is_empty() {
-            ZERO_SHA.to_string()
+            zero_oid.clone()
         } else {
             epoch_log::resolve_ref(root, src)
                 .ok_or_else(|| anyhow::anyhow!("cannot resolve push source '{}'", src))?
@@ -473,7 +494,7 @@ fn handle_push(
         let remote_sha = remote_map
             .get(dst)
             .cloned()
-            .unwrap_or_else(|| ZERO_SHA.to_string());
+            .unwrap_or_else(|| zero_oid.clone());
         pre_push_stdin.push_str(&format!("{} {} {} {}\n", src, local_sha, dst, remote_sha));
         dsts.push(dst.to_string());
     }

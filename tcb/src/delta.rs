@@ -339,6 +339,7 @@ pub fn validate_ciphertext_structure(ciphertext: &[u8], expected_path: &str) -> 
         }
         BlockKind::Binary => Ok(()),
         BlockKind::Base => {
+            let mut prev_epoch = first.epoch;
             for (i, block) in blocks.iter().enumerate().skip(1) {
                 let w = parse_wire(block)?;
                 let exp_prev = block_digest(blocks[i - 1]);
@@ -346,6 +347,16 @@ pub fn validate_ciphertext_structure(ciphertext: &[u8], expected_path: &str) -> 
                 if w.kind != BlockKind::Delta {
                     anyhow::bail!("expected delta block at seq {} for '{}'", i, expected_path);
                 }
+                if w.epoch < prev_epoch {
+                    anyhow::bail!(
+                        "epoch downgrade in delta chain for '{}': seq {} epoch {} < previous {}",
+                        expected_path,
+                        i,
+                        w.epoch,
+                        prev_epoch
+                    );
+                }
+                prev_epoch = w.epoch;
             }
             Ok(())
         }

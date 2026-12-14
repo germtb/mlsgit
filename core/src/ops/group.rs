@@ -757,6 +757,10 @@ pub fn recover(
             "recover",
         )?;
         super::integrity::verify_revision_for_ref(root, &remote_main, Some(&canonical_main), false, false)?;
+        if git::get_current_branch(root).ok().as_deref() != Some(main_branch.as_str()) {
+            git::git_run(root, &["checkout", &main_branch])?;
+        }
+        git::git_run(root, &["merge", "--ff-only", &remote_main])?;
     }
 
     git::recheckout_content_files(root)?;
@@ -766,6 +770,7 @@ pub fn recover(
     println!("  Member ID: {}", rec_mid);
     println!("  Identity:  {}", rec_name);
     println!("  Epoch:     {}", epoch);
+    println!("  Note:      this recovery key is break-glass; once this device advances an epoch, add a fresh device via `mlsgit join --name <dev>` for a new recovery key.");
     Ok(())
 }
 

@@ -340,6 +340,30 @@ fn validate_encrypted_commit_message(
     Err("plaintext commit message")
 }
 
+/// Verify tree MerkleDAG, ciphertext structure, and parent epoch monotonicity for a candidate
+/// checkpoint commit in `epoch_log::snapshot_checkpoints` (prevents signing a broken tree on plain HTTPS!).
+pub(crate) fn verify_checkpoint_tree_and_parents(
+    root: &Path,
+    oid: &str,
+    seal: &CommitSeal,
+    parsed: &mlsgit_tcb::seal::ParsedCommit,
+) -> anyhow::Result<()> {
+    verify_parents_monotonic(root, oid, seal.epoch, &parsed.parents)?;
+    let (computed_root, content_count) =
+        inspect_tree(root, &parsed.tree, TreeValidation::Stateless, Some(seal.epoch))?;
+    if computed_root != seal.root_hash || content_count != seal.file_count {
+        anyhow::bail!(
+            "checkpoint candidate {} Merkle mismatch: computed=({}, {}), seal=({}, {})",
+            &oid[..8.min(oid.len())],
+            computed_root,
+            content_count,
+            seal.root_hash,
+            seal.file_count
+        );
+    }
+    Ok(())
+}
+
 /// Sign a Git commit payload (invoked via `gpg.program`), enforcing file & commit-message airlocks
 /// and verifying sealed parent commits so forged server branches cannot be laundered.
 pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String> {
@@ -604,6 +628,10 @@ fn verify_revision_loaded(
             seal.root_hash,
             seal.file_count
         );
+    }
+    let msg_body = commit_message_body(&parsed.unsigned_payload).unwrap_or("");
+    if let Err(reason) = validate_encrypted_commit_message(msg_body, &config.group_id) {
+        anyhow::bail!("commit {} failed commit-message check: {}", rev, reason);
     }
 
     if rev == "HEAD" && on_main {
@@ -884,7 +912,7 @@ pub fn audit_with_pins(
     }
     let pinned_genesis = match expect_genesis.filter(|s| !s.is_empty()) {
         Some(exp_gen) => {
-            if !cfg.genesis_oid.is_empty() && cfg.genesis_oid != exp_gen {
+            if cfg.genesis_oid != exp_gen {
                 anyhow::bail!(
                     "audit failed: .mlsgit/config.toml genesis_oid '{}' does not match --expect-genesis '{}'",
                     cfg.genesis_oid,
@@ -945,9 +973,9 @@ pub fn audit_with_pins(
                 short, sha_cfg.group_id, cfg.group_id
             );
         }
-        if !sha_cfg.genesis_oid.is_empty() && sha_cfg.genesis_oid != pinned_genesis {
+        if sha_cfg.genesis_oid != pinned_genesis {
             anyhow::bail!(
-                "audit failed on {}: .mlsgit/config.toml genesis_oid mismatch (commit={}, pinned={})",
+                "audit failed on {}: .mlsgit/config.toml genesis_oid mismatch (commit='{}', pinned='{}')",
                 short, sha_cfg.genesis_oid, pinned_genesis
             );
         }
@@ -1010,6 +1038,10 @@ pub fn audit_with_pins(
                 seal.root_hash,
                 seal.file_count
             );
+        }
+        let msg_body = commit_message_body(&parsed.unsigned_payload).unwrap_or("");
+        if let Err(reason) = validate_encrypted_commit_message(msg_body, &cfg.group_id) {
+            anyhow::bail!("audit failed on {}: {}", short, reason);
         }
     }
 

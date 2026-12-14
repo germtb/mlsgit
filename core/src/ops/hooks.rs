@@ -7,7 +7,9 @@ use crate::filter;
 use crate::git;
 use crate::paths::MlsGitPaths;
 
-const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
+fn is_zero_oid(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b == b'0')
+}
 pub const COMMIT_MSG_PREFIX: &str = "mlsgit:box:";
 pub const COMMIT_MSG_CONTEXT: &str = "mlsgit-commit-msg-v1";
 
@@ -277,7 +279,7 @@ pub(crate) fn pre_push_inner(
     let mut pushed_epoch_ref = false;
     for line in stdin_lines.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 4 || parts[1] == ZERO_SHA {
+        if parts.len() < 4 || is_zero_oid(parts[1]) {
             continue;
         }
         let (local_sha, remote_ref, remote_sha) = (parts[1], parts[2], parts[3]);
@@ -305,7 +307,7 @@ pub(crate) fn pre_push_inner(
         }
 
         if remote_ref.starts_with("refs/heads/welcome/") {
-            let range = if remote_sha == ZERO_SHA {
+            let range = if is_zero_oid(remote_sha) {
                 let main_ref = git::get_main_branch(root).ok().and_then(|m| {
                     let origin_m = format!("origin/{}", m);
                     if git::git_run(root, &["rev-parse", "--verify", &origin_m]).is_ok() {

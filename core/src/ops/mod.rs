@@ -148,19 +148,30 @@ where
     let genesis = (!genesis_owned.is_empty()).then_some(genesis_owned.as_str());
 
     if has_origin(root) {
-        // Force-update remote tracking refs (`+refs/heads/*`) and FAIL CLOSED on fetch failure so a
-        // network error or hostile server cannot trick `remove`/`update` into snapshotting a stale
-        // `origin/main` checkpoint that would invalidate legitimate commits already on `main`!
-        git::git_run(
+        // Refresh the protected main branch FAIL-CLOSED first so a rogue/unsigned side branch or
+        // annotated tag (`refs/heads/spam`, `refs/tags/*`) can NEVER DoS `mlsgit remove <attacker>`
+        // or `mlsgit update` while still guaranteeing `origin/<main>` checkpoints are fresh!
+        if let Ok(main_branch) = git::get_main_branch(root) {
+            let main_spec = format!("+refs/heads/{}:refs/remotes/origin/{}", main_branch, main_branch);
+            let main_exists_on_origin = git::git_run(root, &["ls-remote", "--heads", "origin", &main_branch])
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            if main_exists_on_origin {
+                git::git_run(root, &["fetch", "--no-write-fetch-head", "--quiet", "origin", &main_spec])
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "cannot advance MLS epoch: failed to refresh origin/{} for accurate checkpoints ({})",
+                            main_branch,
+                            e
+                        )
+                    })?;
+            }
+        }
+        // Best-effort refresh of non-protected feature branches for their checkpoints.
+        let _ = git::git_run(
             root,
-            &["fetch", "--quiet", "origin", "+refs/heads/*:refs/remotes/origin/*"],
-        )
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "cannot advance MLS epoch: failed to refresh origin branch refs for accurate checkpoints ({})",
-                e
-            )
-        })?;
+            &["fetch", "--no-write-fetch-head", "--quiet", "origin", "+refs/heads/*:refs/remotes/origin/*"],
+        );
     }
 
     let lock_file = std::fs::OpenOptions::new()

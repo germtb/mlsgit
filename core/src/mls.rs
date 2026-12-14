@@ -241,6 +241,7 @@ fn group_create_config() -> MlsGroupCreateConfig {
     MlsGroupCreateConfig::builder()
         .ciphersuite(CIPHERSUITE)
         .use_ratchet_tree_extension(true)
+        .lifetime(Lifetime::init(0, u64::MAX))
         .build()
 }
 

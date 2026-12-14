@@ -1119,6 +1119,10 @@ pub fn snapshot_checkpoints(
                 )
                 .ok()?;
             }
+            // Verify tree MerkleDAG, ciphertext headers, and parent monotonicity BEFORE signing any
+            // ref OID into `EpochMeta.checkpoints` (blocks broken-tree checkpoint taint on plain HTTPS!).
+            crate::ops::integrity::verify_checkpoint_tree_and_parents(root, oid, &seal, &parsed)
+                .ok()?;
             Some(canonical_ref)
         },
     )
