@@ -673,6 +673,8 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
         let mut spoofed_cfg = cfg;
         spoofed_cfg.genesis_oid = c0;
         spoofed_cfg.write(&carol.join(".mlsgit/config.toml")).unwrap();
+        git(&carol, &["add", ".mlsgit/config.toml"]);
+        git(&carol, &["commit", "--no-verify", "--no-gpg-sign", "-m", "rogue host config"]);
         let err = mlsgit_try(&carol, &["join", "--expect-member-fp", &bob_sig_fp]).unwrap_err();
         assert!(err.contains("GroupInfo was signed by"), "expected welcome_sender rejection, got: {err}");
     }
