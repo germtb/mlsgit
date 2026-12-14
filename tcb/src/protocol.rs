@@ -280,6 +280,49 @@ pub fn verify_outgoing_epochs_decision(
     Ok(())
 }
 
+/// Decision returned by `decide_recovery_action` for an existing `mls.sqlite.bak`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryDecision {
+    /// Restore `mls.sqlite.bak` + `identity.toml.bak` + `epoch.parent.bak` and delete backups.
+    RollbackAndClear,
+    /// Remote accepted our commit (or refs match): keep current DB and securely delete backups.
+    CommitAndClear,
+    /// Outcome is still unknown (offline or forged remote ref): keep current DB AND preserve `.bak`.
+    KeepIndeterminate,
+}
+
+/// Pure, Lean-verified crash/network-partition backup recovery decision — called directly by
+/// production `core/src/recovery.rs` AND Stateright `CrashPartitionRecoveryModel`!
+#[allow(clippy::too_many_arguments)]
+pub fn decide_recovery_action(
+    db_ahead: bool,
+    refs_differ: bool,
+    local_in_remote: bool,
+    remote_in_local: bool,
+    remote_authentic: bool,
+    remote_freshly_fetched: bool,
+) -> RecoveryDecision {
+    let (should_rollback, still_indeterminate) = if refs_differ {
+        if local_in_remote {
+            (false, false)
+        } else if remote_in_local {
+            (remote_freshly_fetched, !remote_freshly_fetched)
+        } else {
+            (remote_authentic, !remote_authentic)
+        }
+    } else {
+        (false, false)
+    };
+
+    if db_ahead || should_rollback {
+        RecoveryDecision::RollbackAndClear
+    } else if still_indeterminate {
+        RecoveryDecision::KeepIndeterminate
+    } else {
+        RecoveryDecision::CommitAndClear
+    }
+}
+
 /// Pure, Lean-verified Decryption Monotonicity merger: combines commitment-verified epochs already
 /// known in the local append-only journal (`known_before`) with newly unwrapped epochs (`newly_unwrapped`)
 /// from `prev_key.enc` + live MLS state.

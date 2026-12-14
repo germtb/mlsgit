@@ -2698,4 +2698,208 @@ theorem decryption_monotonicity
     simp only [he, ↓reduceDIte, htrue, Bool.or_true] at h
     exact h
 
+/-- HARD PROTOCOL THEOREM H (Crash & Partition Recovery Soundness on ACTUAL extracted
+    `protocol::decide_recovery_action`, called by `core/src/recovery.rs` & Stateright Model 4):
+    Proves:
+      1. Accepted own commit (`local_in_remote = true, db_ahead = false`) NEVER rolls back (`CommitAndClear`).
+      2. Forged divergent remote ref (`!local_in_remote, !remote_in_local, !remote_authentic, !db_ahead`)
+         NEVER causes rollback (`KeepIndeterminate`).
+      3. Offline / stale fetch (`remote_in_local, !remote_freshly_fetched, !db_ahead`) NEVER causes
+         rollback (`KeepIndeterminate`).
+      4. `RollbackAndClear` occurs ONLY when `db_ahead = true`, OR freshly-fetched remote is behind,
+         OR an authentic signed sibling chain diverged! -/
+theorem decide_recovery_action_soundness
+    (db_ahead refs_differ local_in_remote remote_in_local remote_authentic remote_freshly_fetched : Bool) :
+    protocol.decide_recovery_action
+      db_ahead refs_differ local_in_remote remote_in_local remote_authentic remote_freshly_fetched ⦃ res =>
+      (db_ahead = false ∧ refs_differ = true ∧ local_in_remote = true →
+        res = protocol.RecoveryDecision.CommitAndClear) ∧
+      (db_ahead = false ∧ refs_differ = true ∧ local_in_remote = false ∧ remote_in_local = false ∧
+        remote_authentic = false →
+        res = protocol.RecoveryDecision.KeepIndeterminate) ∧
+      (db_ahead = false ∧ refs_differ = true ∧ local_in_remote = false ∧ remote_in_local = true ∧
+        remote_freshly_fetched = false →
+        res = protocol.RecoveryDecision.KeepIndeterminate) ∧
+      (res = protocol.RecoveryDecision.RollbackAndClear →
+        db_ahead = true ∨
+        (refs_differ = true ∧ local_in_remote = false ∧
+          ((remote_in_local = true ∧ remote_freshly_fetched = true) ∨
+           (remote_in_local = false ∧ remote_authentic = true)))) ⦄ := by
+  unfold protocol.decide_recovery_action
+  cases db_ahead <;> cases refs_differ <;> cases local_in_remote <;>
+    cases remote_in_local <;> cases remote_authentic <;> cases remote_freshly_fetched <;>
+    simp
+
+private theorem mask255_u32_val {x y : Std.U32} (h : y.val = (x &&& 255#u32).val) :
+    y.val = x.val % 256 := by
+  have h2 : (x &&& 255#u32).val = x.val &&& (255#u32 : Std.U32).val := by
+    simp [UScalar.val_and]
+  have h255 : (255#u32 : Std.U32).val = 2 ^ 8 - 1 := by scalar_tac
+  rw [h, h2, h255, Nat.and_two_pow_sub_one_eq_mod]
+
+private theorem u32_shift_mask_byte (e s m : Std.U32) (b : Std.U8) (k : Nat)
+    (hs : s.val = e.val >>> k) (hm : m.val = (s &&& 255#u32).val) (hb : b = UScalar.cast .U8 m) :
+    b = ⟨BitVec.ofNat 8 ((e.val / 2 ^ k) % 256)⟩ := by
+  apply u8_eq_of_val_eq; rw [u8_val_ofNat]
+  have hm' := mask255_u32_val hm
+  have hb' : b.val = m.val % 256 := by rw [hb]; scalar_tac
+  have hs' : s.val = e.val / 2 ^ k := by rw [hs, Nat.shiftRight_eq_div_pow]
+  omega
+
+private theorem u32_mask_byte (e m : Std.U32) (b : Std.U8)
+    (hm : m.val = (e &&& 255#u32).val) (hb : b = UScalar.cast .U8 m) :
+    b = ⟨BitVec.ofNat 8 (e.val % 256)⟩ := by
+  apply u8_eq_of_val_eq; rw [u8_val_ofNat]
+  have hm' := mask255_u32_val hm
+  have hb' : b.val = m.val % 256 := by rw [hb]; scalar_tac
+  omega
+
+/-- Exact mathematical byte layout of `delta::block_aad_bytes`. -/
+def blockAadSpec
+    (version : Nat) (kind gid path : List Std.U8)
+    (epoch seq : Nat) (has_prev : Bool) (prev : List Std.U8) : List Std.U8 :=
+  [109#u8, 108#u8, 115#u8, 103#u8, 105#u8, 116#u8, 45#u8, 98#u8, 108#u8, 111#u8, 99#u8, 107#u8, 45#u8, 118#u8, 49#u8] ++
+  be32U8 version ++
+  be32U8 kind.length ++ kind ++
+  be32U8 gid.length ++ gid ++
+  be32U8 path.length ++ path ++
+  be64U8 epoch ++
+  be64U8 seq ++
+  (if has_prev then be32U8 prev.length ++ prev else [])
+
+/-- Exact mathematical 8-tuple injectivity of `blockAadSpec`. -/
+theorem blockAadSpec_injective
+    {v1 v2 e1 e2 s1 s2 : Nat}
+    {k1 k2 g1 g2 p1 p2 pv1 pv2 : List Std.U8}
+    {hp1 hp2 : Bool}
+    (hv1 : v1 < 2 ^ 32) (hv2 : v2 < 2 ^ 32)
+    (hk1 : k1.length < 2 ^ 32) (hk2 : k2.length < 2 ^ 32)
+    (hg1 : g1.length < 2 ^ 32) (hg2 : g2.length < 2 ^ 32)
+    (hpa1 : p1.length < 2 ^ 32) (hpa2 : p2.length < 2 ^ 32)
+    (he1 : e1 < 2 ^ 64) (he2 : e2 < 2 ^ 64)
+    (hs1 : s1 < 2 ^ 64) (hs2 : s2 < 2 ^ 64)
+    (hpv1 : pv1.length < 2 ^ 32) (hpv2 : pv2.length < 2 ^ 32)
+    (heq : blockAadSpec v1 k1 g1 p1 e1 s1 hp1 pv1 = blockAadSpec v2 k2 g2 p2 e2 s2 hp2 pv2) :
+    v1 = v2 ∧ k1 = k2 ∧ g1 = g2 ∧ p1 = p2 ∧ e1 = e2 ∧ s1 = s2 ∧ hp1 = hp2 ∧
+      (hp1 = true → pv1 = pv2) := by
+  unfold blockAadSpec at heq
+  simp only [List.append_assoc] at heq
+  have h0 := List.append_cancel_left heq
+  have hvlen1 : (be32U8 v1).length = 4 := rfl
+  have hvlen2 : (be32U8 v2).length = 4 := rfl
+  have ⟨hv_bytes, h1⟩ := List.append_inj h0 (by omega)
+  have hv_eq : v1 = v2 := be32U8_inj hv1 hv2 hv_bytes
+  have ⟨hk_eq, h2⟩ := lp_prefix_inj hk1 hk2 h1
+  have ⟨hg_eq, h3⟩ := lp_prefix_inj hg1 hg2 h2
+  have ⟨hp_eq, h4⟩ := lp_prefix_inj hpa1 hpa2 h3
+  have helen1 : (be64U8 e1).length = 8 := rfl
+  have helen2 : (be64U8 e2).length = 8 := rfl
+  have ⟨he_bytes, h5⟩ := List.append_inj h4 (by omega)
+  have he_eq : e1 = e2 := be64U8_inj he1 he2 he_bytes
+  have hslen1 : (be64U8 s1).length = 8 := rfl
+  have hslen2 : (be64U8 s2).length = 8 := rfl
+  have ⟨hs_bytes, htail⟩ := List.append_inj h5 (by omega)
+  have hs_eq : s1 = s2 := be64U8_inj hs1 hs2 hs_bytes
+  cases hp1 <;> cases hp2
+  · exact ⟨hv_eq, hk_eq, hg_eq, hp_eq, he_eq, hs_eq, rfl, fun h => by cases h⟩
+  · simp only [Bool.false_eq_true, ↓reduceIte] at htail
+    have hlen := congrArg List.length htail
+    simp [be32U8] at hlen
+  · simp only [Bool.false_eq_true, ↓reduceIte] at htail
+    have hlen := congrArg List.length htail
+    simp [be32U8] at hlen
+  · simp only [↓reduceIte] at htail
+    have htail' : be32U8 pv1.length ++ (pv1 ++ []) = be32U8 pv2.length ++ (pv2 ++ []) := by
+      simpa using htail
+    have ⟨hpv_eq, _⟩ := lp_prefix_inj hpv1 hpv2 htail'
+    exact ⟨hv_eq, hk_eq, hg_eq, hp_eq, he_eq, hs_eq, rfl, fun _ => hpv_eq⟩
+
+/-- Exact byte specification of ACTUAL extracted `delta::block_aad_bytes`. -/
+theorem block_aad_bytes_spec
+    (version : Std.U32) (kind group_id file_path : Slice Std.U8)
+    (epoch seq : Std.U64) (has_prev : Bool) (prev : Slice Std.U8)
+    (hk : kind.length < 2 ^ 32) (hg : group_id.length < 2 ^ 32)
+    (hpa : file_path.length < 2 ^ 32) (hpv : prev.length < 2 ^ 32)
+    (hcap : 15 + 4 + 4 + kind.length + 4 + group_id.length + 4 + file_path.length + 8 + 8 + 4 + prev.length ≤ Std.Usize.max) :
+    delta.block_aad_bytes version kind group_id file_path epoch seq has_prev prev ⦃ res =>
+      res.val = blockAadSpec version.val kind.val group_id.val file_path.val epoch.val seq.val has_prev prev.val ⦄ := by
+  have hbits : 32 ≤ System.Platform.numBits := by
+    rcases System.Platform.numBits_eq with h | h <;> omega
+  unfold delta.block_aad_bytes
+  step*
+  all_goals (
+    have hv0 := u32_shift_mask_byte version i15 i16 i17 24 i15_post i16_post i17_post
+    have hv1 := u32_shift_mask_byte version i18 i19 i20 16 i18_post i19_post i20_post
+    have hv2 := u32_shift_mask_byte version i21 i22 i23 8 i21_post i22_post i23_post
+    have hv3 := u32_mask_byte version i24 i25 i24_post i25_post
+    have he0 := u64_shift_mask_byte epoch i26 i27 i28 56 i26_post i27_post i28_post
+    have he1 := u64_shift_mask_byte epoch i29 i30 i31 48 i29_post i30_post i31_post
+    have he2 := u64_shift_mask_byte epoch i32 i33 i34 40 i32_post i33_post i34_post
+    have he3 := u64_shift_mask_byte epoch i35 i36 i37 32 i35_post i36_post i37_post
+    have he4 := u64_shift_mask_byte epoch i38 i39 i40 24 i38_post i39_post i40_post
+    have he5 := u64_shift_mask_byte epoch i41 i42 i43 16 i41_post i42_post i43_post
+    have he6 := u64_shift_mask_byte epoch i44 i45 i46 8 i44_post i45_post i46_post
+    have he7 := u64_mask_byte epoch i47 i48 i47_post i48_post
+    have hs0 := u64_shift_mask_byte seq i49 i50 i51 56 i49_post i50_post i51_post
+    have hs1 := u64_shift_mask_byte seq i52 i53 i54 48 i52_post i53_post i54_post
+    have hs2 := u64_shift_mask_byte seq i55 i56 i57 40 i55_post i56_post i57_post
+    have hs3 := u64_shift_mask_byte seq i58 i59 i60 32 i58_post i59_post i60_post
+    have hs4 := u64_shift_mask_byte seq i61 i62 i63 24 i61_post i62_post i63_post
+    have hs5 := u64_shift_mask_byte seq i64 i65 i66 16 i64_post i65_post i66_post
+    have hs6 := u64_shift_mask_byte seq i67 i68 i69 8 i67_post i68_post i69_post
+    have hs7 := u64_mask_byte seq i70 i71 i70_post i71_post
+    have haad38_val : aad38.val =
+        [109#u8, 108#u8, 115#u8, 103#u8, 105#u8, 116#u8, 45#u8, 98#u8, 108#u8, 111#u8, 99#u8, 107#u8, 45#u8, 118#u8, 49#u8] ++
+        be32U8 version.val ++
+        be32U8 kind.length ++ kind.val ++
+        be32U8 group_id.length ++ group_id.val ++
+        be32U8 file_path.length ++ file_path.val ++
+        be64U8 epoch.val ++
+        be64U8 seq.val := by
+      rw [aad38_post1, aad37_post1, aad36_post1, aad35_post1, aad34_post1, aad33_post1, aad32_post1,
+          aad31_post1, aad30_post1, aad29_post1, aad28_post1, aad27_post1, aad26_post1, aad25_post1,
+          aad24_post1, aad23_post1, aad22_post, aad21_post, aad20_post, aad19_post1, aad18_post1,
+          aad17_post1, aad16_post1, aad15_post1, aad14_post1, aad13_post1, aad12_post1, aad11_post1,
+          aad10_post1, aad9_post1, aad8_post1, aad7_post1, aad6_post1, aad5_post1, aad4_post1,
+          aad3_post1, aad2_post1, aad1_post1, aad_post1,
+          hv0, hv1, hv2, hv3, he0, he1, he2, he3, he4, he5, he6, he7,
+          hs0, hs1, hs2, hs3, hs4, hs5, hs6, hs7]
+      simp only [be32U8, be64U8, List.append_assoc, List.nil_append, List.cons_append]
+      rfl
+  )
+  · rw [res_post, haad38_val]; simp [blockAadSpec, List.append_assoc]
+  · rw [haad38_val]; simp [blockAadSpec, List.append_assoc]
+
+/-- HARD THEOREM I (Full 8-Tuple Injectivity on ACTUAL extracted `delta::block_aad_bytes`):
+    If two calls to extracted `delta::block_aad_bytes` return equal byte vectors, ALL 8 arguments
+    `(version, kind, group_id, file_path, epoch, seq, has_prev, and prev when has_prev = true)`
+    are identical — proving cross-file, cross-group, cross-epoch, cross-kind, and cross-chain
+    delta AAD collisions are mathematically impossible! -/
+theorem block_aad_bytes_full_injectivity
+    (v1 v2 : Std.U32) (k1 k2 g1 g2 p1 p2 pv1 pv2 : Slice Std.U8)
+    (e1 e2 s1 s2 : Std.U64) (hp1 hp2 : Bool)
+    (out1 out2 : alloc.vec.Vec Std.U8)
+    (hk1 : k1.length < 2 ^ 32) (hk2 : k2.length < 2 ^ 32)
+    (hg1 : g1.length < 2 ^ 32) (hg2 : g2.length < 2 ^ 32)
+    (hpa1 : p1.length < 2 ^ 32) (hpa2 : p2.length < 2 ^ 32)
+    (hpv1 : pv1.length < 2 ^ 32) (hpv2 : pv2.length < 2 ^ 32)
+    (hcap1 : 15 + 4 + 4 + k1.length + 4 + g1.length + 4 + p1.length + 8 + 8 + 4 + pv1.length ≤ Std.Usize.max)
+    (hcap2 : 15 + 4 + 4 + k2.length + 4 + g2.length + 4 + p2.length + 8 + 8 + 4 + pv2.length ≤ Std.Usize.max)
+    (hrun1 : delta.block_aad_bytes v1 k1 g1 p1 e1 s1 hp1 pv1 = ok out1)
+    (hrun2 : delta.block_aad_bytes v2 k2 g2 p2 e2 s2 hp2 pv2 = ok out2)
+    (heq : out1.val = out2.val) :
+    v1 = v2 ∧ k1.val = k2.val ∧ g1.val = g2.val ∧ p1.val = p2.val ∧
+      e1 = e2 ∧ s1 = s2 ∧ hp1 = hp2 ∧ (hp1 = true → pv1.val = pv2.val) := by
+  have hs1_spec := block_aad_bytes_spec v1 k1 g1 p1 e1 s1 hp1 pv1 hk1 hg1 hpa1 hpv1 hcap1
+  have hs2_spec := block_aad_bytes_spec v2 k2 g2 p2 e2 s2 hp2 pv2 hk2 hg2 hpa2 hpv2 hcap2
+  rw [hrun1, WP.spec_ok] at hs1_spec
+  rw [hrun2, WP.spec_ok] at hs2_spec
+  have hcomb : blockAadSpec v1.val k1.val g1.val p1.val e1.val s1.val hp1 pv1.val =
+               blockAadSpec v2.val k2.val g2.val p2.val e2.val s2.val hp2 pv2.val := by
+    rw [← hs1_spec, ← hs2_spec, heq]
+  have ⟨hv, hk, hg, hpa, he, hs, hhp, hpv⟩ :=
+    blockAadSpec_injective v1.hBounds v2.hBounds hk1 hk2 hg1 hg2 hpa1 hpa2 e1.hBounds e2.hBounds
+      s1.hBounds s2.hBounds hpv1 hpv2 hcomb
+  exact ⟨UScalar.eq_of_val_eq hv, hk, hg, hpa, UScalar.eq_of_val_eq he, UScalar.eq_of_val_eq hs, hhp, hpv⟩
+
 end MlsgitTcb.Verification

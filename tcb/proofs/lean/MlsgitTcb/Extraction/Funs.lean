@@ -536,8 +536,132 @@ def delta.MAX_RECONSTRUCTED_BYTES : RustM Std.Usize := do
   let i ← 64#usize * 1024#usize
   i * 1024#usize
 
+/-- [mlsgit_tcb::delta::block_aad_bytes]:
+    Source: 'tcb/src/delta.rs', lines 66:0-122:1
+    Visibility: public -/
+def delta.block_aad_bytes
+  (version : Std.U32) (kind : Slice Std.U8) (group_id : Slice Std.U8)
+  (file_path : Slice Std.U8) (epoch : Std.U64) (seq : Std.U64)
+  (has_prev : Bool) (prev : Slice Std.U8) :
+  RustM (alloc.vec.Vec Std.U8)
+  := do
+  let i ← 15#usize + 4#usize
+  let i1 ← i + 4#usize
+  let i2 ← core.slice.Slice.len kind
+  let i3 ← i1 + i2
+  let i4 ← i3 + 4#usize
+  let i5 ← core.slice.Slice.len group_id
+  let i6 ← i4 + i5
+  let i7 ← i6 + 4#usize
+  let i8 ← core.slice.Slice.len file_path
+  let i9 ← i7 + i8
+  let i10 ← i9 + 8#usize
+  let i11 ← i10 + 8#usize
+  let i12 ← i11 + 4#usize
+  let i13 ← core.slice.Slice.len prev
+  let i14 ← i12 + i13
+  let aad ← alloc.vec.Vec.with_capacity Std.U8 i14
+  let aad1 ← alloc.vec.Vec.push aad 109#u8
+  let aad2 ← alloc.vec.Vec.push aad1 108#u8
+  let aad3 ← alloc.vec.Vec.push aad2 115#u8
+  let aad4 ← alloc.vec.Vec.push aad3 103#u8
+  let aad5 ← alloc.vec.Vec.push aad4 105#u8
+  let aad6 ← alloc.vec.Vec.push aad5 116#u8
+  let aad7 ← alloc.vec.Vec.push aad6 45#u8
+  let aad8 ← alloc.vec.Vec.push aad7 98#u8
+  let aad9 ← alloc.vec.Vec.push aad8 108#u8
+  let aad10 ← alloc.vec.Vec.push aad9 111#u8
+  let aad11 ← alloc.vec.Vec.push aad10 99#u8
+  let aad12 ← alloc.vec.Vec.push aad11 107#u8
+  let aad13 ← alloc.vec.Vec.push aad12 45#u8
+  let aad14 ← alloc.vec.Vec.push aad13 118#u8
+  let aad15 ← alloc.vec.Vec.push aad14 49#u8
+  let i15 ← version >>> 24#i32
+  let i16 ← lift (i15 &&& 255#u32)
+  let i17 ← lift (UScalar.cast .U8 i16)
+  let aad16 ← alloc.vec.Vec.push aad15 i17
+  let i18 ← version >>> 16#i32
+  let i19 ← lift (i18 &&& 255#u32)
+  let i20 ← lift (UScalar.cast .U8 i19)
+  let aad17 ← alloc.vec.Vec.push aad16 i20
+  let i21 ← version >>> 8#i32
+  let i22 ← lift (i21 &&& 255#u32)
+  let i23 ← lift (UScalar.cast .U8 i22)
+  let aad18 ← alloc.vec.Vec.push aad17 i23
+  let i24 ← lift (version &&& 255#u32)
+  let i25 ← lift (UScalar.cast .U8 i24)
+  let aad19 ← alloc.vec.Vec.push aad18 i25
+  let aad20 ← aead.write_len_prefixed aad19 kind
+  let aad21 ← aead.write_len_prefixed aad20 group_id
+  let aad22 ← aead.write_len_prefixed aad21 file_path
+  let i26 ← epoch >>> 56#i32
+  let i27 ← lift (i26 &&& 255#u64)
+  let i28 ← lift (UScalar.cast .U8 i27)
+  let aad23 ← alloc.vec.Vec.push aad22 i28
+  let i29 ← epoch >>> 48#i32
+  let i30 ← lift (i29 &&& 255#u64)
+  let i31 ← lift (UScalar.cast .U8 i30)
+  let aad24 ← alloc.vec.Vec.push aad23 i31
+  let i32 ← epoch >>> 40#i32
+  let i33 ← lift (i32 &&& 255#u64)
+  let i34 ← lift (UScalar.cast .U8 i33)
+  let aad25 ← alloc.vec.Vec.push aad24 i34
+  let i35 ← epoch >>> 32#i32
+  let i36 ← lift (i35 &&& 255#u64)
+  let i37 ← lift (UScalar.cast .U8 i36)
+  let aad26 ← alloc.vec.Vec.push aad25 i37
+  let i38 ← epoch >>> 24#i32
+  let i39 ← lift (i38 &&& 255#u64)
+  let i40 ← lift (UScalar.cast .U8 i39)
+  let aad27 ← alloc.vec.Vec.push aad26 i40
+  let i41 ← epoch >>> 16#i32
+  let i42 ← lift (i41 &&& 255#u64)
+  let i43 ← lift (UScalar.cast .U8 i42)
+  let aad28 ← alloc.vec.Vec.push aad27 i43
+  let i44 ← epoch >>> 8#i32
+  let i45 ← lift (i44 &&& 255#u64)
+  let i46 ← lift (UScalar.cast .U8 i45)
+  let aad29 ← alloc.vec.Vec.push aad28 i46
+  let i47 ← lift (epoch &&& 255#u64)
+  let i48 ← lift (UScalar.cast .U8 i47)
+  let aad30 ← alloc.vec.Vec.push aad29 i48
+  let i49 ← seq >>> 56#i32
+  let i50 ← lift (i49 &&& 255#u64)
+  let i51 ← lift (UScalar.cast .U8 i50)
+  let aad31 ← alloc.vec.Vec.push aad30 i51
+  let i52 ← seq >>> 48#i32
+  let i53 ← lift (i52 &&& 255#u64)
+  let i54 ← lift (UScalar.cast .U8 i53)
+  let aad32 ← alloc.vec.Vec.push aad31 i54
+  let i55 ← seq >>> 40#i32
+  let i56 ← lift (i55 &&& 255#u64)
+  let i57 ← lift (UScalar.cast .U8 i56)
+  let aad33 ← alloc.vec.Vec.push aad32 i57
+  let i58 ← seq >>> 32#i32
+  let i59 ← lift (i58 &&& 255#u64)
+  let i60 ← lift (UScalar.cast .U8 i59)
+  let aad34 ← alloc.vec.Vec.push aad33 i60
+  let i61 ← seq >>> 24#i32
+  let i62 ← lift (i61 &&& 255#u64)
+  let i63 ← lift (UScalar.cast .U8 i62)
+  let aad35 ← alloc.vec.Vec.push aad34 i63
+  let i64 ← seq >>> 16#i32
+  let i65 ← lift (i64 &&& 255#u64)
+  let i66 ← lift (UScalar.cast .U8 i65)
+  let aad36 ← alloc.vec.Vec.push aad35 i66
+  let i67 ← seq >>> 8#i32
+  let i68 ← lift (i67 &&& 255#u64)
+  let i69 ← lift (UScalar.cast .U8 i68)
+  let aad37 ← alloc.vec.Vec.push aad36 i69
+  let i70 ← lift (seq &&& 255#u64)
+  let i71 ← lift (UScalar.cast .U8 i70)
+  let aad38 ← alloc.vec.Vec.push aad37 i71
+  if has_prev
+  then aead.write_len_prefixed aad38 prev
+  else ok aad38
+
 /-- [mlsgit_tcb::delta::apply_one_op]: loop body 0:
-    Source: 'tcb/src/delta.rs', lines 127:32-130:33 -/
+    Source: 'tcb/src/delta.rs', lines 200:32-203:33 -/
 @[rust_loop_body]
 def delta.apply_one_op_loop0.body
   (old_bytes : Slice Std.U8) («end» : Std.Usize) (out : alloc.vec.Vec Std.U8)
@@ -554,7 +678,7 @@ def delta.apply_one_op_loop0.body
   else ok (done out)
 
 /-- [mlsgit_tcb::delta::apply_one_op]: loop 0:
-    Source: 'tcb/src/delta.rs', lines 127:32-130:33 -/
+    Source: 'tcb/src/delta.rs', lines 200:32-203:33 -/
 @[rust_loop]
 def delta.apply_one_op_loop0
   (old_bytes : Slice Std.U8) (out : alloc.vec.Vec Std.U8) («end» : Std.Usize)
@@ -566,7 +690,7 @@ def delta.apply_one_op_loop0
     (out, k)
 
 /-- [mlsgit_tcb::delta::apply_one_op]: loop body 1:
-    Source: 'tcb/src/delta.rs', lines 159:24-162:25 -/
+    Source: 'tcb/src/delta.rs', lines 232:24-235:25 -/
 @[rust_loop_body]
 def delta.apply_one_op_loop1.body
   (bytes : Slice Std.U8) (out : alloc.vec.Vec Std.U8) (k : Std.Usize) :
@@ -583,7 +707,7 @@ def delta.apply_one_op_loop1.body
   else ok (done out)
 
 /-- [mlsgit_tcb::delta::apply_one_op]: loop 1:
-    Source: 'tcb/src/delta.rs', lines 159:24-162:25 -/
+    Source: 'tcb/src/delta.rs', lines 232:24-235:25 -/
 @[rust_loop]
 def delta.apply_one_op_loop1
   (out : alloc.vec.Vec Std.U8) (bytes : Slice Std.U8) (k : Std.Usize) :
@@ -594,7 +718,7 @@ def delta.apply_one_op_loop1
     (out, k)
 
 /-- [mlsgit_tcb::delta::apply_one_op]:
-    Source: 'tcb/src/delta.rs', lines 107:0-169:1 -/
+    Source: 'tcb/src/delta.rs', lines 180:0-242:1 -/
 def delta.apply_one_op
   (old_bytes : Slice Std.U8) (op : delta.EditOp) (out : alloc.vec.Vec Std.U8)
   (pos : Std.Usize) :
@@ -646,7 +770,7 @@ def delta.apply_one_op
         ok (0#u8, out1, pos)
 
 /-- [mlsgit_tcb::delta::apply_ops_bytes]: loop body 0:
-    Source: 'tcb/src/delta.rs', lines 183:4-186:5
+    Source: 'tcb/src/delta.rs', lines 256:4-259:5
     Visibility: public -/
 @[rust_loop_body]
 def delta.apply_ops_bytes_loop.body
@@ -669,7 +793,7 @@ def delta.apply_ops_bytes_loop.body
   else ok (done (out, pos, err_code))
 
 /-- [mlsgit_tcb::delta::apply_ops_bytes]: loop 0:
-    Source: 'tcb/src/delta.rs', lines 183:4-186:5
+    Source: 'tcb/src/delta.rs', lines 256:4-259:5
     Visibility: public -/
 @[rust_loop]
 def delta.apply_ops_bytes_loop
@@ -684,7 +808,7 @@ def delta.apply_ops_bytes_loop
     (out, pos, err_code, idx)
 
 /-- [mlsgit_tcb::delta::apply_ops_bytes]:
-    Source: 'tcb/src/delta.rs', lines 172:0-203:1
+    Source: 'tcb/src/delta.rs', lines 245:0-276:1
     Visibility: public -/
 def delta.apply_ops_bytes
   (old_bytes : Slice Std.U8) (ops : Slice delta.EditOp) :
@@ -1238,8 +1362,37 @@ def protocol.verify_outgoing_epochs_decision
       protocol.verify_outgoing_epochs_decision_loop1 required_epoch
         changed_blob_epochs 0#usize
 
+/-- [mlsgit_tcb::protocol::decide_recovery_action]:
+    Source: 'tcb/src/protocol.rs', lines 297:0-324:1
+    Visibility: public -/
+def protocol.decide_recovery_action
+  (db_ahead : Bool) (refs_differ : Bool) (local_in_remote : Bool)
+  (remote_in_local : Bool) (remote_authentic : Bool)
+  (remote_freshly_fetched : Bool) :
+  RustM protocol.RecoveryDecision
+  := do
+  let (should_rollback, still_indeterminate) ←
+    if refs_differ
+    then
+      if local_in_remote
+      then ok (false, false)
+      else
+        if remote_in_local
+        then ok (remote_freshly_fetched, ¬ remote_freshly_fetched)
+        else ok (remote_authentic, ¬ remote_authentic)
+    else ok (false, false)
+  if db_ahead
+  then ok protocol.RecoveryDecision.RollbackAndClear
+  else
+    if should_rollback
+    then ok protocol.RecoveryDecision.RollbackAndClear
+    else
+      if still_indeterminate
+      then ok protocol.RecoveryDecision.KeepIndeterminate
+      else ok protocol.RecoveryDecision.CommitAndClear
+
 /-- [mlsgit_tcb::protocol::merge_decryptable_epochs]: loop body 0:
-    Source: 'tcb/src/protocol.rs', lines 300:4-313:5
+    Source: 'tcb/src/protocol.rs', lines 343:4-356:5
     Visibility: public -/
 @[rust_loop_body]
 def protocol.merge_decryptable_epochs_loop.body
@@ -1269,7 +1422,7 @@ def protocol.merge_decryptable_epochs_loop.body
   else ok (done out)
 
 /-- [mlsgit_tcb::protocol::merge_decryptable_epochs]: loop 0:
-    Source: 'tcb/src/protocol.rs', lines 300:4-313:5
+    Source: 'tcb/src/protocol.rs', lines 343:4-356:5
     Visibility: public -/
 @[rust_loop]
 def protocol.merge_decryptable_epochs_loop
@@ -1283,7 +1436,7 @@ def protocol.merge_decryptable_epochs_loop
     (out, i)
 
 /-- [mlsgit_tcb::protocol::merge_decryptable_epochs]:
-    Source: 'tcb/src/protocol.rs', lines 292:0-315:1
+    Source: 'tcb/src/protocol.rs', lines 335:0-358:1
     Visibility: public -/
 def protocol.merge_decryptable_epochs
   (known_before : Slice Bool) (newly_unwrapped : Slice Bool) :

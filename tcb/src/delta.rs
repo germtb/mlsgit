@@ -58,6 +58,69 @@ fn block_digest(block_b64: &str) -> String {
     B64URL.encode(Sha256::digest(block_b64.trim().as_bytes()))
 }
 
+/// Pure, hax/Lean-extracted SGitChar block AEAD AAD serializer (exact byte layout):
+/// `"mlsgit-block-v1" || version_be32 || lp(kind) || lp(group_id) || lp(file_path) || epoch_be64 || seq_be64 || [lp(prev)]`.
+/// Proven 8-tuple injective in Lean 4 (`block_aad_bytes_full_injectivity`) — defeats cross-file,
+/// cross-group, cross-epoch, cross-kind, and cross-chain delta splicing!
+#[allow(clippy::too_many_arguments)]
+pub fn block_aad_bytes(
+    version: u32,
+    kind: &[u8],
+    group_id: &[u8],
+    file_path: &[u8],
+    epoch: u64,
+    seq: u64,
+    has_prev: bool,
+    prev: &[u8],
+) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(
+        15 + 4 + 4 + kind.len() + 4 + group_id.len() + 4 + file_path.len() + 8 + 8 + 4 + prev.len(),
+    );
+    // "mlsgit-block-v1" (15 bytes)
+    aad.push(b'm');
+    aad.push(b'l');
+    aad.push(b's');
+    aad.push(b'g');
+    aad.push(b'i');
+    aad.push(b't');
+    aad.push(b'-');
+    aad.push(b'b');
+    aad.push(b'l');
+    aad.push(b'o');
+    aad.push(b'c');
+    aad.push(b'k');
+    aad.push(b'-');
+    aad.push(b'v');
+    aad.push(b'1');
+    aad.push(((version >> 24) & 0xff) as u8);
+    aad.push(((version >> 16) & 0xff) as u8);
+    aad.push(((version >> 8) & 0xff) as u8);
+    aad.push((version & 0xff) as u8);
+    write_len_prefixed(&mut aad, kind);
+    write_len_prefixed(&mut aad, group_id);
+    write_len_prefixed(&mut aad, file_path);
+    aad.push(((epoch >> 56) & 0xff) as u8);
+    aad.push(((epoch >> 48) & 0xff) as u8);
+    aad.push(((epoch >> 40) & 0xff) as u8);
+    aad.push(((epoch >> 32) & 0xff) as u8);
+    aad.push(((epoch >> 24) & 0xff) as u8);
+    aad.push(((epoch >> 16) & 0xff) as u8);
+    aad.push(((epoch >> 8) & 0xff) as u8);
+    aad.push((epoch & 0xff) as u8);
+    aad.push(((seq >> 56) & 0xff) as u8);
+    aad.push(((seq >> 48) & 0xff) as u8);
+    aad.push(((seq >> 40) & 0xff) as u8);
+    aad.push(((seq >> 32) & 0xff) as u8);
+    aad.push(((seq >> 24) & 0xff) as u8);
+    aad.push(((seq >> 16) & 0xff) as u8);
+    aad.push(((seq >> 8) & 0xff) as u8);
+    aad.push((seq & 0xff) as u8);
+    if has_prev {
+        write_len_prefixed(&mut aad, prev);
+    }
+    aad
+}
+
 fn block_aad(
     version: u32,
     kind: BlockKind,
@@ -67,18 +130,28 @@ fn block_aad(
     seq: u64,
     prev: Option<&str>,
 ) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(48 + group_id.len() + file_path.len() + 48);
-    aad.extend_from_slice(b"mlsgit-block-v1");
-    aad.extend_from_slice(&version.to_be_bytes());
-    write_len_prefixed(&mut aad, kind.as_str().as_bytes());
-    write_len_prefixed(&mut aad, group_id);
-    write_len_prefixed(&mut aad, file_path.as_bytes());
-    aad.extend_from_slice(&epoch.to_be_bytes());
-    aad.extend_from_slice(&seq.to_be_bytes());
-    if let Some(p) = prev {
-        write_len_prefixed(&mut aad, p.as_bytes());
+    match prev {
+        Some(p) => block_aad_bytes(
+            version,
+            kind.as_str().as_bytes(),
+            group_id,
+            file_path.as_bytes(),
+            epoch,
+            seq,
+            true,
+            p.as_bytes(),
+        ),
+        None => block_aad_bytes(
+            version,
+            kind.as_str().as_bytes(),
+            group_id,
+            file_path.as_bytes(),
+            epoch,
+            seq,
+            false,
+            &[],
+        ),
     }
-    aad
 }
 
 /// Compute an exact, coalesced char-level edit script transforming `old_text` into `new_text`.

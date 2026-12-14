@@ -642,6 +642,12 @@ enum RecoveryAction {
     /// Hostile server steals our `OursE1` packfile, aborts push, and serves old `E0` during `tmp-push-check`
     /// (client stashes `mls.sqlite.pending.1.OursE1` before rolling back!).
     HostileServerAbortKeepingPack,
+    /// Hostile server steals `OursE1`, aborts push, and serves a FORGED divergent ref on `tmp-push-check`
+    /// (unconditional pending-DB stashing still preserves `OursE1` before rollback!).
+    HostileServerAbortWithForgedPushCheck,
+    /// Rollback hits `ENOSPC` during `atomic_copy_0600` (`core/src/recovery.rs`): MUST keep `.bak` intact
+    /// so a subsequent `OnlineSync` once disk space frees still recovers cleanly!
+    OnlineSyncEnospcOnRestore,
     /// Hostile server later publishes the previously stolen `OursE1` onto `refs/mlsgit/epoch`.
     HostileServerPublishesStolenOurs,
     /// Concurrent peer publishes competing authentic `PeerE1` on server (or `PeerOnOursE2` atop `OursE1`).
@@ -690,8 +696,7 @@ fn run_recovery(s: &mut RecoveryState, remote_freshly_fetched: bool) {
     let Some((bak_db, bak_ref)) = s.backup else {
         return;
     };
-    let latest_ep = s.local_ref.epoch().max(s.remote_tracking.epoch());
-    let db_ahead = s.local_db.epoch() > latest_ep;
+    let db_ahead = s.local_db.epoch() > s.local_ref.epoch();
     let l = s.local_ref;
     let r = s.remote_tracking;
     let refs_differ = l != r;
@@ -760,8 +765,12 @@ impl Model for CrashPartitionRecoveryModel {
                 actions.push(RecoveryAction::PushAcked);
                 actions.push(RecoveryAction::PushLostAck);
                 actions.push(RecoveryAction::HostileServerAbortKeepingPack);
+                actions.push(RecoveryAction::HostileServerAbortWithForgedPushCheck);
             }
             actions.push(RecoveryAction::PushDropped);
+        }
+        if s.backup.is_some() {
+            actions.push(RecoveryAction::OnlineSyncEnospcOnRestore);
         }
         if s.server_stole_aborted_ours && s.remote_server == RefNode::E0 {
             actions.push(RecoveryAction::HostileServerPublishesStolenOurs);
@@ -810,14 +819,21 @@ impl Model for CrashPartitionRecoveryModel {
             RecoveryAction::PushDropped => {
                 // Push never reached server, follow-up fetch failed: backup preserved!
             }
-            RecoveryAction::HostileServerAbortKeepingPack => {
-                // Hostile server keeps OursE1 packfile, returns error, and serves E0 on tmp-push-check.
-                // Client stashes `mls.sqlite.pending.1.OursE1` BEFORE rolling back to E0!
+            RecoveryAction::HostileServerAbortKeepingPack
+            | RecoveryAction::HostileServerAbortWithForgedPushCheck => {
+                // Hostile server keeps OursE1 packfile, returns error, and serves either old E0 OR a
+                // forged divergent ref on tmp-push-check. Unconditional stashing ALWAYS preserves
+                // `mls.sqlite.pending.1.OursE1` BEFORE rolling back to E0!
                 n.server_stole_aborted_ours = true;
                 n.pending_own_commit = Some(RefNode::OursE1);
                 n.local_db = RefNode::E0;
                 n.local_ref = RefNode::E0;
                 n.backup = None;
+            }
+            RecoveryAction::OnlineSyncEnospcOnRestore => {
+                // Models `ENOSPC` during `atomic_copy_0600(&bak, &mls.sqlite)`: recovery MUST keep
+                // `backup` intact (no partial delete!) so next `OnlineSync` still resolves cleanly.
+                n.remote_tracking = n.remote_server;
             }
             RecoveryAction::HostileServerPublishesStolenOurs => {
                 n.remote_server = RefNode::OursE1;

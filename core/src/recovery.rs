@@ -11,8 +11,8 @@ use openmls::prelude::MlsGroup;
 
 use crate::config::LocalIdentity;
 use crate::epoch_log::{
-    evicted_archive, latest_epoch_number, latest_epoch_ref, resolve_ref,
-    sync_and_resolve_archive, verify_epoch_chain, EPOCH_REF, REMOTE_EPOCH_REF,
+    evicted_archive, latest_epoch_ref, resolve_ref, sync_and_resolve_archive, verify_epoch_chain,
+    EPOCH_REF, REMOTE_EPOCH_REF,
 };
 use crate::git;
 use crate::keychain::StorageKey;
@@ -93,11 +93,18 @@ fn recover_crashed_epoch_backup_inner(
 
     let local_oid = resolve_ref(&paths.root, EPOCH_REF);
     let remote_oid = resolve_ref(&paths.root, REMOTE_EPOCH_REF);
-    // Fail-safe on transient open error: NEVER assume `db_ahead = true` (rolling back an accepted
-    // commit on transient I/O error would delete our post-commit leaf key -> OwnPrivateMessage lockout!).
+    let local_ref_epoch = local_oid
+        .as_deref()
+        .and_then(|o| crate::epoch_log::read_epoch_meta(&paths.root, o).ok())
+        .map(|m| m.epoch)
+        .unwrap_or(0);
+    // Compare `mls.sqlite`'s epoch strictly against `local_ref_epoch` (`EPOCH_REF`), NOT `REMOTE_EPOCH_REF`:
+    // if `SIGKILL` struck mid-advance (DB at E+1, `EPOCH_REF` still E) while a peer simultaneously pushed
+    // a competing sibling `PeerE1` (epoch E+1) to `REMOTE_EPOCH_REF`, `db_ahead` MUST still be `true`!
+    // Fail-safe on transient open error: `.unwrap_or(false)` never rolls back an accepted commit on I/O blip.
     let db_ahead = SqliteProvider::open(&paths.mls_sqlite(), storage_key)
         .and_then(|p| mls::load_group(&p, group_id))
-        .map(|g| g.epoch().as_u64() > latest_epoch_number(&paths.root))
+        .map(|g| g.epoch().as_u64() > local_ref_epoch)
         .unwrap_or(false);
     let decision = match (local_oid.as_deref(), remote_oid.as_deref()) {
         (Some(l), Some(r)) if l != r => {

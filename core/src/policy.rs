@@ -11,51 +11,8 @@ pub fn is_protected_branch_ref(canonical_ref: &str) -> bool {
     canonical_ref == "refs/heads/main" || canonical_ref == "refs/heads/master"
 }
 
-/// Decision returned by `decide_recovery_action` for an existing `mls.sqlite.bak`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RecoveryDecision {
-    /// Restore `mls.sqlite.bak` + `identity.toml.bak` + `epoch.parent.bak` and delete backups.
-    RollbackAndClear,
-    /// Remote accepted our commit (or refs match): keep current DB and securely delete backups.
-    CommitAndClear,
-    /// Outcome is still unknown (offline or forged remote ref): keep current DB AND preserve `.bak`.
-    KeepIndeterminate,
-}
-
-/// Pure crash/network-partition backup recovery decision — called BOTH by production
-/// `epoch_log::recover_crashed_epoch_backup_inner` AND directly by Stateright `CrashPartitionRecoveryModel`!
-#[allow(clippy::too_many_arguments)]
-pub fn decide_recovery_action(
-    db_ahead: bool,
-    refs_differ: bool,
-    local_in_remote: bool,
-    remote_in_local: bool,
-    remote_authentic: bool,
-    remote_freshly_fetched: bool,
-) -> RecoveryDecision {
-    let (should_rollback, still_indeterminate) = if refs_differ {
-        if local_in_remote {
-            // Remote already contains our local commit (possibly with peer commits on top).
-            (false, false)
-        } else if remote_in_local {
-            // Local is ahead of remote tracking ref: only roll back if remote was freshly fetched.
-            (remote_freshly_fetched, !remote_freshly_fetched)
-        } else {
-            // Diverged sibling: only roll back if remote tip passes authentic signed epoch-chain verification.
-            (remote_authentic, !remote_authentic)
-        }
-    } else {
-        (false, false)
-    };
-
-    if db_ahead || should_rollback {
-        RecoveryDecision::RollbackAndClear
-    } else if still_indeterminate {
-        RecoveryDecision::KeepIndeterminate
-    } else {
-        RecoveryDecision::CommitAndClear
-    }
-}
+/// Re-export Lean-verified crash/partition recovery decision from `mlsgit-tcb`.
+pub use crate::protocol::{decide_recovery_action, RecoveryDecision};
 
 /// Verify `candidate_oid` descends from EVERY historical signed checkpoint for `canonical_ref`
 /// in `chain`, delegating directly to Lean-verified `protocol::verify_all_checkpoints_decision`.

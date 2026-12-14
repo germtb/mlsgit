@@ -85,6 +85,15 @@ structure protocol.CheckpointCheck where
   has_checkpoint : Bool
   is_ancestor : Bool
 
+/-- [mlsgit_tcb::protocol::RecoveryDecision]
+    Source: 'tcb/src/protocol.rs', lines 285:0-292:1
+    Visibility: public -/
+@[discriminant isize]
+inductive protocol.RecoveryDecision where
+| RollbackAndClear : protocol.RecoveryDecision
+| CommitAndClear : protocol.RecoveryDecision
+| KeepIndeterminate : protocol.RecoveryDecision
+
 /-- [mlsgit_tcb::seal::LeafKind]
     Source: 'tcb/src/seal.rs', lines 23:0-26:1
     Visibility: public -/
