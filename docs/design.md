@@ -16,9 +16,9 @@ End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://epri
 5. **Layer 5 — Clients (`mlsgit` CLI hooks/`log`/`rebase -i`, `mlsgit-client`):** Our CLI's `commit-msg` hook automatically encrypts commit messages via Layer 4 `box` and `mlsgit log`/`rebase -i` decrypt via `unbox`; external clients build PR reviews/issues/chat on top of Layer 4 `box`/`unbox` or regular encrypted Git branches.
 
 **Crate split:**
-- **`tcb/` (`mlsgit-tcb`, ~1,810 LOC):** Pure, zero-I/O Trusted Computing Base. Zero Git, filesystem, SQLite, or OS Keychain dependencies.
+- **`tcb/` (`mlsgit-tcb`, ~1,780 LOC):** Pure, zero-I/O Trusted Computing Base. Zero Git, filesystem, SQLite, or OS Keychain dependencies.
 - **`core/` (`mlsgit-core`):** OpenMLS + `libcrux` SQLite adapter (plus deterministic offline Recovery Key derivation), pure Git plumbing for `refs/mlsgit/epoch`, Git filter/merge/hook plumbing (`$GIT_DIR/info/attributes`), OS Keychain + optional `~/.mlsgit/agent.sock` lookup, and ops (`group`, `integrity`, `session`, `hooks`). Biometrics and desktop vault UX are decoupled into external clients (`mlsgit-client`).
-- **`cli/` (`mlsgit`, ~340 LOC):** Thin Clap CLI entrypoint (`--json`, `box`/`unbox`, `mlsgit log`, `mlsgit rebase`, stateless Ed25519 `mlsgit audit`).
+- **`cli/` (`mlsgit`, ~350 LOC):** Thin Clap CLI entrypoint (`--json`, `box`/`unbox`, `mlsgit log`, `mlsgit rebase`, stateless Ed25519 `mlsgit audit`).
 
 ### System Architecture
 

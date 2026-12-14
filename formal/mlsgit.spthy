@@ -116,8 +116,8 @@ rule Honest_Genesis_And_DualKey_PCS_E1:
 
 /* =========================================================================
  * 3. Epoch 2: Honest $A Removes $B, Welcomes $J (encrypting `~s2` on the wire
- *    in `welcome_ct` to `$J` AND in locked-disk `MLSE2` `db_ct` under `~k_kc`),
- *    Publishes `prev_key.enc`, `heal_keys.enc`, AND Post-Removal Encrypted Data!
+ *    in `welcome_ct` to `$J` AND in locked-disk `MLSE3` `db_ct` under `~k_kc`),
+ *    Publishes `prev_key.enc` AND Post-Removal Encrypted Data!
  * ========================================================================= */
 
 rule Honest_E2_Remove_And_Welcome:
@@ -126,9 +126,9 @@ rule Honest_E2_Remove_And_Welcome:
         sc2        = scommit(~s2, gid, ~e2)
         pk2        = senc(<'prev_key', gid, ~e2, auth1, s1>, h(<'kdf_prev', ~s2, gid, ~e2>))
         ct_e2      = senc(<'e2_file', gid, ~e2, ~secret_e2>, h(<'data', ~s2, gid>))
-        // NON-TAUTOLOGICAL Welcome & MLSE2 locked-disk SQLite putting `~s2` on the wire!
+        // NON-TAUTOLOGICAL Welcome & MLSE3 locked-disk SQLite putting `~s2` on the wire!
         welcome_ct = senc(<'mls_welcome', gid, ~e2, ~s2>, ~k_j_hpke)
-        db_ct      = senc(<'mlse2_db', gid, ~s2>, ~k_kc)
+        db_ct      = senc(<'mlse3_db', gid, ~s2>, ~k_kc)
         meta2      = <'m2', gid, ~e2, h_meta1, ~auth2, sc2, pkA_new, $A, c1_main>
         sig2       = sign(meta2, ~skA_new)
         welcome_gi = <'gi', gid, ~e2, ~auth2, pkA_new, $A, $J>
@@ -299,15 +299,15 @@ lemma thm_3_checkpoint_blocks_post_removal_backdating:
       ==> (Ex #p. PreRemovalCommit(gid, c_oid) @ #p)
         | (Ex #c. Compromised(A, pkA) @ #c)"
 
-// THEOREM 4 (Backward Ladder & Self-Healing `heal_keys.enc` Commitment Soundness — ZERO oracle):
-lemma thm_5_ladder_and_self_healing_soundness:
+// THEOREM 4 (Backward Key-Ladder `prev_key.enc` Commitment Soundness — ZERO oracle):
+lemma thm_5_backward_ladder_soundness:
     "All gid E A pkA s_rec #i.
         AcceptedArchiveSecret(gid, E, A, pkA, s_rec) @ #i
       ==> (Ex #h. HonestSecret(gid, E, s_rec) @ #h)
         | (Ex #c. Compromised(A, pkA) @ #c)"
 
 // THEOREM 6a (NON-TAUTOLOGICAL Post-Removal & Locked-Disk Secret Confidentiality):
-// `~s2` IS on the public wire inside `welcome_ct` (for `$J`) AND `db_ct` (`MLSE2` under OS Keychain)!
+// `~s2` IS on the public wire inside `welcome_ct` (for `$J`) AND `db_ct` (`MLSE3` under OS Keychain)!
 // Holds ONLY if BOTH invited `$J`'s HPKE key AND `$A`'s OS Keychain remain uncompromised!
 lemma thm_6a_post_removal_and_locked_disk_confidentiality [reuse]:
     "All gid e2 s2 J #i.

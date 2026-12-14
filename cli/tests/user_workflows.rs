@@ -1,7 +1,7 @@
 //! Real-world "normal user" E2E test suite.
 //!
 //! Covers everyday workflows where encrypted-git tools usually break:
-//!   1. `rm -rf repo && git clone` + `mlsgit attach` (and auto-attach on `mlsgit join`) on same Mac with Touch ID.
+//!   1. `rm -rf repo && git clone` + `mlsgit join` same-machine re-attach on same Mac with Touch ID.
 //!   2. Multi-machine usage: Mac #1 (--touchid) -> Mac #2 multi-device join, AND Mac #1 dead -> Mac #3 `backup`/`restore`.
 //!   3. `mlsgit init` inside an existing Git repo that already has committed plaintext files.
 //!   4. `git mv old.txt new_dir/renamed.txt` silent rename re-encryption (plus `--no-verify` guidance).

@@ -50,7 +50,7 @@ pub struct EpochMeta {
     pub roster: Vec<ArchivedMember>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub welcomed_member_id: Option<String>,
-    /// Unified signed snapshot of canonical Git ref tips (`refs/heads/*`, `refs/mlsgit/collab/*`)
+    /// Unified signed snapshot of canonical Git ref tips (`refs/heads/*`)
     /// at this epoch boundary (bounds historical commits & collab envelopes for removed/rotated keys).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub checkpoints: BTreeMap<String, String>,

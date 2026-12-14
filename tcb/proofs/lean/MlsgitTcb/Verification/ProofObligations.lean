@@ -1608,7 +1608,7 @@ private theorem unwrap_ladder_decision_loop_spec
       exact ⟨hcur_le, hcur_prev, fun hlt' => by omega⟩
   · exact ⟨hle, hprev⟩
 
-/-- BIG PROTOCOL THEOREM 4 (Verifiable, Self-Healing, Non-Bricking Backward Key Ladder over ACTUAL 32-byte
+/-- BIG PROTOCOL THEOREM 4 (Verifiable, Non-Bricking Backward Key Ladder over ACTUAL 32-byte
     `secret_commitment` arrays on extracted `protocol::unwrap_ladder_decision`): -/
 theorem unwrap_ladder_decision_verifiable_and_non_bricking
     (rungs : Slice protocol.LadderRungData) :
@@ -2658,12 +2658,12 @@ private theorem merge_decryptable_epochs_loop_spec
 
 /-- HARD PROTOCOL THEOREM G (Decryption Monotonicity on ACTUAL extracted `protocol::merge_decryptable_epochs`,
     called by `epoch_log::sync_and_resolve_archive` & `evicted_archive`):
-    No epoch advance, sync, crash, or poisoned `prev_key.enc` can EVER shrink an honest member's
-    set of decryptable epochs:
+    Given caller-verified boolean masks `known_before` (from the local append-only `epoch_secrets.enc`
+    journal, verified against `secret_commitment`) and `newly_unwrapped` (from `prev_key.enc` + live MLS):
       1. `∀ e < known_before.length, known_before[e] = true → res[e] = true`  (`S_before ⊆ S_after`)
       2. `∀ e < newly_unwrapped.length, newly_unwrapped[e] = true → res[e] = true`  (`S_new ⊆ S_after`)
-    Even if `newly_unwrapped` has ZERO historical rungs due to a poisoned `prev_key.enc`, EVERY
-    previously-decryptable epoch `e ∈ S_before` remains 100% decryptable! -/
+    Even if `newly_unwrapped` is all-false on historical rungs due to a poisoned `prev_key.enc`,
+    every previously-decryptable epoch `e ∈ S_before` remains `true` in `res`. -/
 theorem decryption_monotonicity
     (known_before newly_unwrapped : Slice Bool) :
     protocol.merge_decryptable_epochs known_before newly_unwrapped ⦃ res =>

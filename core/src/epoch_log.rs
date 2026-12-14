@@ -2,11 +2,10 @@
 //!
 //! Each commit `C_E` (parent = `C_{E-1}`) carries:
 //!   - `epoch_meta.json`: signed metadata (`prev_meta_hash`, `prev_epoch_authenticator`, `epoch_authenticator`,
-//!                        `secret_commitment`, `author_id`, `roster`, `branch_checkpoints`, `collab_checkpoints`)
+//!                        `secret_commitment`, `author_id`, `roster`, `checkpoints`)
 //!   - `commit.mls`     : OpenMLS Commit bytes transitioning `E-1 -> E` (`E > 0`)
 //!   - `prev_key.enc`   : `epoch_secret[E-1]` wrapped under `epoch_secret[E]` (`E > 0`)
-//!   - `welcome.mls`    : HPKE-encrypted OpenMLS Welcome (on `welcome` epochs)
-//!   - `heal_keys.enc`  : optional self-healing historical secrets when an earlier `prev_key.enc` was poisoned
+//!   - `welcome.mls`    : HPKE-encrypted OpenMLS Welcome (on `welcome` / recovery epochs)
 
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
@@ -1014,7 +1013,7 @@ pub fn sync_locked(
     }
 }
 
-// --- Signed Checkpoints (`branch_checkpoints` & `collab_checkpoints`) ---
+// --- Signed Branch Checkpoints (`EpochMeta.checkpoints`) ---
 
 /// Shared fast-forward ref snapshotter (prefers remote-tracking descendant over stale local ref).
 fn snapshot_refs_ff(

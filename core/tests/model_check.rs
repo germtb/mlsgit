@@ -1,8 +1,14 @@
 //! Exhaustive state-machine model checking via Stateright (TLA+-equivalent in Rust).
 //!
-//! Verifies all reachable concurrent interleavings of:
-//!   1. Git-as-DS CAS epoch linearizability, rollback safety, and post-removal lockout.
-//!   2. Git `filter.mlsgit.process` pkt-line v2 handshake & request/response deadlock-freedom.
+//! Scope:
+//!   - Models 1–3 are abstract state-machine models (not direct calls into `core/`):
+//!       1. Git-as-DS CAS epoch linearizability, rollback safety, and post-removal lockout.
+//!       2. Git `filter.mlsgit.process` pkt-line v2 handshake & request/response deadlock-freedom.
+//!       3. Stateless index-first `clean` idempotency under branch switches & racy-git.
+//!   - Model 4 (`CrashPartitionRecoveryModel`) directly executes production
+//!     `mlsgit_core::policy::decide_recovery_action` and `mlsgit_core::protocol::merge_decryptable_epochs`
+//!     across `SIGKILL`, lost ACKs, hostile-server push aborts + delayed publish, forged remote refs,
+//!     and poisoned `prev_key.enc` Decryption Monotonicity.
 
 use stateright::{Checker, Model, Property};
 
