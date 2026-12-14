@@ -329,7 +329,7 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
     let msg_body = commit_message_body(&parsed.unsigned_payload).unwrap_or("");
     if !is_encrypted_or_revert_msg(msg_body) {
         anyhow::bail!(
-            "refusing to sign commit with plaintext commit message (did you pass --no-verify or override core.hooksPath? Commit messages must be encrypted via the mlsgit commit-msg hook)"
+            "refusing to sign commit with plaintext commit message (did you pass --no-verify or override core.hooksPath?).\nDrop --no-verify so mlsgit's commit-msg hook encrypts it, or if you must skip other hooks:\n  git commit --no-verify -m \"mlsgit:box:$(printf 'your message' | mlsgit box --context mlsgit-commit-msg-v1)\""
         );
     }
 
