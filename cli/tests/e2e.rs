@@ -359,6 +359,7 @@ fn agent_plaintext_leak_airlocks() {
     std::fs::write(alice.join("ep1.txt"), "epoch 1 commit\n").unwrap();
     git(&alice, &["add", "ep1.txt"]);
     git(&alice, &["commit", "-m", "epoch 1 commit"]);
+    git(&alice, &["push", "origin", "main"]);
     mlsgit(&alice, &["verify"]);
     // Explicit historical verification still succeeds:
     mlsgit(&alice, &["verify", &epoch0_sha]);
