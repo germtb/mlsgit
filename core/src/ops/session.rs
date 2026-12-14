@@ -28,21 +28,20 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
     let main_branch = git::get_main_branch(root)?;
     let current_branch = git::get_current_branch(root)?;
     let has_remote = super::has_origin(root);
-    let epoch_fetched = if has_remote {
-        git::git_run(root, &["fetch", "--prune", "origin"])?;
-        epoch_log::fetch_epoch_ref(root)
-    } else {
-        false
-    };
-
     let genesis = sess.genesis();
-    if epoch_fetched {
-        epoch_log::recover_crashed_epoch_backup_online(
-            &sess.paths,
-            &sess.storage_key,
-            &sess.group_id,
-            genesis,
-        );
+    if has_remote {
+        // Fetch `refs/mlsgit/epoch` and reconcile any unresolved `.bak` BEFORE full branch fetch
+        // so an interrupted offline epoch push can NEVER livelock `mlsgit sync`!
+        let epoch_fetched = epoch_log::fetch_epoch_ref(root);
+        if epoch_fetched {
+            epoch_log::recover_crashed_epoch_backup_online(
+                &sess.paths,
+                &sess.storage_key,
+                &sess.group_id,
+                genesis,
+            );
+        }
+        git::git_run(root, &["fetch", "--prune", "origin"])?;
     }
     let (provider, group, _, _) =
         epoch_log::sync_locked(&sess.paths, &sess.storage_key, &sess.group_id, genesis, false)?;

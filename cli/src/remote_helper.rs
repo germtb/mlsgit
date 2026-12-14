@@ -161,7 +161,20 @@ fn verify_advertised_branch_tip(
     tip_oid: &str,
 ) -> anyhow::Result<()> {
     if remote_ref == EPOCH_REF {
-        if let Some(local_ep_oid) = epoch_log::resolve_ref(root, EPOCH_REF) {
+        // When an interrupted/indeterminate epoch push left `mls.sqlite.bak` + `epoch.parent.bak`,
+        // local `EPOCH_REF` is tentative (unconfirmed on remote); check fast-forward ancestry against
+        // the last CONFIRMED epoch (`epoch.parent.bak`) so `mlsgit sync` can fetch & reconcile!
+        let paths = MlsGitPaths::new(root);
+        let confirmed_local_ep = if paths.state_dir().join("mls.sqlite.bak").exists() {
+            std::fs::read_to_string(paths.state_dir().join("epoch.parent.bak"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| epoch_log::resolve_ref(root, REMOTE_EPOCH_REF))
+        } else {
+            epoch_log::resolve_ref(root, EPOCH_REF)
+        };
+        if let Some(local_ep_oid) = confirmed_local_ep {
             if local_ep_oid != tip_oid
                 && git::git_run(root, &["merge-base", "--is-ancestor", &local_ep_oid, tip_oid]).is_err()
             {
@@ -338,7 +351,6 @@ fn handle_list(root: &Path, real_url: &str, for_push: bool, writer: &mut impl Wr
         let mut unknown_sides: Vec<(String, String, String)> = Vec::new();
         for (symref, oid, name) in &parsed_rows {
             if symref.is_some()
-                || name == "HEAD"
                 || name == EPOCH_REF
                 || mlsgit_core::policy::is_protected_branch_ref(name)
                 || git::git_run(root, &["cat-file", "-e", oid]).is_ok()
@@ -391,15 +403,14 @@ fn handle_list(root: &Path, real_url: &str, for_push: bool, writer: &mut impl Wr
             // commit OR hostile promotion of an already-fetched rejected PR branch onto `main`!),
             // Git skips sending `fetch` and fast-forwards locally. Verify any already-local advertised
             // ref RIGHT HERE against the freshly updated `refs/mlsgit/epoch` before emitting to Git!
-            // Fail closed on `refs/mlsgit/epoch` and protected branches (`main`/`master`); for other
-            // side refs/tags, omit unverified refs with a warning instead of DoS-ing `git pull main`
-            // or `mlsgit remove <attacker>`!
-            if active_member
-                && name != "HEAD"
-                && git::git_run(root, &["cat-file", "-e", &oid]).is_ok()
-            {
+            // Fail closed on `refs/mlsgit/epoch`, detached `HEAD`, and protected branches (`main`/`master`);
+            // for other side refs/tags, omit unverified refs with a warning instead of DoS-ing `git pull main`!
+            if active_member && git::git_run(root, &["cat-file", "-e", &oid]).is_ok() {
                 if let Err(e) = verify_advertised_branch_tip(root, &name, &oid, &oid) {
-                    if name == EPOCH_REF || mlsgit_core::policy::is_protected_branch_ref(&name) {
+                    if name == EPOCH_REF
+                        || name == "HEAD"
+                        || mlsgit_core::policy::is_protected_branch_ref(&name)
+                    {
                         return Err(e);
                     }
                     eprintln!(
