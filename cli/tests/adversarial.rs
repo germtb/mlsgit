@@ -450,8 +450,9 @@ fn attack_removed_member_forged_commit_rejected_by_roster() {
     // Bypass local client transport helper by pushing directly to the bare repo path (simulating a rogue client).
     git(&bob, &["push", "--no-verify", &bare.to_string_lossy(), "rogue-bob"]);
 
-    // Alice fetches rogue-bob and runs `mlsgit verify origin/rogue-bob` -> MUST REJECT (Bob not in roster!).
-    git(&alice, &["fetch", "origin", "rogue-bob"]);
+    // Alice fetches rogue-bob directly from bare URL (bypassing remote helper to test `verify` directly)
+    // and runs `mlsgit verify FETCH_HEAD` -> MUST REJECT (Bob not in roster!).
+    git(&alice, &["fetch", &bare.to_string_lossy(), "rogue-bob"]);
     let err = mlsgit_try(&alice, &["verify", "FETCH_HEAD"]).unwrap_err();
     assert!(
         err.contains("main_checkpoint") || err.contains("not an active member in the MLS roster"),

@@ -125,6 +125,34 @@ pub(crate) fn verify_commit_seal_sig(
     live_roster: &[crate::archive::ArchivedMember],
     target_ref: Option<&str>,
 ) -> anyhow::Result<String> {
+    verify_commit_seal_sig_inner(
+        root,
+        rev,
+        group_id,
+        seal,
+        unsigned_payload,
+        epoch_chain,
+        live_epoch,
+        live_roster,
+        target_ref,
+        None,
+    )
+    .map(|(name, _)| name)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_commit_seal_sig_inner(
+    root: &Path,
+    rev: &str,
+    group_id: &[u8],
+    seal: &CommitSeal,
+    unsigned_payload: &[u8],
+    epoch_chain: &[(String, crate::archive::EpochMeta)],
+    live_epoch: u64,
+    live_roster: &[crate::archive::ArchivedMember],
+    target_ref: Option<&str>,
+    live_endorsement_tip: Option<&str>,
+) -> anyhow::Result<(String, crate::protocol::CommitAuth)> {
     let payload = seal_payload_v2(
         seal.v,
         group_id,
@@ -158,15 +186,22 @@ pub(crate) fn verify_commit_seal_sig(
         None => false,
     };
     let retired_key = hist_member.map(|hm| hm.signature_key.as_slice());
-    let is_ancestor_of_checkpoint = crate::policy::select_retired_key_checkpoints(
-        epoch_chain,
-        seal.epoch,
-        &seal.author_id,
-        retired_key,
-        target_ref,
-    )
-    .iter()
-    .any(|cp| git::git_run(root, &["merge-base", "--is-ancestor", rev, cp]).is_ok());
+    // Cross-ref race recovery: if an active LIVE member explicitly signed a descendant commit `tip`
+    // (`CommitAuth::ActiveLiveKey`) whose parent chain includes interior ancestor `rev`, `rev` is
+    // cryptographically endorsed by that active live member even if `rev` raced an earlier checkpoint!
+    let endorsed_by_live_tip = live_endorsement_tip.is_some_and(|tip| {
+        tip != rev && git::git_run(root, &["merge-base", "--is-ancestor", rev, tip]).is_ok()
+    });
+    let is_ancestor_of_checkpoint = endorsed_by_live_tip
+        || crate::policy::select_retired_key_checkpoints(
+            epoch_chain,
+            seal.epoch,
+            &seal.author_id,
+            retired_key,
+            target_ref,
+        )
+        .iter()
+        .any(|cp| git::git_run(root, &["merge-base", "--is-ancestor", rev, cp]).is_ok());
 
     let author_in_seal_epoch_roster = hist_member.is_some();
     match crate::protocol::verify_commit_decision(
@@ -177,11 +212,11 @@ pub(crate) fn verify_commit_seal_sig(
         hist_sig_ok,
         is_ancestor_of_checkpoint,
     ) {
-        Ok(crate::protocol::CommitAuth::ActiveLiveKey) => {
-            Ok(live_member.map(|m| m.name.clone()).unwrap_or_default())
+        Ok(auth @ crate::protocol::CommitAuth::ActiveLiveKey) => {
+            Ok((live_member.map(|m| m.name.clone()).unwrap_or_default(), auth))
         }
-        Ok(crate::protocol::CommitAuth::CheckpointedHistoricalKey) => {
-            Ok(hist_member.map(|m| m.name.clone()).unwrap_or_default())
+        Ok(auth @ crate::protocol::CommitAuth::CheckpointedHistoricalKey) => {
+            Ok((hist_member.map(|m| m.name.clone()).unwrap_or_default(), auth))
         }
         Err(3) => {
             anyhow::bail!(
@@ -403,8 +438,9 @@ fn verify_commit_seal_tree_and_msg(
     live_epoch: u64,
     live_roster: &[crate::archive::ArchivedMember],
     target_ref: Option<&str>,
+    live_endorsement_tip: Option<&str>,
     tree_mode: TreeValidation<'_>,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<(String, crate::protocol::CommitAuth)> {
     if seal.v != PROTOCOL_VERSION {
         anyhow::bail!("unsupported mlsgit seal version: {}", seal.v);
     }
@@ -421,7 +457,7 @@ fn verify_commit_seal_tree_and_msg(
     if epoch_chain.is_empty() {
         anyhow::bail!("cannot verify CommitSeal on {}: verified refs/mlsgit/epoch chain is empty", rev);
     }
-    let signer_name = verify_commit_seal_sig(
+    let (signer_name, auth) = verify_commit_seal_sig_inner(
         root,
         rev,
         group_id,
@@ -431,6 +467,7 @@ fn verify_commit_seal_tree_and_msg(
         live_epoch,
         live_roster,
         target_ref,
+        live_endorsement_tip,
     )?;
     let (computed_root, content_count) =
         inspect_tree(root, &parsed.tree, tree_mode, Some(seal.epoch))?;
@@ -448,7 +485,7 @@ fn verify_commit_seal_tree_and_msg(
     if let Err(reason) = validate_encrypted_commit_message(msg_body, expected_group_id_b64) {
         anyhow::bail!("commit {} failed commit-message check: {}", rev, reason);
     }
-    Ok(signer_name)
+    Ok((signer_name, auth))
 }
 
 /// Verify tree MerkleDAG, ciphertext structure, and parent epoch monotonicity for a candidate
@@ -606,7 +643,7 @@ pub fn verify_revision_for_ref(
     json: bool,
 ) -> anyhow::Result<()> {
     let loaded = LoadedVerifyState::load(root)?;
-    verify_revision_loaded(root, &loaded, rev, explicit_target_ref, verbose, json)
+    verify_revision_loaded(root, &loaded, rev, explicit_target_ref, None, verbose, json).map(|_| ())
 }
 
 fn verify_revision_loaded(
@@ -614,9 +651,10 @@ fn verify_revision_loaded(
     st: &LoadedVerifyState,
     rev: &str,
     explicit_target_ref: Option<&str>,
+    live_endorsement_tip: Option<&str>,
     verbose: bool,
     json: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<crate::protocol::CommitAuth> {
     let paths = &st.paths;
     let config = &st.config;
     let local_group_id = &st.local_group_id;
@@ -708,7 +746,7 @@ fn verify_revision_loaded(
             None
         }
     });
-    let signer_name = verify_commit_seal_tree_and_msg(
+    let (signer_name, auth) = verify_commit_seal_tree_and_msg(
         root,
         rev,
         &config.group_id,
@@ -719,6 +757,7 @@ fn verify_revision_loaded(
         st.live_epoch,
         &st.live_roster,
         target_ref_owned.as_deref(),
+        live_endorsement_tip,
         TreeValidation::Full(ctx),
     )?;
 
@@ -769,7 +808,7 @@ fn verify_revision_loaded(
         println!("  Files:       {}", seal.file_count);
         println!("  Merkle root: {}", seal.root_hash);
     }
-    Ok(())
+    Ok(auth)
 }
 
 /// Single source of truth for verifying a range of commits across `pre_push`, `sync`,
@@ -791,6 +830,28 @@ pub fn verify_commit_range(
 ) -> anyhow::Result<()> {
     // Load FilterContext + verified `refs/mlsgit/epoch` chain ONCE per range (eliminates O(N*E) re-walks!).
     let mut loaded_cache: Option<LoadedVerifyState> = None;
+    // Verify the TIP commit FIRST (never with live endorsement) so if an active LIVE member signed
+    // the tip (`CommitAuth::ActiveLiveKey`), its SHA can cryptographically endorse interior historical
+    // ancestors (solving the M0/M1 cross-ref checkpoint race without weakening tip verification!).
+    let tip_sha_opt: Option<&str> = pushed_tip.or_else(|| shas.last().map(String::as_str));
+    let mut live_endorsed_tip: Option<String> = None;
+    if let Some(tip) = tip_sha_opt {
+        if git::show_rev_blob(root, tip, ".mlsgit/config.toml").is_ok() {
+            let st = match loaded_cache.as_ref() {
+                Some(s) => s,
+                None => {
+                    loaded_cache = Some(LoadedVerifyState::load(root)?);
+                    loaded_cache.as_ref().unwrap()
+                }
+            };
+            let short = &tip[..8.min(tip.len())];
+            let auth = verify_revision_loaded(root, st, tip, target_ref, None, false, false)
+                .map_err(|e| anyhow::anyhow!("{} blocked commit {}: {}", label, short, e))?;
+            if auth == crate::protocol::CommitAuth::ActiveLiveKey {
+                live_endorsed_tip = Some(tip.to_string());
+            }
+        }
+    }
     for sha in shas {
         let short = &sha[..8.min(sha.len())];
         if git::show_rev_blob(root, sha, ".mlsgit/config.toml").is_err() {
@@ -819,16 +880,19 @@ pub fn verify_commit_range(
                 loaded_cache.as_ref().unwrap()
             }
         };
-        // Break-3 vs PR-merge rule: only the TIP commit (`tip_sha`, or last item in `--reverse` order)
-        // is restricted to `target_ref`'s checkpoint; interior merged-PR ancestors endorsed by an
-        // active member's signed merge tip may match any branch checkpoint (e.g. `feature-bob`)!
-        let is_range_tip = match pushed_tip {
-            Some(tip) => tip == sha,
-            None => shas.last().is_some_and(|last| last == sha),
-        };
-        let commit_target_ref = if is_range_tip { target_ref } else { None };
-        verify_revision_loaded(root, st, sha, commit_target_ref, false, false)
+        let is_range_tip = tip_sha_opt.is_some_and(|tip| tip == sha);
+        if !is_range_tip {
+            verify_revision_loaded(
+                root,
+                st,
+                sha,
+                None,
+                live_endorsed_tip.as_deref(),
+                false,
+                false,
+            )
             .map_err(|e| anyhow::anyhow!("{} blocked commit {}: {}", label, short, e))?;
+        }
         if let Some(req_ep) = min_new_commit_epoch {
             let already_on_origin = git::git_run(root, &["branch", "-r", "--contains", sha])
                 .is_ok_and(|out| out.lines().any(|l| l.trim().starts_with("origin/")));
@@ -1067,6 +1131,7 @@ pub fn audit_with_pins(
     let latest_epoch = epoch_chain.last().map(|(_, m)| m.epoch).unwrap_or(0);
     let latest_roster = epoch_chain.last().map(|(_, m)| m.roster.as_slice()).unwrap_or(&[]);
 
+    let mut audit_live_tip: Option<&str> = None;
     for sha in &shas {
         let short = &sha[..8.min(sha.len())];
         // Validate `.mlsgit/config.toml` on EVERY commit in the audited range (not just `shas[0]`)!
@@ -1093,12 +1158,13 @@ pub fn audit_with_pins(
         })?;
         let seal = CommitSeal::from_pgp_armor(armor)
             .map_err(|e| anyhow::anyhow!("audit failed on {}: invalid gpgsig ({})", short, e))?;
-        let commit_target = if sha == &shas[0] {
+        let is_tip = sha == &shas[0];
+        let commit_target = if is_tip {
             audit_target_ref.as_deref()
         } else {
             None
         };
-        verify_commit_seal_tree_and_msg(
+        let (_, auth) = verify_commit_seal_tree_and_msg(
             root,
             sha,
             &cfg.group_id,
@@ -1109,9 +1175,13 @@ pub fn audit_with_pins(
             latest_epoch,
             latest_roster,
             commit_target,
+            if is_tip { None } else { audit_live_tip },
             TreeValidation::Stateless,
         )
         .map_err(|e| anyhow::anyhow!("audit failed on {}: {}", short, e))?;
+        if is_tip && auth == crate::protocol::CommitAuth::ActiveLiveKey {
+            audit_live_tip = Some(sha.as_str());
+        }
     }
 
     println!(

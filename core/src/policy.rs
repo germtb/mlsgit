@@ -107,11 +107,14 @@ pub fn is_monotonic_checkpoint_candidate(
     verify_ref_checkpoints_monotonic(chain, canonical_ref, candidate_oid, is_ancestor).is_ok()
 }
 
-/// Break-3 defense: return signed checkpoint OIDs at the EXACT FIRST epoch `> target_epoch` where
-/// `(author_id, retired_sig_key)` left the live roster.
-/// When `target_ref` is `Some(protected)` (e.g. `"refs/heads/main"`), returns ONLY the checkpoint
-/// recorded for `target_ref` — NEVER arbitrary unmerged feature-branch checkpoints (blocks a hostile
-/// host from fast-forwarding `main` onto a removed member's rejected PR branch!).
+/// Break-3 + cross-ref race defense: return signed checkpoint OIDs across ALL epochs `> target_epoch`
+/// starting from the first epoch where `(author_id, retired_sig_key)` left the live roster.
+/// - When `target_ref` is `Some(protected)` (e.g. `"refs/heads/main"`), returns ONLY checkpoints
+///   recorded for `target_ref` — NEVER arbitrary unmerged feature-branch checkpoints (blocks a
+///   hostile host from fast-forwarding `main` onto a removed member's rejected PR branch!).
+/// - Including subsequent active-member-signed epochs (`E2 > E1`) ensures that if a legitimate commit
+///   `M1` raced `E1`'s `M0` checkpoint and an active member later endorses `M2` atop `M1` (checkpointed
+///   at `E2`), `M1` remains verifiable even after `M2`'s author rotates keys at `E3`!
 pub fn select_retired_key_checkpoints(
     chain: &[(String, EpochMeta)],
     target_epoch: u64,
@@ -119,30 +122,41 @@ pub fn select_retired_key_checkpoints(
     retired_sig_key: Option<&[u8]>,
     target_ref: Option<&str>,
 ) -> Vec<String> {
+    let mut retired = false;
+    let mut out = Vec::new();
     for (_, meta) in chain {
         if meta.epoch <= target_epoch {
             continue;
         }
-        let key_still_live = meta.roster.iter().any(|m| {
-            m.member_id == author_id
-                && match retired_sig_key {
-                    Some(k) => m.signature_key.as_slice() == k,
-                    None => true,
-                }
-        });
-        if !key_still_live {
-            if let Some(tref) = target_ref.filter(|r| is_protected_branch_ref(r)) {
-                return meta.checkpoints.get(tref).cloned().into_iter().collect();
+        if !retired {
+            let key_still_live = meta.roster.iter().any(|m| {
+                m.member_id == author_id
+                    && match retired_sig_key {
+                        Some(k) => m.signature_key.as_slice() == k,
+                        None => true,
+                    }
+            });
+            if !key_still_live {
+                retired = true;
             }
-            return meta
-                .checkpoints
-                .iter()
-                .filter(|(k, _)| k.starts_with("refs/heads/"))
-                .map(|(_, v)| v.clone())
-                .collect();
+        }
+        if retired {
+            if let Some(tref) = target_ref.filter(|r| is_protected_branch_ref(r)) {
+                if let Some(cp) = meta.checkpoints.get(tref) {
+                    if !out.contains(cp) {
+                        out.push(cp.clone());
+                    }
+                }
+            } else {
+                for (k, v) in &meta.checkpoints {
+                    if k.starts_with("refs/heads/") && !out.contains(v) {
+                        out.push(v.clone());
+                    }
+                }
+            }
         }
     }
-    Vec::new()
+    out
 }
 
 /// Error returned by `validate_outgoing_commit_freshness`.

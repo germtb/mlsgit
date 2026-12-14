@@ -937,3 +937,330 @@ fn model_check_crash_partition_and_forged_ref_recovery() {
     let checker = CrashPartitionRecoveryModel.checker().spawn_bfs().join();
     checker.assert_properties();
 }
+
+// =========================================================================
+// 5. Multi-Actor Cross-Ref Checkpoint Race Model (Production `policy.rs` + `tcb::protocol`)
+//    Exhaustively checks ALL interleavings of:
+//      - Bob's legitimate E0 commit `M1` racing Alice's `E1` removal checkpoint (`M0`)
+//      - Hostile host promoting Bob's rejected PR `B_rej` onto `refs/heads/main`
+//      - Removed Bob / hostile host pushing forged `C_evil` onto `refs/heads/main`
+//      - Alice endorsing `M2` (signed by Alice's live key) atop raced `M1`, checkpointing `M2` at `E2`,
+//        and later rotating her own Ed25519 key at `E3` (`AliceKeyNew`)
+// =========================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum MainCommit {
+    M0,      // Genesis commit by Alice (E0, AliceKeyOld)
+    M1,      // Bob's legitimate E0 commit racing Alice's E1 checkpoint (parent M0)
+    BRej,    // Bob's rejected PR on feature-bob (E0, parent M0)
+    CEvil,   // Removed Bob's post-removal forged commit (E0, parent M0)
+    M2,      // Alice's E1 live-signed endorsement atop M1 (parent M1, AliceKeyOld)
+}
+
+impl MainCommit {
+    fn id(self) -> &'static str {
+        match self {
+            MainCommit::M0 => "m0",
+            MainCommit::M1 => "m1",
+            MainCommit::BRej => "b_rej",
+            MainCommit::CEvil => "c_evil",
+            MainCommit::M2 => "m2",
+        }
+    }
+
+    fn descends_from(self, anc: MainCommit) -> bool {
+        if self == anc {
+            return true;
+        }
+        match (anc, self) {
+            (MainCommit::M0, MainCommit::M1 | MainCommit::BRej | MainCommit::CEvil | MainCommit::M2) => true,
+            (MainCommit::M1, MainCommit::M2) => true,
+            _ => false,
+        }
+    }
+
+    fn author_and_epoch(self) -> (&'static str, u8, u64) {
+        match self {
+            MainCommit::M0 => ("alice", 1, 0),
+            MainCommit::M1 | MainCommit::BRej | MainCommit::CEvil => ("bob", 2, 0),
+            MainCommit::M2 => ("alice", 1, 1),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CrossRefState {
+    epoch: u64,                 // 0 -> 1 (Bob removed) -> 2 (M2 checkpointed) -> 3 (Alice rotates key)
+    origin_main: MainCommit,
+    cp_e1_main: Option<MainCommit>,
+    cp_e2_main: Option<MainCommit>,
+    cp_e3_main: Option<MainCommit>,
+    verified_main: MainCommit,
+    forgery_accepted: bool,
+    rejected_pr_accepted: bool,
+    raced_m1_recovered_after_e3_rotation: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CrossRefAction {
+    BobPushesRacedM1,
+    AliceRemovesBobE1,
+    HostPromotesRejectedPR,
+    HostPushesForgedCEvil,
+    AliceEndorsesM2OnM1,
+    AliceCheckpointsE2,
+    AliceRotatesKeyE3,
+    VerifyOriginMainRange,
+}
+
+fn build_chain(s: &CrossRefState) -> Vec<(String, mlsgit_core::archive::EpochMeta)> {
+    use mlsgit_core::archive::{ArchivedMember, EpochMeta};
+    use std::collections::BTreeMap;
+    let mk = |ep: u64, members: &[(&str, u8)], main_cp: Option<MainCommit>, feat_cp: Option<MainCommit>| {
+        let mut cps = BTreeMap::new();
+        if let Some(m) = main_cp {
+            cps.insert("refs/heads/main".to_string(), m.id().to_string());
+        }
+        if let Some(f) = feat_cp {
+            cps.insert("refs/heads/feature-bob".to_string(), f.id().to_string());
+        }
+        (
+            format!("ep-{ep}"),
+            EpochMeta {
+                v: 1,
+                group_id: "g".into(),
+                epoch: ep,
+                prev_meta_hash: vec![],
+                prev_epoch_authenticator: vec![],
+                epoch_authenticator: vec![],
+                secret_commitment: vec![0; 32],
+                author_id: "alice".into(),
+                welcomed_member_id: None,
+                roster: members
+                    .iter()
+                    .map(|(id, k)| ArchivedMember {
+                        member_id: (*id).into(),
+                        name: (*id).into(),
+                        signature_key: vec![*k; 32],
+                    })
+                    .collect(),
+                checkpoints: cps,
+                sig: vec![],
+            },
+        )
+    };
+    let mut chain = vec![mk(0, &[("alice", 1), ("bob", 2)], Some(MainCommit::M0), None)];
+    if s.epoch >= 1 {
+        chain.push(mk(1, &[("alice", 1)], s.cp_e1_main, Some(MainCommit::BRej)));
+    }
+    if s.epoch >= 2 {
+        chain.push(mk(2, &[("alice", 1)], s.cp_e2_main, Some(MainCommit::BRej)));
+    }
+    if s.epoch >= 3 {
+        chain.push(mk(3, &[("alice", 9)], s.cp_e3_main, Some(MainCommit::BRej)));
+    }
+    chain
+}
+
+fn id_to_commit(id: &str) -> MainCommit {
+    match id {
+        "m0" => MainCommit::M0,
+        "m1" => MainCommit::M1,
+        "b_rej" => MainCommit::BRej,
+        "c_evil" => MainCommit::CEvil,
+        "m2" => MainCommit::M2,
+        _ => unreachable!(),
+    }
+}
+
+/// Calls REAL production `policy::verify_ref_checkpoints_monotonic`,
+/// `policy::select_retired_key_checkpoints`, and `tcb::protocol::verify_commit_decision`!
+fn verify_commit_in_model(
+    chain: &[(String, mlsgit_core::archive::EpochMeta)],
+    live_epoch: u64,
+    c: MainCommit,
+    target_ref: Option<&str>,
+    live_endorsed_tip: Option<MainCommit>,
+) -> Result<mlsgit_core::protocol::CommitAuth, u8> {
+    let (author, key_byte, seal_ep) = c.author_and_epoch();
+    let live_roster = &chain.last().unwrap().1.roster;
+    let hist_roster = &chain[seal_ep as usize].1.roster;
+    let live_m = live_roster.iter().find(|m| m.member_id == author);
+    let hist_m = hist_roster.iter().find(|m| m.member_id == author);
+    let key_vec = vec![key_byte; 32];
+    let live_sig_ok = live_m.is_some_and(|m| m.signature_key == key_vec);
+    let hist_sig_ok = hist_m.is_some_and(|m| m.signature_key == key_vec);
+    let endorsed = live_endorsed_tip.is_some_and(|tip| tip != c && tip.descends_from(c));
+    let cps = mlsgit_core::policy::select_retired_key_checkpoints(
+        chain,
+        seal_ep,
+        author,
+        hist_m.map(|m| m.signature_key.as_slice()),
+        target_ref,
+    );
+    let is_anc = endorsed || cps.iter().any(|cp| id_to_commit(cp).descends_from(c));
+    mlsgit_core::protocol::verify_commit_decision(
+        seal_ep,
+        live_epoch,
+        hist_m.is_some(),
+        live_sig_ok,
+        hist_sig_ok,
+        is_anc,
+    )
+}
+
+fn verify_main_range_in_model(s: &CrossRefState, tip: MainCommit) -> bool {
+    let chain = build_chain(s);
+    if !tip.descends_from(s.verified_main) {
+        return false;
+    }
+    if mlsgit_core::policy::verify_ref_checkpoints_monotonic(
+        &chain,
+        "refs/heads/main",
+        tip.id(),
+        |anc, desc| id_to_commit(desc).descends_from(id_to_commit(anc)),
+    )
+    .is_err()
+    {
+        return false;
+    }
+    let Ok(tip_auth) = verify_commit_in_model(&chain, s.epoch, tip, Some("refs/heads/main"), None) else {
+        return false;
+    };
+    let live_tip = (tip_auth == mlsgit_core::protocol::CommitAuth::ActiveLiveKey).then_some(tip);
+    // Verify interior ancestors of `tip`!
+    let ancestors: &[MainCommit] = match tip {
+        MainCommit::M0 => &[],
+        MainCommit::M1 | MainCommit::BRej | MainCommit::CEvil => &[MainCommit::M0],
+        MainCommit::M2 => &[MainCommit::M0, MainCommit::M1],
+    };
+    for &anc in ancestors {
+        if verify_commit_in_model(&chain, s.epoch, anc, None, live_tip).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+struct CrossRefCheckpointRaceModel;
+
+impl Model for CrossRefCheckpointRaceModel {
+    type State = CrossRefState;
+    type Action = CrossRefAction;
+
+    fn init_states(&self) -> Vec<Self::State> {
+        vec![CrossRefState {
+            epoch: 0,
+            origin_main: MainCommit::M0,
+            cp_e1_main: None,
+            cp_e2_main: None,
+            cp_e3_main: None,
+            verified_main: MainCommit::M0,
+            forgery_accepted: false,
+            rejected_pr_accepted: false,
+            raced_m1_recovered_after_e3_rotation: false,
+        }]
+    }
+
+    fn actions(&self, s: &Self::State, actions: &mut Vec<Self::Action>) {
+        if s.origin_main == MainCommit::M0 {
+            actions.push(CrossRefAction::BobPushesRacedM1);
+            if s.epoch >= 1 {
+                actions.push(CrossRefAction::HostPromotesRejectedPR);
+                actions.push(CrossRefAction::HostPushesForgedCEvil);
+            }
+        }
+        if s.epoch == 0 {
+            actions.push(CrossRefAction::AliceRemovesBobE1);
+        }
+        if s.epoch == 1 && s.origin_main == MainCommit::M1 {
+            actions.push(CrossRefAction::AliceEndorsesM2OnM1);
+        }
+        if s.epoch == 1 && s.origin_main == MainCommit::M2 {
+            actions.push(CrossRefAction::AliceCheckpointsE2);
+        }
+        if s.epoch == 2 && s.origin_main == MainCommit::M2 {
+            actions.push(CrossRefAction::AliceRotatesKeyE3);
+        }
+        actions.push(CrossRefAction::VerifyOriginMainRange);
+    }
+
+    fn next_state(&self, s: &Self::State, action: Self::Action) -> Option<Self::State> {
+        let mut n = s.clone();
+        match action {
+            CrossRefAction::BobPushesRacedM1 => {
+                n.origin_main = MainCommit::M1;
+            }
+            CrossRefAction::AliceRemovesBobE1 => {
+                // Simulate the cross-ref race: Alice may snapshot stale M0 even if M1 already landed!
+                n.epoch = 1;
+                n.cp_e1_main = Some(MainCommit::M0);
+            }
+            CrossRefAction::HostPromotesRejectedPR => {
+                n.origin_main = MainCommit::BRej;
+            }
+            CrossRefAction::HostPushesForgedCEvil => {
+                n.origin_main = MainCommit::CEvil;
+            }
+            CrossRefAction::AliceEndorsesM2OnM1 => {
+                n.origin_main = MainCommit::M2;
+            }
+            CrossRefAction::AliceCheckpointsE2 => {
+                // Alice snapshots M2 into EpochMeta[E2] (checked monotonically via production policy!).
+                let chain = build_chain(s);
+                if mlsgit_core::policy::is_monotonic_checkpoint_candidate(
+                    &chain,
+                    "refs/heads/main",
+                    MainCommit::M2.id(),
+                    |anc, desc| id_to_commit(desc).descends_from(id_to_commit(anc)),
+                ) {
+                    n.epoch = 2;
+                    n.cp_e2_main = Some(MainCommit::M2);
+                }
+            }
+            CrossRefAction::AliceRotatesKeyE3 => {
+                n.epoch = 3;
+                n.cp_e3_main = Some(MainCommit::M2);
+            }
+            CrossRefAction::VerifyOriginMainRange => {
+                if verify_main_range_in_model(s, s.origin_main) {
+                    if s.origin_main == MainCommit::CEvil {
+                        n.forgery_accepted = true;
+                    }
+                    if s.origin_main == MainCommit::BRej {
+                        n.rejected_pr_accepted = true;
+                    }
+                    n.verified_main = s.origin_main;
+                    if s.epoch == 3
+                        && s.cp_e1_main == Some(MainCommit::M0)
+                        && s.origin_main == MainCommit::M2
+                    {
+                        n.raced_m1_recovered_after_e3_rotation = true;
+                    }
+                }
+            }
+        }
+        Some(n)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![
+            Property::always("no_post_removal_forgery_accepted_on_main", |_, s: &CrossRefState| {
+                !s.forgery_accepted
+            }),
+            Property::always("no_rejected_pr_promoted_to_main", |_, s: &CrossRefState| {
+                !s.rejected_pr_accepted
+            }),
+            Property::sometimes(
+                "raced_m1_recovers_via_m2_and_survives_e3_key_rotation",
+                |_, s: &CrossRefState| s.raced_m1_recovered_after_e3_rotation,
+            ),
+        ]
+    }
+}
+
+#[test]
+fn model_check_cross_ref_checkpoint_race_and_break3() {
+    let checker = CrossRefCheckpointRaceModel.checker().spawn_bfs().join();
+    checker.assert_properties();
+}
