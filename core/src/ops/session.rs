@@ -216,10 +216,15 @@ pub fn attach(root: &Path) -> anyhow::Result<()> {
         anyhow::bail!("local identity is incomplete (run `mlsgit join` to complete onboarding)");
     }
 
-    let already_attached = paths.local_group_id_pin().exists();
-    if already_attached && !git::git_run(root, &["status", "--porcelain"]).unwrap_or_default().trim().is_empty() {
+    // Fail closed if the working tree has ANY uncommitted tracked edits (even on a brand-new
+    // unattached clone!) so `recheckout_content_files` can NEVER silently destroy unstaged work.
+    if !git::git_run(root, &["status", "--porcelain", "--untracked-files=no"])
+        .unwrap_or_default()
+        .trim()
+        .is_empty()
+    {
         anyhow::bail!(
-            "working tree has uncommitted changes; commit or stash them before re-running `mlsgit join`"
+            "working tree has uncommitted changes; commit or stash them before running `mlsgit join`"
         );
     }
     std::fs::create_dir_all(paths.local_dir())?;

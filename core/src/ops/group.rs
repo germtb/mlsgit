@@ -62,7 +62,8 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
     init_journal.insert(epoch, epoch_secret.clone());
     epoch_log::persist_epoch_secrets_journal(&paths, &storage_key, &init_journal)?;
     let pub_key_bytes = keys.to_public_vec();
-    // Flush encrypted MLSE3 store to disk BEFORE spawning any git filter subprocesses (`update-index`).
+    // Explicitly flush & check errors on MLSE3 store BEFORE spawning git filter subprocesses.
+    provider.flush()?;
     drop(group);
     drop(provider);
 
@@ -200,6 +201,7 @@ fn join_phase1(root: &Path, paths: &MlsGitPaths, name: &str) -> anyhow::Result<(
     let keys = mls::generate_signing_keys(&provider)?;
     let kp_bytes = mls::generate_key_package(&provider, &keys, &cred)?;
     let pub_key_bytes = keys.to_public_vec();
+    provider.flush()?;
     drop(provider);
 
     LocalIdentity {

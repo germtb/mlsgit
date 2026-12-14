@@ -258,6 +258,9 @@ where
             welcome_pair,
             Some(&prev_key_enc),
         )?;
+        // Explicitly flush & check errors on the encrypted MLSE3 store BEFORE pushing the new epoch
+        // (never rely on `Drop`, which cannot propagate disk-full / rename errors!).
+        provider.flush()?;
         (new_oid, new_epoch, new_secret, keys.to_public_vec(), mut_out.new_public_key, mut_out.extra)
     }; // `provider` & `group` cleanly closed here BEFORE push or rollback!
 
