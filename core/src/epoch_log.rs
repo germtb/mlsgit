@@ -220,7 +220,7 @@ pub fn verify_epoch_chain(
 
     for (idx, oid) in oids.iter().enumerate() {
         let tree_whitelist_ok = git::ls_tree_entries(root, oid)?.into_iter().all(|(mode, path)| {
-            git::is_regular_file_mode(&mode)
+            mode == "100644"
                 && matches!(
                     path.as_str(),
                     "epoch_meta.json" | "commit.mls" | "welcome.mls" | "prev_key.enc"

@@ -447,7 +447,8 @@ fn attack_removed_member_forged_commit_rejected_by_roster() {
     git(&bob, &["add", "from_evicted_bob.txt"]);
     git(&bob, &["commit", "-m", "commit by evicted bob"]);
     // Malicious evicted Bob bypasses his own local pre-push hook (which now catches stale epochs!).
-    git(&bob, &["push", "--no-verify", "origin", "rogue-bob"]);
+    // Bypass local client transport helper by pushing directly to the bare repo path (simulating a rogue client).
+    git(&bob, &["push", "--no-verify", &bare.to_string_lossy(), "rogue-bob"]);
 
     // Alice fetches rogue-bob and runs `mlsgit verify origin/rogue-bob` -> MUST REJECT (Bob not in roster!).
     git(&alice, &["fetch", "origin", "rogue-bob"]);

@@ -130,9 +130,8 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
     let mut plaintext_meta = Vec::new();
     for f in &all_tracked {
         if git::is_content_file(f) {
-            let disk = root.join(f);
-            if disk.is_file() {
-                let plaintext = std::fs::read(&disk)?;
+            // Read the STAGED Git index blob (never unstaged working-tree drafts!) so partial staging is preserved.
+            if let Ok(plaintext) = git::show_index_blob(root, f) {
                 let ct = delta::encrypt_full(&plaintext, &epoch_secret, &group_id, f, epoch)?;
                 let oid = git::hash_object_write(root, ct.as_bytes())?;
                 let mode = git::index_file_mode(root, f)?;
@@ -182,12 +181,14 @@ pub fn join(root: &Path, name: Option<&str>, expect_member_fp: Option<&str>) -> 
     } else {
         let identity = LocalIdentity::read(&paths.identity_toml())?;
         // Allow previously evicted/removed members to cleanly re-join with `--name`!
+        // Also remove the old `epoch_secrets.enc` (encrypted under the discarded identity's key).
         if identity.evicted_at_epoch.is_some() {
             let name = name.ok_or_else(|| {
                 anyhow::anyhow!("you were removed from this group; pass `--name <name>` to request re-joining")
             })?;
             let _ = std::fs::remove_file(paths.mls_sqlite());
             let _ = std::fs::remove_file(paths.identity_toml());
+            let _ = std::fs::remove_file(paths.state_dir().join("epoch_secrets.enc"));
             return join_phase1(root, &paths, name);
         }
         if !identity.group_id.is_empty() {
@@ -203,6 +204,8 @@ pub fn join(root: &Path, name: Option<&str>, expect_member_fp: Option<&str>) -> 
 fn join_phase1(root: &Path, paths: &MlsGitPaths, name: &str) -> anyhow::Result<()> {
     std::fs::create_dir_all(paths.state_dir())?;
     std::fs::create_dir_all(paths.pending_dir())?;
+    // Clear any stale journal from an earlier discarded identity before creating a fresh StorageKey.
+    let _ = std::fs::remove_file(paths.state_dir().join("epoch_secrets.enc"));
 
     let member_id = generate_member_id();
     let cred = MemberCredential {

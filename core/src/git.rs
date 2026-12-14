@@ -247,18 +247,29 @@ pub fn install_git_config(root: &Path, binary: &str) -> anyhow::Result<()> {
     git_run(root, &["config", "user.signingkey", "mlsgit"])?;
 
     // Lock filter rules inside `$GIT_DIR/info/attributes` (highest Git precedence — overrides tracked
-    // `.gitattributes` so a malicious server can NEVER strip filters on checkout).
+    // `.gitattributes` so a malicious server can NEVER strip filters on checkout), while preserving
+    // any pre-existing user lines!
     let info_dir = paths.git_dir().join("info");
     std::fs::create_dir_all(&info_dir)?;
-    std::fs::write(
-        info_dir.join("attributes"),
-        "* -text filter=mlsgit diff=mlsgit merge=mlsgit\n\
-         .gitattributes -filter !diff !merge\n\
-         .gitignore -filter !diff !merge\n\
-         **/.gitattributes -filter !diff !merge\n\
-         **/.gitignore -filter !diff !merge\n\
-         .mlsgit/** -filter !diff !merge\n",
-    )?;
+    let info_attr = info_dir.join("attributes");
+    let mut attr_out = std::fs::read_to_string(&info_attr).unwrap_or_default();
+    if !attr_out.is_empty() && !attr_out.ends_with('\n') {
+        attr_out.push('\n');
+    }
+    for rule in [
+        "* -text filter=mlsgit diff=mlsgit merge=mlsgit",
+        ".gitattributes -filter !diff !merge",
+        ".gitignore -filter !diff !merge",
+        "**/.gitattributes -filter !diff !merge",
+        "**/.gitignore -filter !diff !merge",
+        ".mlsgit/** -filter !diff !merge",
+    ] {
+        if !attr_out.lines().any(|l| l.trim() == rule) {
+            attr_out.push_str(rule);
+            attr_out.push('\n');
+        }
+    }
+    std::fs::write(&info_attr, attr_out)?;
 
     // Configure `remote.origin.fetch` to fast-forward fetch `refs/mlsgit/epoch` (NO `+` force-fetch!),
     // and auto-upgrade `origin` URL to `mlsgit::<url>` whenever `git-remote-mlsgit` is on PATH
@@ -325,16 +336,32 @@ pub fn install_hooks(root: &Path, binary: &str) -> anyhow::Result<()> {
     let quoted = shell_quote(binary);
 
     for (name, cmd) in [
-        ("pre-commit", format!("exec {quoted} filter pre-commit")),
-        ("commit-msg", format!("exec {quoted} filter commit-msg \"$1\"")),
-        ("pre-push", format!("exec {quoted} filter pre-push \"$@\"")),
+        ("pre-commit", format!("{quoted} filter pre-commit")),
+        ("commit-msg", format!("{quoted} filter commit-msg \"$1\"")),
+        ("pre-push", format!("{quoted} filter pre-push \"$@\"")),
         ("post-merge", format!("{quoted} verify")),
         ("post-checkout", format!("{quoted} filter post-checkout \"$@\"")),
         ("post-rewrite", format!("{quoted} filter post-checkout")),
     ] {
         let path = hooks_dir.join(name);
         if !hook_has_marker(&path, marker) {
-            let script = format!("#!/bin/sh\nset -e\n{marker}\n{cmd}\n");
+            // Preserve any pre-existing user hook as `<hook>.mlsgit-user` and chain-run it!
+            let user_backup = hooks_dir.join(format!("{}.mlsgit-user", name));
+            let has_user_hook = if path.exists() {
+                if !user_backup.exists() {
+                    std::fs::rename(&path, &user_backup)?;
+                }
+                true
+            } else {
+                user_backup.exists()
+            };
+            let script = if has_user_hook {
+                format!(
+                    "#!/bin/sh\nset -e\n{marker}\n{cmd}\nif [ -x \"$0.mlsgit-user\" ]; then \"$0.mlsgit-user\" \"$@\"; fi\n"
+                )
+            } else {
+                format!("#!/bin/sh\nset -e\n{marker}\nexec {cmd}\n")
+            };
             std::fs::write(&path, script)?;
             set_executable(&path)?;
         }

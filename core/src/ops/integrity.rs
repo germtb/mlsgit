@@ -722,12 +722,31 @@ fn verify_revision_loaded(
         TreeValidation::Full(ctx),
     )?;
 
-    if rev == "HEAD" && on_main {
-        let head_oid = git::head_commit(root);
-        let new_ep = pin_max_epoch.max(seal.epoch);
-        let new_oid = if head_oid.is_empty() { pin_main_oid.as_str() } else { head_oid.as_str() };
-        if new_ep != pin_max_epoch || new_oid != pin_main_oid {
-            let _ = paths.write_verified_main(new_ep, new_oid);
+    // Only persist `verified_main` for commits ALREADY on `origin/<main>` (or in local-only repos
+    // without an `origin/<main>`) — NEVER pin an unpushed local commit on `main`, or `git-remote-mlsgit`
+    // would falsely report a rollback when fetching/pushing against the older `origin/main`!
+    if is_main_tip {
+        let target_oid = git::git_run(root, &["rev-parse", "--verify", rev])
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let remote_main_ref = main_branch.as_deref().map(|m| format!("refs/remotes/origin/{}", m));
+        let remote_main_oid = remote_main_ref
+            .as_deref()
+            .and_then(|r| epoch_log::resolve_ref(root, r));
+        let safe_to_pin = !target_oid.is_empty()
+            && match remote_main_oid.as_deref() {
+                Some(rm) => {
+                    is_remote_main
+                        || target_oid == rm
+                        || git::git_run(root, &["merge-base", "--is-ancestor", &target_oid, rm]).is_ok()
+                }
+                None => !super::has_origin(root),
+            };
+        if safe_to_pin {
+            let new_ep = pin_max_epoch.max(seal.epoch);
+            if new_ep != pin_max_epoch || target_oid != pin_main_oid {
+                let _ = paths.write_verified_main(new_ep, &target_oid);
+            }
         }
     }
     if json {

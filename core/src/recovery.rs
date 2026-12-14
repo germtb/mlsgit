@@ -154,14 +154,17 @@ fn recover_crashed_epoch_backup_inner(
                     }
                 }
             }
-            let _ = atomic_copy_0600(&bak, &paths.mls_sqlite());
-            if id_bak.exists() {
-                let _ = atomic_copy_0600(&id_bak, &paths.identity_toml());
+            if atomic_copy_0600(&bak, &paths.mls_sqlite()).is_err() {
+                // Keep `.bak` files intact if restore fails (e.g. ENOSPC) so user can retry!
+                return;
+            }
+            if id_bak.exists() && atomic_copy_0600(&id_bak, &paths.identity_toml()).is_err() {
+                return;
             }
             if let Ok(old_oid) = std::fs::read_to_string(&oid_bak) {
                 let o = old_oid.trim();
-                if !o.is_empty() {
-                    let _ = git::git_run(&paths.root, &["update-ref", EPOCH_REF, o]);
+                if !o.is_empty() && git::git_run(&paths.root, &["update-ref", EPOCH_REF, o]).is_err() {
+                    return;
                 }
             }
         }
@@ -244,13 +247,20 @@ impl EpochTx {
 
     fn restore(&mut self) {
         self.committed = true;
-        let _ = atomic_copy_0600(&self.bak_path, &self.db_path);
+        // Never delete `.bak` files unless restoring `mls.sqlite` & `identity.toml` succeeded!
+        if atomic_copy_0600(&self.bak_path, &self.db_path).is_err() {
+            return;
+        }
+        if self.id_bak_path.exists() && atomic_copy_0600(&self.id_bak_path, &self.id_path).is_err() {
+            return;
+        }
+        if git::git_run(&self.root, &["update-ref", EPOCH_REF, &self.old_epoch_oid]).is_err() {
+            return;
+        }
         let _ = std::fs::remove_file(&self.bak_path);
-        let _ = atomic_copy_0600(&self.id_bak_path, &self.id_path);
         let _ = std::fs::remove_file(&self.id_bak_path);
         let _ = std::fs::remove_file(&self.oid_bak_path);
         let _ = std::fs::remove_file(&self.owner_bak_path);
-        let _ = git::git_run(&self.root, &["update-ref", EPOCH_REF, &self.old_epoch_oid]);
     }
 
     pub fn rollback(mut self) {
@@ -279,8 +289,9 @@ pub fn with_sync_backup<T>(
             Ok(val)
         }
         Err(err) => {
-            let _ = atomic_copy_0600(&sync_bak, &paths.mls_sqlite());
-            let _ = std::fs::remove_file(&sync_bak);
+            if atomic_copy_0600(&sync_bak, &paths.mls_sqlite()).is_ok() {
+                let _ = std::fs::remove_file(&sync_bak);
+            }
             Err(err)
         }
     }
