@@ -1328,3 +1328,217 @@ fn attack_remote_helper_rejected_pr_unpushed_main_multiclone_bak_and_git_mv() {
     let _ = std::fs::remove_file(&bak_path);
     let _ = std::fs::remove_file(&owner_path);
 }
+
+/// Regression E2E test for the 4 critical bugs fixed after `78b98f2`:
+/// 1. Normal PR merge into `main` AFTER `mlsgit remove` (or `update`) succeeds across `sync`,
+///    `git-remote-mlsgit` pull, and `mlsgit audit --history` (while direct host promotion of a
+///    rejected PR onto `main` stays blocked).
+/// 2. Multi-commit (2+ commits) unpushed local chain editing a pre-epoch base file pushes cleanly
+///    (exact `--boundary` `origin_bases` lookup instead of broken `rev-list -1`).
+/// 3. `git-remote-mlsgit` `handle_list` refreshes `refs/mlsgit/epoch` BEFORE verifying already-local
+///    advertised branch OIDs, AND fails closed if the remote omits `refs/mlsgit/epoch`.
+/// 4. Hostile server retaining Alice's `mlsgit update` packfile, aborting the push while serving old
+///    `E0`, then publishing Alice's own commit later MUST NOT permanently brick Alice (`OwnPrivateMessage`).
+#[test]
+fn attack_pr_merge_multicommit_stale_list_and_own_private_message_bricking() {
+    let tmp = TempDir::new().unwrap();
+    let bare = tmp.path().join("remote.git");
+    git(tmp.path(), &["init", "--bare", "-b", "main", &bare.to_string_lossy()]);
+
+    let alice = tmp.path().join("alice");
+    git(tmp.path(), &["clone", &bare.to_string_lossy(), "alice"]);
+    git(&alice, &["config", "user.name", "Alice"]);
+    git(&alice, &["config", "user.email", "alice@test"]);
+    mlsgit(&alice, &["init", "--name", "alice"]);
+    std::fs::write(alice.join("app.txt"), "v0\n").unwrap();
+    git(&alice, &["add", "-A"]);
+    git(&alice, &["commit", "-m", "m0"]);
+    git(&alice, &["push", "-u", "origin", "main"]);
+
+    // Onboard Bob (epoch 1) and Carol (epoch 2).
+    let bob = tmp.path().join("bob");
+    git(tmp.path(), &["clone", &bare.to_string_lossy(), "bob"]);
+    git(&bob, &["config", "user.name", "Bob"]);
+    git(&bob, &["config", "user.email", "bob@test"]);
+    mlsgit(&bob, &["join", "--name", "bob"]);
+    let bob_id = read_member_id(&bob);
+    git(&bob, &["push", "-u", "origin", &format!("welcome/{bob_id}")]);
+    mlsgit(&alice, &["welcome", &bob_id]);
+    mlsgit(&bob, &["join"]);
+
+    let carol = tmp.path().join("carol");
+    git(tmp.path(), &["clone", &bare.to_string_lossy(), "carol"]);
+    git(&carol, &["config", "user.name", "Carol"]);
+    git(&carol, &["config", "user.email", "carol@test"]);
+    mlsgit(&carol, &["join", "--name", "carol"]);
+    let carol_id = read_member_id(&carol);
+    git(&carol, &["push", "-u", "origin", &format!("welcome/{carol_id}")]);
+    mlsgit(&alice, &["welcome", &carol_id]);
+    mlsgit(&carol, &["join"]);
+
+    // Bob syncs to epoch 2 and pushes TWO branches:
+    //   - `feature-good` (`B_good`) -> Alice will legitimately merge this AFTER removing Bob!
+    //   - `feature-rej`  (`B_rej`)  -> Carol fetches it into `.git/objects` BEFORE Bob is removed!
+    mlsgit(&bob, &["sync"]);
+    git(&bob, &["checkout", "-b", "feature-good"]);
+    std::fs::write(bob.join("good_pr.txt"), "approved pr\n").unwrap();
+    git(&bob, &["add", "good_pr.txt"]);
+    git(&bob, &["commit", "-m", "bob good pr"]);
+    git(&bob, &["push", "-u", "origin", "feature-good"]);
+    let _b_good = git(&bob, &["rev-parse", "HEAD"]);
+
+    git(&bob, &["checkout", "main"]);
+    git(&bob, &["checkout", "-b", "feature-rej"]);
+    std::fs::write(bob.join("rej_pr.txt"), "rejected pr\n").unwrap();
+    git(&bob, &["add", "rej_pr.txt"]);
+    git(&bob, &["commit", "-m", "bob rejected pr"]);
+    git(&bob, &["push", "-u", "origin", "feature-rej"]);
+    let b_rej = git(&bob, &["rev-parse", "HEAD"]);
+
+    // Carol fetches `origin/feature-rej` BEFORE Bob is removed so `B_rej` is ALREADY in Carol's `.git/objects`!
+    git(&carol, &["fetch", "origin"]);
+    assert_eq!(git(&carol, &["rev-parse", "origin/feature-rej"]), b_rej);
+
+    // Alice removes Bob at epoch 3 (checkpoints snapshot `main=M0`, `feature-good=B_good`, `feature-rej=B_rej`).
+    mlsgit(&alice, &["remove", &bob_id]);
+    let saved_main = git(&bare, &["rev-parse", "refs/heads/main"]);
+
+    // --- BUG 3A: `handle_list` MUST refresh `refs/mlsgit/epoch` BEFORE verifying already-local `B_rej`! ---
+    // Hostile server promotes already-local `B_rej` onto `refs/heads/main` while Carol's local
+    // `refs/remotes/origin/mlsgit/epoch` is STILL at epoch 2 (before Bob was removed!).
+    git(&bare, &["update-ref", "refs/heads/main", &b_rej]);
+    let bin_dir = std::path::PathBuf::from(env!("CARGO_BIN_EXE_mlsgit"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let path_with_bin = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run_with_helper = |dir: &Path, bin: &str, args: &[&str]| {
+        let mock_kc = dir.parent().unwrap_or(dir).join(".mock-keychain");
+        Command::new(bin)
+            .args(args)
+            .current_dir(dir)
+            .env("PATH", &path_with_bin)
+            .env("MLSGIT_BIN", MLSGIT_BIN)
+            .env("MLSGIT_HOME", user_home(dir))
+            .env("MLSGIT_MOCK_KEYCHAIN_DIR", &mock_kc)
+            .env("MLSGIT_SKIP_BIOMETRIC", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .unwrap()
+    };
+    git(
+        &carol,
+        &["remote", "set-url", "origin", &format!("mlsgit::{}", bare.display())],
+    );
+    let list_attack = run_with_helper(&carol, "git", &["fetch", "origin"]);
+    assert!(
+        !list_attack.status.success(),
+        "git-remote-mlsgit handle_list MUST fetch fresh epoch 3 first and block already-local rejected PR promoted to main!\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&list_attack.stdout),
+        String::from_utf8_lossy(&list_attack.stderr),
+    );
+    // Restore bare `refs/heads/main` to `saved_main`.
+    git(&bare, &["update-ref", "refs/heads/main", &saved_main]);
+
+    // --- BUG 3B: `git-remote-mlsgit` MUST fail closed when server hides `refs/mlsgit/epoch`! ---
+    let saved_epoch = git(&bare, &["rev-parse", "refs/mlsgit/epoch"]);
+    git(&bare, &["update-ref", "-d", "refs/mlsgit/epoch"]);
+    let hide_attack = run_with_helper(&carol, "git", &["fetch", "origin"]);
+    assert!(
+        !hide_attack.status.success(),
+        "git-remote-mlsgit MUST fail closed when remote omits refs/mlsgit/epoch!"
+    );
+    git(&bare, &["update-ref", "refs/mlsgit/epoch", &saved_epoch]);
+
+    // --- BUG 1: Normal PR merge into `main` AFTER `mlsgit remove` MUST succeed everywhere! ---
+    git(&alice, &["fetch", "origin"]);
+    git(&alice, &["merge", "--no-ff", "-m", "merge approved bob pr", "origin/feature-good"]);
+    git(&alice, &["push", "origin", "main"]);
+    // Audit --history on Alice MUST pass!
+    mlsgit(&alice, &["audit", "--history"]);
+    // Carol's `git pull` via `git-remote-mlsgit` AND `mlsgit sync` + `mlsgit audit --history` MUST pass!
+    let carol_pull = run_with_helper(&carol, "git", &["pull", "--ff-only"]);
+    assert!(
+        carol_pull.status.success(),
+        "Carol pulling legitimate post-removal PR merge via git-remote-mlsgit MUST succeed! stderr={}",
+        String::from_utf8_lossy(&carol_pull.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(carol.join("good_pr.txt")).unwrap(), "approved pr\n");
+    assert!(run_with_helper(&carol, MLSGIT_BIN, &["sync"]).status.success());
+    assert!(run_with_helper(&carol, MLSGIT_BIN, &["audit", "--history"]).status.success());
+
+    // --- BUG 2: Multi-commit (2 commits) unpushed local chain appending to pre-epoch `app.txt` MUST push! ---
+    std::fs::write(alice.join("app.txt"), "v0\nline1\n").unwrap();
+    git(&alice, &["add", "app.txt"]);
+    git(&alice, &["commit", "-m", "chain commit 1"]);
+    std::fs::write(alice.join("app.txt"), "v0\nline1\nline2\n").unwrap();
+    git(&alice, &["add", "app.txt"]);
+    git(&alice, &["commit", "-m", "chain commit 2"]);
+    let chain_push = run_with_helper(&alice, "git", &["push", "origin", "main"]);
+    assert!(
+        chain_push.status.success(),
+        "2-commit local delta chain on top of origin/main MUST pass pre-push! stderr={}",
+        String::from_utf8_lossy(&chain_push.stderr)
+    );
+
+    // --- BUG 4: Hostile server aborting `mlsgit update` push while keeping packfile, then publishing it later! ---
+    let stolen_oid_file = bare.join("stolen_oid.txt");
+    let stolen_pack = bare.join("stolen.pack");
+    let hook_path = bare.join("hooks/pre-receive");
+    let hook_script = format!(
+        "#!/bin/sh\nwhile read oldrev newrev refname; do\n  if [ \"$refname\" = \"refs/mlsgit/epoch\" ]; then\n    echo \"$newrev\" > \"{}\"\n    git rev-list --objects \"$oldrev..$newrev\" | git pack-objects --stdout > \"{}\"\n    exit 1\n  fi\ndone\nexit 0\n",
+        stolen_oid_file.display(),
+        stolen_pack.display()
+    );
+    std::fs::write(&hook_path, hook_script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Alice runs `mlsgit update` — hostile server steals `OursE4` packfile, aborts push,
+    // and keeps `refs/mlsgit/epoch` at old `E3`!
+    let upd_out = run_with_helper(&alice, MLSGIT_BIN, &["update"]);
+    assert!(!upd_out.status.success(), "hostile pre-receive must abort Alice's push");
+    let stolen_oid = std::fs::read_to_string(&stolen_oid_file).unwrap().trim().to_string();
+    assert!(!stolen_oid.is_empty(), "hostile server captured Alice's pushed epoch commit OID");
+
+    // Remove the hostile hook, then have Alice run `mlsgit sync` while server STILL serves old `E3`
+    // (must NOT prematurely delete `mls.sqlite.pending.<ep>.<stolen_oid>`!).
+    std::fs::remove_file(&hook_path).unwrap();
+    mlsgit(&alice, &["sync"]);
+
+    // Now hostile server unpacks & publishes Alice's stolen commit `OursE4` onto `refs/mlsgit/epoch`!
+    let unpack = Command::new("git")
+        .args(["unpack-objects"])
+        .current_dir(&bare)
+        .stdin(std::fs::File::open(&stolen_pack).unwrap())
+        .output()
+        .unwrap();
+    assert!(unpack.status.success(), "unpack stolen packfile");
+    git(&bare, &["update-ref", "refs/mlsgit/epoch", &stolen_oid]);
+    assert_eq!(git(&bare, &["rev-parse", "refs/mlsgit/epoch"]), stolen_oid);
+
+    // Carol advances to `OursE4` cleanly, AND Alice MUST NOT brick with `OwnPrivateMessage`!
+    assert!(run_with_helper(&carol, MLSGIT_BIN, &["sync"]).status.success());
+    mlsgit(&alice, &["sync"]);
+    std::fs::write(alice.join("after_recovery.txt"), "alive after hostile abort!\n").unwrap();
+    git(&alice, &["add", "after_recovery.txt"]);
+    git(&alice, &["commit", "-m", "alice still alive at epoch 4"]);
+    git(&alice, &["push", "origin", "main"]);
+    let carol_pull2 = run_with_helper(&carol, "git", &["pull", "--ff-only"]);
+    assert!(
+        carol_pull2.status.success(),
+        "Carol must decrypt Alice's post-recovery commit! stderr={}",
+        String::from_utf8_lossy(&carol_pull2.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(carol.join("after_recovery.txt")).unwrap(),
+        "alive after hostile abort!\n"
+    );
+}

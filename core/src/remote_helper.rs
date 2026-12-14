@@ -229,7 +229,7 @@ fn verify_advertised_branch_tip(
     crate::ops::integrity::verify_commit_range(
         root,
         &shas,
-        None,
+        Some(tip_oid),
         Some(remote_ref),
         None,
         &format!("git-remote-mlsgit ({})", remote_ref),
@@ -247,24 +247,94 @@ fn verify_advertised_branch_tip(
 fn handle_list(root: &Path, real_url: &str, for_push: bool, writer: &mut impl Write) -> anyhow::Result<()> {
     let out = git::git_run(root, &["ls-remote", "--symref", real_url])?;
     let active_member = !for_push && is_active_joined_member(root);
-    let mut lines_to_emit = Vec::new();
+
+    // First pass: parse all advertised refs and ensure `refs/mlsgit/epoch` is fresh & verified
+    // BEFORE checking any already-local `refs/heads/*` OIDs (blocks verifying a promoted rejected PR
+    // against a stale pre-removal epoch, and blocks epoch-hiding attacks!).
+    let mut parsed_rows: Vec<(Option<String>, String, String)> = Vec::new();
+    let mut symref_names = std::collections::HashSet::new();
+    let mut advertised_epoch_oid: Option<String> = None;
     for row in out.lines().map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(rest) = row.strip_prefix("ref: ") {
             if let Some((target, name)) = rest.split_once('\t') {
-                lines_to_emit.push(format!("@{} {}", target.trim(), name.trim()));
+                let name = name.trim().to_string();
+                symref_names.insert(name.clone());
+                parsed_rows.push((Some(target.trim().to_string()), String::new(), name));
             }
         } else if let Some((oid, name)) = row.split_once('\t') {
-            let oid = oid.trim();
-            let name = name.trim();
+            let (oid, name) = (oid.trim().to_string(), name.trim().to_string());
+            // `gitremote-helpers(7)`: do NOT emit a duplicate `<oid> HEAD` line when `@<target> HEAD`
+            // was already emitted, or `git pull` fails with `Cannot fast-forward to multiple branches`.
+            if symref_names.contains(&name) {
+                continue;
+            }
+            if name == EPOCH_REF {
+                advertised_epoch_oid = Some(oid.clone());
+            }
+            parsed_rows.push((None, oid, name));
+        }
+    }
+
+    if active_member {
+        let local_remote_ep = epoch_log::resolve_ref(root, REMOTE_EPOCH_REF);
+        match (&advertised_epoch_oid, &local_remote_ep) {
+            (None, Some(_)) => {
+                anyhow::bail!(
+                    "git-remote-mlsgit blocked fetch: remote omitted {} from ls-remote (possible epoch-hiding attack)",
+                    EPOCH_REF
+                );
+            }
+            (Some(adv_ep), _) if local_remote_ep.as_deref() != Some(adv_ep.as_str()) => {
+                let paths = MlsGitPaths::new(root);
+                let config = RepoConfig::read(&paths.config_toml())?;
+                let gid = config.group_id_bytes()?;
+                let identity = LocalIdentity::read(&paths.identity_toml())?;
+                let genesis = identity.verify_against_config(&config)?;
+                let epoch_staging = format!("{}list-epoch", STAGING_PREFIX);
+                let _guard = StagingGuard(root.to_path_buf());
+                git::git_run(
+                    root,
+                    &[
+                        "fetch",
+                        "--no-write-fetch-head",
+                        "--no-tags",
+                        "--no-recurse-submodules",
+                        "--quiet",
+                        real_url,
+                        &format!("+{}:{}", EPOCH_REF, epoch_staging),
+                    ],
+                )?;
+                let fetched_ep = epoch_log::resolve_ref(root, &epoch_staging).unwrap_or_default();
+                if fetched_ep != *adv_ep {
+                    anyhow::bail!(
+                        "git-remote-mlsgit blocked fetch: server advertised {} = {}, but returned {}",
+                        EPOCH_REF,
+                        &adv_ep[..8.min(adv_ep.len())],
+                        &fetched_ep[..8.min(fetched_ep.len())]
+                    );
+                }
+                verify_advertised_branch_tip(root, EPOCH_REF, &epoch_staging, &fetched_ep)?;
+                epoch_log::verify_epoch_chain(root, &fetched_ep, &gid, genesis)?;
+                git::git_run(root, &["update-ref", REMOTE_EPOCH_REF, &fetched_ep])?;
+            }
+            _ => {}
+        }
+    }
+
+    let mut lines_to_emit = Vec::new();
+    for (symref, oid, name) in parsed_rows {
+        if let Some(target) = symref {
+            lines_to_emit.push(format!("@{} {}", target, name));
+        } else {
             // CRITICAL: when Git already has `oid` in local `.git/objects` (e.g. rollback to an old
             // commit OR hostile promotion of an already-fetched rejected PR branch onto `main`!),
             // Git skips sending `fetch` and fast-forwards locally. Verify any already-local advertised
-            // ref RIGHT HERE before emitting it to Git!
+            // ref RIGHT HERE against the freshly updated `refs/mlsgit/epoch` before emitting to Git!
             if active_member
                 && name != "HEAD"
-                && git::git_run(root, &["cat-file", "-e", oid]).is_ok()
+                && git::git_run(root, &["cat-file", "-e", &oid]).is_ok()
             {
-                verify_advertised_branch_tip(root, name, oid, oid)?;
+                verify_advertised_branch_tip(root, &name, &oid, &oid)?;
             }
             lines_to_emit.push(format!("{} {}", oid, name));
         }
@@ -291,14 +361,23 @@ fn handle_fetch(root: &Path, real_url: &str, specs: &[String]) -> anyhow::Result
     let epoch_staging = format!("{}epoch", STAGING_PREFIX);
     let mut fetch_args = vec![
         "fetch".to_string(),
+        "--no-write-fetch-head".to_string(),
         "--no-tags".to_string(),
         "--no-recurse-submodules".to_string(),
         "--quiet".to_string(),
         real_url.to_string(),
     ];
-    let has_remote_epoch = git::git_run(root, &["ls-remote", real_url, EPOCH_REF])
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
+    let ls_ep = git::git_run(root, &["ls-remote", real_url, EPOCH_REF])?;
+    let has_remote_epoch = !ls_ep.trim().is_empty();
+    if !has_remote_epoch
+        && is_active_joined_member(root)
+        && epoch_log::resolve_ref(root, REMOTE_EPOCH_REF).is_some()
+    {
+        anyhow::bail!(
+            "git-remote-mlsgit blocked fetch: remote omitted {} (possible epoch-hiding attack)",
+            EPOCH_REF
+        );
+    }
     if has_remote_epoch {
         fetch_args.push(format!("+{}:{}", EPOCH_REF, epoch_staging));
     }

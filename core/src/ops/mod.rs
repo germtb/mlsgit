@@ -149,12 +149,19 @@ where
     let genesis = (!genesis_owned.is_empty()).then_some(genesis_owned.as_str());
 
     if has_origin(root) {
-        // Force-update remote tracking refs (`+refs/heads/*`) so a force-pushed feature branch on
-        // origin never fails fetch and causes stale checkpoints! (Never touches `refs/mlsgit/epoch`.)
-        let _ = git::git_run(
+        // Force-update remote tracking refs (`+refs/heads/*`) and FAIL CLOSED on fetch failure so a
+        // network error or hostile server cannot trick `remove`/`update` into snapshotting a stale
+        // `origin/main` checkpoint that would invalidate legitimate commits already on `main`!
+        git::git_run(
             root,
             &["fetch", "--quiet", "origin", "+refs/heads/*:refs/remotes/origin/*"],
-        );
+        )
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "cannot advance MLS epoch: failed to refresh origin branch refs for accurate checkpoints ({})",
+                e
+            )
+        })?;
     }
 
     let lock_file = std::fs::OpenOptions::new()
@@ -164,6 +171,7 @@ where
         .open(paths.sync_lock())?;
     lock_file.lock()?;
     epoch_log::recover_crashed_epoch_backup(&paths, &storage_key, &group_id, genesis);
+    epoch_log::try_restore_pending_own_commit_db(&paths, &storage_key, &group_id, genesis);
 
     let sync_res = epoch_log::with_sync_backup(&paths, || {
         let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
@@ -271,8 +279,26 @@ where
                 &["merge-base", "--is-ancestor", &new_oid, remote_check_ref],
             )
             .is_ok();
+            let remote_still_behind_ours = !accepted_on_remote
+                && git::git_run(
+                    root,
+                    &["merge-base", "--is-ancestor", remote_check_ref, &new_oid],
+                )
+                .is_ok();
             let _ = git::git_run(root, &["update-ref", "-d", remote_check_ref]);
             if !accepted_on_remote {
+                // OwnPrivateMessage anti-bricking defense: if the remote still serves our parent E0
+                // (not a peer's competing sibling), stash our post-commit DB as `mls.sqlite.pending.<new_oid>`
+                // BEFORE rolling back — if a hostile server secretly kept our packfile and publishes
+                // `new_oid` later, `sync_locked` restores this exact post-commit DB instead of bricking!
+                if remote_still_behind_ours {
+                    let _ = epoch_log::save_pending_own_commit_db(
+                        &paths,
+                        new_epoch,
+                        &new_oid,
+                        new_public_key.as_deref(),
+                    );
+                }
                 guard.rollback();
                 let _ = lock_file.unlock();
                 anyhow::bail!(

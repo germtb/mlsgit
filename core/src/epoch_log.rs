@@ -51,7 +51,13 @@ pub fn fetch_epoch_ref(root: &Path) -> bool {
     }
     match git::git_run(
         root,
-        &["fetch", "--prune", "origin", &format!("{}:{}", EPOCH_REF, REMOTE_EPOCH_REF)],
+        &[
+            "fetch",
+            "--no-write-fetch-head",
+            "--prune",
+            "origin",
+            &format!("{}:{}", EPOCH_REF, REMOTE_EPOCH_REF),
+        ],
     ) {
         Ok(_) => true,
         Err(e) => {
@@ -728,6 +734,93 @@ pub fn with_sync_backup<T>(
     }
 }
 
+/// Stash a post-commit DB snapshot (`mls.sqlite.pending.<epoch>.<oid>`) when a push fails while
+/// remote still shows our parent epoch — defeats hostile-server `OwnPrivateMessage` bricking if
+/// the server secretly retained our packfile and publishes `<oid>` later!
+pub fn save_pending_own_commit_db(
+    paths: &MlsGitPaths,
+    epoch: u64,
+    commit_oid: &str,
+    new_public_key: Option<&[u8]>,
+) -> anyhow::Result<()> {
+    let pending_db = paths
+        .state_dir()
+        .join(format!("mls.sqlite.pending.{}.{}", epoch, commit_oid));
+    atomic_copy_0600(&paths.mls_sqlite(), &pending_db)?;
+    if let Some(pk) = new_public_key {
+        let pending_pk = paths
+            .state_dir()
+            .join(format!("pubkey.pending.{}.{}", epoch, commit_oid));
+        crate::paths::write_file_0600(&pending_pk, B64.encode(pk).as_bytes())?;
+    }
+    Ok(())
+}
+
+/// If the verified `refs/mlsgit/epoch` chain contains a stashed `mls.sqlite.pending.<epoch>.<oid>`
+/// for our next epoch (`cur + 1`), restore that exact post-commit DB snapshot so our own delayed
+/// commit never triggers OpenMLS `OwnPrivateMessage` bricking.
+pub fn try_restore_pending_own_commit_db(
+    paths: &MlsGitPaths,
+    storage_key: &StorageKey,
+    group_id: &[u8],
+    genesis: Option<&str>,
+) {
+    let Some(tip) = latest_epoch_ref(&paths.root) else { return };
+    let Ok(chain) = verify_epoch_chain(&paths.root, &tip, group_id, genesis) else { return };
+    let cur_epoch = match SqliteProvider::open(&paths.mls_sqlite(), storage_key)
+        .and_then(|p| mls::load_group(&p, group_id))
+    {
+        Ok(g) => g.epoch().as_u64(),
+        Err(_) => return,
+    };
+    let next_ep = cur_epoch + 1;
+    let next_oid = chain.get(next_ep as usize).map(|(oid, _)| oid.as_str());
+    if let Some(oid) = next_oid {
+        let pending_db = paths
+            .state_dir()
+            .join(format!("mls.sqlite.pending.{}.{}", next_ep, oid));
+        if pending_db.exists() && atomic_copy_0600(&pending_db, &paths.mls_sqlite()).is_ok() {
+            let pending_pk = paths
+                .state_dir()
+                .join(format!("pubkey.pending.{}.{}", next_ep, oid));
+            if let Ok(pk_b64) = std::fs::read_to_string(&pending_pk) {
+                if let Ok(mut id) = LocalIdentity::read(&paths.identity_toml()) {
+                    id.public_key = pk_b64.trim().to_string();
+                    let _ = id.write(&paths.identity_toml());
+                }
+                let _ = std::fs::remove_file(&pending_pk);
+            }
+            let _ = std::fs::remove_file(&pending_db);
+        }
+    }
+}
+
+/// Remove obsolete `mls.sqlite.pending.<ep>.<oid>` snapshots ONLY once local MLS epoch >= `<ep>`
+/// (never deletes a still-possible future pending commit while remote is stalled at `<ep - 1>`!).
+fn cleanup_pending_own_commit_dbs(paths: &MlsGitPaths, local_epoch: u64) {
+    let Ok(entries) = std::fs::read_dir(paths.state_dir()) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        let rest = s
+            .strip_prefix("mls.sqlite.pending.")
+            .or_else(|| s.strip_prefix("pubkey.pending."));
+        let Some(rest) = rest else { continue };
+        let Some((ep_str, _)) = rest.split_once('.') else { continue };
+        let Ok(ep) = ep_str.parse::<u64>() else { continue };
+        if ep > local_epoch {
+            continue;
+        }
+        let p = entry.path();
+        if s.starts_with("mls.sqlite.pending.") {
+            if let Ok(meta) = std::fs::metadata(&p) {
+                let _ = std::fs::write(&p, vec![0u8; meta.len() as usize]);
+            }
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+}
+
 /// Lock-protected, crash-safe sync helper shared by `filter`, `sync`, and `advance_epoch`.
 pub fn sync_locked(
     paths: &MlsGitPaths,
@@ -739,6 +832,7 @@ pub fn sync_locked(
     let lock_file = OpenOptions::new().create(true).read(true).write(true).open(paths.sync_lock())?;
     lock_file.lock()?;
     recover_crashed_epoch_backup(paths, storage_key, group_id, genesis);
+    try_restore_pending_own_commit_db(paths, storage_key, group_id, genesis);
 
     let mut identity = LocalIdentity::read(&paths.identity_toml())?;
     let sync_bak = paths.state_dir().join("mls.sqlite.sync.bak");
@@ -756,6 +850,7 @@ pub fn sync_locked(
     match sync_and_resolve_archive(&paths.root, paths, storage_key, &provider, &mut group, group_id, genesis) {
         Ok((archive, _)) => {
             let _ = std::fs::remove_file(&sync_bak);
+            cleanup_pending_own_commit_dbs(paths, group.epoch().as_u64());
             let _ = lock_file.unlock();
             Ok((provider, group, identity, archive))
         }

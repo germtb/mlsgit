@@ -610,7 +610,15 @@ pub fn verify_commit_range(
                 loaded_cache.as_ref().unwrap()
             }
         };
-        verify_revision_loaded(root, st, sha, target_ref, false, false)
+        // Break-3 vs PR-merge rule: only the TIP commit (`tip_sha`, or last item in `--reverse` order)
+        // is restricted to `target_ref`'s checkpoint; interior merged-PR ancestors endorsed by an
+        // active member's signed merge tip may match any branch checkpoint (e.g. `feature-bob`)!
+        let is_range_tip = match pushed_tip {
+            Some(tip) => tip == sha,
+            None => shas.last().is_some_and(|last| last == sha),
+        };
+        let commit_target_ref = if is_range_tip { target_ref } else { None };
+        verify_revision_loaded(root, st, sha, commit_target_ref, false, false)
             .map_err(|e| anyhow::anyhow!("{} blocked commit {}: {}", label, short, e))?;
         if let Some(req_ep) = min_new_commit_epoch {
             let already_on_origin = git::git_run(root, &["branch", "-r", "--contains", sha])
@@ -648,25 +656,17 @@ pub fn verify_commit_range(
                     }
                     None => None,
                 };
-                // Identify the nearest ancestor(s) of `sha` already reachable from `origin/*`
-                // (handles BOTH direct parents AND multi-commit unpushed local chains cleanly!).
-                let mut origin_bases: Vec<String> = parsed
-                    .parents
-                    .iter()
-                    .filter(|p| {
-                        git::git_run(root, &["branch", "-r", "--contains", p])
-                            .is_ok_and(|out| out.lines().any(|l| l.trim().starts_with("origin/")))
-                    })
-                    .cloned()
-                    .collect();
-                if origin_bases.is_empty() {
-                    if let Ok(base_out) = git::git_run(root, &["rev-list", "-1", sha, "--remotes=origin"]) {
-                        let b = base_out.trim();
-                        if !b.is_empty() && b != sha {
-                            origin_bases.push(b.to_string());
-                        }
-                    }
-                }
+                // Exact boundary ancestor(s) of `sha` already reachable from `origin/*` via `--boundary`
+                // (lines prefixed with `'-'` are the exact remote ancestors — zero union/timestamp bugs!).
+                let origin_bases: Vec<String> = git::git_run(
+                    root,
+                    &["rev-list", "--boundary", sha, "--not", "--remotes=origin"],
+                )?
+                .lines()
+                .filter_map(|l| l.trim().strip_prefix('-'))
+                .filter(|oid| !oid.is_empty())
+                .map(ToString::to_string)
+                .collect();
                 let mut changed_files: Vec<(String, Vec<u64>)> = Vec::new();
                 let changed = git::git_run(
                     root,
@@ -914,6 +914,13 @@ pub fn audit_with_pins(
         verify_parents_monotonic(root, sha, seal.epoch, &parsed.parents)
             .map_err(|e| anyhow::anyhow!("audit failed on {}: {}", short, e))?;
         if !epoch_chain.is_empty() {
+            // Only the audited tip (`shas[0]`) is scoped to `audit_target_ref`; merged PR ancestors
+            // endorsed by an active member's signed merge commit may match their PR branch checkpoint!
+            let commit_target = if sha == &shas[0] {
+                audit_target_ref.as_deref()
+            } else {
+                None
+            };
             verify_commit_seal_sig(
                 root,
                 sha,
@@ -923,7 +930,7 @@ pub fn audit_with_pins(
                 &epoch_chain,
                 latest_epoch,
                 latest_roster,
-                audit_target_ref.as_deref(),
+                commit_target,
             )
             .map_err(|e| anyhow::anyhow!("audit failed on {}: {}", short, e))?;
         }
