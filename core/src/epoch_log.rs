@@ -99,6 +99,20 @@ pub fn latest_epoch_number(root: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+/// Build the canonical, non-malleable Git commit object bytes for a `refs/mlsgit/epoch` commit.
+/// Fixed author/committer/timestamp (`0 +0000`) + fixed subject + signed tree OID + inductive parent
+/// lock every epoch commit `C_e` to ONE unique bit-for-bit Git OID (zero timestamp malleability!).
+fn canonical_epoch_commit_bytes(tree_oid: &str, parent_oid: Option<&str>, epoch: u64) -> Vec<u8> {
+    let mut raw = format!("tree {}\n", tree_oid);
+    if let Some(p) = parent_oid {
+        raw.push_str(&format!("parent {}\n", p));
+    }
+    raw.push_str("author mlsgit <mlsgit@local> 0 +0000\n");
+    raw.push_str("committer mlsgit <mlsgit@local> 0 +0000\n\n");
+    raw.push_str(&format!("mlsgit: epoch {}\n", epoch));
+    raw.into_bytes()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn write_epoch_commit(
     root: &Path,
@@ -126,13 +140,10 @@ pub fn write_epoch_commit(
         .trim()
         .to_string();
 
-    let msg = format!("mlsgit: epoch {}", meta.epoch);
-    let mut args = vec!["-c", "commit.gpgsign=false", "commit-tree", &tree_oid];
-    if let Some(p) = parent_oid {
-        args.extend(["-p", p]);
-    }
-    args.extend(["-m", &msg]);
-    let commit_oid = git::git_run(root, &args)?.trim().to_string();
+    let commit_bytes = canonical_epoch_commit_bytes(&tree_oid, parent_oid, meta.epoch);
+    let commit_oid = git::git_run_stdin(root, &["hash-object", "-t", "commit", "-w", "--stdin"], &commit_bytes)?
+        .trim()
+        .to_string();
     match parent_oid {
         Some(old) => git::git_run(root, &["update-ref", EPOCH_REF, &commit_oid, old])?,
         None => git::git_run(root, &["update-ref", EPOCH_REF, &commit_oid])?,
@@ -235,21 +246,19 @@ pub fn verify_epoch_chain(
                 meta.epoch
             );
         }
-        // Pass-5 Bug #2 fix: enforce exact fixed subject `mlsgit: epoch <N>` on `refs/mlsgit/epoch`
-        // (blocks smuggling arbitrary plaintext in epoch commit messages past pre-push & remote helper!).
+        // Enforce exact byte-for-byte canonical commit object on `refs/mlsgit/epoch`:
+        // blocks both plaintext message smuggling AND hostile-host timestamp/header re-commit
+        // malleability (which could otherwise fork `refs/mlsgit/epoch` or forge `genesis_oid`!).
         let raw_commit = git::cat_file_commit(root, oid)?;
-        let commit_msg = raw_commit
-            .windows(2)
-            .position(|w| w == b"\n\n")
-            .and_then(|pos| std::str::from_utf8(&raw_commit[pos + 2..]).ok())
-            .unwrap_or("")
-            .trim();
-        let expected_msg = format!("mlsgit: epoch {}", meta.epoch);
-        if commit_msg != expected_msg {
+        let tree_oid = git::git_run(root, &["rev-parse", &format!("{}^{{tree}}", oid)])?
+            .trim()
+            .to_string();
+        let expected_parent = if idx == 0 { None } else { Some(oids[idx - 1].as_str()) };
+        let expected_raw = canonical_epoch_commit_bytes(&tree_oid, expected_parent, meta.epoch);
+        if raw_commit != expected_raw {
             anyhow::bail!(
-                "unexpected commit message on refs/mlsgit/epoch commit {} (expected '{}')",
-                &oid[..8.min(oid.len())],
-                expected_msg
+                "non-canonical or malleable commit object on refs/mlsgit/epoch commit {} (possible host re-commit tampering)",
+                &oid[..8.min(oid.len())]
             );
         }
 
@@ -415,37 +424,33 @@ fn secrets_journal_path(paths: &MlsGitPaths) -> std::path::PathBuf {
 }
 
 /// Load the local append-only AES-256-GCM-SIV epoch-secret journal (`epoch_secrets.enc`).
+/// Fails CLOSED (`Err`) if the file exists on disk but cannot be read or decrypted — NEVER treats
+/// a transient read/decrypt failure as an empty map that would silently wipe cached history!
 pub fn load_epoch_secrets_journal(
     paths: &MlsGitPaths,
     sk: &StorageKey,
-) -> std::collections::BTreeMap<u64, Vec<u8>> {
+) -> anyhow::Result<std::collections::BTreeMap<u64, Vec<u8>>> {
     let p = secrets_journal_path(paths);
-    let Ok(raw) = std::fs::read(&p) else {
-        return std::collections::BTreeMap::new();
-    };
-    if raw.len() < 5 + 12 + 16 || &raw[..5] != SECRETS_JOURNAL_MAGIC {
-        return std::collections::BTreeMap::new();
+    if !p.exists() {
+        return Ok(std::collections::BTreeMap::new());
     }
-    let Ok(pt) = crate::aead::aead_siv_decrypt(sk, &raw[5..17], &raw[17..], SECRETS_JOURNAL_AAD)
-    else {
-        return std::collections::BTreeMap::new();
-    };
-    let Ok(encoded): Result<std::collections::BTreeMap<u64, String>, _> =
-        serde_json::from_slice(&pt)
-    else {
-        return std::collections::BTreeMap::new();
-    };
+    let raw = std::fs::read(&p)?;
+    if raw.len() < 5 + 12 + 16 || &raw[..5] != SECRETS_JOURNAL_MAGIC {
+        anyhow::bail!("corrupted epoch_secrets.enc header");
+    }
+    let pt = crate::aead::aead_siv_decrypt(sk, &raw[5..17], &raw[17..], SECRETS_JOURNAL_AAD)
+        .map_err(|_| anyhow::anyhow!("failed to decrypt epoch_secrets.enc (wrong storage key or corruption)"))?;
+    let encoded: std::collections::BTreeMap<u64, String> = serde_json::from_slice(&pt)?;
     let mut out = std::collections::BTreeMap::new();
     for (ep, b64) in encoded {
-        if let Ok(bytes) = B64.decode(b64.trim()) {
-            out.insert(ep, bytes);
-        }
+        let bytes = B64.decode(b64.trim())?;
+        out.insert(ep, bytes);
     }
-    out
+    Ok(out)
 }
 
 /// Monotonically merge and atomically persist `(epoch -> secret)` into `epoch_secrets.enc`.
-/// Never removes previously persisted epochs (enforces Decryption Monotonicity `S_before ⊆ S_after`).
+/// Never removes previously persisted epochs and fails closed if an existing journal is unreadable.
 pub fn persist_epoch_secrets_journal(
     paths: &MlsGitPaths,
     sk: &StorageKey,
@@ -454,7 +459,7 @@ pub fn persist_epoch_secrets_journal(
     if additions.is_empty() {
         return Ok(());
     }
-    let mut merged = load_epoch_secrets_journal(paths, sk);
+    let mut merged = load_epoch_secrets_journal(paths, sk)?;
     let before_len = merged.len();
     for (&ep, sec) in additions {
         merged.entry(ep).or_insert_with(|| sec.clone());
@@ -483,7 +488,7 @@ fn merge_archive_with_journal(
     local_epoch: u64,
     archive: &mut EpochKeyArchive,
 ) -> anyhow::Result<()> {
-    let journal = load_epoch_secrets_journal(paths, sk);
+    let journal = load_epoch_secrets_journal(paths, sk)?;
     let len = (local_epoch as usize) + 1;
     let mut known_before = vec![false; len];
     let mut newly_unwrapped = vec![false; len];

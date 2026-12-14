@@ -347,9 +347,14 @@ pub fn snapshot_verified_checkpoints(
     parent_epoch_oid: Option<&str>,
     group_id: &[u8],
 ) -> std::collections::BTreeMap<String, String> {
-    let chain_before = parent_epoch_oid
-        .and_then(|p| epoch_log::verify_epoch_chain(root, p, group_id, None).ok())
-        .unwrap_or_default();
+    let chain_before = match parent_epoch_oid {
+        Some(p) => match epoch_log::verify_epoch_chain(root, p, group_id, None) {
+            Ok(c) if !c.is_empty() => c,
+            // Fail closed: never sign checkpoints against an unverified or broken control-plane chain!
+            _ => return std::collections::BTreeMap::new(),
+        },
+        None => Vec::new(),
+    };
     let prev_epoch = chain_before.last().map(|(_, m)| m.epoch).unwrap_or(0);
     let prev_roster = chain_before.last().map(|(_, m)| m.roster.as_slice()).unwrap_or(&[]);
     let expected_gid = B64.encode(group_id);
@@ -413,21 +418,20 @@ fn verify_commit_seal_tree_and_msg(
         anyhow::bail!("invalid Ed25519 signature length on {}", rev);
     }
     verify_parents_monotonic(root, rev, seal.epoch, &parsed.parents)?;
-    let signer_name = if !epoch_chain.is_empty() {
-        verify_commit_seal_sig(
-            root,
-            rev,
-            group_id,
-            seal,
-            &parsed.unsigned_payload,
-            epoch_chain,
-            live_epoch,
-            live_roster,
-            target_ref,
-        )?
-    } else {
-        String::new()
-    };
+    if epoch_chain.is_empty() {
+        anyhow::bail!("cannot verify CommitSeal on {}: verified refs/mlsgit/epoch chain is empty", rev);
+    }
+    let signer_name = verify_commit_seal_sig(
+        root,
+        rev,
+        group_id,
+        seal,
+        &parsed.unsigned_payload,
+        epoch_chain,
+        live_epoch,
+        live_roster,
+        target_ref,
+    )?;
     let (computed_root, content_count) =
         inspect_tree(root, &parsed.tree, tree_mode, Some(seal.epoch))?;
     if computed_root != seal.root_hash || content_count != seal.file_count {
@@ -569,9 +573,10 @@ impl LoadedVerifyState {
         let group = mls::load_group(&provider, &sess.group_id)?;
         let live_epoch = group.epoch().as_u64();
         let live_roster = super::snapshot_roster(&group)?;
-        let epoch_chain = epoch_log::latest_epoch_ref(root)
-            .and_then(|tip| epoch_log::verify_epoch_chain(root, &tip, &sess.group_id, sess.genesis()).ok())
-            .unwrap_or_default();
+        let ep_tip = epoch_log::latest_epoch_ref(root)
+            .ok_or_else(|| anyhow::anyhow!("missing control-plane ref refs/mlsgit/epoch"))?;
+        let epoch_chain =
+            epoch_log::verify_epoch_chain(root, &ep_tip, &sess.group_id, sess.genesis())?;
         Ok(Self {
             paths: sess.paths,
             config: sess.config,

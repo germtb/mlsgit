@@ -263,17 +263,22 @@ fn main() -> anyhow::Result<()> {
                     theirs,
                     file_path,
                 } => {
-                    let clean = mlsgit_core::filter::merge_driver(
+                    match mlsgit_core::filter::merge_driver(
                         &base,
                         &ours,
                         &theirs,
                         &file_path,
                         &paths,
-                    )?;
-                    if !clean {
-                        std::process::exit(1);
+                    ) {
+                        Ok(true) => Ok(()),
+                        Ok(false) => std::process::exit(1),
+                        Err(e) => {
+                            // Git merge driver protocol: exit > 128 aborts merge cleanly instead of
+                            // leaving `%A` (`ours`) without conflict markers and silently losing `theirs`.
+                            eprintln!("mlsgit merge driver fatal error (aborting merge): {:#}", e);
+                            std::process::exit(129);
+                        }
                     }
-                    Ok(())
                 }
                 FilterCommands::Gpg { args } => {
                     if args.iter().any(|a| a == "--verify") {

@@ -434,5 +434,7 @@ fn decrypt_or_empty(
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
-    decrypt_with_ctx(ctx, file_path, bytes)
+    // Use embedded block path when present so 3-way rename+modify merges decrypt cleanly.
+    let effective_path = delta::peek_path(bytes).unwrap_or_else(|| file_path.to_string());
+    decrypt_with_ctx(ctx, &effective_path, bytes)
 }

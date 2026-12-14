@@ -420,7 +420,6 @@ fn join_phase2(
             return Err(err);
         }
     };
-    let _ = std::fs::remove_file(&db_bak);
     let _ = (&welcome_archive, &full_archive);
 
     let epoch = group.epoch().as_u64();
@@ -428,46 +427,60 @@ fn join_phase2(
     let main_branch = git::get_main_branch(root)?;
     let remote_main = format!("origin/{}", main_branch);
 
-    // §2D fix: write identity & verify `origin/<main>` BEFORE fast-forwarding or smudging plaintext to disk!
+    // Keep `db_bak` and previous `identity` intact until `origin/<main>` verification succeeds
+    // so any verification error restores the unconsumed KeyPackage cleanly for retry!
+    let prev_identity = identity.clone();
     identity.group_id = config.group_id.clone();
     identity.genesis_oid = config.genesis_oid.clone();
     identity.write(&paths.identity_toml())?;
     paths.pin_local_group_id(&config.group_id)?;
+    provider.flush()?;
     drop(group);
     drop(provider);
+
+    let verify_main_res = (|| -> anyhow::Result<()> {
+        if super::has_origin(root)
+            && git::git_run(root, &["rev-parse", "--verify", &remote_main]).is_ok()
+        {
+            let canonical_main = format!("refs/heads/{}", main_branch);
+            if let Ok(remote_main_oid) = git::git_run(root, &["rev-parse", "--verify", &remote_main]) {
+                super::integrity::verify_branch_against_checkpoints(
+                    root,
+                    &canonical_main,
+                    remote_main_oid.trim(),
+                )?;
+            }
+            // Verify full reachable mlsgit ancestry on `origin/<main>` before checking out (not just tip!).
+            let all_main_shas: Vec<String> = git::git_run(root, &["rev-list", "--reverse", &remote_main])?
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            super::integrity::verify_commit_range(
+                root,
+                &all_main_shas,
+                None,
+                Some(&canonical_main),
+                None,
+                "join",
+            )?;
+            super::integrity::verify_revision_for_ref(root, &remote_main, Some(&canonical_main), false, false)?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = verify_main_res {
+        let _ = epoch_log::atomic_copy_0600(&db_bak, &paths.mls_sqlite());
+        let _ = std::fs::remove_file(&db_bak);
+        let _ = prev_identity.write(&paths.identity_toml());
+        let _ = std::fs::remove_file(paths.local_group_id_pin());
+        return Err(err);
+    }
+    let _ = std::fs::remove_file(&db_bak);
 
     let binary = git::resolve_binary()?;
     git::install_git_config(root, &binary)?;
     git::install_hooks(root, &binary)?;
-
-    if super::has_origin(root)
-        && git::git_run(root, &["rev-parse", "--verify", &remote_main]).is_ok()
-    {
-        let canonical_main = format!("refs/heads/{}", main_branch);
-        if let Ok(remote_main_oid) = git::git_run(root, &["rev-parse", "--verify", &remote_main]) {
-            super::integrity::verify_branch_against_checkpoints(
-                root,
-                &canonical_main,
-                remote_main_oid.trim(),
-            )?;
-        }
-        // Verify full reachable mlsgit ancestry on `origin/<main>` before checking out (not just tip!).
-        let all_main_shas: Vec<String> = git::git_run(root, &["rev-list", "--reverse", &remote_main])?
-            .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .collect();
-        super::integrity::verify_commit_range(
-            root,
-            &all_main_shas,
-            None,
-            Some(&canonical_main),
-            None,
-            "join",
-        )?;
-        super::integrity::verify_revision_for_ref(root, &remote_main, Some(&canonical_main), false, false)?;
-    }
     if git::get_current_branch(root)? != main_branch {
         git::git_run(root, &["checkout", &main_branch])?;
     }

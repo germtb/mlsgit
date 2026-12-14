@@ -499,19 +499,10 @@ fn handle_fetch(root: &Path, real_url: &str, specs: &[String]) -> anyhow::Result
     let identity = LocalIdentity::read(&paths.identity_toml())?;
     let genesis = identity.verify_against_config(&config)?;
 
-    // 1. Verify staged `refs/mlsgit/epoch` (strict fast-forward + chain + commit.mls wire check)
-    //    before allowing any branch verification or ref update!
+    // 1. Verify staged `refs/mlsgit/epoch` (strict fast-forward against confirmed epoch + chain
+    //    + commit.mls wire check) before allowing any branch verification or ref update!
     if let Some(staged_ep_oid) = epoch_log::resolve_ref(root, &epoch_staging) {
-        if let Some(local_ep_oid) = epoch_log::resolve_ref(root, EPOCH_REF) {
-            if local_ep_oid != staged_ep_oid
-                && git::git_run(root, &["merge-base", "--is-ancestor", &local_ep_oid, &staged_ep_oid])
-                    .is_err()
-            {
-                anyhow::bail!(
-                    "git-remote-mlsgit blocked fetch: refs/mlsgit/epoch history rewrite detected"
-                );
-            }
-        }
+        verify_advertised_branch_tip(root, EPOCH_REF, &epoch_staging, &staged_ep_oid)?;
         epoch_log::verify_epoch_chain(root, &staged_ep_oid, &gid, genesis)?;
         git::git_run(root, &["update-ref", REMOTE_EPOCH_REF, &staged_ep_oid])?;
     }
