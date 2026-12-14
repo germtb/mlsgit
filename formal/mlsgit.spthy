@@ -1,18 +1,22 @@
 /*
  * mlsgit Unified Untrusted-Host Formal Security Model (Tamarin Prover)
  *
- * Models the ACTUAL current `mlsgit` v9 3-layer architecture over a full
- * Dolev-Yao untrusted Git host (ZERO trusted-host axioms: NO `!PinnedGenesis`,
- * NO `!IsAncestor`, NO `!HonestCommitment`, NO `!RealEpochSecret`):
- *   - Layer 1: RFC 9420 MLS (`openmls`) over Git `refs/mlsgit/epoch`, with:
+ * Models the `mlsgit` v10 4-layer control-plane & `box` invariants over a fixed
+ * 3-epoch (E0 -> E1 -> E2) Dolev-Yao untrusted Git host (ZERO trusted-host axioms:
+ * NO `!PinnedGenesis`, NO `!IsAncestor`, NO `!HonestCommitment`, NO `!RealEpochSecret`):
+ *   - Layer 1: RFC 9420 MLS (`openmls`, X-Wing `0x004D` abstracted symbolically) over Git
+ *              `refs/mlsgit/epoch`, with:
  *       * Dual-key PCS (`mlsgit update` rotating both HPKE & Ed25519; retired key given to attacker),
- *       * NON-TAUTOLOGICAL Welcome & MLSE2 locked-disk SQLite encrypting `~s2` on the public wire
+ *       * NON-TAUTOLOGICAL Welcome & encrypted SQLite (`MLSE3`) encrypting `~s2` on the public wire
  *         (`welcome_ct` to `$J`, `db_ct` under OS Keychain `~k_kc`; BOTH `$J` and OS Keychain are
  *         explicitly compromisable — removing either exception falsifies `thm_6a`/`thm_6b`!),
  *       * Transitive onboarding (`--expect-member-fp` OOB pin).
- *   - Layer 2: Self-healing backward key ladder (`prev_key.enc` + `heal_keys.enc` verified strictly
- *              against signed `meta0..meta2` from `In(...)`) & unified `checkpoints` (real Git parent hashes).
- *   - Layer 3: Authenticated commits & sender-separated `prev`-chained `box` envelopes.
+ *   - Layer 2: Backward key ladder (`prev_key.enc` verified strictly against signed `meta0..meta2`
+ *              from `In(...)`) & signed branch `checkpoints` (real Git parent hashes, depth 0-1).
+ *   - Layer 3+4: Authenticated commits & sender-separated `prev`-chained `box` envelopes.
+ *
+ * Explicit scope: fixed 3-epoch linear trace, 1 honest author `$A`, depth 0-1 Git ancestry;
+ * does NOT model unbounded epochs, concurrent CAS, PR merges, SGitChar delta chains, or recovery leaves.
  *
  * Verified with: tamarin-prover +RTS -N2 -RTS --derivcheck-timeout=30 --prove formal/mlsgit.spthy
  */

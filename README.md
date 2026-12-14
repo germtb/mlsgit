@@ -2,7 +2,7 @@
 
 End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://eprint.iacr.org/2025/1208)) with **post-quantum hybrid RFC 9420 MLS** (`openmls` + `libcrux-ml-kem`, X-Wing `ML-KEM-768 + X25519`).
 
-- **Layer 1 — Post-quantum hybrid MLS (`refs/mlsgit/epoch`):** Standard unmodified OpenMLS (`0x004D`: X-Wing `ML-KEM-768 + X25519` + ChaCha20-Poly1305 + SHA-256 + Ed25519) using Git itself as the Delivery Service (zero external servers). Local state stays in AES-256-GCM-SIV encrypted SQLite (`MLSE2`) keyed by OS Keychain or `~/.mlsgit/agent.sock`.
+- **Layer 1 — Post-quantum hybrid MLS (`refs/mlsgit/epoch`):** Standard unmodified OpenMLS (`0x004D`: X-Wing `ML-KEM-768 + X25519` + ChaCha20-Poly1305 + SHA-256 + Ed25519) using Git itself as the Delivery Service (zero external servers). Local state stays in whole-file AES-256-GCM-SIV encrypted SQLite (`MLSE3`) + append-only `epoch_secrets.enc` keyed by OS Keychain or `~/.mlsgit/agent.sock`, with an automatic deterministic X-Wing offline Recovery Key printed on `init`/`join` (and atomically revoked on `mlsgit remove`).
 - **Layer 2 — Backward key ladder (`prev_key.enc`):** Wraps `epoch_secret[E-1]` under `epoch_secret[E]` with signed `secret_commitment` and branch `checkpoints`, plus dual-key PCS (`mlsgit update` rotates both HPKE and Ed25519).
 - **Layer 3 — Padded `SGitChar` data plane (`mlsgit-tcb`, Lean 4 verified):** Every tracked content file is encrypted as `>= 256B` power-of-two bucket-padded, SHA-256 hash-chained **AES-256-GCM-SIV** (nonce-misuse resistant) deltas, sealed by a domain-separated SHA-256 `MerkleDAG` (including file modes) and Ed25519 `CommitSeal` v2.
 - **Layer 4 — Stateless payload crypto (`mlsgit box` / `unbox`):** One stateless encrypt/decrypt primitive (`>= 256B` bucket-padded, sender-separated AEAD + Ed25519) using Layer 2's keys. Zero custom collab refs, zero logs, zero DB.
@@ -97,12 +97,13 @@ echo "LGTM" | mlsgit box --context pr-comment-v1 | mlsgit unbox --context pr-com
 | `mlsgit rebase [git-rebase-args...]` | Rebase wrapper with decrypted commit subjects during interactive rebase |
 | `mlsgit verify [rev] [--json]` | Verify commit `gpgsig` Merkle seal, ciphertext, checkpoints, and Ed25519 signature |
 | `mlsgit audit [--history] [--expect-group-id <b64>] [--expect-genesis <oid>] [range]` | Stateless CI/server audit (no keys needed; verifies `refs/mlsgit/epoch`, Ed25519 `CommitSeal`s, signed `main` checkpoints & Merkle roots) |
+| `mlsgit recover [--key <mlsgit-rec-...>]` | Disaster recovery on a brand-new machine from the 32-byte offline Recovery Key printed at `init`/`join` |
 | `git-remote-mlsgit` | Git remote helper for `mlsgit::<url>` remotes (verify-before-decrypt fetch/pull & unconditional push airlock) |
 
 ## Verification
 
 ```bash
-make test     # 43 Rust unit, proptest, 4 Stateright BFS models (running real policy.rs), E2E & adversarial tests
-make tamarin  # 9/9 unified untrusted-host Tamarin Prover theorems (formal/mlsgit.spthy, zero warnings)
-make lean     # hax -> Lean 4 extraction + zero-sorry TCB proofs directly on extracted production Rust
+make test     # 47 Rust unit, proptest, 4 Stateright BFS models (Model 4 runs real policy.rs + tcb::protocol; Models 1-3 are abstract state machines), E2E & adversarial tests
+make tamarin  # 9/9 untrusted-host 3-epoch symbolic control-plane theorems (formal/mlsgit.spthy, zero warnings)
+make lean     # hax -> Lean 4 extraction + zero-sorry proofs on 20 extracted pure Rust functions in mlsgit-tcb (does not cover core/ Git I/O glue)
 ```

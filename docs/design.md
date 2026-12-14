@@ -36,7 +36,8 @@ End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://epri
   │       (or encrypted branches)          │          │     └─► OS Keychain (standalone CLI)   │
   └────────────────────────────────────────┘          │                                        │
                                                       │  2. Decrypt ~/.mlsgit/groups/<gid>/    │
-                                                      │     mls.sqlite (AES-256-GCM-SIV rows)  │
+                                                      │     mls.sqlite (whole-DB MLSE3 SIV) +  │
+                                                      │     epoch_secrets.enc (append-only)    │
                                                       └───────────────────┬────────────────────┘
                                                                           │
                                                       Layer 1+2: (secrets[0..E], rosters[0..E],
@@ -44,11 +45,10 @@ End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://epri
                                                                           │
                                                                           ▼
                                                       ┌────────────────────────────────────────┐
-                                                      │ LAYER 3 TCB (mlsgit-tcb, 1151 LOC)     │
-                                                      │  ├─ SGitChar hash-chained deltas       │
+                                                      │ LAYER 3+4 TCB (mlsgit-tcb, Lean 4)     │
+                                                      │  ├─ Padded SGitChar SIV deltas         │
                                                       │  ├─ CommitSeal v2 + MerkleDAG (gpgsig) │
-                                                      │  ├─ Encrypted commit msgs (`mlsgit:box`)│
-                                                      │  └─ Padded `box`/`unbox` envelopes     │
+                                                      │  └─ Stateless `box`/`unbox` envelopes  │
                                                       └───────────────────┬────────────────────┘
                                                                           │
                                                                           ▼
@@ -59,8 +59,7 @@ End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://epri
                                                       │  ├─ refs/mlsgit/epoch: linear signed   │
                                                       │  │        epoch_meta, commit.mls,      │
                                                       │  │        welcome.mls, prev_key.enc    │
-                                                      │  ├─ welcome/<id>: joiner KeyPackage    │
-                                                      │  └─ refs/mlsgit/collab/*: box JSONL    │
+                                                      │  └─ welcome/<id>: joiner KeyPackage(s) │
                                                       └────────────────────────────────────────┘
 ```
 
@@ -82,7 +81,7 @@ These are intentional protocol choices (not accidental gaps):
 - **Confidentiality:** IND-CPA `>= 256B` bucket-padded `SGitChar` hash-chained (`prev` SHA-256) file encryption (Layer 3) + Layer-4 stateless `box`/`unbox` (`>= 256B` padded, used automatically by CLI `commit-msg` hook & `mlsgit log`/`rebase -i`), protected against harvest-now-decrypt-later by Layer 1 X-Wing (`ML-KEM-768 + X25519`).
 - **Repository unforgeability & integrity:** Only authenticated MLS group members can produce valid signed commits or `box` envelopes; signed branch `checkpoints` in `EpochMeta` prevent removed or key-rotated members from forging or backdating commits; pinned `genesis_oid` (in both `.mlsgit/config.toml` and `LocalIdentity`) + `prev_meta_hash` + fast-forward `refs/mlsgit/epoch` + transitive `welcome_sender` join verification block history rewrites and external-server joiner hijacks; stateless `mlsgit audit` verifies real Ed25519 signatures without private keys.
 - **Post-removal confidentiality for future epochs:** Removed members cannot derive future epoch secrets or decrypt new epochs.
-- **Full post-compromise security (PCS):** `mlsgit update` rotates **both** HPKE leaf encryption keys AND Ed25519 signing keys atomically (`self_update_with_new_signer`) and deletes retired signing keys from `mls.sqlite` (`PRAGMA secure_delete = ON`).
+- **Full post-compromise security (PCS):** `mlsgit update` rotates **both** HPKE leaf encryption keys AND Ed25519 signing keys atomically (`self_update_with_new_signer`), deletes retired signing keys from the in-memory SQLite store, and atomically rewrites the whole-DB `MLSE3` file.
 
 ### Explicit Boundaries
 - **Metadata:** File paths, directory structure, pushed branch names, Git author/committer headers, timestamps, and bucketed sizes remain visible to the Git host (`SGitChar` file blocks, commit messages, and `mlsgit box` payloads are all `>= 256B` power-of-two bucket-padded).
@@ -97,7 +96,7 @@ Unmodified upstream primitives only:
 
 - **MLS:** `openmls` + `openmls_libcrux_crypto` (HACL*/F* verified primitives) + `openmls_basic_credential` + `openmls_sqlite_storage`
 - **Ciphersuite:** `MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519` (`0x004D` — X-Wing hybrid `ML-KEM-768 + X25519`, 256-bit ChaCha20-Poly1305, SHA-256, Ed25519, backed by Cryspen's formally verified `libcrux-ml-kem`; defends the entire backward key ladder against harvest-now-decrypt-later)
-- **Symmetric AEAD:** AES-256-GCM (`aes-gcm`)
+- **Symmetric AEAD:** RFC 8452 AES-256-GCM-SIV (`aes-gcm-siv`, nonce-misuse resistant) uniformly across Layers 2 (`prev_key.enc`), 3 (`SGitChar` blocks), 4 (`box`/`unbox`), `mls.sqlite` (`MLSE3`), and `epoch_secrets.enc` (`MLSK1`)
 - **KDF / Hashing:** HKDF-SHA-256 (`hkdf`, `sha2`)
 - **Signatures:** Member's MLS Ed25519 signing key (verified strictly against the authenticated MLS roster)
 - **Exact text diffing:** `similar` (deterministic coalesced char-level edit scripts with strict bounds + 64 MiB cap)
@@ -143,18 +142,21 @@ Local `$GIT_DIR/info/attributes` (non-overridable by tracked `.gitattributes`) l
 
 ```text
 ~/.mlsgit/groups/<group_id_hex>/   (override with MLSGIT_HOME)
-  mls.sqlite                # openmls_sqlite_storage DB — every row AES-256-GCM-SIV encrypted at rest
-  identity.toml             # member_id, name, group_id, public_key, keychain_account, evicted_at_epoch, max_verified_epoch
+  mls.sqlite                # whole-DB AES-256-GCM-SIV encrypted OpenMLS SQLite store (`MLSE3`)
+  epoch_secrets.enc         # append-only AES-256-GCM-SIV epoch-secret journal (`MLSK1`, Decryption Monotonicity)
+  identity.toml             # member_id, name, group_id, public_key, keychain_account, evicted_at_epoch
   sync.lock                 # exclusive lock for concurrent filter auto-sync
 
 <git_common_dir>/mlsgit/    (per-checkout)
+  group_id                  # local immutable group_id pin (blocks config.toml deletion fail-open)
+  verified_main             # per-checkout (max_verified_epoch, last_verified_main_oid) rollback pin
   gpg-sign.sh / .cmd        # repo-local gpg.program wrapper -> `mlsgit filter gpg`
 ```
 
-- **At-rest encryption (`core/src/keychain.rs`):** `EncryptedJsonCodec` encrypts every SQLite key and value as `MLSE2 || nonce(12B) || AES-256-GCM-SIV(storage_key, nonce, json, AAD="mlsgit-sqlite-v2")` using real RFC 8452 `aes-gcm-siv` (and `filter.rs` is completely stateless against Git's own immutable index blobs — zero on-disk filter cache). `mlsgit` checks an optional `0600` client key agent at `${MLSGIT_HOME:-~/.mlsgit}/agent.sock` (`GET`/`PUT` → fails closed on `LOCKED` or `NOTFOUND` when reachable; falls back to OS Keychain only when `agent.sock` is absent). Test-key env overrides (`MLSGIT_TEST_KEY_HEX`, `MLSGIT_MOCK_KEYCHAIN_DIR`) are compiled out of release builds.
+- **At-rest encryption (`core/src/mls.rs`, `core/src/keychain.rs`):** `SqliteProvider` runs an isolated in-memory SQLite DB per instance (zero global or thread-local key state) and atomically persists the entire serialized database as `MLSE3 || nonce(12B) || AES-256-GCM-SIV(storage_key, nonce, sqlite_bytes, AAD="mlsgit-sqlite-v3")` via `temp + sync_all + rename` (`0600`), hiding even SQLite table names and row counts on disk. `filter.rs` is completely stateless against Git's own immutable index blobs (zero on-disk filter cache). `mlsgit` checks an optional `0600` client key agent at `${MLSGIT_HOME:-~/.mlsgit}/agent.sock` (`GET`/`PUT` → fails closed on `LOCKED` or `NOTFOUND` when reachable; falls back to OS Keychain only when `agent.sock` is absent). Test-key env overrides (`MLSGIT_TEST_KEY_HEX`, `MLSGIT_MOCK_KEYCHAIN_DIR`) are compiled out of release builds.
 - **Zero plaintext exceptions:** Every tracked content file is encrypted (no remote plaintext-allowlist downgrade surface). Only the strict hardcoded metadata whitelist (`.mlsgit/{config.toml,.gitattributes,README.md}`, `.gitattributes`, `.gitignore`) is unencrypted and hashed into `MerkleDAG` (`LeafKind::Meta`).
-- **Immutable backward key ladder & historical rosters (`refs/mlsgit/epoch`):** Each epoch commit `C_E` wraps `epoch_secret[E-1]` under `epoch_secret[E]` in `prev_key.enc` and signs `epoch_meta.json` (binding `prev_meta_hash`, `secret_commitment`, `roster`, branch `checkpoints`, `commit.mls`, `welcome.mls`, and `prev_key.enc`). `C_0`'s OID is pinned as `genesis_oid` in `.mlsgit/config.toml`, `refs/mlsgit/epoch` enforces strict fast-forward ancestry, and a poisoned historical `prev_key.enc` rung fails `secret_commitment` gracefully without bricking live epoch `E` or `mlsgit remove`.
-- **Multi-device & client-managed recovery:** Each active laptop/phone joins as its own MLS leaf (`mlsgit join` / `welcome`), enabling independent revocation (`mlsgit remove <device-id>`). Any disaster-recovery UX (secondary device, offline paper key, or dedicated recovery leaf) is handled by external clients rather than built into the CLI protocol.
+- **Immutable backward key ladder & Decryption Monotonicity (`refs/mlsgit/epoch` + `epoch_secrets.enc`):** Each epoch commit `C_E` wraps `epoch_secret[E-1]` under `epoch_secret[E]` in `prev_key.enc` and signs `epoch_meta.json` (binding `prev_meta_hash`, `secret_commitment`, `roster`, branch `checkpoints`, `commit.mls`, `welcome.mls`, and `prev_key.enc`). `C_0`'s OID is pinned as `genesis_oid` in `.mlsgit/config.toml`, and `refs/mlsgit/epoch` enforces strict fast-forward ancestry. Before OpenMLS ever advances `mls.sqlite` past epoch `E-1`, existing commitment-verified secrets are persisted into the append-only `epoch_secrets.enc` journal and merged via Lean-verified `merge_decryptable_epochs` — guaranteeing a poisoned `prev_key.enc` never bricks live epoch `E` *or* shrinks historical decryption (`S_before ⊆ S_after`) for existing members.
+- **Built-in offline Recovery Key (`mlsgit init` / `join` / `recover`):** Both `mlsgit init` and `mlsgit join --name` automatically derive a deterministic X-Wing + Ed25519 recovery leaf (`rec-<member_id>-<not_before>`) from a 32-byte `mlsgit-rec-<64-hex>` key via unmodified OpenMLS (`OpenMlsRand`), enroll it atomically, and print the key once for offline/1Password storage. `mlsgit remove <member>` atomically removes both `<member>` and `rec-<member>-*` in the same MLS Commit (zero lingering backdoor). On a brand-new machine with wiped state/Keychain, `mlsgit recover --key <key>` re-derives the exact keypair, joins from its historical `welcome.mls`, and replays every subsequent `commit.mls` up to `HEAD`.
 
 ---
 
@@ -211,15 +213,19 @@ Mirrors `sgit`'s `MerkleDAG(f_ct, f_acs)` embedded in every commit's `gpgsig` he
 
 Three orthogonal layers enforced in `.github/workflows/verify.yml` (Ubuntu, macOS, Windows), with explicit model boundaries:
 
-1. **Formally verified primitives (`openmls_libcrux_crypto`):** HACL*/F*-extracted Curve25519, Ed25519, SHA-256, HKDF, and AES-GCM inside OpenMLS, plus RFC 8452 `aes-gcm-siv` for local `mls.sqlite` storage.
+1. **Formally verified primitives (`openmls_libcrux_crypto`):** HACL*/F*-extracted Curve25519, Ed25519, SHA-256, HKDF, ChaCha20-Poly1305, and `libcrux-ml-kem` (X-Wing `ML-KEM-768 + X25519`) inside OpenMLS, plus RFC 8452 `aes-gcm-siv` across Layers 2/3/4 and `mls.sqlite` (`MLSE3`).
 2. **Unified untrusted-host symbolic protocol proofs — Tamarin Prover (`formal/mlsgit.spthy`, 9/9 verified, zero warnings, 2-core capped):**
    - **Stateless CI `mlsgit audit` vs stateful member `mlsgit verify`:** Stateless CI (`mlsgit audit --expect-group-id --expect-genesis`) has zero MLS group keys and verifies the Ed25519-signed `refs/mlsgit/epoch` chain + commit seals against member-signed rosters, whereas **full RFC 9420 RatchetTree-to-roster derivation** requires a stateful member (`mlsgit sync` / `mlsgit verify`) holding `mls.sqlite`.
    - **Zero trusted-host axioms** (no `!PinnedGenesis`, `!IsAncestor`, `!HonestCommitment`, `!RealEpochSecret`, or `!PublishedArchive`; all Git refs/commits/welcomes/ladder blobs come from Dolev-Yao `In(...)`).
-   - Proves: transitive join anti-hijack (`--expect-member-fp`), dual-key PCS commit authenticity (`mlsgit update` rotating HPKE + Ed25519 even when retired signing key is compromised), real Git parent-hash checkpoint resistance to post-removal/retired-key backdating, backward ladder `prev_key.enc` soundness strictly against the signed `refs/mlsgit/epoch` chain, **non-tautological post-removal & locked-disk (`MLSE2` SQLite) confidentiality** with `~s2` encrypted on the wire in both the joiner Welcome and encrypted SQLite (both `$J`'s HPKE key and OS Keychain are explicitly compromisable), and post-PCS `box` authenticity + context separation + `prev`-chain integrity (plus 2 reachability witnesses).
-   *(Explicit boundary: `formal/mlsgit.spthy` is a 3-epoch symbolic model abstracting TreeKEM, Git ancestry to depth 0–1, and active-signer lookup in `Verify_PostPCS_Commit_E1`/`Verify_Box_Envelope_E1`; it does not model unbounded epochs, concurrent CAS races, malicious active insiders authoring epoch commits, or Git plumbing in `core/`.)*
-3. **Extracted Production-Rust TCB Proofs — hax (Charon + Aeneas) → Lean 4 (`tcb/proofs/lean/`, `make lean`, 1,835 jobs, zero `sorry`, zero warnings):** Directly on **extracted pure Rust functions in `mlsgit-tcb`** (not `core/` I/O glue):
+   - Proves: transitive join anti-hijack (`--expect-member-fp`), dual-key PCS commit authenticity (`mlsgit update` rotating HPKE + Ed25519 even when retired signing key is compromised), real Git parent-hash checkpoint resistance to post-removal/retired-key backdating, backward ladder `prev_key.enc` soundness strictly against the signed `refs/mlsgit/epoch` chain, **non-tautological post-removal & locked-disk SQLite confidentiality** with `~s2` encrypted on the wire in both the joiner Welcome and encrypted SQLite (both `$J`'s HPKE key and OS Keychain are explicitly compromisable), and post-PCS `box` authenticity + context separation + `prev`-chain integrity (plus 2 reachability witnesses).
+   - **Explicit boundary:** `formal/mlsgit.spthy` is a **fixed 3-epoch linear symbolic model (`E0 -> E1 -> E2`)** with a single honest epoch author `$A`, depth 0–1 Git ancestry, and symmetric encryption abstracting TreeKEM/HPKE. It does **not** model unbounded epochs, concurrent multi-member CAS races, cross-epoch PR merges, `SGitChar` delta chains, recovery leaves (`rec-*`), `unbox --allow-removed`, or Git I/O plumbing in `core/`.
+3. **Extracted Production-Rust TCB Proofs — hax (Charon + Aeneas) → Lean 4 (`tcb/proofs/lean/`, `make lean`, 1,835 jobs, zero `sorry`, zero warnings):** Proves **20 extracted pure Rust functions** directly from `mlsgit-tcb`:
    - **Extracted `box_env::{pad_plaintext_bytes, unpad_plaintext_bytes, box_aad_bytes}`:** power-of-two `>= 256B` bucket spec + exact round-trip `unpad(pad(m)) = Ok(m)`, and exact byte spec + full 7-tuple injectivity (`group_id, epoch, context, sender_id, pad, has_prev, prev`).
+   - **Extracted `protocol::merge_decryptable_epochs` (Decryption Monotonicity):** proves `S_before ⊆ S_after` and `S_new ⊆ S_after` so no sync, crash, or poisoned `prev_key.enc` can ever shrink historical decryption.
    - **Extracted `protocol::validate_roster_unique`:** iff pairwise-distinctness anti-shadowing for rosters (called by `epoch_log::verify_epoch_chain` and `mls::process_commit`).
    - **Extracted `protocol::{bytes_eq_32, verify_commit_decision, verify_epoch_chain_decision, verify_unbox_decision, unwrap_ladder_decision, verify_join_decision, verify_all_checkpoints_decision, verify_outgoing_epochs_decision}`:** panic-freedom and exact iff decision invariants over real 32-byte arrays, epoch-chain tables, all-historical-checkpoint monotonicity, and outgoing commit/message/blob push freshness.
    - **Extracted `delta::apply_ops_bytes`, `aead::{write_len_prefixed, parse_hex_32}`, `seal::{merkle_leaf_preimage, merkle_node_preimage, find_commit_body_split, is_valid_git_oid_bytes}`:** byte-exact `evalOps` functional correctness + 64 MiB anti-zip-bomb cap, unbounded pair/tuple injectivity, Leaf/Internal and File/Meta domain separation, and commit-body header-spoofing impossibility.
-4. **Concurrency, crash-recovery & adversarial testing (`cargo test --all-targets`, 38/38 tests):** 4 Stateright exhaustive BFS models (epoch CAS linearizability, `filter.process` deadlock-freedom, index-first `clean` idempotency, and crash/`SIGKILL`/lost-ACK/forged-remote-ref recovery safety & liveness), `proptest` suites, malicious-server & insider adversarial PoCs (`cli/tests/adversarial.rs`), edge-case matrix (`cli/tests/edge_matrix.rs`), and multi-device E2E suites (`cli/tests/e2e.rs`, `cli/tests/user_workflows.rs`).
+   - **Explicit boundary:** Lean 4 covers pure `mlsgit-tcb` functions only — **not** the `core/` Git subprocess, filesystem, or `remote_helper.rs` glue that computes inputs to those functions (and `delta::block_aad` is not yet extracted).
+4. **Concurrency, crash-recovery & adversarial testing (`cargo test --all-targets`, 47/47 tests):**
+   - **4 Stateright exhaustive BFS models (`core/tests/model_check.rs`):** Model 4 (`CrashPartitionRecoveryModel`) directly executes production `policy::decide_recovery_action` and `tcb::protocol::merge_decryptable_epochs` across `SIGKILL`, lost ACKs, hostile-server push aborts + delayed publish (`OwnPrivateMessage`), forged remote refs, and poisoned `prev_key.enc` Decryption Monotonicity. Models 1–3 (epoch CAS linearizability, `filter.process` deadlock-freedom, stateless index-first `clean` idempotency) are abstract state-machine models rather than direct calls into `core/`.
+   - **`proptest` suites, malicious-server & insider adversarial PoCs (`cli/tests/adversarial.rs`), edge-case matrix (`cli/tests/edge_matrix.rs`), and multi-device + disaster-recovery E2E suites (`cli/tests/e2e.rs`, `cli/tests/user_workflows.rs`).**
