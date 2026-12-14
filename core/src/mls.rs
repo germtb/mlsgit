@@ -112,6 +112,7 @@ impl SqliteProvider {
         }
         let crypto = LibcruxCrypto::new().map_err(|e| anyhow::anyhow!("libcrux crypto init failed: {:?}", e))?;
         let mut conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA secure_delete = ON;")?;
         let existed_on_open = db_path.exists() && std::fs::metadata(db_path).map(|m| m.len() > 0).unwrap_or(false);
         if existed_on_open {
             let raw = std::fs::read(db_path)?;
@@ -279,6 +280,8 @@ pub fn load_group(provider: &SqliteProvider, group_id: &[u8]) -> anyhow::Result<
 }
 
 /// Generate a TLS-encoded KeyPackage for joining (private bundle persisted in SQLite).
+/// Uses `Lifetime::init(0, u64::MAX)` so long-lived Git repos & historical `Add` commit replays
+/// never brick after OpenMLS's default 90-day wall-clock expiry.
 pub fn generate_key_package(
     provider: &SqliteProvider,
     keys: &SignatureKeyPair,
@@ -289,6 +292,7 @@ pub fn generate_key_package(
         signature_key: keys.to_public_vec().into(),
     };
     let bundle = KeyPackage::builder()
+        .key_package_lifetime(Lifetime::init(0, u64::MAX))
         .build(CIPHERSUITE, provider, keys, cwk)
         .map_err(|e| anyhow::anyhow!("failed to build KeyPackage: {}", e))?;
     let kp_bytes = bundle
@@ -469,13 +473,13 @@ pub fn parse_recovery_key(raw: &str) -> anyhow::Result<Zeroizing<[u8; 32]>> {
 }
 
 /// Deterministically derive the recovery leaf's Ed25519 signing keypair + X-Wing `KeyPackage`
-/// from `(recovery_key, group_id, cred, not_before)`, storing the private bundle in `provider`.
+/// from `(recovery_key, group_id, cred)` with non-expiring `Lifetime::init(0, u64::MAX)`,
+/// storing the private bundle in `provider`.
 pub fn generate_recovery_key_package(
     provider: &SqliteProvider,
     recovery_key: &[u8; 32],
     group_id: &[u8],
     cred: &MemberCredential,
-    not_before: u64,
 ) -> anyhow::Result<(Vec<u8>, SignatureKeyPair)> {
     let hk = Hkdf::<Sha256>::new(Some(b"mlsgit-recovery-ed25519-v1"), recovery_key);
     let mut info = Vec::with_capacity(group_id.len() + cred.member_id.len());
@@ -501,8 +505,8 @@ pub fn generate_recovery_key_package(
         credential: cred.to_basic_credential()?.into(),
         signature_key: keys.to_public_vec().into(),
     };
-    // Deterministic 80-day lifetime window anchored at `not_before` (within OpenMLS's 84-day max range).
-    let lifetime = Lifetime::init(not_before, not_before.saturating_add(80 * 24 * 60 * 60));
+    // Non-expiring lifetime so neither new joins nor multi-year commit replay ever hit wall-clock expiry!
+    let lifetime = Lifetime::init(0, u64::MAX);
     let bundle = KeyPackage::builder()
         .key_package_lifetime(lifetime)
         .build(CIPHERSUITE, &seeded, &keys, cwk)
@@ -601,7 +605,10 @@ pub fn join_from_welcome(
         MlsMessageBodyIn::Welcome(w) => w,
         _ => anyhow::bail!("MLS message is not a Welcome"),
     };
-    let staged = StagedWelcome::new_from_welcome(provider, &group_join_config(), welcome, None)
+    let staged = StagedWelcome::build_from_welcome(provider, &group_join_config(), welcome)
+        .map_err(|e| anyhow::anyhow!("failed to build Welcome: {}", e))?
+        .skip_lifetime_validation()
+        .build()
         .map_err(|e| anyhow::anyhow!("failed to stage Welcome: {}", e))?;
     let sender_leaf = staged
         .welcome_sender()
@@ -904,27 +911,25 @@ mod tests {
         let rec_key_str = format_recovery_key(&rec_key);
         assert_eq!(*parse_recovery_key(&rec_key_str).unwrap(), rec_key);
 
-        let not_before = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            .saturating_sub(60);
         let alice_cred = MemberCredential { member_id: "m-alice".into(), name: "alice".into() };
         let rec_cred = MemberCredential {
-            member_id: format!("rec-m-alice-{}", not_before),
+            member_id: "rec-m-alice".into(),
             name: "recovery:alice".into(),
         };
 
-        // Laptop #1 generates recovery KP, welcomes it at epoch 1, then advances to epoch 2.
+        // Laptop #1 generates recovery KP (non-expiring Lifetime 0..u64::MAX), welcomes it at epoch 1,
+        // then advances to epoch 2.
         let (kp1, _) = {
             let sp = SqliteProvider::open(&scratch_db, &ak_store).unwrap();
-            generate_recovery_key_package(&sp, &rec_key, &gid, &rec_cred, not_before).unwrap()
+            generate_recovery_key_package(&sp, &rec_key, &gid, &rec_cred).unwrap()
         };
         let (welcome1, commit2, secret_ep2) = {
             let ap = SqliteProvider::open(&alice_db, &ak_store).unwrap();
             let ak = generate_signing_keys(&ap).unwrap();
             let mut ag = create_group(&ap, &ak, &gid, &alice_cred).unwrap();
             let (kp, _) = parse_key_package(&ap, &kp1).unwrap();
+            assert_eq!(kp.life_time().not_before(), 0);
+            assert_eq!(kp.life_time().not_after(), u64::MAX);
             let (_, w1, e1) = add_member(&ap, &mut ag, &ak, kp).unwrap();
             assert_eq!(e1, 1);
             let (c2, e2, _) = self_update_with_new_signer(&ap, &mut ag, &ak, &alice_cred).unwrap();
@@ -935,7 +940,7 @@ mod tests {
         // Brand-new Laptop #2 has ZERO local DB — ONLY the 32-byte recovery key!
         // Re-derives bit-for-bit identical X-Wing KP, decrypts welcome1, and replays commit2 -> epoch 2!
         let rp = SqliteProvider::open(&recovered_db, &Zeroizing::new([0x77u8; 32])).unwrap();
-        let (kp2, _) = generate_recovery_key_package(&rp, &rec_key, &gid, &rec_cred, not_before).unwrap();
+        let (kp2, _) = generate_recovery_key_package(&rp, &rec_key, &gid, &rec_cred).unwrap();
         assert_eq!(kp1, kp2, "deterministic X-Wing KeyPackage must be bit-for-bit identical!");
         let (mut rg, sender) = join_from_welcome(&rp, &welcome1).unwrap();
         assert_eq!(sender.member_id, "m-alice");

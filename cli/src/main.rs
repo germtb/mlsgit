@@ -178,7 +178,7 @@ fn main() -> anyhow::Result<()> {
                 } else {
                     raw
                 };
-                mlsgit_core::ops::group::recover(&root, &k)
+                mlsgit_core::ops::group::recover(&root, &k, expect_member_fp.as_deref())
             } else {
                 mlsgit_core::ops::group::join(
                     &root,

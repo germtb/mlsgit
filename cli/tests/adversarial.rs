@@ -823,7 +823,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
 }
 
 #[test]
-fn attack_poisoned_prev_key_self_heals_on_remove_for_future_joiners() {
+fn attack_poisoned_prev_key_preserves_live_and_existing_member_history() {
     let tmp = TempDir::new().unwrap();
     let (bare, alice) = setup_repo(tmp.path());
 

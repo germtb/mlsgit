@@ -455,9 +455,9 @@ pub fn persist_epoch_secrets_journal(
     paths: &MlsGitPaths,
     sk: &StorageKey,
     additions: &std::collections::BTreeMap<u64, Vec<u8>>,
-) {
+) -> anyhow::Result<()> {
     if additions.is_empty() {
-        return;
+        return Ok(());
     }
     let mut merged = load_epoch_secrets_journal(paths, sk);
     let before_len = merged.len();
@@ -465,19 +465,17 @@ pub fn persist_epoch_secrets_journal(
         merged.entry(ep).or_insert_with(|| sec.clone());
     }
     if merged.len() == before_len && secrets_journal_path(paths).exists() {
-        return;
+        return Ok(());
     }
     let encoded: std::collections::BTreeMap<u64, String> =
         merged.iter().map(|(&ep, s)| (ep, B64.encode(s))).collect();
-    if let Ok(json) = serde_json::to_vec(&encoded) {
-        if let Ok((nonce, ct)) = crate::aead::aead_siv_encrypt(sk, &json, SECRETS_JOURNAL_AAD) {
-            let mut buf = Vec::with_capacity(5 + 12 + ct.len());
-            buf.extend_from_slice(SECRETS_JOURNAL_MAGIC);
-            buf.extend_from_slice(&nonce);
-            buf.extend_from_slice(&ct);
-            let _ = crate::paths::write_file_0600(&secrets_journal_path(paths), &buf);
-        }
-    }
+    let json = serde_json::to_vec(&encoded)?;
+    let (nonce, ct) = crate::aead::aead_siv_encrypt(sk, &json, SECRETS_JOURNAL_AAD)?;
+    let mut buf = Vec::with_capacity(5 + 12 + ct.len());
+    buf.extend_from_slice(SECRETS_JOURNAL_MAGIC);
+    buf.extend_from_slice(&nonce);
+    buf.extend_from_slice(&ct);
+    crate::paths::write_file_0600(&secrets_journal_path(paths), &buf)
 }
 
 /// Merge commitment-verified cached journal secrets with the unwrapped ladder using the Lean-verified
@@ -489,7 +487,7 @@ fn merge_archive_with_journal(
     group_id: &[u8],
     local_epoch: u64,
     archive: &mut EpochKeyArchive,
-) {
+) -> anyhow::Result<()> {
     let journal = load_epoch_secrets_journal(paths, sk);
     let len = (local_epoch as usize) + 1;
     let mut known_before = vec![false; len];
@@ -528,7 +526,7 @@ fn merge_archive_with_journal(
             to_persist.insert(ep, s.clone());
         }
     }
-    persist_epoch_secrets_journal(paths, sk, &to_persist);
+    persist_epoch_secrets_journal(paths, sk, &to_persist)
 }
 
 pub fn sync_and_resolve_archive(
@@ -569,16 +567,13 @@ pub fn sync_and_resolve_archive(
     };
 
     // Decryption Monotonicity guard: BEFORE OpenMLS advances past `cur` (destroying `epoch_secret[cur]`),
-    // unwrap and persist `0..=cur` into our append-only `epoch_secrets.enc` journal so even a poisoned
-    // `prev_key.enc` at `cur + 1` can NEVER revoke our ability to decrypt epochs `0..=cur`!
+    // unwrap and persist `0..=cur` into our append-only `epoch_secrets.enc` journal (failing closed on
+    // disk/write error so OpenMLS NEVER destroys a secret that wasn't safely persisted first!).
     if tip_epoch > cur {
-        if let Ok(cur_sec) = mls::export_epoch_secret(provider, group) {
-            if let Ok((mut pre_archive, _)) =
-                unwrap_key_ladder_counted(root, &chain, cur, cur_sec, group_id)
-            {
-                merge_archive_with_journal(paths, sk, &chain, group_id, cur, &mut pre_archive);
-            }
-        }
+        let cur_sec = mls::export_epoch_secret(provider, group)?;
+        let (mut pre_archive, _) =
+            unwrap_key_ladder_counted(root, &chain, cur, cur_sec, group_id)?;
+        merge_archive_with_journal(paths, sk, &chain, group_id, cur, &mut pre_archive)?;
     }
 
     for (oid, meta) in &chain {
@@ -600,7 +595,7 @@ pub fn sync_and_resolve_archive(
     check_live(group, local_meta, &live_secret)?;
     let _ = git::git_run(root, &["update-ref", EPOCH_REF, local_oid]);
     let (mut archive, _) = unwrap_key_ladder_counted(root, &chain, local_epoch, live_secret, group_id)?;
-    merge_archive_with_journal(paths, sk, &chain, group_id, local_epoch, &mut archive);
+    merge_archive_with_journal(paths, sk, &chain, group_id, local_epoch, &mut archive)?;
     Ok((archive, tip_epoch))
 }
 
@@ -617,7 +612,7 @@ fn evicted_archive(
     let secret = mls::export_epoch_secret(provider, group)?;
     let local_epoch = group.epoch().as_u64();
     let (mut archive, _) = unwrap_key_ladder_counted(&paths.root, &chain, local_epoch, secret, group_id)?;
-    merge_archive_with_journal(paths, sk, &chain, group_id, local_epoch, &mut archive);
+    let _ = merge_archive_with_journal(paths, sk, &chain, group_id, local_epoch, &mut archive);
     Ok(archive)
 }
 
@@ -694,10 +689,12 @@ fn recover_crashed_epoch_backup_inner(
 
     let local_oid = resolve_ref(&paths.root, EPOCH_REF);
     let remote_oid = resolve_ref(&paths.root, REMOTE_EPOCH_REF);
+    // Fail-safe on transient open error: NEVER assume `db_ahead = true` (rolling back an accepted
+    // commit on transient I/O error would delete our post-commit leaf key -> OwnPrivateMessage lockout!).
     let db_ahead = SqliteProvider::open(&paths.mls_sqlite(), storage_key)
         .and_then(|p| mls::load_group(&p, group_id))
         .map(|g| g.epoch().as_u64() > latest_epoch_number(&paths.root))
-        .unwrap_or(true);
+        .unwrap_or(false);
     let decision = match (local_oid.as_deref(), remote_oid.as_deref()) {
         (Some(l), Some(r)) if l != r => {
             let local_in_remote =

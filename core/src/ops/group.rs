@@ -57,15 +57,10 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
         None,
     )?;
 
-    // Automatically enroll an offline deterministic X-Wing Recovery Leaf at epoch 1 so losing all
-    // devices / wiping OS Keychain can ALWAYS recover 100% of the repo across unlimited future epochs!
+    // Automatically enroll an offline deterministic X-Wing Recovery Leaf at epoch 1 (non-expiring
+    // Lifetime 0..u64::MAX) so losing all devices / wiping Keychain can always recover the repo.
     let recovery_key = random_bytes::<32>();
-    let rec_not_before = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        .saturating_sub(60);
-    let rec_member_id = format!("rec-{}-{}", member_id, rec_not_before);
+    let rec_member_id = format!("rec-{}", member_id);
     let rec_cred = MemberCredential {
         member_id: rec_member_id.clone(),
         name: format!("recovery:{}", name),
@@ -75,7 +70,7 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
         let scratch_sk = zeroize::Zeroizing::new(random_bytes::<32>());
         let sp = SqliteProvider::open(&scratch_db, &scratch_sk)?;
         let (kp, _) =
-            mls::generate_recovery_key_package(&sp, &recovery_key, &group_id, &rec_cred, rec_not_before)?;
+            mls::generate_recovery_key_package(&sp, &recovery_key, &group_id, &rec_cred)?;
         drop(sp);
         let _ = std::fs::remove_file(&scratch_db);
         kp
@@ -110,7 +105,7 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
     let mut init_journal = std::collections::BTreeMap::new();
     init_journal.insert(ep0, ep0_secret);
     init_journal.insert(epoch, epoch_secret.clone());
-    epoch_log::persist_epoch_secrets_journal(&paths, &storage_key, &init_journal);
+    epoch_log::persist_epoch_secrets_journal(&paths, &storage_key, &init_journal)?;
     let recovery_key_display = mls::format_recovery_key(&recovery_key);
     let pub_key_bytes = keys.to_public_vec();
     // Flush encrypted MLSE3 store to disk BEFORE spawning any git filter subprocesses (`update-index`).
@@ -129,6 +124,7 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
         evicted_at_epoch: None,
         max_verified_epoch: epoch,
         last_verified_main_oid: String::new(),
+        expected_recovery_pk: String::new(),
     }
     .write(&paths.identity_toml())?;
     paths.pin_local_group_id(&config.group_id)?;
@@ -259,26 +255,22 @@ fn join_phase1(root: &Path, paths: &MlsGitPaths, name: &str) -> anyhow::Result<(
 
     // Also generate a deterministic offline X-Wing Recovery Leaf KeyPackage so `mlsgit welcome`
     // atomically enrolls BOTH the device AND personal recovery leaf in 1 MLS Commit!
+    // Save its public key in `expected_recovery_pk` so `join_phase2` detects hostile-server `.rec.kp` swaps!
     let rec_key = random_bytes::<32>();
-    let rec_not_before = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        .saturating_sub(60);
-    let rec_mid = format!("rec-{}-{}", member_id, rec_not_before);
+    let rec_mid = format!("rec-{}", member_id);
     let rec_cred = MemberCredential {
         member_id: rec_mid,
         name: format!("recovery:{}", name),
     };
-    let rec_kp_bytes = {
+    let (rec_kp_bytes, rec_pk_bytes) = {
         let scratch_db = paths.tmp_dir().join("join-rec-kp.sqlite");
         let scratch_sk = zeroize::Zeroizing::new(random_bytes::<32>());
         let sp = SqliteProvider::open(&scratch_db, &scratch_sk)?;
-        let (kp, _) =
-            mls::generate_recovery_key_package(&sp, &rec_key, &gid, &rec_cred, rec_not_before)?;
+        let (kp, rk) = mls::generate_recovery_key_package(&sp, &rec_key, &gid, &rec_cred)?;
+        let rpk = rk.to_public_vec();
         drop(sp);
         let _ = std::fs::remove_file(&scratch_db);
-        kp
+        (kp, rpk)
     };
 
     LocalIdentity {
@@ -291,6 +283,7 @@ fn join_phase1(root: &Path, paths: &MlsGitPaths, name: &str) -> anyhow::Result<(
         evicted_at_epoch: None,
         max_verified_epoch: 0,
         last_verified_main_oid: String::new(),
+        expected_recovery_pk: B64.encode(&rec_pk_bytes),
     }
     .write(&paths.identity_toml())?;
 
@@ -429,6 +422,27 @@ fn join_phase2(
         if group_epoch_at_welcome != welcomed_epoch {
             anyhow::bail!("Welcome epoch {} does not match refs/mlsgit/epoch commit epoch {}", group_epoch_at_welcome, welcomed_epoch);
         }
+        // Anti-backdoor check: if Phase 1 generated a personal recovery leaf, verify the enrolled
+        // `rec-<member_id>` leaf in the authenticated MLS roster has OUR exact recovery public key
+        // (blocks a hostile Git host from silently swapping `.rec.kp` during a TOFU welcome!).
+        if !identity.expected_recovery_pk.is_empty() {
+            let expected_pk = B64.decode(&identity.expected_recovery_pk)?;
+            let rec_prefix = format!("rec-{}", member_id);
+            let enrolled_rec = mls::roster(&group)?.into_iter().find(|m| {
+                m.member_id == rec_prefix || m.member_id.starts_with(&format!("{}-", rec_prefix))
+            });
+            match enrolled_rec {
+                Some(r) if r.signature_key == expected_pk => {}
+                Some(r) => anyhow::bail!(
+                    "SECURITY ALERT: enrolled recovery leaf '{}' has unexpected signing key (possible hostile-server .rec.kp substitution during welcome!)",
+                    r.member_id
+                ),
+                None => anyhow::bail!(
+                    "SECURITY ALERT: expected recovery leaf '{}' was not enrolled in the group roster (possible hostile-server tampering during welcome!)",
+                    rec_prefix
+                ),
+            }
+        }
         let live_secret = mls::export_epoch_secret(&provider, &group)?;
         let (welcome_archive, accepted_rungs) = epoch_log::unwrap_key_ladder_counted(
             root,
@@ -559,9 +573,13 @@ fn join_phase2(
 }
 
 /// Recover full repository access on a brand-new machine using only a 32-byte `mlsgit-rec-...` recovery key.
-/// Re-derives the deterministic X-Wing recovery leaf keypair, joins from its historical `welcome.mls` on
-/// `refs/mlsgit/epoch`, and replays every subsequent `commit.mls` up to the latest epoch.
-pub fn recover(root: &Path, recovery_key_raw: &str) -> anyhow::Result<()> {
+/// Re-derives the deterministic X-Wing recovery leaf keypair, verifies `welcome_sender` + `verify_join_decision`
+/// + `origin/<main>` checkpoints/seals BEFORE smudging any files, and replays every subsequent `commit.mls`.
+pub fn recover(
+    root: &Path,
+    recovery_key_raw: &str,
+    expect_member_fp: Option<&str>,
+) -> anyhow::Result<()> {
     let rec_key = mls::parse_recovery_key(recovery_key_raw)?;
     let paths = MlsGitPaths::new(root);
     if !paths.config_toml().exists() {
@@ -586,7 +604,7 @@ pub fn recover(root: &Path, recovery_key_raw: &str) -> anyhow::Result<()> {
     let (keychain_account, storage_key) = keychain::create_and_store_key()?;
     let mut matched: Option<(String, String, Vec<u8>, u64)> = None;
 
-    // Scan verified control-plane commits carrying `welcome.mls` for any newly added `rec-<owner>-<not_before>` leaf.
+    // Scan verified control-plane commits carrying `welcome.mls` for any newly added `rec-*` leaf.
     for (idx, (oid, meta)) in chain.iter().enumerate() {
         let Ok(welcome_bytes) = git::show_rev_blob(root, oid, "welcome.mls") else {
             continue;
@@ -602,30 +620,65 @@ pub fn recover(root: &Path, recovery_key_raw: &str) -> anyhow::Result<()> {
             {
                 continue;
             }
-            let Some(not_before) = roster_entry
-                .member_id
-                .rsplit('-')
-                .next()
-                .and_then(|s| s.parse::<u64>().ok())
-            else {
-                continue;
-            };
             let _ = std::fs::remove_file(paths.mls_sqlite());
             let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
             let rec_cred = MemberCredential {
                 member_id: roster_entry.member_id.clone(),
                 name: roster_entry.name.clone(),
             };
-            let (_, rec_keys) = mls::generate_recovery_key_package(
-                &provider,
-                &rec_key,
-                &gid,
-                &rec_cred,
-                not_before,
-            )?;
-            if let Ok((mut group, _sender)) = mls::join_from_welcome(&provider, &welcome_bytes) {
-                if group.epoch().as_u64() != meta.epoch {
-                    continue;
+            let (_, rec_keys) =
+                mls::generate_recovery_key_package(&provider, &rec_key, &gid, &rec_cred)?;
+            if let Ok((mut group, sender)) = mls::join_from_welcome(&provider, &welcome_bytes) {
+                let group_ep = group.epoch().as_u64();
+                let sender_fp = short_fingerprint(&sender.signature_key);
+                if let Some(expected_fp) = expect_member_fp {
+                    if !sender_fp.eq_ignore_ascii_case(expected_fp.trim()) {
+                        let _ = std::fs::remove_file(paths.mls_sqlite());
+                        anyhow::bail!(
+                            "Welcome sender fingerprint mismatch during recovery: got '{}' ({}), expected '{}'",
+                            sender_fp,
+                            sender.name,
+                            expected_fp.trim()
+                        );
+                    }
+                }
+                let sender_signed_meta = epoch_log::verify_epoch_signed_by_key(
+                    root,
+                    &chain,
+                    meta.epoch,
+                    &gid,
+                    &sender.member_id,
+                    &sender.signature_key,
+                )
+                .unwrap_or(false);
+                let chain_genesis_hash: [u8; 32] = chain
+                    .first()
+                    .map(|(g_oid, _)| mlsgit_tcb::archive::hash_meta_bytes(g_oid.as_bytes()))
+                    .and_then(|v| v.try_into().ok())
+                    .unwrap_or([0u8; 32]);
+                let config_genesis_hash: [u8; 32] =
+                    mlsgit_tcb::archive::hash_meta_bytes(config.genesis_oid.as_bytes())
+                        .try_into()
+                        .unwrap_or([0u8; 32]);
+                let live_sec = mls::export_epoch_secret(&provider, &group)?;
+                let (_, accepted_rungs) = epoch_log::unwrap_key_ladder_counted(
+                    root,
+                    &chain,
+                    group_ep,
+                    live_sec,
+                    &gid,
+                )?;
+                if let Err(code) = crate::protocol::verify_join_decision(
+                    meta.epoch,
+                    group_ep,
+                    sender_signed_meta,
+                    !config.genesis_oid.is_empty(),
+                    &chain_genesis_hash,
+                    &config_genesis_hash,
+                    accepted_rungs as u64,
+                ) {
+                    let _ = std::fs::remove_file(paths.mls_sqlite());
+                    anyhow::bail!("recovery Welcome failed join verification (code {})", code);
                 }
                 let (_, tip_ep) = epoch_log::sync_and_resolve_archive(
                     root,
@@ -665,6 +718,7 @@ pub fn recover(root: &Path, recovery_key_raw: &str) -> anyhow::Result<()> {
         evicted_at_epoch: None,
         max_verified_epoch: epoch,
         last_verified_main_oid: String::new(),
+        expected_recovery_pk: String::new(),
     }
     .write(&paths.identity_toml())?;
     paths.pin_local_group_id(&config.group_id)?;
@@ -672,6 +726,39 @@ pub fn recover(root: &Path, recovery_key_raw: &str) -> anyhow::Result<()> {
     let binary = git::resolve_binary()?;
     git::install_git_config(root, &binary)?;
     git::install_hooks(root, &binary)?;
+
+    // Verify-before-decrypt: verify `origin/<main>` checkpoints & full CommitSeal ancestry BEFORE
+    // smudging any files into the working tree!
+    let main_branch = git::get_main_branch(root)?;
+    let remote_main = format!("origin/{}", main_branch);
+    if super::has_origin(root)
+        && git::git_run(root, &["rev-parse", "--verify", &remote_main]).is_ok()
+    {
+        let canonical_main = format!("refs/heads/{}", main_branch);
+        if let Ok(remote_main_oid) = git::git_run(root, &["rev-parse", "--verify", &remote_main]) {
+            super::integrity::verify_branch_against_checkpoints(
+                root,
+                &canonical_main,
+                remote_main_oid.trim(),
+            )?;
+        }
+        let all_main_shas: Vec<String> = git::git_run(root, &["rev-list", "--reverse", &remote_main])?
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        super::integrity::verify_commit_range(
+            root,
+            &all_main_shas,
+            None,
+            Some(&canonical_main),
+            None,
+            "recover",
+        )?;
+        super::integrity::verify_revision_for_ref(root, &remote_main, Some(&canonical_main), false, false)?;
+    }
+
     git::recheckout_content_files(root)?;
     super::integrity::verify(root)?;
 
@@ -712,7 +799,10 @@ pub fn welcome(root: &Path, member_id: &str, expect_fp: Option<&str>) -> anyhow:
     }
     if let Some(ref rkp) = rec_kp_opt {
         let rec_preview = mls::inspect_key_package(rkp)?;
-        if !rec_preview.member_id.starts_with(&format!("rec-{}-", member_id)) {
+        let expected_rec = format!("rec-{}", member_id);
+        if rec_preview.member_id != expected_rec
+            && !rec_preview.member_id.starts_with(&format!("{}-", expected_rec))
+        {
             anyhow::bail!(
                 "recovery KeyPackage member_id '{}' is not bound to '{}' (rejecting possible substitution)",
                 rec_preview.member_id,
@@ -771,12 +861,17 @@ pub fn remove(root: &Path, member_id: &str) -> anyhow::Result<()> {
                 .iter()
                 .find(|m| m.member_id == member_id)
                 .ok_or_else(|| anyhow::anyhow!("member '{}' not found in MLS roster", member_id))?;
-            // Atomically remove BOTH `<member_id>` AND any personal recovery leaf `rec-<member_id>-*`
-            // in the same MLS Commit so a removed member NEVER retains a backdoor recovery leaf!
-            let rec_prefix = format!("rec-{}-", member_id);
+            // Atomically remove BOTH `<member_id>` AND any owned recovery leaf (`rec-<member_id>` or
+            // legacy `rec-<member_id>-*`) in the same MLS Commit — NEVER including our own active
+            // recovered leaf (so a recovered device can cleanly revoke its lost/stolen laptop!).
+            let rec_exact = format!("rec-{}", member_id);
+            let rec_prefix = format!("{}-", rec_exact);
             let mut indices = vec![target.index];
             for m in &roster {
-                if m.member_id.starts_with(&rec_prefix) && m.index != target.index {
+                if (m.member_id == rec_exact || m.member_id.starts_with(&rec_prefix))
+                    && m.index != target.index
+                    && m.member_id != identity.member_id
+                {
                     indices.push(m.index);
                 }
             }

@@ -87,6 +87,10 @@ pub struct LocalIdentity {
     /// Last verified `main` HEAD commit OID (blocks within-epoch rollback on `main`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub last_verified_main_oid: String,
+    /// Expected Ed25519 public key of our personal `rec-<member_id>` leaf during pending join
+    /// (blocks silent hostile-server `.rec.kp` substitution on TOFU `welcome`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub expected_recovery_pk: String,
 }
 
 impl LocalIdentity {

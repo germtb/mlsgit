@@ -466,7 +466,18 @@ fn automatic_recovery_key_total_laptop_wipe_and_atomic_revocation() {
     assert_eq!(std::fs::read_to_string(alice_new.join("v1.txt")).unwrap(), "epoch 1 secret\n");
     assert_eq!(std::fs::read_to_string(alice_new.join("v2.txt")).unwrap(), "post-removal secret\n");
 
-    // Recovered machine can immediately author new commits & push!
+    // Recovered machine can immediately revoke the lost/stolen old laptop (`mlsgit remove <alice_id>`)
+    // WITHOUT self-removing its own `rec-<alice_id>` leaf, then author new commits & push!
+    let alice_id: String = {
+        let g = std::fs::read_dir(home_a.join("groups")).unwrap().next().unwrap().unwrap().path();
+        let raw = std::fs::read_to_string(g.join("identity.toml")).unwrap();
+        raw.lines()
+            .find_map(|l| l.strip_prefix("member_id = \""))
+            .unwrap()
+            .trim_end_matches('"')
+            .to_string()
+    };
+    mlsgit_as(&alice_new, &home_new, &kc_new, &["remove", &alice_id]);
     std::fs::write(alice_new.join("v3.txt"), "written after disaster recovery\n").unwrap();
     git_as(&alice_new, &home_new, &kc_new, &["add", "v3.txt"]);
     git_as(&alice_new, &home_new, &kc_new, &["commit", "-m", "post recovery v3"]);
@@ -485,6 +496,58 @@ fn automatic_recovery_key_total_laptop_wipe_and_atomic_revocation() {
     assert!(
         !bob_rec.status.success(),
         "removed member Bob's recovery key MUST be revoked atomically by `mlsgit remove`!"
+    );
+
+    // 3. HOSTILE-SERVER TOFU `.rec.kp` SUBSTITUTION BLOCKED IN `join_phase2`:
+    //    Carol requests join; hostile server swaps ONLY `.rec.kp` with an attacker KeyPackage before
+    //    Alice runs TOFU `mlsgit welcome <carol_id>` -> Carol's `mlsgit join` MUST fail closed!
+    let home_c = tmp.path().join("home-carol");
+    let kc_c = tmp.path().join("kc-carol");
+    let carol = tmp.path().join("carol");
+    git_as(tmp.path(), &home_c, &kc_c, &["clone", &bare.to_string_lossy(), "carol"]);
+    git_as(&carol, &home_c, &kc_c, &["config", "user.name", "Carol"]);
+    git_as(&carol, &home_c, &kc_c, &["config", "user.email", "carol@test"]);
+    mlsgit_as(&carol, &home_c, &kc_c, &["join", "--name", "carol"]);
+    let carol_id: String = {
+        let g = std::fs::read_dir(home_c.join("groups")).unwrap().next().unwrap().unwrap().path();
+        let raw = std::fs::read_to_string(g.join("identity.toml")).unwrap();
+        raw.lines()
+            .find_map(|l| l.strip_prefix("member_id = \""))
+            .unwrap()
+            .trim_end_matches('"')
+            .to_string()
+    };
+    // Attacker replaces `.mlsgit/pending/<carol_id>.rec.kp` with attacker's own recovery KeyPackage!
+    let attacker_db = tmp.path().join("attacker.sqlite");
+    let ap = mlsgit_core::mls::SqliteProvider::open(&attacker_db, &zeroize::Zeroizing::new([0x55u8; 32])).unwrap();
+    let cfg = mlsgit_core::config::RepoConfig::read(&carol.join(".mlsgit/config.toml")).unwrap();
+    let (evil_rec_kp, _) = mlsgit_core::mls::generate_recovery_key_package(
+        &ap,
+        &[0xeeu8; 32],
+        &cfg.group_id_bytes().unwrap(),
+        &mlsgit_core::mls::MemberCredential {
+            member_id: format!("rec-{}", carol_id),
+            name: "recovery:carol".into(),
+        },
+    )
+    .unwrap();
+    std::fs::write(carol.join(format!(".mlsgit/pending/{}.rec.kp", carol_id)), &evil_rec_kp).unwrap();
+    git_as(&carol, &home_c, &kc_c, &["add", "-f", &format!(".mlsgit/pending/{}.rec.kp", carol_id)]);
+    git_as(&carol, &home_c, &kc_c, &["commit", "--amend", "--no-edit", "--no-verify", "--no-gpg-sign"]);
+    git_as(&carol, &home_c, &kc_c, &["push", "-u", "origin", &format!("welcome/{carol_id}")]);
+    // Alice welcomes Carol via TOFU (without --expect-fp):
+    mlsgit_as(&alice_new, &home_new, &kc_new, &["welcome", &carol_id]);
+    // Carol runs `mlsgit join`: MUST detect substituted recovery leaf and fail closed!
+    let carol_join = run_as(&carol, &home_c, &kc_c, MLSGIT_BIN, &["join"]);
+    assert!(
+        !carol_join.status.success(),
+        "join_phase2 MUST reject hostile-server substituted .rec.kp!"
+    );
+    let err_txt = String::from_utf8_lossy(&carol_join.stderr);
+    assert!(
+        err_txt.contains("SECURITY ALERT") && err_txt.contains("recovery leaf"),
+        "expected SECURITY ALERT for swapped recovery leaf, got: {}",
+        err_txt
     );
 }
 

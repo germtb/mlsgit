@@ -283,9 +283,61 @@ fn commit_message_body(unsigned_payload: &[u8]) -> Option<&str> {
         .map(str::trim)
 }
 
-fn is_encrypted_or_revert_msg(body: &str) -> bool {
-    body.starts_with(super::hooks::COMMIT_MSG_PREFIX)
-        || body.starts_with("Revert \"mlsgit:box:")
+/// Validate that a commit message is either a strict `mlsgit:box:<valid BoxEnvelope JSON>` (returning
+/// `Ok(Some(epoch))`) or Git's exact 2-line `Revert "mlsgit:box:<valid BoxEnvelope JSON>"\n\nThis reverts commit <hex>.`
+/// boilerplate (returning `Ok(None)`). Rejects plaintext, malformed JSON, unknown fields, wrong group_id/context, and trailing plaintext!
+fn validate_encrypted_commit_message(
+    body: &str,
+    expected_group_id: &str,
+) -> Result<Option<u64>, &'static str> {
+    if let Some(raw_env) = body.strip_prefix(super::hooks::COMMIT_MSG_PREFIX) {
+        let env = crate::box_env::validate_structure(
+            raw_env.trim().as_bytes(),
+            PROTOCOL_VERSION,
+            expected_group_id,
+            None,
+        )
+        .map_err(|_| "malformed or invalid mlsgit:box commit message envelope")?;
+        if env.context != super::hooks::COMMIT_MSG_CONTEXT {
+            return Err("invalid mlsgit:box commit message context");
+        }
+        return Ok(Some(env.epoch));
+    }
+    if let Some(rest) = body.strip_prefix("Revert \"mlsgit:box:") {
+        let mut lines = rest.lines();
+        let Some(first) = lines.next().and_then(|l| l.strip_suffix('"')) else {
+            return Err("malformed Revert mlsgit:box subject");
+        };
+        let env = crate::box_env::validate_structure(
+            first.trim().as_bytes(),
+            PROTOCOL_VERSION,
+            expected_group_id,
+            None,
+        )
+        .map_err(|_| "malformed or invalid Revert mlsgit:box envelope")?;
+        if env.context != super::hooks::COMMIT_MSG_CONTEXT {
+            return Err("invalid Revert mlsgit:box context");
+        }
+        // Allow ONLY Git's standard `This reverts commit <sha>.` trailer (zero trailing secret plaintext!).
+        for line in lines {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let valid_trailer = t
+                .strip_prefix("This reverts commit ")
+                .and_then(|s| s.strip_suffix('.'))
+                .is_some_and(|hex| {
+                    (hex.len() == 40 || hex.len() == 64)
+                        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                });
+            if !valid_trailer {
+                return Err("plaintext text after Revert mlsgit:box header is not permitted");
+            }
+        }
+        return Ok(None);
+    }
+    Err("plaintext commit message")
 }
 
 /// Sign a Git commit payload (invoked via `gpg.program`), enforcing file & commit-message airlocks
@@ -327,9 +379,10 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
         inspect_tree(root, &parsed.tree, TreeValidation::Full(&ctx), Some(ctx.epoch))?;
 
     let msg_body = commit_message_body(&parsed.unsigned_payload).unwrap_or("");
-    if !is_encrypted_or_revert_msg(msg_body) {
+    if let Err(reason) = validate_encrypted_commit_message(msg_body, &config.group_id) {
         anyhow::bail!(
-            "refusing to sign commit with plaintext commit message (did you pass --no-verify or override core.hooksPath?).\nDrop --no-verify so mlsgit's commit-msg hook encrypts it, or if you must skip other hooks:\n  git commit --no-verify -m \"mlsgit:box:$(printf 'your message' | mlsgit box --context mlsgit-commit-msg-v1)\""
+            "refusing to sign commit ({}; did you pass --no-verify or override core.hooksPath?).\nDrop --no-verify so mlsgit's commit-msg hook encrypts it, or if you must skip other hooks:\n  git commit --no-verify -m \"mlsgit:box:$(printf 'your message' | mlsgit box --context mlsgit-commit-msg-v1)\"",
+            reason
         );
     }
 
@@ -654,31 +707,14 @@ pub fn verify_commit_range(
                     .map(|s| s.epoch)
                     .unwrap_or(0);
                 let msg_body = commit_message_body(&parsed.unsigned_payload).unwrap_or("");
-                if !is_encrypted_or_revert_msg(msg_body) {
-                    anyhow::bail!(
-                        "{} blocked commit {}: plaintext commit message rejected (re-commit without --no-verify so the mlsgit commit-msg hook encrypts it)",
+                let msg_ep_opt = validate_encrypted_commit_message(msg_body, &st.config.group_id).map_err(|reason| {
+                    anyhow::anyhow!(
+                        "{} blocked commit {}: {} (re-commit without --no-verify so the mlsgit commit-msg hook encrypts it)",
                         label,
-                        short
-                    );
-                }
-                let msg_ep_opt = match msg_body.strip_prefix(super::hooks::COMMIT_MSG_PREFIX) {
-                    Some(raw_env) => {
-                        let v: serde_json::Value = serde_json::from_str(raw_env.trim()).map_err(|e| {
-                            anyhow::anyhow!(
-                                "{} blocked commit {}: malformed mlsgit:box commit message JSON ({})",
-                                label, short, e
-                            )
-                        })?;
-                        let ep = v.get("epoch").and_then(|e| e.as_u64()).ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "{} blocked commit {}: mlsgit:box commit message missing numeric epoch",
-                                label, short
-                            )
-                        })?;
-                        Some(ep)
-                    }
-                    None => None,
-                };
+                        short,
+                        reason
+                    )
+                })?;
                 // Exact boundary ancestor(s) of `sha` already reachable from `origin/*` via `--boundary`
                 // (lines prefixed with `'-'` are the exact remote ancestors — zero union/timestamp bugs!).
                 let origin_bases: Vec<String> = git::git_run(
@@ -799,6 +835,11 @@ pub fn audit_with_pins(
     expect_group_id: Option<&str>,
     expect_genesis: Option<&str>,
 ) -> anyhow::Result<usize> {
+    if expect_group_id.is_none() || expect_genesis.is_none() {
+        eprintln!(
+            "mlsgit warning: auditing without both --expect-group-id and --expect-genesis trusts .mlsgit/config.toml from the repository (pin both in CI to block full-repo replacement)"
+        );
+    }
     let shas: Vec<String> = if rev_or_range.contains("..") || full_history {
         git::git_run(root, &["rev-list", rev_or_range])
             .map_err(|_| {

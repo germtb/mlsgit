@@ -318,7 +318,7 @@ where
     guard.commit();
     let mut additions = std::collections::BTreeMap::new();
     additions.insert(new_epoch, new_secret.clone());
-    epoch_log::persist_epoch_secrets_journal(&paths, &storage_key, &additions);
+    let _ = epoch_log::persist_epoch_secrets_journal(&paths, &storage_key, &additions);
     if let Some(new_pk) = new_public_key {
         identity.public_key = B64.encode(&new_pk);
         identity.write(&paths.identity_toml())?;
