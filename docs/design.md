@@ -15,10 +15,10 @@ End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://epri
 4. **Layer 4 — Stateless Payload Crypto (`tcb/src/box_env.rs` → `mlsgit box`/`unbox`):** One stateless encrypt/decrypt primitive (`>= 256B` bucket-padded, sender-separated AEAD + Ed25519 leaf sig + injective `box_aad`) using Layer 2's keys. Zero custom Git refs, zero logs, zero DB.
 5. **Layer 5 — Clients (`mlsgit` CLI hooks/`log`/`rebase -i`, `mlsgit-client`):** Our CLI's `commit-msg` hook automatically encrypts commit messages via Layer 4 `box` and `mlsgit log`/`rebase -i` decrypt via `unbox`; external clients build PR reviews/issues/chat on top of Layer 4 `box`/`unbox` or regular encrypted Git branches.
 
-**Crate split:**
-- **`tcb/` (`mlsgit-tcb`, ~1,780 LOC):** Pure, zero-I/O Trusted Computing Base. Zero Git, filesystem, SQLite, or OS Keychain dependencies.
-- **`core/` (`mlsgit-core`):** OpenMLS + `libcrux` SQLite adapter, pure Git plumbing for `refs/mlsgit/epoch`, Git filter/merge/hook plumbing (`$GIT_DIR/info/attributes`), OS Keychain + optional `~/.mlsgit/agent.sock` lookup, and ops (`group`, `integrity`, `session`, `hooks`). Biometrics, desktop vault UX, and backup enrollment live in Layer-5 clients (`mlsgit-client`).
-- **`cli/` (`mlsgit`, ~350 LOC):** Thin Clap CLI entrypoint (`--json`, `box`/`unbox`, `mlsgit log`, `mlsgit rebase`, stateless Ed25519 `mlsgit audit`).
+**Crate split (compiler-enforced layering):**
+- **`tcb/` (`mlsgit-tcb`, ~1,770 LOC):** Pure, zero-I/O Trusted Computing Base. Zero Git, filesystem, SQLite, or OS Keychain dependencies.
+- **`core/` (`mlsgit-core`, ~6,380 non-test LOC):** Protocol engine only — OpenMLS `MLSE3` adapter (`mls.rs`), linear `refs/mlsgit/epoch` + `prev_key.enc` + `epoch_secrets.enc` (`epoch_log.rs`, zero upward dependency on Layer 3), isolated crash/partition recovery (`recovery.rs`), pure policy (`policy.rs`), Git filter/merge/airlock plumbing, unified `sign`/`verify`/`audit`, and Layer-4 `box`/`unbox`. Zero transport-proxy or interactive-CLI UX code.
+- **`cli/` (`mlsgit` + `git-remote-mlsgit`, ~1,160 LOC):** Layer-5 shell strictly on top of `mlsgit-core` — Clap CLI (`main.rs`), `commit-msg` hook + `mlsgit log` / `mlsgit rebase` UX (`ux.rs`), and the `git-remote-mlsgit` verify-before-decrypt transport proxy (`remote_helper.rs`). Biometrics, desktop vault UX, and backup enrollment live in external clients (`mlsgit-client`).
 
 ### System Architecture
 

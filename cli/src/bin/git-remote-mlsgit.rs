@@ -4,6 +4,9 @@
 
 use std::io::{self, BufReader, BufWriter};
 
+#[path = "../remote_helper.rs"]
+mod remote_helper;
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let real_url = args
@@ -15,7 +18,7 @@ fn main() {
     let stdout = io::stdout();
     let mut reader = BufReader::new(stdin.lock());
     let mut writer = BufWriter::new(stdout.lock());
-    if let Err(e) = mlsgit_core::remote_helper::run(real_url, &mut reader, &mut writer) {
+    if let Err(e) = remote_helper::run(real_url, &mut reader, &mut writer) {
         eprintln!("git-remote-mlsgit error: {:#}", e);
         std::process::exit(1);
     }

@@ -307,9 +307,9 @@ pub fn unbox_message(
     unbox_with_loaded_state(root, &ctx, &st, expected_context, allow_removed, false, envelope_bytes)
 }
 
-/// Decrypt an `mlsgit:box:` commit message (called only by `mlsgit log` / `rebase_todo`, which
+/// Decrypt an `mlsgit:box:` commit message (called by Layer-5 `mlsgit log` / `rebase_todo`, which
 /// verify the commit's Ed25519 `CommitSeal` + branch checkpoints).
-pub(crate) fn unbox_commit_message(root: &Path, envelope_bytes: &[u8]) -> anyhow::Result<UnboxedMessage> {
+pub fn unbox_commit_message(root: &Path, envelope_bytes: &[u8]) -> anyhow::Result<UnboxedMessage> {
     let paths = MlsGitPaths::new(root);
     let ctx = crate::filter::load_context(&paths)?;
     let st = super::open_group_state(root)?;
@@ -322,6 +322,68 @@ pub(crate) fn unbox_commit_message(root: &Path, envelope_bytes: &[u8]) -> anyhow
         true,
         envelope_bytes,
     )
+}
+
+/// Reusable O(1)-loaded session for Layer-5 commit log decryption & seal badge checking.
+pub struct CommitLogSession {
+    ctx: crate::filter::FilterContext,
+    st: super::GroupState,
+    chain: Vec<(String, crate::archive::EpochMeta)>,
+    live_roster: Vec<crate::archive::ArchivedMember>,
+}
+
+impl CommitLogSession {
+    pub fn open(root: &Path) -> anyhow::Result<Self> {
+        let paths = MlsGitPaths::new(root);
+        let ctx = crate::filter::load_context(&paths)?;
+        let st = super::open_group_state(root)?;
+        let genesis = st.identity.verify_against_config(&st.config)?;
+        let chain = epoch_log::latest_epoch_ref(root)
+            .and_then(|tip| epoch_log::verify_epoch_chain(root, &tip, &ctx.group_id, genesis).ok())
+            .unwrap_or_default();
+        let live_roster = super::snapshot_roster(&st.group)?;
+        Ok(Self { ctx, st, chain, live_roster })
+    }
+
+    pub fn unbox_commit_msg(&self, root: &Path, env_bytes: &[u8]) -> anyhow::Result<UnboxedMessage> {
+        unbox_with_loaded_state(
+            root,
+            &self.ctx,
+            &self.st,
+            Some(super::hooks::COMMIT_MSG_CONTEXT),
+            true,
+            true,
+            env_bytes,
+        )
+    }
+
+    pub fn verify_seal_only(&self, root: &Path, sha: &str, expected_sender_epoch: Option<(&str, u64)>) -> bool {
+        git::cat_file_commit(root, sha)
+            .ok()
+            .and_then(|b| mlsgit_tcb::seal::parse_git_commit(&b).ok())
+            .and_then(|p| {
+                let a = p.gpgsig.as_deref()?;
+                let s = mlsgit_tcb::seal::CommitSeal::from_pgp_armor(a).ok()?;
+                if let Some((sid, ep)) = expected_sender_epoch {
+                    if s.author_id != sid || s.epoch != ep {
+                        return None;
+                    }
+                }
+                super::integrity::verify_commit_seal_sig(
+                    root,
+                    sha,
+                    &self.ctx.group_id,
+                    &s,
+                    &p.unsigned_payload,
+                    &self.chain,
+                    self.ctx.epoch,
+                    &self.live_roster,
+                    None,
+                )
+                .ok()
+            })
+            .is_some()
+    }
 }
 
 fn unbox_with_loaded_state(
@@ -398,158 +460,3 @@ fn unbox_with_loaded_state(
     })
 }
 
-/// Print commit history with `mlsgit:box:...` commit messages transparently decrypted.
-/// Loads `FilterContext` + verified `refs/mlsgit/epoch` chain ONCE (O(1) per commit, no O(N) tree decryption)
-/// while verifying every commit's real Ed25519 `CommitSeal` signature + checkpoints!
-pub fn log(root: &Path, args: &[String]) -> anyhow::Result<()> {
-    let oneline = args.iter().any(|a| a == "--oneline");
-    let mut git_args: Vec<&str> = vec!["log", "--format=%H%x1f%an%x1f%ad%x1f%B%x1e"];
-    for a in args {
-        if a != "--oneline" {
-            git_args.push(a.as_str());
-        }
-    }
-    let out = git::git_run(root, &git_args)?;
-
-    // Load MLS state and verified control-plane chain ONCE for the entire log output!
-    let paths = MlsGitPaths::new(root);
-    let loaded = (|| -> anyhow::Result<_> {
-        let ctx = crate::filter::load_context(&paths)?;
-        let st = super::open_group_state(root)?;
-        let genesis = st.identity.verify_against_config(&st.config)?;
-        let chain = epoch_log::latest_epoch_ref(root)
-            .and_then(|tip| epoch_log::verify_epoch_chain(root, &tip, &ctx.group_id, genesis).ok())
-            .unwrap_or_default();
-        let live_roster = super::snapshot_roster(&st.group)?;
-        Ok((ctx, st, chain, live_roster))
-    })()
-    .ok();
-
-    for rec in out.split('\x1e').filter(|s| !s.trim().is_empty()) {
-        let mut fields = rec.trim_start_matches('\n').splitn(4, '\x1f');
-        let sha = fields.next().unwrap_or("");
-        let git_author = fields.next().unwrap_or("");
-        let date = fields.next().unwrap_or("");
-        let raw_msg = fields.next().unwrap_or("").trim();
-
-        let (display_author, display_msg, seal_badge) =
-            if let Some(env) = raw_msg.strip_prefix(super::hooks::COMMIT_MSG_PREFIX) {
-                match &loaded {
-                    Some((ctx, st, chain, live_roster)) => {
-                        match unbox_with_loaded_state(
-                            root,
-                            ctx,
-                            st,
-                            Some(super::hooks::COMMIT_MSG_CONTEXT),
-                            true,
-                            true,
-                            env.trim().as_bytes(),
-                        ) {
-                            Ok(m) => {
-                                let seal_ok = git::cat_file_commit(root, sha)
-                                    .ok()
-                                    .and_then(|b| mlsgit_tcb::seal::parse_git_commit(&b).ok())
-                                    .and_then(|p| {
-                                        let a = p.gpgsig.as_deref()?;
-                                        let s = mlsgit_tcb::seal::CommitSeal::from_pgp_armor(a).ok()?;
-                                        if s.author_id != m.sender_id || s.epoch != m.epoch {
-                                            return None;
-                                        }
-                                        super::integrity::verify_commit_seal_sig(
-                                            root,
-                                            sha,
-                                            &ctx.group_id,
-                                            &s,
-                                            &p.unsigned_payload,
-                                            chain,
-                                            ctx.epoch,
-                                            live_roster,
-                                            None,
-                                        )
-                                        .ok()
-                                    })
-                                    .is_some();
-                                let badge = if seal_ok { "" } else { "[UNVERIFIED SEAL] " };
-                                (
-                                    format!(
-                                        "{} ({}){}",
-                                        m.sender_name,
-                                        &m.sender_id[..8.min(m.sender_id.len())],
-                                        if seal_ok { "" } else { " [UNVERIFIED SEAL]" }
-                                    ),
-                                    m.plaintext.unwrap_or_else(|| "<binary commit message>".to_string()),
-                                    badge,
-                                )
-                            }
-                            Err(e) => (git_author.to_string(), format!("<unable to decrypt: {}>", e), "[UNVERIFIED] "),
-                        }
-                    }
-                    None => (git_author.to_string(), "<unable to decrypt: no local MLS state>".to_string(), ""),
-                }
-            } else {
-                // Bug #4 fix: also verify `CommitSeal` on non-boxed commits (e.g. Git auto-merges or
-                // hostile server unsigned plaintext commits) so `mlsgit log` ALWAYS flags unsigned history!
-                let seal_ok = loaded.as_ref().is_some_and(|(ctx, _, chain, live_roster)| {
-                    git::cat_file_commit(root, sha)
-                        .ok()
-                        .and_then(|b| mlsgit_tcb::seal::parse_git_commit(&b).ok())
-                        .and_then(|p| {
-                            let a = p.gpgsig.as_deref()?;
-                            let s = mlsgit_tcb::seal::CommitSeal::from_pgp_armor(a).ok()?;
-                            super::integrity::verify_commit_seal_sig(
-                                root,
-                                sha,
-                                &ctx.group_id,
-                                &s,
-                                &p.unsigned_payload,
-                                chain,
-                                ctx.epoch,
-                                live_roster,
-                                None,
-                            )
-                            .ok()
-                        })
-                        .is_some()
-                });
-                if seal_ok {
-                    (git_author.to_string(), raw_msg.to_string(), "")
-                } else {
-                    (
-                        format!("{} [UNVERIFIED SEAL]", git_author),
-                        raw_msg.to_string(),
-                        "[UNVERIFIED SEAL] ",
-                    )
-                }
-            };
-
-        if oneline {
-            let subj = display_msg.lines().next().unwrap_or("");
-            println!("{} {}{}", &sha[..7.min(sha.len())], seal_badge, subj);
-        } else {
-            println!("commit {}", sha);
-            println!("Author: {}", display_author);
-            println!("Date:   {}", date);
-            println!();
-            for line in display_msg.lines() {
-                println!("    {}", line);
-            }
-            println!();
-        }
-    }
-    Ok(())
-}
-
-/// Run `git rebase` with an interactive sequence editor that decrypts `mlsgit:box:...` commit subjects.
-pub fn rebase(root: &Path, args: &[String]) -> anyhow::Result<()> {
-    let binary = git::resolve_binary()?;
-    let seq_editor = format!("'{}' filter rebase-todo", binary.replace('\\', "/").replace('\'', "'\\''"));
-    let mut cmd = std::process::Command::new("git");
-    cmd.current_dir(root)
-        .args(["-c", &format!("sequence.editor={}", seq_editor), "rebase"])
-        .args(args);
-    let status = cmd.status()?;
-    if !status.success() {
-        anyhow::bail!("git rebase exited with {}", status);
-    }
-    Ok(())
-}

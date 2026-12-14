@@ -41,6 +41,7 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
 
     let mut config = RepoConfig::new(&group_id);
     // Write genesis control-plane commit C_0 on `refs/mlsgit/epoch` and pin its OID in `.mlsgit/config.toml`!
+    let init_checkpoints = super::integrity::snapshot_verified_checkpoints(root, None, &group_id);
     config.genesis_oid = epoch_log::build_and_write_epoch_commit(
         root,
         None,
@@ -52,6 +53,7 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
         &member_id,
         &keys,
         roster,
+        init_checkpoints,
         None,
         None,
         None,

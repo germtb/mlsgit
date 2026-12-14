@@ -241,6 +241,7 @@ where
             .welcomed_member_id
             .as_deref()
             .zip(mut_out.welcome_mls.as_deref());
+        let checkpoints = integrity::snapshot_verified_checkpoints(root, Some(&parent_oid), &group_id);
         let new_oid = epoch_log::build_and_write_epoch_commit(
             root,
             Some(&parent_oid),
@@ -252,6 +253,7 @@ where
             &identity.member_id,
             &keys,
             new_roster,
+            checkpoints,
             Some(&mut_out.commit_mls),
             welcome_pair,
             Some(&prev_key_enc),

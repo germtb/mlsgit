@@ -3,6 +3,8 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
+mod ux;
+
 #[derive(Parser)]
 #[command(name = "mlsgit", about = "End-to-end encrypted Git using OpenMLS and SGitChar")]
 struct Cli {
@@ -224,8 +226,8 @@ fn main() -> anyhow::Result<()> {
         )
         .map(|_| ()),
         Commands::Sync => mlsgit_core::ops::session::sync(&root),
-        Commands::Log { args } => mlsgit_core::ops::session::log(&root, &args),
-        Commands::Rebase { args } => mlsgit_core::ops::session::rebase(&root, &args),
+        Commands::Log { args } => ux::log(&root, &args),
+        Commands::Rebase { args } => ux::rebase(&root, &args),
         Commands::Filter { command } => {
             let paths = mlsgit_core::paths::MlsGitPaths::new(&root);
             match command {
@@ -285,12 +287,8 @@ fn main() -> anyhow::Result<()> {
                     Ok(())
                 }
                 FilterCommands::PreCommit => mlsgit_core::ops::hooks::pre_commit(&root),
-                FilterCommands::CommitMsg { msg_file } => {
-                    mlsgit_core::ops::hooks::commit_msg(&root, &msg_file)
-                }
-                FilterCommands::RebaseTodo { todo_file } => {
-                    mlsgit_core::ops::hooks::rebase_todo(&root, &todo_file)
-                }
+                FilterCommands::CommitMsg { msg_file } => ux::commit_msg(&root, &msg_file),
+                FilterCommands::RebaseTodo { todo_file } => ux::rebase_todo(&root, &todo_file),
                 FilterCommands::PostCheckout { _args } => {
                     mlsgit_core::ops::hooks::post_checkout(&root, &_args)
                 }

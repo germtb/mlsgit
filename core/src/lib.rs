@@ -7,7 +7,7 @@ pub mod mls;
 pub mod ops;
 pub mod paths;
 pub mod policy;
-pub mod remote_helper;
+pub mod recovery;
 
 /// Re-exported pure Trusted Computing Base (`mlsgit-tcb`).
 pub use mlsgit_tcb::{aead, archive, box_env, delta, protocol, seal};

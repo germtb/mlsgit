@@ -340,6 +340,113 @@ fn validate_encrypted_commit_message(
     Err("plaintext commit message")
 }
 
+/// Snapshot verified branch checkpoints (`refs/heads/*`) using Layer-3 `CommitSeal` + `MerkleDAG`
+/// validation (called by `ops::mod::advance_epoch` so Layer-2 `epoch_log` stays decoupled from Layer 3!).
+pub fn snapshot_verified_checkpoints(
+    root: &Path,
+    parent_epoch_oid: Option<&str>,
+    group_id: &[u8],
+) -> std::collections::BTreeMap<String, String> {
+    let chain_before = parent_epoch_oid
+        .and_then(|p| epoch_log::verify_epoch_chain(root, p, group_id, None).ok())
+        .unwrap_or_default();
+    let prev_epoch = chain_before.last().map(|(_, m)| m.epoch).unwrap_or(0);
+    let prev_roster = chain_before.last().map(|(_, m)| m.roster.as_slice()).unwrap_or(&[]);
+    let expected_gid = B64.encode(group_id);
+    epoch_log::snapshot_checkpoints_with(root, &chain_before, |canonical_ref, oid| {
+        let Ok(raw) = git::cat_file_commit(root, oid) else { return false };
+        let Ok(parsed) = parse_git_commit(&raw) else { return false };
+        let Some(armor) = parsed.gpgsig.as_deref() else { return false };
+        let Ok(seal) = CommitSeal::from_pgp_armor(armor) else { return false };
+        if seal.v != PROTOCOL_VERSION
+            || seal.group_id != expected_gid
+            || seal.parents != parsed.parents
+        {
+            return false;
+        }
+        if !chain_before.is_empty()
+            && verify_commit_seal_sig(
+                root,
+                oid,
+                group_id,
+                &seal,
+                &parsed.unsigned_payload,
+                &chain_before,
+                prev_epoch,
+                prev_roster,
+                Some(canonical_ref),
+            )
+            .is_err()
+        {
+            return false;
+        }
+        verify_checkpoint_tree_and_parents(root, oid, &seal, &parsed).is_ok()
+    })
+}
+
+/// Shared commit verifier used by BOTH stateful `verify_revision_loaded` and stateless `audit_with_pins`
+/// so `verify` and `audit` can NEVER drift on seal, parent, MerkleDAG, or commit-message checks!
+#[allow(clippy::too_many_arguments)]
+fn verify_commit_seal_tree_and_msg(
+    root: &Path,
+    rev: &str,
+    expected_group_id_b64: &str,
+    group_id: &[u8],
+    parsed: &mlsgit_tcb::seal::ParsedCommit,
+    seal: &CommitSeal,
+    epoch_chain: &[(String, crate::archive::EpochMeta)],
+    live_epoch: u64,
+    live_roster: &[crate::archive::ArchivedMember],
+    target_ref: Option<&str>,
+    tree_mode: TreeValidation<'_>,
+) -> anyhow::Result<String> {
+    if seal.v != PROTOCOL_VERSION {
+        anyhow::bail!("unsupported mlsgit seal version: {}", seal.v);
+    }
+    if seal.group_id != expected_group_id_b64 {
+        anyhow::bail!("seal group_id mismatch: commit={}, local={}", seal.group_id, expected_group_id_b64);
+    }
+    if seal.parents != parsed.parents {
+        anyhow::bail!("seal parents mismatch on {}", rev);
+    }
+    if seal.signature_bytes()?.len() != 64 {
+        anyhow::bail!("invalid Ed25519 signature length on {}", rev);
+    }
+    verify_parents_monotonic(root, rev, seal.epoch, &parsed.parents)?;
+    let signer_name = if !epoch_chain.is_empty() {
+        verify_commit_seal_sig(
+            root,
+            rev,
+            group_id,
+            seal,
+            &parsed.unsigned_payload,
+            epoch_chain,
+            live_epoch,
+            live_roster,
+            target_ref,
+        )?
+    } else {
+        String::new()
+    };
+    let (computed_root, content_count) =
+        inspect_tree(root, &parsed.tree, tree_mode, Some(seal.epoch))?;
+    if computed_root != seal.root_hash || content_count != seal.file_count {
+        anyhow::bail!(
+            "Merkle mismatch on {}: computed=({}, {}), seal=({}, {})",
+            rev,
+            computed_root,
+            content_count,
+            seal.root_hash,
+            seal.file_count
+        );
+    }
+    let msg_body = commit_message_body(&parsed.unsigned_payload).unwrap_or("");
+    if let Err(reason) = validate_encrypted_commit_message(msg_body, expected_group_id_b64) {
+        anyhow::bail!("commit {} failed commit-message check: {}", rev, reason);
+    }
+    Ok(signer_name)
+}
+
 /// Verify tree MerkleDAG, ciphertext structure, and parent epoch monotonicity for a candidate
 /// checkpoint commit in `epoch_log::snapshot_checkpoints` (prevents signing a broken tree on plain HTTPS!).
 pub(crate) fn verify_checkpoint_tree_and_parents(
@@ -589,15 +696,6 @@ fn verify_revision_loaded(
             }
         }
     }
-    if seal.group_id != config.group_id {
-        anyhow::bail!("seal group_id mismatch: commit={}, local={}", seal.group_id, config.group_id);
-    }
-    if seal.parents != parsed.parents {
-        anyhow::bail!("seal parents mismatch on {}", rev);
-    }
-
-    verify_parents_monotonic(root, rev, seal.epoch, &parsed.parents)?;
-
     let target_ref_owned = explicit_target_ref.map(ToString::to_string).or_else(|| {
         if is_main_tip {
             main_branch.as_deref().map(|m| format!("refs/heads/{}", m))
@@ -605,34 +703,19 @@ fn verify_revision_loaded(
             None
         }
     });
-    let signer_name = verify_commit_seal_sig(
+    let signer_name = verify_commit_seal_tree_and_msg(
         root,
         rev,
+        &config.group_id,
         local_group_id,
+        &parsed,
         &seal,
-        &parsed.unsigned_payload,
         &st.epoch_chain,
         st.live_epoch,
         &st.live_roster,
         target_ref_owned.as_deref(),
+        TreeValidation::Full(ctx),
     )?;
-
-    let (computed_root, content_count) =
-        inspect_tree(root, &parsed.tree, TreeValidation::Full(ctx), Some(seal.epoch))?;
-    if computed_root != seal.root_hash || content_count != seal.file_count {
-        anyhow::bail!(
-            "Merkle mismatch on {}: computed=({}, {}), seal=({}, {})",
-            rev,
-            computed_root,
-            content_count,
-            seal.root_hash,
-            seal.file_count
-        );
-    }
-    let msg_body = commit_message_body(&parsed.unsigned_payload).unwrap_or("");
-    if let Err(reason) = validate_encrypted_commit_message(msg_body, &config.group_id) {
-        anyhow::bail!("commit {} failed commit-message check: {}", rev, reason);
-    }
 
     if rev == "HEAD" && on_main {
         let head_oid = git::head_commit(root);
@@ -986,63 +1069,25 @@ pub fn audit_with_pins(
         })?;
         let seal = CommitSeal::from_pgp_armor(armor)
             .map_err(|e| anyhow::anyhow!("audit failed on {}: invalid gpgsig ({})", short, e))?;
-        if seal.v != PROTOCOL_VERSION {
-            anyhow::bail!("audit failed on {}: unsupported seal version {}", short, seal.v);
-        }
-        if seal.group_id != cfg.group_id {
-            anyhow::bail!(
-                "audit failed on {}: seal group_id mismatch (commit={}, repo={})",
-                short,
-                seal.group_id,
-                cfg.group_id
-            );
-        }
-        if seal.parents != parsed.parents {
-            anyhow::bail!("audit failed on {}: seal parents mismatch", short);
-        }
-        if seal.signature_bytes()?.len() != 64 {
-            anyhow::bail!("audit failed on {}: invalid Ed25519 signature length", short);
-        }
-        verify_parents_monotonic(root, sha, seal.epoch, &parsed.parents)
-            .map_err(|e| anyhow::anyhow!("audit failed on {}: {}", short, e))?;
-        if !epoch_chain.is_empty() {
-            // Only the audited tip (`shas[0]`) is scoped to `audit_target_ref`; merged PR ancestors
-            // endorsed by an active member's signed merge commit may match their PR branch checkpoint!
-            let commit_target = if sha == &shas[0] {
-                audit_target_ref.as_deref()
-            } else {
-                None
-            };
-            verify_commit_seal_sig(
-                root,
-                sha,
-                &gid,
-                &seal,
-                &parsed.unsigned_payload,
-                &epoch_chain,
-                latest_epoch,
-                latest_roster,
-                commit_target,
-            )
-            .map_err(|e| anyhow::anyhow!("audit failed on {}: {}", short, e))?;
-        }
-        let (computed_root, content_count) =
-            inspect_tree(root, &parsed.tree, TreeValidation::Stateless, Some(seal.epoch))
-                .map_err(|e| anyhow::anyhow!("audit failed on {}: {}", short, e))?;
-        if computed_root != seal.root_hash || content_count != seal.file_count {
-            anyhow::bail!(
-                "audit failed on {}: Merkle mismatch computed=({}, {}), seal=({}, {})",
-                short,
-                computed_root,
-                content_count,
-                seal.root_hash,
-                seal.file_count
-            );
-        }
-        let msg_body = commit_message_body(&parsed.unsigned_payload).unwrap_or("");
-        if let Err(reason) = validate_encrypted_commit_message(msg_body, &cfg.group_id) {
-            anyhow::bail!("audit failed on {}: {}", short, reason);
-        }
+        let commit_target = if sha == &shas[0] {
+            audit_target_ref.as_deref()
+        } else {
+            None
+        };
+        verify_commit_seal_tree_and_msg(
+            root,
+            sha,
+            &cfg.group_id,
+            &gid,
+            &parsed,
+            &seal,
+            &epoch_chain,
+            latest_epoch,
+            latest_roster,
+            commit_target,
+            TreeValidation::Stateless,
+        )
+        .map_err(|e| anyhow::anyhow!("audit failed on {}: {}", short, e))?;
     }
 
     println!(

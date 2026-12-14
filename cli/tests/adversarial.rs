@@ -899,6 +899,7 @@ fn attack_poisoned_prev_key_preserves_live_and_existing_member_history() {
         &bob_id,
         &bob_keys,
         roster2,
+        std::collections::BTreeMap::new(),
         Some(&cm2),
         None,
         Some(&poisoned_pk2),

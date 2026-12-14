@@ -13,106 +13,6 @@ fn is_zero_oid(s: &str) -> bool {
 pub const COMMIT_MSG_PREFIX: &str = "mlsgit:box:";
 pub const COMMIT_MSG_CONTEXT: &str = "mlsgit-commit-msg-v1";
 
-/// `commit-msg` hook: automatically encrypts & signs commit messages via `mlsgit box`.
-pub fn commit_msg(root: &Path, msg_file: &Path) -> anyhow::Result<()> {
-    let paths = MlsGitPaths::new(root);
-    if !paths.config_toml().exists() || !paths.identity_toml().exists() {
-        return Ok(());
-    }
-    let identity = crate::config::LocalIdentity::read(&paths.identity_toml())?;
-    if identity.group_id.is_empty() {
-        return Ok(());
-    }
-    let raw = std::fs::read_to_string(msg_file)?;
-    let cleaned: String = raw
-        .lines()
-        .filter(|l| !l.starts_with('#'))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        return Ok(());
-    }
-    // §2E + Pass-5 Bug #3 fix: if rebasing/cherry-picking an existing `mlsgit:box:` commit,
-    // ONLY accept retired/removed-key envelopes when an enclosing `CHERRY_PICK_HEAD` or `REBASE_HEAD`
-    // passes `verify_revision`; otherwise require a LIVE active signing key!
-    let plaintext_bytes = if let Some(existing_env) = trimmed.strip_prefix(COMMIT_MSG_PREFIX) {
-        let env_bytes = existing_env.trim().as_bytes();
-        let verified_source = ["CHERRY_PICK_HEAD", "REBASE_HEAD"]
-            .into_iter()
-            .any(|r| {
-                git::git_run(root, &["rev-parse", "--verify", "--quiet", r]).is_ok()
-                    && super::integrity::verify_revision(root, r, false, false).is_ok()
-            });
-        let unboxed = if verified_source {
-            super::session::unbox_commit_message(root, env_bytes)
-        } else {
-            super::session::unbox_message(root, Some(COMMIT_MSG_CONTEXT), false, env_bytes)
-        };
-        match unboxed {
-            Ok(m) => m.raw_plaintext,
-            Err(e) => anyhow::bail!("mlsgit blocked unverified boxed commit message: {}", e),
-        }
-    } else {
-        trimmed.as_bytes().to_vec()
-    };
-    let envelope = super::session::box_message(root, COMMIT_MSG_CONTEXT, &plaintext_bytes)?;
-    std::fs::write(msg_file, format!("{}{}\n", COMMIT_MSG_PREFIX, envelope))?;
-    Ok(())
-}
-
-/// Interactive rebase sequence editor: decrypts `mlsgit:box:...` subjects in git's rebase todo list,
-/// verifying each commit's `CommitSeal` so forged/unverified commits are explicitly flagged!
-pub fn rebase_todo(root: &Path, todo_file: &Path) -> anyhow::Result<()> {
-    let content = std::fs::read_to_string(todo_file)?;
-    let mut rewritten = String::with_capacity(content.len());
-    for line in content.lines() {
-        if let Some(pos) = line.find(COMMIT_MSG_PREFIX) {
-            let prefix = &line[..pos];
-            let env_str = line[pos + COMMIT_MSG_PREFIX.len()..].trim();
-            let sha_opt = prefix.split_whitespace().nth(1);
-            let seal_ok = sha_opt
-                .is_some_and(|sha| super::integrity::verify_revision(root, sha, false, false).is_ok());
-            let decoded = super::session::unbox_commit_message(root, env_str.as_bytes())
-                .ok()
-                .and_then(|m| m.plaintext)
-                .map(|p| p.lines().next().unwrap_or("").to_string());
-            if let Some(subj) = decoded {
-                rewritten.push_str(prefix);
-                if !seal_ok {
-                    rewritten.push_str("[UNVERIFIED SEAL] ");
-                }
-                rewritten.push_str(&subj);
-                rewritten.push('\n');
-                continue;
-            }
-        }
-        rewritten.push_str(line);
-        rewritten.push('\n');
-    }
-    std::fs::write(todo_file, &rewritten)?;
-
-    let editor = std::env::var("MLSGIT_REBASE_EDITOR")
-        .or_else(|_| std::env::var("VISUAL"))
-        .or_else(|_| std::env::var("EDITOR"))
-        .unwrap_or_else(|_| "vi".to_string());
-    if editor == "true" || editor == ":" {
-        return Ok(());
-    }
-    let status = std::process::Command::new("sh")
-        .args([
-            "-c",
-            &format!("{} \"$1\"", editor),
-            "mlsgit-rebase-editor",
-            &todo_file.to_string_lossy(),
-        ])
-        .status()?;
-    if !status.success() {
-        anyhow::bail!("rebase editor '{}' exited with {}", editor, status);
-    }
-    Ok(())
-}
-
 /// `post-checkout` / `post-rewrite` hook: enforces `mlsgit verify HEAD` on branch/commit checkouts.
 pub fn post_checkout(root: &Path, args: &[String]) -> anyhow::Result<()> {
     if args.get(2).map(String::as_str) == Some("0") {
@@ -142,7 +42,7 @@ pub fn post_checkout(root: &Path, args: &[String]) -> anyhow::Result<()> {
 
 /// Verify that a commit on `welcome/*` ONLY adds valid TLS `.mlsgit/pending/*.kp` files with a standard
 /// single-line join subject, and (if a joined member is verifying) that its parent is verified.
-pub(crate) fn verify_welcome_commit(root: &Path, rev: &str) -> anyhow::Result<()> {
+pub fn verify_welcome_commit(root: &Path, rev: &str) -> anyhow::Result<()> {
     let sha = git::git_run(root, &["rev-parse", "--verify", rev])?.trim().to_string();
     let raw_commit = git::cat_file_commit(root, &sha)?;
     let msg = raw_commit
@@ -269,6 +169,11 @@ pub fn pre_commit(root: &Path) -> anyhow::Result<()> {
 /// auto-publishes genesis `refs/mlsgit/epoch` on first push, and validates `refs/mlsgit/*` refs.
 pub fn pre_push(root: &Path, stdin_lines: &str) -> anyhow::Result<()> {
     pre_push_inner(root, stdin_lines, true)
+}
+
+/// Push airlock check without auto-publishing genesis epoch (for `git-remote-mlsgit` transport proxy).
+pub fn pre_push_check(root: &Path, stdin_lines: &str) -> anyhow::Result<()> {
+    pre_push_inner(root, stdin_lines, false)
 }
 
 pub(crate) fn pre_push_inner(

@@ -10,10 +10,10 @@
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use crate::config::{LocalIdentity, RepoConfig};
-use crate::epoch_log::{self, EPOCH_REF, REMOTE_EPOCH_REF};
-use crate::git;
-use crate::paths::MlsGitPaths;
+use mlsgit_core::config::{LocalIdentity, RepoConfig};
+use mlsgit_core::epoch_log::{self, EPOCH_REF, REMOTE_EPOCH_REF};
+use mlsgit_core::git;
+use mlsgit_core::paths::MlsGitPaths;
 
 const STAGING_PREFIX: &str = "refs/mlsgit/remote-staging/";
 fn zero_oid_for_repo(root: &Path) -> String {
@@ -180,7 +180,7 @@ fn verify_advertised_branch_tip(
         );
     }
     if remote_ref.starts_with("refs/heads/welcome/") {
-        crate::ops::hooks::verify_welcome_commit(root, tip_rev).map_err(|e| {
+        mlsgit_core::ops::hooks::verify_welcome_commit(root, tip_rev).map_err(|e| {
             anyhow::anyhow!("git-remote-mlsgit blocked forged welcome branch '{}': {}", remote_ref, e)
         })?;
         return Ok(());
@@ -220,7 +220,7 @@ fn verify_advertised_branch_tip(
             }
         }
     }
-    crate::ops::integrity::verify_branch_against_checkpoints(root, remote_ref, tip_oid)?;
+    mlsgit_core::ops::integrity::verify_branch_against_checkpoints(root, remote_ref, tip_oid)?;
     let prev_tracking = remote_ref
         .strip_prefix("refs/heads/")
         .and_then(|b| epoch_log::resolve_ref(root, &format!("refs/remotes/origin/{}", b)));
@@ -234,7 +234,7 @@ fn verify_advertised_branch_tip(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .collect();
-    crate::ops::integrity::verify_commit_range(
+    mlsgit_core::ops::integrity::verify_commit_range(
         root,
         &shas,
         Some(tip_oid),
@@ -242,7 +242,7 @@ fn verify_advertised_branch_tip(
         None,
         &format!("git-remote-mlsgit ({})", remote_ref),
     )?;
-    crate::ops::integrity::verify_revision_for_ref(root, tip_rev, Some(remote_ref), false, false).map_err(|e| {
+    mlsgit_core::ops::integrity::verify_revision_for_ref(root, tip_rev, Some(remote_ref), false, false).map_err(|e| {
         anyhow::anyhow!(
             "git-remote-mlsgit blocked fetch of '{}' BEFORE checkout/merge: {}",
             remote_ref,
@@ -340,7 +340,7 @@ fn handle_list(root: &Path, real_url: &str, for_push: bool, writer: &mut impl Wr
             if symref.is_some()
                 || name == "HEAD"
                 || name == EPOCH_REF
-                || crate::policy::is_protected_branch_ref(name)
+                || mlsgit_core::policy::is_protected_branch_ref(name)
                 || git::git_run(root, &["cat-file", "-e", oid]).is_ok()
             {
                 continue;
@@ -399,7 +399,7 @@ fn handle_list(root: &Path, real_url: &str, for_push: bool, writer: &mut impl Wr
                 && git::git_run(root, &["cat-file", "-e", &oid]).is_ok()
             {
                 if let Err(e) = verify_advertised_branch_tip(root, &name, &oid, &oid) {
-                    if name == EPOCH_REF || crate::policy::is_protected_branch_ref(&name) {
+                    if name == EPOCH_REF || mlsgit_core::policy::is_protected_branch_ref(&name) {
                         return Err(e);
                     }
                     eprintln!(
@@ -578,7 +578,7 @@ fn handle_push(
     }
 
     // Unconditional push airlock (cannot be bypassed with `git push --no-verify`).
-    if let Err(e) = crate::ops::hooks::pre_push_inner(root, &pre_push_stdin, false) {
+    if let Err(e) = mlsgit_core::ops::hooks::pre_push_check(root, &pre_push_stdin) {
         let msg = e.to_string().replace('\n', " ");
         for dst in &dsts {
             writeln!(writer, "error {} {}", dst, msg)?;
