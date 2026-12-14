@@ -2050,7 +2050,6 @@ dependencies = [
 name = "mlsgit-core"
 version = "0.1.0"
 dependencies = [
- "aes-gcm",
  "aes-gcm-siv",
  "anyhow",
  "base64",
@@ -2078,7 +2077,6 @@ dependencies = [
 name = "mlsgit-tcb"
 version = "0.1.0"
 dependencies = [
- "aes-gcm",
  "aes-gcm-siv",
  "anyhow",
  "base64",

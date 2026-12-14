@@ -69,7 +69,7 @@ mlsgit join --expect-member-fp <alice-fp>
 Rotation, removal, verification, and signed envelopes:
 
 ```bash
-mlsgit remove <member-id> [--reencrypt]
+mlsgit remove <member-id>
 mlsgit update                          # rotates both HPKE encryption + Ed25519 signing keys
 mlsgit verify [rev]
 mlsgit log [--oneline]
@@ -80,24 +80,23 @@ echo "LGTM" | mlsgit box --context pr-comment-v1 | mlsgit unbox --context pr-com
 
 | Command | Description |
 |---|---|
-| `mlsgit init --name <name>` | Initialize mlsgit (encrypted OpenMLS store in `~/.mlsgit/`, `refs/mlsgit/epoch` genesis + pinned `genesis_oid`, `$GIT_DIR/info/attributes` + hooks) |
-| `mlsgit join --name <name>` | Publish KeyPackage on `welcome/<member-id>` (phase 1) |
-| `mlsgit join [--expect-member-fp <fp>]` | Process atomic Welcome on `refs/mlsgit/epoch`, verify `welcome_sender` fp, join group, decrypt history (phase 2; auto-attaches same-machine re-clones) |
-| `mlsgit attach` | Re-attach a fresh clone on this machine to existing `~/.mlsgit/` group state |
+| `mlsgit init --name <name>` | Initialize mlsgit (encrypted OpenMLS store in `~/.mlsgit/`, `refs/mlsgit/epoch` genesis + automatic Recovery Key, `$GIT_DIR/info/attributes` + hooks) |
+| `mlsgit join --name <name>` | Publish device + recovery KeyPackages on `welcome/<member-id>` (phase 1) |
+| `mlsgit join [--expect-member-fp <fp>]` | Complete join from `refs/mlsgit/epoch` (phase 2), or re-attach a fresh clone on the same machine |
+| `mlsgit join --recovery-key <mlsgit-rec-...>` | Disaster recovery on a brand-new machine from the 32-byte offline Recovery Key printed at `init`/`join` |
 | `mlsgit status [--json]` | Show local membership, epoch, keychain status, and next steps |
 | `mlsgit box [--context <domain>] [--prev <hash>]` | Pad (`>=256B`), encrypt, and Ed25519-sign stdin bytes into an authenticated envelope |
 | `mlsgit unbox [--context <domain>] [--allow-removed] [--json]` | Verify sender against MLS roster and decrypt a stateless Layer-4 `box` envelope |
 | `mlsgit review [--json]` | List pending and welcomed join requests with KeyPackage fingerprints |
 | `mlsgit welcome <member-id> [--expect-fp <fp>]` | Approve pending KeyPackage and publish Commit + atomic Welcome on `refs/mlsgit/epoch` |
-| `mlsgit remove <member-id> [--reencrypt]` | Remove member, sign branch `checkpoints`, and advance epoch |
-| `mlsgit update` | Rotate own MLS HPKE leaf key and Ed25519 signing keypair (full PCS) |
+| `mlsgit remove <member-id>` | Atomically remove member + recovery leaf, sign branch `checkpoints`, and advance epoch |
+| `mlsgit update` | Rotate own MLS HPKE leaf key and Ed25519 signing keypair (device PCS) |
 | `mlsgit ls [--json]` | List active members from the OpenMLS roster |
 | `mlsgit sync` | Fetch, verify fast-forward `refs/mlsgit/epoch` chain + `origin/<main>`, pull, verify, decrypt |
 | `mlsgit log [git-log-args...]` | Display commit history with encrypted commit messages decrypted & seal-checked |
 | `mlsgit rebase [git-rebase-args...]` | Rebase wrapper with decrypted commit subjects during interactive rebase |
 | `mlsgit verify [rev] [--json]` | Verify commit `gpgsig` Merkle seal, ciphertext, checkpoints, and Ed25519 signature |
 | `mlsgit audit [--history] [--expect-group-id <b64>] [--expect-genesis <oid>] [range]` | Stateless CI/server audit (no keys needed; verifies `refs/mlsgit/epoch`, Ed25519 `CommitSeal`s, signed `main` checkpoints & Merkle roots) |
-| `mlsgit recover [--key <mlsgit-rec-...>]` | Disaster recovery on a brand-new machine from the 32-byte offline Recovery Key printed at `init`/`join` |
 | `git-remote-mlsgit` | Git remote helper for `mlsgit::<url>` remotes (verify-before-decrypt fetch/pull & unconditional push airlock) |
 
 ## Verification

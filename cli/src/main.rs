@@ -18,7 +18,7 @@ enum Commands {
         #[arg(long)]
         name: String,
     },
-    /// Request to join (Phase 1) or complete join after welcome (Phase 2)
+    /// Join a repo (Phase 1 `--name`), complete/re-attach (no flags), or recover (`--recovery-key`)
     Join {
         /// Your display name (required for Phase 1)
         #[arg(long)]
@@ -26,14 +26,9 @@ enum Commands {
         /// Expected short fingerprint of an existing member's signing key (Phase 2 anti-rogue-Welcome check)
         #[arg(long)]
         expect_member_fp: Option<String>,
-    },
-    /// Re-attach a fresh clone on this machine to your existing local MLS state (~/.mlsgit/)
-    Attach,
-    /// Recover full repository access on a brand-new machine from a 32-byte `mlsgit-rec-...` recovery key
-    Recover {
-        /// Recovery key printed during `mlsgit init` / `mlsgit join` (or pass via `MLSGIT_RECOVERY_KEY` env / stdin)
+        /// Offline 32-byte `mlsgit-rec-...` recovery key (pass `-` to read from stdin, or set `MLSGIT_RECOVERY_KEY`)
         #[arg(long)]
-        key: Option<String>,
+        recovery_key: Option<String>,
     },
     /// Show local mlsgit status (membership, epoch, keychain state, and next steps)
     Status {
@@ -76,13 +71,10 @@ enum Commands {
         #[arg(long)]
         expect_fp: Option<String>,
     },
-    /// Remove a member from the MLS group
+    /// Remove a member (and any owned recovery leaf) from the MLS group
     Remove {
         /// Member ID from `mlsgit ls`
         member_id: String,
-        /// Immediately compact and re-encrypt all tracked files under the new epoch
-        #[arg(long)]
-        reencrypt: bool,
     },
     /// Rotate your own MLS leaf keypair (post-compromise security)
     Update,
@@ -174,18 +166,26 @@ fn main() -> anyhow::Result<()> {
         Commands::Join {
             name,
             expect_member_fp,
-        } => mlsgit_core::ops::group::join(&root, name.as_deref(), expect_member_fp.as_deref()),
-        Commands::Attach => mlsgit_core::ops::session::attach(&root),
-        Commands::Recover { key } => {
-            let k = match key.or_else(|| std::env::var("MLSGIT_RECOVERY_KEY").ok()) {
-                Some(v) => v,
-                None => {
+            recovery_key,
+        } => {
+            let rec_key = recovery_key
+                .or_else(|| std::env::var("MLSGIT_RECOVERY_KEY").ok().filter(|s| !s.trim().is_empty()));
+            if let Some(raw) = rec_key {
+                let k = if raw.trim() == "-" {
                     let mut s = String::new();
                     std::io::stdin().read_to_string(&mut s)?;
                     s
-                }
-            };
-            mlsgit_core::ops::group::recover(&root, &k)
+                } else {
+                    raw
+                };
+                mlsgit_core::ops::group::recover(&root, &k)
+            } else {
+                mlsgit_core::ops::group::join(
+                    &root,
+                    name.as_deref(),
+                    expect_member_fp.as_deref(),
+                )
+            }
         }
         Commands::Status { json } => mlsgit_core::ops::session::status(&root, json),
         Commands::Box { context, prev } => {
@@ -227,10 +227,7 @@ fn main() -> anyhow::Result<()> {
             member_id,
             expect_fp,
         } => mlsgit_core::ops::group::welcome(&root, &member_id, expect_fp.as_deref()),
-        Commands::Remove {
-            member_id,
-            reencrypt,
-        } => mlsgit_core::ops::group::remove(&root, &member_id, reencrypt),
+        Commands::Remove { member_id } => mlsgit_core::ops::group::remove(&root, &member_id),
         Commands::Update => mlsgit_core::ops::group::update(&root),
         Commands::Ls { json } => mlsgit_core::ops::group::ls(&root, json),
         Commands::Verify { rev, json } => {

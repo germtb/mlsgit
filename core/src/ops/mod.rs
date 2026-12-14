@@ -129,9 +129,8 @@ pub(crate) struct EpochMutation<T> {
 /// NEVER touches the working tree, index, or `HEAD`. Rolls back atomically on CAS race.
 pub(crate) fn advance_epoch<T, F>(
     root: &Path,
-    reencrypt_all: bool,
     mutate: F,
-) -> anyhow::Result<(u64, Vec<u8>, Vec<u8>, usize, T)>
+) -> anyhow::Result<(u64, Vec<u8>, Vec<u8>, T)>
 where
     F: FnOnce(
         &SqliteProvider,
@@ -326,37 +325,5 @@ where
     }
     let _ = lock_file.unlock();
 
-    let mut reencrypted_count = 0usize;
-    if reencrypt_all {
-        for f in git::ls_content_files(root)? {
-            let disk = root.join(&f);
-            if disk.is_file() {
-                let pt = std::fs::read(&disk)?;
-                let ct = crate::delta::encrypt_full(&pt, &new_secret, &group_id, &f, new_epoch)?;
-                let oid = git::hash_object_write(root, ct.as_bytes())?;
-                let mode = git::index_file_mode(root, &f)?;
-                git::git_run(
-                    root,
-                    &["update-index", "--cacheinfo", &format!("{},{},{}", mode, oid, f)],
-                )?;
-                reencrypted_count += 1;
-            }
-        }
-        if reencrypted_count > 0 && git::git_run(root, &["diff", "--cached", "--quiet"]).is_err() {
-            let msg = format!("mlsgit: re-encrypt tracked files under epoch {}", new_epoch);
-            git::git_run(root, &["commit", "-m", &msg])?;
-            if has_origin(root) {
-                if let Ok(branch) = git::get_current_branch(root) {
-                    if let Err(e) = git::git_run(root, &["push", "origin", &branch]) {
-                        eprintln!(
-                            "mlsgit warning: re-encryption commit created locally on '{}', but push to origin failed (protected branch?): {}",
-                            branch, e
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    Ok((new_epoch, new_secret, own_pk, reencrypted_count, extra))
+    Ok((new_epoch, new_secret, own_pk, extra))
 }

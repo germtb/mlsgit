@@ -1,5 +1,4 @@
-use aes_gcm::aead::{Aead, Payload};
-use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+use aes_gcm_siv::aead::{Aead, KeyInit, Payload};
 use aes_gcm_siv::Aes256GcmSiv;
 use hkdf::Hkdf;
 use rand::RngCore;
@@ -157,36 +156,6 @@ pub fn derive_box_key(
     let mut key = [0u8; AES_KEY_SIZE];
     hk.expand(&info, &mut key).expect("HKDF 32B expand");
     key
-}
-
-/// AES-256-GCM encrypt with random 12-byte nonce and explicit AAD.
-pub fn aead_encrypt(
-    key: &[u8; AES_KEY_SIZE],
-    plaintext: &[u8],
-    aad: &[u8],
-) -> anyhow::Result<([u8; NONCE_SIZE], Vec<u8>)> {
-    let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| anyhow::anyhow!("AES key: {}", e))?;
-    let nonce = random_bytes::<NONCE_SIZE>();
-    let ct = cipher
-        .encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext, aad })
-        .map_err(|e| anyhow::anyhow!("AES-GCM encrypt: {}", e))?;
-    Ok((nonce, ct))
-}
-
-/// AES-256-GCM decrypt with explicit AAD.
-pub fn aead_decrypt(
-    key: &[u8; AES_KEY_SIZE],
-    nonce: &[u8],
-    ciphertext: &[u8],
-    aad: &[u8],
-) -> anyhow::Result<Vec<u8>> {
-    if nonce.len() != NONCE_SIZE {
-        anyhow::bail!("invalid nonce length: {}", nonce.len());
-    }
-    let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| anyhow::anyhow!("AES key: {}", e))?;
-    cipher
-        .decrypt(Nonce::from_slice(nonce), Payload { msg: ciphertext, aad })
-        .map_err(|e| anyhow::anyhow!("AES-GCM decrypt: {}", e))
 }
 
 /// Derive an Ed25519 public key deterministically from a 32-byte seed.

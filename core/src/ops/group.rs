@@ -153,7 +153,7 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
          # Ask an existing member to approve with: mlsgit welcome <your-member-id> --expect-fp <your-kp-fp>\n\
          mlsgit join --expect-member-fp <welcomer-fp>\n\
          ```\n\n\
-         Already joined on this machine? Run `mlsgit attach`.\n\
+         Already joined on this machine? Run `mlsgit join` (or `mlsgit join --recovery-key <key>` on a new device).\n\
          Check current state anytime with `mlsgit status`.\n",
     )?;
     ensure_gitignore(&paths.gitignore())?;
@@ -190,7 +190,7 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
     println!("  Group ID:     {}", config.group_id);
     println!("  Epoch:        {} (control plane: {})", epoch, EPOCH_REF);
     println!("  Recovery key: {}", recovery_key_display);
-    println!("  (Save this recovery key offline / in 1Password — `mlsgit recover` restores the full repo if all devices are lost.)");
+    println!("  (Save this recovery key offline / in 1Password — `mlsgit join --recovery-key <key>` restores the full repo if all devices are lost.)");
     if migrated > 0 {
         println!("  Migrated:    {} existing tracked file(s) encrypted in Git index", migrated);
     }
@@ -325,7 +325,7 @@ fn join_phase1(root: &Path, paths: &MlsGitPaths, name: &str) -> anyhow::Result<(
     println!("  Branch:       {}", branch);
     println!("  Fingerprint:  {}", fp);
     println!("  Recovery key: {}", mls::format_recovery_key(&rec_key));
-    println!("  (Save this recovery key offline / in 1Password — `mlsgit recover` restores the repo if your device is lost.)");
+    println!("  (Save this recovery key offline / in 1Password — `mlsgit join --recovery-key <key>` restores the repo if your device is lost.)");
     println!();
     println!("Next steps:");
     println!("  1. git push -u origin {}", branch);
@@ -568,7 +568,7 @@ pub fn recover(root: &Path, recovery_key_raw: &str) -> anyhow::Result<()> {
         anyhow::bail!("this repository is not initialized with mlsgit (.mlsgit/config.toml missing)");
     }
     if paths.identity_toml().exists() && paths.mls_sqlite().exists() {
-        anyhow::bail!("this machine already has local mlsgit state for this group; run `mlsgit attach` or `mlsgit sync` instead");
+        anyhow::bail!("this machine already has local mlsgit state for this group; run `mlsgit join` or `mlsgit sync` instead");
     }
     let config = RepoConfig::read(&paths.config_toml())?;
     let gid = config.group_id_bytes()?;
@@ -722,8 +722,8 @@ pub fn welcome(root: &Path, member_id: &str, expect_fp: Option<&str>) -> anyhow:
     }
 
     let mid = member_id.to_string();
-    let (new_epoch, _secret, own_pk, _reenc, ()) =
-        super::advance_epoch(root, false, |provider, group, keys, paths, _| {
+    let (new_epoch, _secret, own_pk, ()) =
+        super::advance_epoch(root, |provider, group, keys, paths, _| {
             let (kp, _) = mls::parse_key_package(provider, &kp_bytes)?;
             let mut kps = vec![kp];
             if let Some(ref rkp) = rec_kp_opt {
@@ -756,16 +756,16 @@ pub fn welcome(root: &Path, member_id: &str, expect_fp: Option<&str>) -> anyhow:
     Ok(())
 }
 
-/// Remove a member by immutable member_id, advancing `refs/mlsgit/epoch` via shared CAS engine.
-pub fn remove(root: &Path, member_id: &str, reencrypt: bool) -> anyhow::Result<()> {
+/// Remove a member (and any owned recovery leaf) by immutable member_id, advancing `refs/mlsgit/epoch` via CAS.
+pub fn remove(root: &Path, member_id: &str) -> anyhow::Result<()> {
     let paths = MlsGitPaths::new(root);
     let identity = LocalIdentity::read(&paths.identity_toml())?;
     if identity.member_id == member_id {
         anyhow::bail!("cannot remove yourself from the group");
     }
 
-    let (new_epoch, _secret, _pk, reencrypted, target_name) =
-        super::advance_epoch(root, reencrypt, |provider, group, keys, _, _| {
+    let (new_epoch, _secret, _pk, target_name) =
+        super::advance_epoch(root, |provider, group, keys, _, _| {
             let roster = mls::roster(group)?;
             let target = roster
                 .iter()
@@ -793,9 +793,6 @@ pub fn remove(root: &Path, member_id: &str, reencrypt: bool) -> anyhow::Result<(
 
     println!("Removed '{}' ({})", target_name, member_id);
     println!("  New epoch: {}", new_epoch);
-    if reencrypt {
-        println!("  Re-encrypted {} file(s)", reencrypted);
-    }
     Ok(())
 }
 
@@ -807,8 +804,8 @@ pub fn update(root: &Path) -> anyhow::Result<()> {
         member_id: identity.member_id,
         name: identity.name,
     };
-    let (new_epoch, _, _, _, new_fp) =
-        super::advance_epoch(root, false, |provider, group, keys, _, _| {
+    let (new_epoch, _, _, new_fp) =
+        super::advance_epoch(root, |provider, group, keys, _, _| {
             let (commit_mls, new_epoch, new_pub) =
                 mls::self_update_with_new_signer(provider, group, keys, &cred)?;
             let fp = short_fingerprint(&new_pub);

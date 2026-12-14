@@ -441,14 +441,14 @@ fn remove_forward_secrecy_duplicate_names_and_pcs_update() {
     // Bob silently pulls Carol's epoch via plain `git pull`.
     git(&bob, &["pull", "--ff-only"]);
 
-    // Alice writes a pre-removal file, Bob pulls it, then Alice removes Bob with --reencrypt.
+    // Alice writes a pre-removal file, Bob pulls it, then Alice removes Bob.
     std::fs::write(alice.join("shared.txt"), "before removal\n").unwrap();
     git(&alice, &["add", "shared.txt"]);
     git(&alice, &["commit", "-m", "shared"]);
     git(&alice, &["push", "origin", "main"]);
     git(&bob, &["pull", "--ff-only"]);
 
-    mlsgit(&alice, &["remove", &bob_id, "--reencrypt"]);
+    mlsgit(&alice, &["remove", &bob_id]);
 
     // Carol runs plain `git pull`, reads shared.txt, writes post-removal secret.
     git(&carol, &["pull", "--ff-only"]);

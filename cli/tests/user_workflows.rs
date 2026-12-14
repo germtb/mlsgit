@@ -132,7 +132,7 @@ fn same_machine_rm_rf_reclone_and_second_checkout() {
     git_as(&reclone, &mac1_home, &mac1_kc, &["config", "user.email", "alice@test"]);
 
     assert!(!std::fs::read_to_string(reclone.join("app.py")).unwrap().contains("hello from mac1"));
-    mlsgit_as(&reclone, &mac1_home, &mac1_kc, &["attach"]);
+    mlsgit_as(&reclone, &mac1_home, &mac1_kc, &["join"]);
     assert_eq!(
         std::fs::read_to_string(reclone.join("app.py")).unwrap(),
         "print('hello from mac1')\n"
@@ -462,7 +462,7 @@ fn automatic_recovery_key_total_laptop_wipe_and_atomic_revocation() {
     git_as(tmp.path(), &home_new, &kc_new, &["clone", &bare.to_string_lossy(), "alice-brand-new"]);
     git_as(&alice_new, &home_new, &kc_new, &["config", "user.name", "Alice New"]);
     git_as(&alice_new, &home_new, &kc_new, &["config", "user.email", "alice@test"]);
-    mlsgit_as(&alice_new, &home_new, &kc_new, &["recover", "--key", &alice_rec_key]);
+    mlsgit_as(&alice_new, &home_new, &kc_new, &["join", "--recovery-key", &alice_rec_key]);
     assert_eq!(std::fs::read_to_string(alice_new.join("v1.txt")).unwrap(), "epoch 1 secret\n");
     assert_eq!(std::fs::read_to_string(alice_new.join("v2.txt")).unwrap(), "post-removal secret\n");
 
@@ -480,7 +480,7 @@ fn automatic_recovery_key_total_laptop_wipe_and_atomic_revocation() {
         &home_bob_new,
         &kc_bob_new,
         MLSGIT_BIN,
-        &["recover", "--key", &bob_rec_key],
+        &["join", "--recovery-key", &bob_rec_key],
     );
     assert!(
         !bob_rec.status.success(),

@@ -264,18 +264,7 @@ pub fn parse_git_commit(raw: &[u8]) -> anyhow::Result<ParsedCommit> {
     })
 }
 
-/// Canonical length-prefixed payload signed in CommitSeal (binds v, group_id, epoch, author_id, parents, file_count, root_hash, unsigned_commit).
-pub fn seal_payload(
-    group_id: &[u8],
-    epoch: u64,
-    author_id: &str,
-    parents: &[String],
-    root_hash: &str,
-    unsigned_commit_payload: &[u8],
-) -> [u8; 32] {
-    seal_payload_v2(crate::PROTOCOL_VERSION, group_id, epoch, author_id, parents, 0, root_hash, unsigned_commit_payload)
-}
-
+/// Canonical length-prefixed payload signed in CommitSeal v2 (binds v, group_id, epoch, author_id, parents, file_count, root_hash, unsigned_commit).
 pub fn seal_payload_v2(
     version: u32,
     group_id: &[u8],

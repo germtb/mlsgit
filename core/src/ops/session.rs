@@ -189,7 +189,7 @@ pub fn status(root: &Path, json: bool) -> anyhow::Result<()> {
             match st {
                 "pending" => println!("Status:   pending join (KeyPackage on welcome/{mid})\n  Next:   push welcome/{mid}, ask a member to run `mlsgit welcome {mid}`, then run `mlsgit join`"),
                 "removed" => println!("Status:   REMOVED from group at epoch {}", s.epoch.unwrap_or(0)),
-                _ => println!("Status:   detached clone (local MLS keys exist)\n  Next:   run `mlsgit attach`"),
+                _ => println!("Status:   detached clone (local MLS keys exist)\n  Next:   run `mlsgit join`"),
             }
         }
     }
@@ -219,7 +219,7 @@ pub fn attach(root: &Path) -> anyhow::Result<()> {
     let already_attached = paths.local_group_id_pin().exists();
     if already_attached && !git::git_run(root, &["status", "--porcelain"]).unwrap_or_default().trim().is_empty() {
         anyhow::bail!(
-            "working tree has uncommitted changes; commit or stash them before re-running `mlsgit attach`"
+            "working tree has uncommitted changes; commit or stash them before re-running `mlsgit join`"
         );
     }
     std::fs::create_dir_all(paths.local_dir())?;

@@ -723,11 +723,13 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
     );
     let sig = mlsgit_core::mls::sign_bytes(
         &bob_keys,
-        &mlsgit_core::crypto::seal_payload(
+        &mlsgit_core::crypto::seal_payload_v2(
+            mlsgit_core::config::PROTOCOL_VERSION,
             &bob_gid,
             2,
             &bob_id,
             &[c2_sha.clone()],
+            1,
             &"00".repeat(32),
             unsigned_c_evil.as_bytes(),
         ),
@@ -1312,7 +1314,7 @@ fn attack_remote_helper_rejected_pr_unpushed_main_multiclone_bak_and_git_mv() {
             .output()
             .unwrap()
     };
-    assert!(run_alice2(&["attach"]).status.success());
+    assert!(run_alice2(&["join"]).status.success());
     let group_dir = std::fs::read_dir(user_home(&alice).join("groups"))
         .unwrap()
         .next()
