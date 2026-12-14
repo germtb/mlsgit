@@ -334,9 +334,17 @@ fn agent_plaintext_leak_airlocks() {
     let paths = mlsgit_core::paths::MlsGitPaths::new(&alice);
     assert!(mlsgit_core::filter::smudge("leaked.txt", b"SECRET_API_KEY", &paths).is_err());
 
-    // 4. Reset, add properly encrypted file, but commit with `--no-gpg-sign` -> pre-push STILL blocks!
+    // 4. Reset, add properly encrypted file:
+    //    4a. `git commit --no-verify` MUST be blocked by gpg.program (blocks plaintext commit message).
+    //    4b. `git commit --no-gpg-sign` -> pre-push STILL blocks!
     git(&alice, &["reset", "--hard", "HEAD~1"]);
     std::fs::write(alice.join("good.txt"), "properly encrypted\n").unwrap();
+    git(&alice, &["add", "good.txt"]);
+    let msg_leak = git_try(&alice, &["commit", "--no-verify", "-m", "PLAINTEXT_SECRET_MSG"]);
+    assert!(
+        msg_leak.is_err(),
+        "gpg.program must block plaintext commit message on --no-verify"
+    );
     git(&alice, &["add", "good.txt"]);
     git(&alice, &["commit", "--no-gpg-sign", "-m", "unsigned valid ciphertext"]);
     assert!(

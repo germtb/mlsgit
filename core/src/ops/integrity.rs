@@ -275,6 +275,20 @@ fn verify_parents_monotonic(
     }
     Ok(())
 }
+fn commit_message_body(unsigned_payload: &[u8]) -> Option<&str> {
+    unsigned_payload
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .and_then(|pos| std::str::from_utf8(&unsigned_payload[pos + 2..]).ok())
+        .map(str::trim)
+}
+
+fn is_encrypted_or_revert_msg(body: &str) -> bool {
+    body.starts_with(super::hooks::COMMIT_MSG_PREFIX)
+        || body.starts_with("Revert \"mlsgit:box:")
+}
+
+/// Sign a Git commit payload (invoked via `gpg.program`), enforcing file & commit-message airlocks
 /// and verifying sealed parent commits so forged server branches cannot be laundered.
 pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String> {
     let sess = super::RepoSession::open(root)?;
@@ -311,6 +325,13 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
     }
     let (root_hash, content_count) =
         inspect_tree(root, &parsed.tree, TreeValidation::Full(&ctx), Some(ctx.epoch))?;
+
+    let msg_body = commit_message_body(&parsed.unsigned_payload).unwrap_or("");
+    if !is_encrypted_or_revert_msg(msg_body) {
+        anyhow::bail!(
+            "refusing to sign commit with plaintext commit message (did you pass --no-verify or override core.hooksPath? Commit messages must be encrypted via the mlsgit commit-msg hook)"
+        );
+    }
 
     let provider = SqliteProvider::open(&paths.mls_sqlite(), &sess.storage_key)?;
     let keys = mls::load_signing_keys(&provider, &identity.public_key_bytes()?)?;
@@ -632,13 +653,15 @@ pub fn verify_commit_range(
                     .and_then(|a| CommitSeal::from_pgp_armor(a).ok())
                     .map(|s| s.epoch)
                     .unwrap_or(0);
-                let msg_ep_opt = match parsed
-                    .unsigned_payload
-                    .windows(2)
-                    .position(|w| w == b"\n\n")
-                    .and_then(|pos| std::str::from_utf8(&parsed.unsigned_payload[pos + 2..]).ok())
-                    .and_then(|b| b.trim().strip_prefix(super::hooks::COMMIT_MSG_PREFIX))
-                {
+                let msg_body = commit_message_body(&parsed.unsigned_payload).unwrap_or("");
+                if !is_encrypted_or_revert_msg(msg_body) {
+                    anyhow::bail!(
+                        "{} blocked commit {}: plaintext commit message rejected (re-commit without --no-verify so the mlsgit commit-msg hook encrypts it)",
+                        label,
+                        short
+                    );
+                }
+                let msg_ep_opt = match msg_body.strip_prefix(super::hooks::COMMIT_MSG_PREFIX) {
                     Some(raw_env) => {
                         let v: serde_json::Value = serde_json::from_str(raw_env.trim()).map_err(|e| {
                             anyhow::anyhow!(
