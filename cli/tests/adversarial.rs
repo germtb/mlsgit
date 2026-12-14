@@ -888,6 +888,7 @@ fn attack_poisoned_prev_key_preserves_live_and_existing_member_history() {
         &gid, new_ep2, &prev_auth, &new_sec2, &[0xDE; 32],
     )
     .unwrap();
+    let bob_cp = mlsgit_core::ops::integrity::snapshot_verified_checkpoints(&bob, Some(&parent_oid), &gid);
     mlsgit_core::epoch_log::build_and_write_epoch_commit(
         &bob,
         Some(&parent_oid),
@@ -899,7 +900,7 @@ fn attack_poisoned_prev_key_preserves_live_and_existing_member_history() {
         &bob_id,
         &bob_keys,
         roster2,
-        std::collections::BTreeMap::new(),
+        bob_cp,
         Some(&cm2),
         None,
         Some(&poisoned_pk2),

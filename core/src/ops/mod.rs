@@ -268,10 +268,24 @@ where
         ) {
             // Pass-5 Bug #1 fix: fetch remote `refs/mlsgit/epoch` to distinguish true CAS rejection
             // from lost ACK (even if another member already pushed a child commit on top of `new_oid`!).
+            // Use the raw underlying URL (stripped of `mlsgit::`) because we ALREADY hold `sync.lock`
+            // here — invoking `git-remote-mlsgit` while holding `sync.lock` would self-deadlock!
             let remote_check_ref = "refs/mlsgit/tmp-push-check";
+            let raw_origin = git::git_run(root, &["config", "--get", "remote.origin.url"])
+                .ok()
+                .map(|u| u.trim().strip_prefix("mlsgit::").unwrap_or(u.trim()).to_string())
+                .filter(|u| !u.is_empty())
+                .unwrap_or_else(|| "origin".to_string());
             let fetch_ok = git::git_run(
                 root,
-                &["fetch", "--quiet", "origin", &format!("+{}:{}", EPOCH_REF, remote_check_ref)],
+                &[
+                    "fetch",
+                    "--no-write-fetch-head",
+                    "--no-tags",
+                    "--quiet",
+                    &raw_origin,
+                    &format!("+{}:{}", EPOCH_REF, remote_check_ref),
+                ],
             )
             .is_ok();
             if !fetch_ok {
