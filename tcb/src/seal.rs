@@ -210,39 +210,178 @@ pub fn find_commit_body_split(raw: &[u8]) -> usize {
     found
 }
 
+fn slice_starts_with(raw: &[u8], pos: usize, end: usize, pat: &[u8]) -> bool {
+    if end < pos || end - pos < pat.len() {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < pat.len() {
+        if raw[pos + k] != pat[k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+fn find_line_end(raw: &[u8], pos: usize, split: usize) -> usize {
+    let mut line_end = pos;
+    while line_end < split && raw[line_end] != b'\n' {
+        line_end += 1;
+    }
+    line_end
+}
+
+fn is_gpgsig_sha256_line(raw: &[u8], pos: usize, end: usize) -> bool {
+    slice_starts_with(raw, pos, end, b"gpgsig-sha256 ")
+}
+
+fn is_committer_line(raw: &[u8], pos: usize, end: usize) -> bool {
+    slice_starts_with(raw, pos, end, b"committer ")
+}
+
+fn is_gpgsig_line(raw: &[u8], pos: usize, end: usize) -> bool {
+    slice_starts_with(raw, pos, end, b"gpgsig ")
+}
+
+fn step_signed_header_line(
+    raw: &[u8],
+    pos: usize,
+    split: usize,
+    seen_committer: bool,
+    in_gpgsig: bool,
+    gpgsig_start: usize,
+    ok: bool,
+) -> (usize, bool, bool, usize, bool) {
+    let line_end = find_line_end(raw, pos, split);
+    let mut n_committer = seen_committer;
+    let mut n_in = in_gpgsig;
+    let mut n_start = gpgsig_start;
+    let mut n_ok = ok;
+    if n_ok {
+        if n_in {
+            if pos >= line_end || raw[pos] != b' ' {
+                n_ok = false;
+            } else if line_end == split && line_end == pos + 1 {
+                n_ok = false;
+            }
+        } else if is_gpgsig_sha256_line(raw, pos, line_end) {
+            n_ok = false;
+        } else if is_committer_line(raw, pos, line_end) {
+            n_committer = true;
+        } else if is_gpgsig_line(raw, pos, line_end) {
+            if !n_committer || pos == 0 || raw[pos - 1] != b'\n' {
+                n_ok = false;
+            } else {
+                n_start = pos - 1;
+                n_in = true;
+            }
+        }
+    }
+    let next_pos = if line_end < split { line_end + 1 } else { split };
+    (next_pos, n_committer, n_in, n_start, n_ok)
+}
+
+/// Pure, Lean-verified canonical split of a signed Git commit object.
+/// Enforces that `gpgsig ` appears strictly AFTER `committer ` and strictly as the LAST header
+/// immediately before `\n\n`, with every continuation line starting with ` `, zero trailing blank
+/// continuation lines, zero duplicate `gpgsig`, and zero `gpgsig-sha256`.
+///
+/// Returns `Some((gpgsig_start, split_idx))` where:
+///   - `raw[..gpgsig_start] ++ raw[split_idx..]` is the exact `unsigned_payload`
+///   - `raw[gpgsig_start..split_idx]` is the exact `gpgsig` header block starting with `b"\ngpgsig "`
+/// Proven bit-for-bit injective in Lean 4 (`canonical_signed_commit_split_injective`).
+pub fn canonical_signed_commit_split(raw: &[u8]) -> Option<(usize, usize)> {
+    let split = find_commit_body_split(raw);
+    if split + 1 >= raw.len() {
+        return None;
+    }
+    let mut pos: usize = 0;
+    let mut seen_committer = false;
+    let mut in_gpgsig = false;
+    let mut gpgsig_start: usize = 0;
+    let mut ok = true;
+    while pos < split {
+        let (np, nc, ni, ns, nok) =
+            step_signed_header_line(raw, pos, split, seen_committer, in_gpgsig, gpgsig_start, ok);
+        pos = np;
+        seen_committer = nc;
+        in_gpgsig = ni;
+        gpgsig_start = ns;
+        ok = nok;
+    }
+    if ok && in_gpgsig {
+        Some((gpgsig_start, split))
+    } else {
+        None
+    }
+}
+
+/// Pure, Lean-verified inverse of Git's `gpgsig` header indentation.
+/// Requires `block` to start with `b"\ngpgsig "` and every internal `b'\n'` to be followed by `b' '`.
+/// Proven bit-for-bit injective in Lean 4 (`unindent_gpgsig_block_injective`).
+pub fn unindent_gpgsig_block(block: &[u8]) -> Option<Vec<u8>> {
+    if block.len() < 8 || !slice_starts_with(block, 0, block.len(), b"\ngpgsig ") {
+        return None;
+    }
+    let mut out = Vec::with_capacity(block.len() - 8);
+    let mut i: usize = 8;
+    let mut ok = true;
+    while i < block.len() && ok {
+        let b = block[i];
+        if b == b'\n' {
+            if i + 1 >= block.len() || block[i + 1] != b' ' {
+                ok = false;
+            } else {
+                out.push(b'\n');
+                i += 2;
+            }
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    if ok {
+        Some(out)
+    } else {
+        None
+    }
+}
+
 /// Strictly parse a raw Git commit object (rejects duplicate `tree`/`gpgsig`, `gpgsig-sha256`,
-/// non-canonical whitespace on OIDs, or malformed OIDs).
+/// non-canonical `gpgsig` header position, trailing blank continuation lines, or malformed OIDs).
 pub fn parse_git_commit(raw: &[u8]) -> anyhow::Result<ParsedCommit> {
     let text = std::str::from_utf8(raw)
         .map_err(|_| anyhow::anyhow!("git commit object is not valid UTF-8"))?;
     let split_idx = find_commit_body_split(raw);
-    let (headers_str, body_with_sep) = (&text[..split_idx], &text[split_idx..]);
+    let headers_str = &text[..split_idx];
+
+    let has_any_gpgsig = headers_str
+        .split('\n')
+        .any(|l| l.starts_with("gpgsig ") || l.starts_with("gpgsig-sha256 "));
+
+    let (gpgsig, unsigned_payload, unsigned_headers_str) = if has_any_gpgsig {
+        let (g_start, s_idx) = canonical_signed_commit_split(raw).ok_or_else(|| {
+            anyhow::anyhow!(
+                "non-canonical `gpgsig` header position or format (possible commit malleability)"
+            )
+        })?;
+        let unindented = unindent_gpgsig_block(&raw[g_start..s_idx]).ok_or_else(|| {
+            anyhow::anyhow!("malformed `gpgsig` continuation lines in commit object")
+        })?;
+        let gpgsig_str = String::from_utf8(unindented)
+            .map_err(|_| anyhow::anyhow!("commit `gpgsig` is not valid UTF-8"))?;
+        let mut unsigned = Vec::with_capacity(g_start + (raw.len() - s_idx));
+        unsigned.extend_from_slice(&raw[..g_start]);
+        unsigned.extend_from_slice(&raw[s_idx..]);
+        (Some(gpgsig_str), unsigned, &text[..g_start])
+    } else {
+        (None, raw.to_vec(), headers_str)
+    };
 
     let mut tree: Option<String> = None;
     let mut parents = Vec::new();
-    let mut gpgsig_lines: Option<Vec<String>> = None;
-    let mut in_gpgsig = false;
-    let mut unsigned_headers = Vec::new();
-
-    for line in headers_str.split('\n') {
-        if in_gpgsig {
-            if let Some(rest) = line.strip_prefix(' ') {
-                gpgsig_lines.as_mut().unwrap().push(rest.to_string());
-                continue;
-            }
-            in_gpgsig = false;
-        }
-        if line.starts_with("gpgsig-sha256 ") {
-            anyhow::bail!("commit contains unsupported `gpgsig-sha256` header");
-        }
-        if let Some(rest) = line.strip_prefix("gpgsig ") {
-            if gpgsig_lines.is_some() {
-                anyhow::bail!("commit contains duplicate `gpgsig` headers");
-            }
-            in_gpgsig = true;
-            gpgsig_lines = Some(vec![rest.to_string()]);
-            continue;
-        }
+    for line in unsigned_headers_str.split('\n') {
         if let Some(oid) = line.strip_prefix("tree ") {
             if tree.is_some() {
                 anyhow::bail!("commit contains duplicate `tree` headers");
@@ -257,24 +396,14 @@ pub fn parse_git_commit(raw: &[u8]) -> anyhow::Result<ParsedCommit> {
             }
             parents.push(oid.to_string());
         }
-        unsigned_headers.push(line);
     }
 
     let tree = tree.ok_or_else(|| anyhow::anyhow!("git commit missing `tree` header"))?;
-    if gpgsig_lines
-        .as_ref()
-        .is_some_and(|l| l.last().is_some_and(String::is_empty))
-    {
-        anyhow::bail!("commit `gpgsig` header has trailing blank continuation line (non-canonical)");
-    }
-    let mut unsigned_payload = unsigned_headers.join("\n");
-    unsigned_payload.push_str(body_with_sep);
-
     Ok(ParsedCommit {
         tree,
         parents,
-        gpgsig: gpgsig_lines.map(|l| l.join("\n")),
-        unsigned_payload: unsigned_payload.into_bytes(),
+        gpgsig,
+        unsigned_payload,
     })
 }
 

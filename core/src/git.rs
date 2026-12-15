@@ -420,9 +420,9 @@ pub fn recheckout_content_files(root: &Path) -> anyhow::Result<()> {
             let _ = std::fs::remove_file(&p);
         }
     }
-    if !files.is_empty() {
+    for chunk in files.chunks(200) {
         let mut args = vec!["checkout", "--"];
-        for f in &files {
+        for f in chunk {
             args.push(f.as_str());
         }
         git_run(root, &args)?;

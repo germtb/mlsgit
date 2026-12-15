@@ -103,5 +103,5 @@ echo "LGTM" | mlsgit box --context pr-comment-v1 | mlsgit unbox --context pr-com
 ```bash
 make test     # 48 Rust unit, proptest, 5 Stateright BFS models (Models 4 & 5 run real policy.rs + tcb::protocol; Models 1-3 are abstract state machines), real-binary chaos fuzzer, E2E & adversarial tests
 make tamarin  # 10/10 untrusted-host 3-epoch symbolic control-plane & Break-3 theorems (formal/mlsgit.spthy, zero warnings)
-make lean     # hax -> Lean 4 extraction + zero-sorry proofs on 24 extracted pure Rust functions in mlsgit-tcb (does not cover core/ Git I/O glue)
+make lean     # hax -> Lean 4 extraction + zero-sorry proofs on 26 extracted pure Rust functions in mlsgit-tcb (does not cover core/ Git I/O glue)
 ```

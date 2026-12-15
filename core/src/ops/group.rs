@@ -295,14 +295,18 @@ fn join_phase2(
     let storage_key = keychain::resolve_storage_key(&identity)?;
 
     let db_bak = paths.state_dir().join("mls.sqlite.join.bak");
-    std::fs::copy(paths.mls_sqlite(), &db_bak)?;
+    epoch_log::atomic_copy_0600(&paths.mls_sqlite(), &db_bak)?;
+    let restore_join_bak = || {
+        if epoch_log::atomic_copy_0600(&db_bak, &paths.mls_sqlite()).is_ok() {
+            let _ = std::fs::remove_file(&db_bak);
+        }
+    };
     let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
     let (mut group, welcome_sender) = match mls::join_from_welcome(&provider, &welcome_bytes) {
         Ok(v) => v,
         Err(e) => {
             drop(provider);
-            let _ = std::fs::copy(&db_bak, paths.mls_sqlite());
-            let _ = std::fs::remove_file(&db_bak);
+            restore_join_bak();
             return Err(e);
         }
     };
@@ -313,8 +317,7 @@ fn join_phase2(
         if !sender_fp.eq_ignore_ascii_case(expected_fp.trim()) {
             drop(group);
             drop(provider);
-            let _ = std::fs::copy(&db_bak, paths.mls_sqlite());
-            let _ = std::fs::remove_file(&db_bak);
+            restore_join_bak();
             anyhow::bail!(
                 "Welcome rejected: GroupInfo was signed by '{}' ({}, fp {}), expected welcomer fp '{}'",
                 welcome_sender.name,
@@ -333,8 +336,7 @@ fn join_phase2(
     if group.group_id().as_slice() != config_gid.as_slice() {
         drop(group);
         drop(provider);
-        let _ = std::fs::copy(&db_bak, paths.mls_sqlite());
-        let _ = std::fs::remove_file(&db_bak);
+        restore_join_bak();
         anyhow::bail!("Welcome group_id does not match .mlsgit/config.toml");
     }
 
@@ -398,8 +400,7 @@ fn join_phase2(
         Err(err) => {
             drop(group);
             drop(provider);
-            let _ = std::fs::copy(&db_bak, paths.mls_sqlite());
-            let _ = std::fs::remove_file(&db_bak);
+            restore_join_bak();
             return Err(err);
         }
     };

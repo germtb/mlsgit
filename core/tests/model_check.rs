@@ -623,8 +623,12 @@ struct RecoveryState {
     identity_pk: u8,
     /// Preserved backup `(db_node, parent_ref_node, identity_pk)` if `mls.sqlite.bak` exists on disk.
     backup: Option<(RefNode, RefNode, u8)>,
+    /// True if the checkout recorded in `epoch.owner.bak` was deleted (`rm -rf`) before recovery!
+    backup_owner_deleted: bool,
     /// Preserved `mls.sqlite.sync.bak` if a mid-sync failure hit `ENOSPC` on restore (`core/src/recovery.rs`).
     sync_backup: Option<RefNode>,
+    /// Preserved `mls.sqlite.join.bak` if `join_phase2` was `SIGKILL`ed or hit `ENOSPC` on restore!
+    join_backup: Option<RefNode>,
     /// Stashed post-commit DB (`mls.sqlite.pending.<ep>.<sha256(commit.mls)>`) with live `own_leaf_pk`.
     pending_own_commit: Option<(RefNode, u8)>,
     /// True if a hostile server secretly retained our aborted `OursE1` packfile to publish later.
@@ -666,6 +670,12 @@ enum RecoveryAction {
     /// Multi-epoch `sync_locked` fails mid-step AND hits `ENOSPC` restoring `mls.sqlite.sync.bak`:
     /// MUST keep `mls.sqlite.sync.bak` intact on disk so next `OnlineSync` restores cleanly!
     SyncFailEnospcOnSyncBakRestore,
+    /// `join_phase2` is `SIGKILL`ed or hits `ENOSPC` restoring `mls.sqlite.join.bak`:
+    /// `recover_crashed_epoch_backup` MUST restore & clear `join.bak` cleanly!
+    JoinSigkillOrEnospcLeavingJoinBak,
+    /// The worktree recorded in `epoch.owner.bak` is deleted (`rm -rf`), leaving an orphaned `.bak`:
+    /// a second surviving clone MUST recover cleanly online without deadlock or losing accepted commits!
+    OwnerWorktreeDeleted,
     /// Hostile server later publishes the previously stolen `OursE1` onto `refs/mlsgit/epoch`.
     HostileServerPublishesStolenOurs,
     /// Concurrent peer publishes competing authentic `PeerE1`, `PeerE2` (2-step catch-up), or `PeerOnOursE2`.
@@ -710,14 +720,40 @@ fn apply_decryptable_merge(s: &mut RecoveryState, live_epoch: u8, poisoned_prev_
 struct CrashPartitionRecoveryModel;
 
 fn run_recovery(s: &mut RecoveryState, remote_freshly_fetched: bool) {
-    // First reconcile any leftover `mls.sqlite.sync.bak` from a prior ENOSPC sync failure!
+    // Reconcile any leftover `mls.sqlite.sync.bak` or `mls.sqlite.join.bak` from SIGKILL / ENOSPC!
     if let Some(sb) = s.sync_backup.take() {
         s.local_db = sb;
+        s.identity_pk = s.local_db.own_leaf_pk();
+    }
+    if let Some(jb) = s.join_backup.take() {
+        s.local_db = jb;
         s.identity_pk = s.local_db.own_leaf_pk();
     }
     let Some((bak_db, bak_ref, bak_pk)) = s.backup else {
         return;
     };
+    // Orphaned `epoch.owner.bak` (owning worktree was deleted): wait for `remote_freshly_fetched`,
+    // then compare `local_db`'s live `epoch_authenticator` against verified `remote_tracking`!
+    if s.backup_owner_deleted {
+        if !remote_freshly_fetched {
+            return;
+        }
+        let accepted_on_remote =
+            s.remote_tracking.is_authentic() && s.remote_tracking.descends_from(s.local_db);
+        if accepted_on_remote {
+            s.identity_pk = s.local_db.own_leaf_pk();
+        } else {
+            if s.ours_accepted_by_server && s.local_db == RefNode::OursE1 {
+                s.lost_accepted_own_commit = true;
+            }
+            s.local_db = bak_db;
+            s.local_ref = bak_ref;
+            s.identity_pk = bak_pk;
+        }
+        s.backup = None;
+        s.backup_owner_deleted = false;
+        return;
+    }
     let db_ahead = s.local_db.epoch() > s.local_ref.epoch();
     let l = s.local_ref;
     let r = s.remote_tracking;
@@ -772,7 +808,9 @@ impl Model for CrashPartitionRecoveryModel {
             local_db: RefNode::E0,
             identity_pk: 0,
             backup: None,
+            backup_owner_deleted: false,
             sync_backup: None,
+            join_backup: None,
             pending_own_commit: None,
             server_stole_aborted_ours: false,
             decryptable_epochs: [true, false, false],
@@ -791,12 +829,21 @@ impl Model for CrashPartitionRecoveryModel {
         if s.local_db == RefNode::E0
             && s.backup.is_none()
             && s.sync_backup.is_none()
+            && s.join_backup.is_none()
             && !s.server_stole_aborted_ours
         {
             actions.push(RecoveryAction::AdvanceNormal);
             actions.push(RecoveryAction::SigkillMidAdvance);
+            actions.push(RecoveryAction::JoinSigkillOrEnospcLeavingJoinBak);
         }
-        if s.backup.is_some() && s.local_ref == RefNode::OursE1 && !s.ours_accepted_by_server {
+        if s.backup.is_some() && !s.backup_owner_deleted {
+            actions.push(RecoveryAction::OwnerWorktreeDeleted);
+        }
+        if s.backup.is_some()
+            && !s.backup_owner_deleted
+            && s.local_ref == RefNode::OursE1
+            && !s.ours_accepted_by_server
+        {
             if s.remote_server == RefNode::E0 {
                 actions.push(RecoveryAction::PushAcked);
                 actions.push(RecoveryAction::PushLostAck);
@@ -874,9 +921,13 @@ impl Model for CrashPartitionRecoveryModel {
                 n.remote_tracking = n.remote_server;
             }
             RecoveryAction::SyncFailEnospcOnSyncBakRestore => {
-                // `sync_locked` backed up `local_db` to `mls.sqlite.sync.bak`, mutated DB mid-sync, failed,
-                // and hit ENOSPC restoring `sync.bak`: MUST keep `sync.bak` intact on disk!
                 n.sync_backup = Some(s.local_db);
+            }
+            RecoveryAction::JoinSigkillOrEnospcLeavingJoinBak => {
+                n.join_backup = Some(s.local_db);
+            }
+            RecoveryAction::OwnerWorktreeDeleted => {
+                n.backup_owner_deleted = true;
             }
             RecoveryAction::HostileServerPublishesStolenOurs => {
                 n.remote_server = RefNode::OursE1;
@@ -977,13 +1028,19 @@ impl Model for CrashPartitionRecoveryModel {
                 !s.multi_step_intermediate_secret_lost
             }),
             Property::always("identity_pubkey_never_desyncs_when_settled", |_, s: &RecoveryState| {
-                s.backup.is_some() || s.sync_backup.is_some() || s.identity_pk == s.local_db.own_leaf_pk()
+                s.backup.is_some()
+                    || s.sync_backup.is_some()
+                    || s.join_backup.is_some()
+                    || s.identity_pk == s.local_db.own_leaf_pk()
             }),
-            // Liveness: from EVERY reachable state, one OnlineSync ALWAYS resolves backup & converges cleanly!
+            // Liveness: from EVERY reachable state (incl. ENOSPC, join.bak SIGKILL, deleted owner worktree),
+            // one OnlineSync ALWAYS clears ALL backups & converges cleanly!
             Property::always("online_sync_always_resolves_without_deadlock", |m, s: &RecoveryState| {
                 let after = m.next_state(s, RecoveryAction::OnlineSync).unwrap();
                 after.backup.is_none()
                     && after.sync_backup.is_none()
+                    && after.join_backup.is_none()
+                    && !after.backup_owner_deleted
                     && after.local_ref == after.remote_server
                     && after.local_db == after.remote_server
                     && after.identity_pk == after.local_db.own_leaf_pk()
@@ -1029,11 +1086,12 @@ fn model_check_crash_partition_and_forged_ref_recovery() {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum MainCommit {
-    M0,      // Genesis commit by Alice (E0, AliceKeyOld)
-    M1,      // Bob's legitimate E0 commit racing Alice's E1 checkpoint (parent M0)
-    BRej,    // Bob's rejected PR on feature-bob (E0, parent M0)
-    CEvil,   // Removed Bob's post-removal forged commit (E0, parent M0)
-    M2,      // Alice's E1 live-signed endorsement atop M1 (parent M1, AliceKeyOld)
+    M0,         // Genesis commit by Alice (E0, AliceKeyOld)
+    M1,         // Bob's legitimate E0 commit racing Alice's E1 checkpoint (parent M0)
+    BRej,       // Bob's rejected PR on feature-bob (E0, parent M0)
+    CEvil,      // Removed Bob's post-removal forged commit (E0, parent M0)
+    M2,         // Alice's E1 live-signed endorsement atop M1 (parent M1, AliceKeyOld)
+    ActiveFeat, // Active Alice's unmerged experimental feature branch (E1, parent M0 — NOT descending from M1/M2!)
 }
 
 impl MainCommit {
@@ -1044,6 +1102,7 @@ impl MainCommit {
             MainCommit::BRej => "b_rej",
             MainCommit::CEvil => "c_evil",
             MainCommit::M2 => "m2",
+            MainCommit::ActiveFeat => "active_feat",
         }
     }
 
@@ -1052,7 +1111,14 @@ impl MainCommit {
             return true;
         }
         match (anc, self) {
-            (MainCommit::M0, MainCommit::M1 | MainCommit::BRej | MainCommit::CEvil | MainCommit::M2) => true,
+            (
+                MainCommit::M0,
+                MainCommit::M1
+                | MainCommit::BRej
+                | MainCommit::CEvil
+                | MainCommit::M2
+                | MainCommit::ActiveFeat,
+            ) => true,
             (MainCommit::M1, MainCommit::M2) => true,
             _ => false,
         }
@@ -1062,7 +1128,7 @@ impl MainCommit {
         match self {
             MainCommit::M0 => ("alice", 1, 0),
             MainCommit::M1 | MainCommit::BRej | MainCommit::CEvil => ("bob", 2, 0),
-            MainCommit::M2 => ("alice", 1, 1),
+            MainCommit::M2 | MainCommit::ActiveFeat => ("alice", 1, 1),
         }
     }
 }
@@ -1077,6 +1143,7 @@ struct CrossRefState {
     verified_main: MainCommit,
     forgery_accepted: bool,
     rejected_pr_accepted: bool,
+    hijacked_checkpoint_signed: bool,
     raced_m1_recovered_after_e3_rotation: bool,
 }
 
@@ -1086,6 +1153,7 @@ enum CrossRefAction {
     AliceRemovesBobE1,
     HostPromotesRejectedPR,
     HostPushesForgedCEvil,
+    HostSwapsOriginMainToActiveFeat,
     AliceEndorsesM2OnM1,
     AliceCheckpointsE2,
     AliceRotatesKeyE3,
@@ -1148,6 +1216,7 @@ fn id_to_commit(id: &str) -> MainCommit {
         "b_rej" => MainCommit::BRej,
         "c_evil" => MainCommit::CEvil,
         "m2" => MainCommit::M2,
+        "active_feat" => MainCommit::ActiveFeat,
         _ => unreachable!(),
     }
 }
@@ -1210,7 +1279,7 @@ fn verify_main_range_in_model(s: &CrossRefState, tip: MainCommit) -> bool {
     // Verify interior ancestors of `tip`!
     let ancestors: &[MainCommit] = match tip {
         MainCommit::M0 => &[],
-        MainCommit::M1 | MainCommit::BRej | MainCommit::CEvil => &[MainCommit::M0],
+        MainCommit::M1 | MainCommit::BRej | MainCommit::CEvil | MainCommit::ActiveFeat => &[MainCommit::M0],
         MainCommit::M2 => &[MainCommit::M0, MainCommit::M1],
     };
     for &anc in ancestors {
@@ -1237,6 +1306,7 @@ impl Model for CrossRefCheckpointRaceModel {
             verified_main: MainCommit::M0,
             forgery_accepted: false,
             rejected_pr_accepted: false,
+            hijacked_checkpoint_signed: false,
             raced_m1_recovered_after_e3_rotation: false,
         }]
     }
@@ -1256,6 +1326,10 @@ impl Model for CrossRefCheckpointRaceModel {
             actions.push(CrossRefAction::AliceEndorsesM2OnM1);
         }
         if s.epoch == 1 && s.origin_main == MainCommit::M2 {
+            actions.push(CrossRefAction::HostSwapsOriginMainToActiveFeat);
+            actions.push(CrossRefAction::AliceCheckpointsE2);
+        }
+        if s.epoch == 1 && s.origin_main == MainCommit::ActiveFeat {
             actions.push(CrossRefAction::AliceCheckpointsE2);
         }
         if s.epoch == 2 && s.origin_main == MainCommit::M2 {
@@ -1271,7 +1345,6 @@ impl Model for CrossRefCheckpointRaceModel {
                 n.origin_main = MainCommit::M1;
             }
             CrossRefAction::AliceRemovesBobE1 => {
-                // Simulate the cross-ref race: Alice may snapshot stale M0 even if M1 already landed!
                 n.epoch = 1;
                 n.cp_e1_main = Some(MainCommit::M0);
             }
@@ -1281,20 +1354,31 @@ impl Model for CrossRefCheckpointRaceModel {
             CrossRefAction::HostPushesForgedCEvil => {
                 n.origin_main = MainCommit::CEvil;
             }
+            CrossRefAction::HostSwapsOriginMainToActiveFeat => {
+                // Hostile host serves active member's unmerged feature branch during `advance_epoch` force-fetch!
+                n.origin_main = MainCommit::ActiveFeat;
+            }
             CrossRefAction::AliceEndorsesM2OnM1 => {
                 n.origin_main = MainCommit::M2;
             }
             CrossRefAction::AliceCheckpointsE2 => {
-                // Alice snapshots M2 into EpochMeta[E2] (checked monotonically via production policy!).
+                // Mirrors production `snapshot_verified_checkpoints`: candidate MUST descend from BOTH
+                // prior epoch checkpoints AND local `verified_main`!
+                let cand = s.origin_main;
                 let chain = build_chain(s);
-                if mlsgit_core::policy::is_monotonic_checkpoint_candidate(
+                let monotonic_chain = mlsgit_core::policy::is_monotonic_checkpoint_candidate(
                     &chain,
                     "refs/heads/main",
-                    MainCommit::M2.id(),
+                    cand.id(),
                     |anc, desc| id_to_commit(desc).descends_from(id_to_commit(anc)),
-                ) {
+                );
+                let monotonic_pinned = cand.descends_from(s.verified_main);
+                if monotonic_chain && monotonic_pinned {
                     n.epoch = 2;
-                    n.cp_e2_main = Some(MainCommit::M2);
+                    n.cp_e2_main = Some(cand);
+                    if cand == MainCommit::ActiveFeat && s.verified_main == MainCommit::M2 {
+                        n.hijacked_checkpoint_signed = true;
+                    }
                 }
             }
             CrossRefAction::AliceRotatesKeyE3 => {
@@ -1329,6 +1413,9 @@ impl Model for CrossRefCheckpointRaceModel {
             }),
             Property::always("no_rejected_pr_promoted_to_main", |_, s: &CrossRefState| {
                 !s.rejected_pr_accepted
+            }),
+            Property::always("verified_main_blocks_active_feature_checkpoint_hijack", |_, s: &CrossRefState| {
+                !s.hijacked_checkpoint_signed
             }),
             Property::sometimes(
                 "raced_m1_recovers_via_m2_and_survives_e3_key_rotation",

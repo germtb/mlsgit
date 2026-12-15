@@ -1889,4 +1889,330 @@ def seal.find_commit_body_split (raw : Slice Std.U8) : RustM Std.Usize := do
                 else ok 0#usize
   seal.find_commit_body_split_loop raw limit 0#usize n false
 
+/-- [mlsgit_tcb::seal::slice_starts_with]: loop body 0:
+    Source: 'tcb/src/seal.rs', lines 218:4-225:1 -/
+@[rust_loop_body]
+def seal.slice_starts_with_loop.body
+  (raw : Slice Std.U8) (pos : Std.Usize) (pat : Slice Std.U8) (k : Std.Usize) :
+  RustM (ControlFlow Std.Usize Bool)
+  := do
+  let i ← core.slice.Slice.len pat
+  if k < i
+  then
+    let i1 ← pos + k
+    let i2 ← Slice.index_usize raw i1
+    let i3 ← Slice.index_usize pat k
+    if i2 != i3
+    then ok (done false)
+    else let k1 ← k + 1#usize
+         ok (cont k1)
+  else ok (done true)
+
+/-- [mlsgit_tcb::seal::slice_starts_with]: loop 0:
+    Source: 'tcb/src/seal.rs', lines 218:4-225:1 -/
+@[rust_loop]
+def seal.slice_starts_with_loop
+  (raw : Slice Std.U8) (pos : Std.Usize) (pat : Slice Std.U8) (k : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun k1 => seal.slice_starts_with_loop.body raw pos pat k1)
+    k
+
+/-- [mlsgit_tcb::seal::slice_starts_with]:
+    Source: 'tcb/src/seal.rs', lines 213:0-225:1 -/
+def seal.slice_starts_with
+  (raw : Slice Std.U8) (pos : Std.Usize) («end» : Std.Usize)
+  (pat : Slice Std.U8) :
+  RustM Bool
+  := do
+  if «end» < pos
+  then ok false
+  else
+    let i ← «end» - pos
+    let i1 ← core.slice.Slice.len pat
+    if i < i1
+    then ok false
+    else seal.slice_starts_with_loop raw pos pat 0#usize
+
+/-- [mlsgit_tcb::seal::find_line_end]: loop body 0:
+    Source: 'tcb/src/seal.rs', lines 229:4-231:5 -/
+@[rust_loop_body]
+def seal.find_line_end_loop.body
+  (raw : Slice Std.U8) (split : Std.Usize) (line_end : Std.Usize) :
+  RustM (ControlFlow Std.Usize Std.Usize)
+  := do
+  if line_end < split
+  then
+    let i ← Slice.index_usize raw line_end
+    if i != 10#u8
+    then let line_end1 ← line_end + 1#usize
+         ok (cont line_end1)
+    else ok (done line_end)
+  else ok (done line_end)
+
+/-- [mlsgit_tcb::seal::find_line_end]: loop 0:
+    Source: 'tcb/src/seal.rs', lines 229:4-231:5 -/
+@[rust_loop]
+def seal.find_line_end_loop
+  (raw : Slice Std.U8) (split : Std.Usize) (line_end : Std.Usize) :
+  RustM Std.Usize
+  := do
+  loop
+    (fun line_end1 => seal.find_line_end_loop.body raw split line_end1)
+    line_end
+
+/-- [mlsgit_tcb::seal::find_line_end]:
+    Source: 'tcb/src/seal.rs', lines 227:0-233:1 -/
+@[reducible]
+def seal.find_line_end
+  (raw : Slice Std.U8) (pos : Std.Usize) (split : Std.Usize) :
+  RustM Std.Usize
+  := do
+  seal.find_line_end_loop raw split pos
+
+/-- [mlsgit_tcb::seal::is_gpgsig_sha256_line]:
+    Source: 'tcb/src/seal.rs', lines 235:0-237:1 -/
+def seal.is_gpgsig_sha256_line
+  (raw : Slice Std.U8) (pos : Std.Usize) («end» : Std.Usize) :
+  RustM Bool
+  := do
+  let s ←
+    core.array.Array.as_slice
+      (Array.make 14#usize [
+        103#u8, 112#u8, 103#u8, 115#u8, 105#u8, 103#u8, 45#u8, 115#u8, 104#u8,
+        97#u8, 50#u8, 53#u8, 54#u8, 32#u8
+        ])
+  seal.slice_starts_with raw pos «end» s
+
+/-- [mlsgit_tcb::seal::is_committer_line]:
+    Source: 'tcb/src/seal.rs', lines 239:0-241:1 -/
+def seal.is_committer_line
+  (raw : Slice Std.U8) (pos : Std.Usize) («end» : Std.Usize) :
+  RustM Bool
+  := do
+  let s ←
+    core.array.Array.as_slice
+      (Array.make 10#usize [
+        99#u8, 111#u8, 109#u8, 109#u8, 105#u8, 116#u8, 116#u8, 101#u8, 114#u8,
+        32#u8
+        ])
+  seal.slice_starts_with raw pos «end» s
+
+/-- [mlsgit_tcb::seal::is_gpgsig_line]:
+    Source: 'tcb/src/seal.rs', lines 243:0-245:1 -/
+def seal.is_gpgsig_line
+  (raw : Slice Std.U8) (pos : Std.Usize) («end» : Std.Usize) :
+  RustM Bool
+  := do
+  let s ←
+    core.array.Array.as_slice
+      (Array.make 7#usize [
+        103#u8, 112#u8, 103#u8, 115#u8, 105#u8, 103#u8, 32#u8
+        ])
+  seal.slice_starts_with raw pos «end» s
+
+/-- [mlsgit_tcb::seal::step_signed_header_line]:
+    Source: 'tcb/src/seal.rs', lines 247:0-283:1 -/
+def seal.step_signed_header_line
+  (raw : Slice Std.U8) (pos : Std.Usize) (split : Std.Usize)
+  (seen_committer : Bool) (in_gpgsig : Bool) (gpgsig_start : Std.Usize)
+  (ok1 : Bool) :
+  RustM (Std.Usize × Bool × Bool × Std.Usize × Bool)
+  := do
+  let line_end ← seal.find_line_end raw pos split
+  let (n_committer, n_in, n_start, n_ok) ←
+    if ok1
+    then
+      if in_gpgsig
+      then
+        do
+        let b ←
+          if pos >= line_end
+          then ok false
+          else
+            do
+            let i ← Slice.index_usize raw pos
+            if i != 32#u8
+            then ok false
+            else
+              if line_end = split
+              then
+                let i1 ← pos + 1#usize
+                if line_end = i1
+                then ok false
+                else ok ok1
+              else ok ok1
+        ok (seen_committer, in_gpgsig, gpgsig_start, b)
+      else
+        do
+        let b ← seal.is_gpgsig_sha256_line raw pos line_end
+        if b
+        then ok (seen_committer, in_gpgsig, gpgsig_start, false)
+        else
+          let b1 ← seal.is_committer_line raw pos line_end
+          if b1
+          then ok (true, in_gpgsig, gpgsig_start, ok1)
+          else
+            let b2 ← seal.is_gpgsig_line raw pos line_end
+            let (b3, i, b4) ←
+              if b2
+              then
+                if seen_committer
+                then
+                  if pos = 0#usize
+                  then ok (in_gpgsig, gpgsig_start, false)
+                  else
+                    do
+                    let i1 ← pos - 1#usize
+                    let i2 ← Slice.index_usize raw i1
+                    if i2 != 10#u8
+                    then ok (in_gpgsig, gpgsig_start, false)
+                    else ok (true, i1, ok1)
+                else ok (in_gpgsig, gpgsig_start, false)
+              else ok (in_gpgsig, gpgsig_start, ok1)
+            ok (seen_committer, b3, i, b4)
+    else ok (seen_committer, in_gpgsig, gpgsig_start, ok1)
+  if line_end < split
+  then
+    let next_pos ← line_end + 1#usize
+    ok (next_pos, n_committer, n_in, n_start, n_ok)
+  else ok (split, n_committer, n_in, n_start, n_ok)
+
+/-- [mlsgit_tcb::seal::canonical_signed_commit_split]: loop body 0:
+    Source: 'tcb/src/seal.rs', lines 304:4-312:5
+    Visibility: public -/
+@[rust_loop_body]
+def seal.canonical_signed_commit_split_loop.body
+  (raw : Slice Std.U8) (split : Std.Usize) (pos : Std.Usize)
+  (seen_committer : Bool) (in_gpgsig : Bool) (gpgsig_start : Std.Usize)
+  (ok1 : Bool) :
+  RustM (ControlFlow (Std.Usize × Bool × Bool × Std.Usize × Bool) (Bool ×
+    Std.Usize × Bool))
+  := do
+  if pos < split
+  then
+    let (np, nc, ni, ns, nok) ←
+      seal.step_signed_header_line raw pos split seen_committer in_gpgsig
+        gpgsig_start ok1
+    ok (cont (np, nc, ni, ns, nok))
+  else ok (done (in_gpgsig, gpgsig_start, ok1))
+
+/-- [mlsgit_tcb::seal::canonical_signed_commit_split]: loop 0:
+    Source: 'tcb/src/seal.rs', lines 304:4-312:5
+    Visibility: public -/
+@[rust_loop]
+def seal.canonical_signed_commit_split_loop
+  (raw : Slice Std.U8) (split : Std.Usize) (pos : Std.Usize)
+  (seen_committer : Bool) (in_gpgsig : Bool) (gpgsig_start : Std.Usize)
+  (ok1 : Bool) :
+  RustM (Bool × Std.Usize × Bool)
+  := do
+  loop
+    (fun (pos1, seen_committer1, in_gpgsig1, gpgsig_start1, ok2) =>
+      seal.canonical_signed_commit_split_loop.body raw split pos1
+      seen_committer1 in_gpgsig1 gpgsig_start1 ok2)
+    (pos, seen_committer, in_gpgsig, gpgsig_start, ok1)
+
+/-- [mlsgit_tcb::seal::canonical_signed_commit_split]:
+    Source: 'tcb/src/seal.rs', lines 294:0-318:1
+    Visibility: public -/
+def seal.canonical_signed_commit_split
+  (raw : Slice Std.U8) :
+  RustM (core.option.Option (Std.Usize × Std.Usize))
+  := do
+  let split ← seal.find_commit_body_split raw
+  let i ← split + 1#usize
+  let i1 ← core.slice.Slice.len raw
+  if i >= i1
+  then ok core.option.Option.None
+  else
+    let (in_gpgsig, gpgsig_start, ok1) ←
+      seal.canonical_signed_commit_split_loop raw split 0#usize false false
+        0#usize true
+    if ok1
+    then
+      if in_gpgsig
+      then ok (core.option.Option.Some (gpgsig_start, split))
+      else ok core.option.Option.None
+    else ok core.option.Option.None
+
+/-- [mlsgit_tcb::seal::unindent_gpgsig_block]: loop body 0:
+    Source: 'tcb/src/seal.rs', lines 330:4-343:5
+    Visibility: public -/
+@[rust_loop_body]
+def seal.unindent_gpgsig_block_loop.body
+  (block : Slice Std.U8) (out : alloc.vec.Vec Std.U8) (i : Std.Usize)
+  (ok1 : Bool) :
+  RustM (ControlFlow ((alloc.vec.Vec Std.U8) × Std.Usize × Bool)
+    ((alloc.vec.Vec Std.U8) × Bool))
+  := do
+  let i1 ← core.slice.Slice.len block
+  if i < i1
+  then
+    if ok1
+    then
+      let b ← Slice.index_usize block i
+      if b = 10#u8
+      then
+        let i2 ← i + 1#usize
+        if i2 >= i1
+        then ok (cont (out, i, false))
+        else
+          let i3 ← Slice.index_usize block i2
+          if i3 != 32#u8
+          then ok (cont (out, i, false))
+          else
+            let out1 ← alloc.vec.Vec.push out 10#u8
+            let i4 ← i + 2#usize
+            ok (cont (out1, i4, ok1))
+      else
+        let out1 ← alloc.vec.Vec.push out b
+        let i2 ← i + 1#usize
+        ok (cont (out1, i2, ok1))
+    else ok (done (out, ok1))
+  else ok (done (out, ok1))
+
+/-- [mlsgit_tcb::seal::unindent_gpgsig_block]: loop 0:
+    Source: 'tcb/src/seal.rs', lines 330:4-343:5
+    Visibility: public -/
+@[rust_loop]
+def seal.unindent_gpgsig_block_loop
+  (block : Slice Std.U8) (out : alloc.vec.Vec Std.U8) (i : Std.Usize)
+  (ok1 : Bool) :
+  RustM ((alloc.vec.Vec Std.U8) × Bool)
+  := do
+  loop
+    (fun (out1, i1, ok2) => seal.unindent_gpgsig_block_loop.body block out1 i1
+      ok2)
+    (out, i, ok1)
+
+/-- [mlsgit_tcb::seal::unindent_gpgsig_block]:
+    Source: 'tcb/src/seal.rs', lines 323:0-349:1
+    Visibility: public -/
+def seal.unindent_gpgsig_block
+  (block : Slice Std.U8) :
+  RustM (core.option.Option (alloc.vec.Vec Std.U8))
+  := do
+  let i ← core.slice.Slice.len block
+  if i < 8#usize
+  then ok core.option.Option.None
+  else
+    let s ←
+      core.array.Array.as_slice
+        (Array.make 8#usize [
+          10#u8, 103#u8, 112#u8, 103#u8, 115#u8, 105#u8, 103#u8, 32#u8
+          ])
+    let b ← seal.slice_starts_with block 0#usize i s
+    if b
+    then
+      let i1 ← i - 8#usize
+      let out ← alloc.vec.Vec.with_capacity Std.U8 i1
+      let (out1, ok1) ←
+        seal.unindent_gpgsig_block_loop block out 8#usize true
+      if ok1
+      then ok (core.option.Option.Some out1)
+      else ok core.option.Option.None
+    else ok core.option.Option.None
+
 end mlsgit_tcb

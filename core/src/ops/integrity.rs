@@ -393,7 +393,21 @@ pub fn snapshot_verified_checkpoints(
     let prev_epoch = chain_before.last().map(|(_, m)| m.epoch).unwrap_or(0);
     let prev_roster = chain_before.last().map(|(_, m)| m.roster.as_slice()).unwrap_or(&[]);
     let expected_gid = B64.encode(group_id);
+    let pinned_main_oid = {
+        let s = MlsGitPaths::with_group_id(root, group_id).read_verified_main().1;
+        if s.is_empty() { None } else { Some(s) }
+    };
     epoch_log::snapshot_checkpoints_with(root, &chain_before, |canonical_ref, oid| {
+        // Bound protected-ref checkpoint candidates by local `verified_main` so a hostile host
+        // cannot trick `advance_epoch` (force-fetch) into signing an active member's unmerged
+        // feature branch onto `refs/heads/main`!
+        if crate::policy::is_protected_branch_ref(canonical_ref) {
+            if let Some(ref pinned) = pinned_main_oid {
+                if git::git_run(root, &["merge-base", "--is-ancestor", pinned, oid]).is_err() {
+                    return false;
+                }
+            }
+        }
         let Ok(raw) = git::cat_file_commit(root, oid) else { return false };
         let Ok(parsed) = parse_git_commit(&raw) else { return false };
         let Some(armor) = parsed.gpgsig.as_deref() else { return false };

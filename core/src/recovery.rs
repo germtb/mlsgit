@@ -70,6 +70,10 @@ fn recover_crashed_epoch_backup_inner(
     if sync_bak.exists() && atomic_copy_0600(&sync_bak, &paths.mls_sqlite()).is_ok() {
         let _ = std::fs::remove_file(&sync_bak);
     }
+    let join_bak = paths.state_dir().join("mls.sqlite.join.bak");
+    if join_bak.exists() && atomic_copy_0600(&join_bak, &paths.mls_sqlite()).is_ok() {
+        let _ = std::fs::remove_file(&join_bak);
+    }
 
     let bak = paths.state_dir().join("mls.sqlite.bak");
     if !bak.exists() {
@@ -78,14 +82,57 @@ fn recover_crashed_epoch_backup_inner(
     let id_bak = paths.state_dir().join("identity.toml.bak");
     let oid_bak = paths.state_dir().join("epoch.parent.bak");
     let owner_bak = paths.state_dir().join("epoch.owner.bak");
-    // 2D defense: if another local clone/worktree created `mls.sqlite.bak`, NEVER roll back
-    // using this clone's potentially stale `refs/mlsgit/epoch` (prevents OwnPrivateMessage bricking!).
+    // 2D defense: if another *still-existing* local clone/worktree created `mls.sqlite.bak`, NEVER
+    // roll back using this clone's potentially stale `refs/mlsgit/epoch`. If that owning worktree
+    // was deleted (`!Path::new(owner).exists()`), reconcile safely once `remote_freshly_fetched` by
+    // comparing `mls.sqlite`'s live `epoch_authenticator` against the verified remote epoch chain!
     if let Ok(owner) = std::fs::read_to_string(&owner_bak) {
+        let owner_trimmed = owner.trim();
         let this_git_dir = std::fs::canonicalize(paths.git_dir())
             .unwrap_or_else(|_| paths.git_dir().to_path_buf())
             .to_string_lossy()
             .into_owned();
-        if !owner.trim().is_empty() && owner.trim() != this_git_dir {
+        if !owner_trimmed.is_empty() && owner_trimmed != this_git_dir {
+            if Path::new(owner_trimmed).exists() {
+                return;
+            }
+            if !remote_freshly_fetched {
+                return;
+            }
+            // Owning checkout was deleted: check online whether remote accepted `mls.sqlite`'s epoch.
+            let accepted_on_remote = resolve_ref(&paths.root, REMOTE_EPOCH_REF)
+                .and_then(|r_oid| verify_epoch_chain(&paths.root, &r_oid, group_id, genesis).ok())
+                .and_then(|chain| {
+                    let p = SqliteProvider::open(&paths.mls_sqlite(), storage_key).ok()?;
+                    let g = mls::load_group(&p, group_id).ok()?;
+                    let ep = g.epoch().as_u64() as usize;
+                    let auth = mls::tree_hash(&g);
+                    Some(chain.get(ep).is_some_and(|(_, m)| m.epoch_authenticator == auth))
+                })
+                .unwrap_or(false);
+            if accepted_on_remote {
+                if let Ok(p) = SqliteProvider::open(&paths.mls_sqlite(), storage_key) {
+                    if let Ok(g) = mls::load_group(&p, group_id) {
+                        if let Some(leaf) = g.own_leaf() {
+                            if let Ok(mut id) = LocalIdentity::read(&paths.identity_toml()) {
+                                id.public_key = B64.encode(leaf.signature_key().as_slice());
+                                let _ = id.write(&paths.identity_toml());
+                            }
+                        }
+                    }
+                }
+            } else {
+                if atomic_copy_0600(&bak, &paths.mls_sqlite()).is_err() {
+                    return;
+                }
+                if id_bak.exists() && atomic_copy_0600(&id_bak, &paths.identity_toml()).is_err() {
+                    return;
+                }
+            }
+            let _ = std::fs::remove_file(&bak);
+            let _ = std::fs::remove_file(&id_bak);
+            let _ = std::fs::remove_file(&oid_bak);
+            let _ = std::fs::remove_file(&owner_bak);
             return;
         }
     }

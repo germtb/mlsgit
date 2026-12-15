@@ -1750,6 +1750,44 @@ fn hostile_host_malleability_all_six_wire_formats_rejected() {
     let m_trailing_oid = git_stdin(&alice, &["hash-object", "-t", "commit", "-w", "--stdin"], m_trailing_cont.as_bytes());
     assert!(mlsgit_try(&alice, &["verify", &m_trailing_oid]).is_err());
 
+    // (4b) `CommitSeal` header-position malleability: moving `gpgsig` BEFORE `committer` OR swapping
+    //      `gpgsig` BEFORE an `encoding` header (even when `git fsck --strict` accepts it!) MUST fail!
+    let (headers_part, body_part) = raw_str.split_once("\n\n").unwrap();
+    let (before_sig, sig_block) = headers_part.split_once("\ngpgsig ").unwrap();
+    let (before_committer, committer_line) = before_sig.rsplit_once("\ncommitter ").unwrap();
+    let m_before_committer = format!(
+        "{before_committer}\ngpgsig {sig_block}\ncommitter {committer_line}\n\n{body_part}"
+    );
+    assert_ne!(m_before_committer, raw_str);
+    let m_before_oid = git_stdin(
+        &alice,
+        &["hash-object", "-t", "commit", "--literally", "-w", "--stdin"],
+        m_before_committer.as_bytes(),
+    );
+    assert!(mlsgit_try(&alice, &["verify", &m_before_oid]).is_err());
+
+    let m_after_sig_header = format!(
+        "{before_sig}\ngpgsig {sig_block}\nencoding UTF-8\n\n{body_part}"
+    );
+    let m_after_oid = git_stdin(
+        &alice,
+        &["hash-object", "-t", "commit", "-w", "--stdin"],
+        m_after_sig_header.as_bytes(),
+    );
+    assert!(mlsgit_try(&alice, &["verify", &m_after_oid]).is_err());
+
+    // (4c) Orphaned `epoch.owner.bak` (deleted owning worktree) MUST recover cleanly on `mlsgit sync`!
+    let group_dir = std::fs::read_dir(user_home(&alice).join("groups"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::copy(group_dir.join("mls.sqlite"), group_dir.join("mls.sqlite.bak")).unwrap();
+    std::fs::write(group_dir.join("epoch.owner.bak"), "/nonexistent/deleted-worktree/.git").unwrap();
+    mlsgit(&alice, &["sync"]);
+    assert!(!group_dir.join("mls.sqlite.bak").exists(), "orphaned .bak from deleted worktree must recover cleanly");
+
     // (5) `BoxEnvelope` JSON malleability (pretty-printed / trailing space with identical valid sig) MUST fail!
     let boxed_out = Command::new(MLSGIT_BIN)
         .args(["box", "--context", "test-canon"])
