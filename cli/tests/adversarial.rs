@@ -1668,7 +1668,7 @@ fn hostile_host_malleability_all_six_wire_formats_rejected() {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine as _};
 
     let tmp = TempDir::new().unwrap();
-    let (_bare, alice) = setup_repo(tmp.path());
+    let (bare, alice) = setup_repo(tmp.path());
 
     // Create an epoch-0 file commit + epoch-1 PCS update (non-welcome epoch) + a signed BoxEnvelope.
     std::fs::write(alice.join("secret.txt"), "hello canonical wire formats\n").unwrap();
@@ -1891,11 +1891,10 @@ fn hostile_host_malleability_all_six_wire_formats_rejected() {
     let orig_url = git(&alice, &["remote", "get-url", "origin"]);
     git(&alice, &["remote", "set-url", "origin", &format!("mlsgit::{orig_url}")]);
     // Put an unsigned rogue commit directly onto bare `refs/heads/main`!
-    let bare_path = std::path::Path::new(&orig_url);
-    let rogue_tree = git(bare_path, &["mktree"]);
+    let rogue_tree = git(&bare, &["mktree"]);
     let rogue_out = Command::new("git")
         .args(["commit-tree", &rogue_tree, "-m", "unsigned rogue main edit"])
-        .current_dir(bare_path)
+        .current_dir(&bare)
         .env("GIT_AUTHOR_NAME", "Evil")
         .env("GIT_AUTHOR_EMAIL", "e@e")
         .env("GIT_COMMITTER_NAME", "Evil")
@@ -1903,7 +1902,7 @@ fn hostile_host_malleability_all_six_wire_formats_rejected() {
         .output()
         .unwrap();
     let rogue_oid = String::from_utf8_lossy(&rogue_out.stdout).trim().to_string();
-    git(bare_path, &["update-ref", "refs/heads/main", &rogue_oid]);
+    git(&bare, &["update-ref", "refs/heads/main", &rogue_oid]);
     let upd_out = Command::new(MLSGIT_BIN)
         .args(["update"])
         .current_dir(&alice)
