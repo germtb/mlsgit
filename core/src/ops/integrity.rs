@@ -324,6 +324,7 @@ fn commit_message_body(unsigned_payload: &[u8]) -> Option<&str> {
 fn validate_encrypted_commit_message(
     body: &str,
     expected_group_id: &str,
+    auth_ctx: Option<(&[u8], u64, &[(String, crate::archive::EpochMeta)])>,
 ) -> Result<Option<u64>, &'static str> {
     if let Some(raw_env) = body.strip_prefix(super::hooks::COMMIT_MSG_PREFIX) {
         let env = crate::box_env::validate_structure(
@@ -335,6 +336,22 @@ fn validate_encrypted_commit_message(
         .map_err(|_| "malformed or invalid mlsgit:box commit message envelope")?;
         if env.context != super::hooks::COMMIT_MSG_CONTEXT {
             return Err("invalid mlsgit:box commit message context");
+        }
+        if let Some((group_id, seal_epoch, chain)) = auth_ctx {
+            if env.epoch > seal_epoch {
+                return Err("commit message box envelope epoch exceeds commit seal epoch");
+            }
+            let Some((_, ep_meta)) = chain.get(env.epoch as usize) else {
+                return Err("commit message box envelope epoch not found on refs/mlsgit/epoch");
+            };
+            let Some(sender) = ep_meta.roster.iter().find(|m| m.member_id == env.sender_id) else {
+                return Err("commit message box sender not in MLS roster at envelope epoch");
+            };
+            if !crate::box_env::verify_envelope_sig(&env, group_id, &sender.signature_key)
+                .unwrap_or(false)
+            {
+                return Err("commit message box Ed25519 signature verification failed");
+            }
         }
         return Ok(Some(env.epoch));
     }
@@ -496,7 +513,11 @@ fn verify_commit_seal_tree_and_msg(
         );
     }
     let msg_body = commit_message_body(&parsed.unsigned_payload).unwrap_or("");
-    if let Err(reason) = validate_encrypted_commit_message(msg_body, expected_group_id_b64) {
+    if let Err(reason) = validate_encrypted_commit_message(
+        msg_body,
+        expected_group_id_b64,
+        Some((group_id, seal.epoch, epoch_chain)),
+    ) {
         anyhow::bail!("commit {} failed commit-message check: {}", rev, reason);
     }
     Ok((signer_name, auth))
@@ -565,7 +586,10 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
         inspect_tree(root, &parsed.tree, TreeValidation::Full(&ctx), Some(ctx.epoch))?;
 
     let msg_body = commit_message_body(&parsed.unsigned_payload).unwrap_or("");
-    if let Err(reason) = validate_encrypted_commit_message(msg_body, &config.group_id) {
+    let sign_chain = epoch_log::latest_epoch_ref(root)
+        .and_then(|tip| epoch_log::verify_epoch_chain(root, &tip, group_id, sess.genesis()).ok());
+    let sign_auth_ctx = sign_chain.as_deref().map(|c| (group_id.as_slice(), ctx.epoch, c));
+    if let Err(reason) = validate_encrypted_commit_message(msg_body, &config.group_id, sign_auth_ctx) {
         anyhow::bail!(
             "refusing to sign commit ({}; did you pass --no-verify or override core.hooksPath?).\nDrop --no-verify so mlsgit's commit-msg hook encrypts it, or if you must skip other hooks:\n  git commit --no-verify -m \"mlsgit:box:$(printf 'your message' | mlsgit box --context mlsgit-commit-msg-v1)\"",
             reason
@@ -920,7 +944,7 @@ pub fn verify_commit_range(
                     .map(|s| s.epoch)
                     .unwrap_or(0);
                 let msg_body = commit_message_body(&parsed.unsigned_payload).unwrap_or("");
-                let msg_ep_opt = validate_encrypted_commit_message(msg_body, &st.config.group_id).map_err(|reason| {
+                let msg_ep_opt = validate_encrypted_commit_message(msg_body, &st.config.group_id, None).map_err(|reason| {
                     anyhow::anyhow!(
                         "{} blocked commit {}: {} (re-commit without --no-verify so the mlsgit commit-msg hook encrypts it)",
                         label,

@@ -1730,6 +1730,60 @@ def protocol.canonical_epoch_commit_bytes
   let out6 ← protocol.push_bytes out5 epoch_decimal
   alloc.vec.Vec.push out6 10#u8
 
+/-- [mlsgit_tcb::protocol::validate_key_never_resurrected]: loop body 0:
+    Source: 'tcb/src/protocol.rs', lines 454:4-466:5
+    Visibility: public -/
+@[rust_loop_body]
+def protocol.validate_key_never_resurrected_loop.body
+  (present_in_epoch : Slice Bool) (state : Std.U8) (i : Std.Usize) :
+  RustM (ControlFlow (Std.U8 × Std.Usize) Std.U8)
+  := do
+  let i1 ← core.slice.Slice.len present_in_epoch
+  if i < i1
+  then
+    let active ← Slice.index_usize present_in_epoch i
+    let state1 ←
+      if state = 0#u8
+      then if active
+           then ok 1#u8
+           else ok 0#u8
+      else
+        if state = 1#u8
+        then if active
+             then ok 1#u8
+             else ok 2#u8
+        else
+          if state = 2#u8
+          then if active
+               then ok 3#u8
+               else ok 2#u8
+          else ok 3#u8
+    let i2 ← i + 1#usize
+    ok (cont (state1, i2))
+  else ok (done state)
+
+/-- [mlsgit_tcb::protocol::validate_key_never_resurrected]: loop 0:
+    Source: 'tcb/src/protocol.rs', lines 454:4-466:5
+    Visibility: public -/
+@[rust_loop]
+def protocol.validate_key_never_resurrected_loop
+  (present_in_epoch : Slice Bool) (state : Std.U8) (i : Std.Usize) :
+  RustM Std.U8
+  := do
+  loop
+    (fun (state1, i1) => protocol.validate_key_never_resurrected_loop.body
+      present_in_epoch state1 i1)
+    (state, i)
+
+/-- [mlsgit_tcb::protocol::validate_key_never_resurrected]:
+    Source: 'tcb/src/protocol.rs', lines 450:0-468:1
+    Visibility: public -/
+def protocol.validate_key_never_resurrected
+  (present_in_epoch : Slice Bool) : RustM Bool := do
+  let state ←
+    protocol.validate_key_never_resurrected_loop present_in_epoch 0#u8 0#usize
+  ok (state != 3#u8)
+
 /-- [mlsgit_tcb::seal::{mlsgit_tcb::seal::LeafKind}::tag]:
     Source: 'tcb/src/seal.rs', lines 29:4-34:5 -/
 def seal.LeafKind.tag (self : seal.LeafKind) : RustM Std.U8 := do

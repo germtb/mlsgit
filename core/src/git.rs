@@ -272,8 +272,13 @@ pub fn install_git_config(root: &Path, binary: &str) -> anyhow::Result<()> {
     std::fs::write(&info_attr, attr_out)?;
 
     // Configure `remote.origin.fetch` to fast-forward fetch `refs/mlsgit/epoch` (NO `+` force-fetch!),
-    // and auto-upgrade `origin` URL to `mlsgit::<url>` whenever `git-remote-mlsgit` is on PATH
-    // so every `git pull`/`fetch`/`push` enforces verify-before-decrypt by default (Break-6 defense!).
+    ensure_origin_transport(root, binary);
+    Ok(())
+}
+
+/// Ensure `remote.origin.fetch` includes `refs/mlsgit/epoch` and upgrade `origin` to `mlsgit::<url>`
+/// when the matching `git-remote-mlsgit` binary is on `PATH` (idempotent; safe to call on `sync`).
+pub fn ensure_origin_transport(root: &Path, binary: &str) {
     if let Ok(raw_url) = git_run(root, &["remote", "get-url", "origin"]) {
         let url = raw_url.trim();
         let existing = git_run(root, &["config", "--get-all", "remote.origin.fetch"]).unwrap_or_default();
@@ -285,7 +290,6 @@ pub fn install_git_config(root: &Path, binary: &str) -> anyhow::Result<()> {
             let _ = git_run(root, &["remote", "set-url", "origin", &format!("mlsgit::{}", url)]);
         }
     }
-    Ok(())
 }
 
 /// True iff the first `git-remote-mlsgit` executable on `PATH` resolves (following symlinks!) to

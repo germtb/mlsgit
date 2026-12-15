@@ -4217,4 +4217,161 @@ theorem validate_prev_key_bundle_bytes_iff (raw : Slice Std.U8) (epoch : Std.U64
       simp only [h0div, Nat.zero_le, forall_true_left, Bool.false_eq_true, false_implies, true_and]
       exact ⟨fun h => ⟨hge40, hmod0, h.1, h.2⟩, fun h => ⟨h.2.2.1, h.2.2.2⟩⟩
 
+-- =============================================================================
+-- BIG THEOREM P: Extracted `protocol::validate_key_never_resurrected` Exact Iff Spec
+-- Closes the retired-key re-welcome backdating bypass family across all epoch chains!
+-- =============================================================================
+
+/-- Exact 4-state automaton invariant over prefix `0..n` of a key-presence timeline `bs`. -/
+def keyTimelineInv (bs : List Bool) (n : Nat) (st : Std.U8) : Prop :=
+  (st = 0#u8 ∨ st = 1#u8 ∨ st = 2#u8 ∨ st = 3#u8) ∧
+  (st = 0#u8 → ∀ a < n, bs[a]? ≠ some true) ∧
+  (st = 1#u8 → (∃ a < n, bs[a]? = some true) ∧
+               (∀ a b, a < b → b < n → bs[a]? = some true → bs[b]? ≠ some false)) ∧
+  (st = 2#u8 → (∃ a b, a < b ∧ b < n ∧ bs[a]? = some true ∧ bs[b]? = some false) ∧
+               (∀ a b c, a < b → b < c → c < n → bs[a]? = some true → bs[b]? = some false → bs[c]? ≠ some true)) ∧
+  (st = 3#u8 → ∃ a b c, a < b ∧ b < c ∧ c < n ∧
+               bs[a]? = some true ∧ bs[b]? = some false ∧ bs[c]? = some true)
+
+private theorem validate_key_never_resurrected_loop_spec (present : Slice Bool) :
+    protocol.validate_key_never_resurrected_loop present 0#u8 0#usize ⦃ st =>
+      keyTimelineInv present.val present.length st ⦄ := by
+  unfold protocol.validate_key_never_resurrected_loop
+  apply loop.spec_decr_nat
+    (measure := fun s => present.length - s.2.val)
+    (inv := fun s => s.2.val ≤ present.length ∧ keyTimelineInv present.val s.2.val s.1)
+  · intro ⟨st, idx⟩ ⟨hidx_le, hdom, h0, h1, h2, h3⟩
+    dsimp only at hidx_le hdom h0 h1 h2 h3
+    unfold protocol.validate_key_never_resurrected_loop.body
+    step as ⟨i1, hi1⟩
+    by_cases hlt : idx < i1
+    · simp only [hlt, ↓reduceIte]
+      have hidx_lt : idx.val < present.length := by scalar_tac
+      have hidx_lt_val : idx.val < present.val.length := by simpa [Slice.length] using hidx_lt
+      step as ⟨active, _, hact⟩
+      have hget : present.val[idx.val]? = some active := by
+        rw [List.getElem?_eq_getElem hidx_lt_val, hact]
+      have hstep_st :
+          (if st = 0#u8 then if active = true then ok 1#u8 else ok 0#u8
+           else if st = 1#u8 then if active = true then ok 1#u8 else ok 2#u8
+           else if st = 2#u8 then if active = true then ok 3#u8 else ok 2#u8
+           else ok 3#u8) ⦃ st1 =>
+            keyTimelineInv present.val (idx.val + 1) st1 ⦄ := by
+        rcases hdom with rfl | rfl | rfl | rfl
+        · -- state = 0
+          have hall0 := h0 rfl
+          cases active with
+          | true =>
+            simp only [↓reduceIte]; apply (WP.spec_ok _).mpr
+            refine ⟨Or.inr (Or.inl rfl), fun h => absurd h (by decide), ?_,
+              fun h => absurd h (by decide), fun h => absurd h (by decide)⟩
+            intro _
+            refine ⟨⟨idx.val, by omega, hget⟩, ?_⟩
+            intro a b hab hbn ha
+            have ha_lt : a < idx.val := by omega
+            exact absurd ha (hall0 a ha_lt)
+          | false =>
+            simp only [↓reduceIte, Bool.false_eq_true]; apply (WP.spec_ok _).mpr
+            refine ⟨Or.inl rfl, ?_, fun h => absurd h (by decide),
+              fun h => absurd h (by decide), fun h => absurd h (by decide)⟩
+            intro _ a ha
+            by_cases hae : a = idx.val
+            · subst hae; rw [hget]; decide
+            · exact hall0 a (by omega)
+        · -- state = 1
+          have ⟨⟨a0, ha0_lt, ha0_t⟩, hno_f⟩ := h1 rfl
+          have h10 : ¬ ((1#u8 : Std.U8) = 0#u8) := by decide
+          cases active with
+          | true =>
+            simp only [h10, ↓reduceIte]; apply (WP.spec_ok _).mpr
+            refine ⟨Or.inr (Or.inl rfl), fun h => absurd h (by decide), ?_,
+              fun h => absurd h (by decide), fun h => absurd h (by decide)⟩
+            intro _
+            refine ⟨⟨a0, by omega, ha0_t⟩, ?_⟩
+            intro a b hab hbn ha
+            by_cases hbe : b = idx.val
+            · subst hbe; rw [hget]; decide
+            · exact hno_f a b hab (by omega) ha
+          | false =>
+            simp only [h10, ↓reduceIte, Bool.false_eq_true]; apply (WP.spec_ok _).mpr
+            refine ⟨Or.inr (Or.inr (Or.inl rfl)), fun h => absurd h (by decide),
+              fun h => absurd h (by decide), ?_, fun h => absurd h (by decide)⟩
+            intro _
+            refine ⟨⟨a0, idx.val, ha0_lt, by omega, ha0_t, hget⟩, ?_⟩
+            intro a b c hab hbc hcn ha hb
+            by_cases hce : c = idx.val
+            · subst hce; rw [hget]; decide
+            · exact absurd hb (hno_f a b hab (by omega) ha)
+        · -- state = 2
+          have ⟨⟨a0, b0, hab0, hb0_lt, ha0_t, hb0_f⟩, hno_r⟩ := h2 rfl
+          have h20 : ¬ ((2#u8 : Std.U8) = 0#u8) := by decide
+          have h21 : ¬ ((2#u8 : Std.U8) = 1#u8) := by decide
+          cases active with
+          | true =>
+            simp only [h20, h21, ↓reduceIte]; apply (WP.spec_ok _).mpr
+            refine ⟨Or.inr (Or.inr (Or.inr rfl)), fun h => absurd h (by decide),
+              fun h => absurd h (by decide), fun h => absurd h (by decide), ?_⟩
+            intro _
+            exact ⟨a0, b0, idx.val, hab0, hb0_lt, by omega, ha0_t, hb0_f, hget⟩
+          | false =>
+            simp only [h20, h21, ↓reduceIte, Bool.false_eq_true]; apply (WP.spec_ok _).mpr
+            refine ⟨Or.inr (Or.inr (Or.inl rfl)), fun h => absurd h (by decide),
+              fun h => absurd h (by decide), ?_, fun h => absurd h (by decide)⟩
+            intro _
+            refine ⟨⟨a0, b0, hab0, by omega, ha0_t, hb0_f⟩, ?_⟩
+            intro a b c hab hbc hcn ha hb
+            by_cases hce : c = idx.val
+            · subst hce; rw [hget]; decide
+            · exact hno_r a b c hab hbc (by omega) ha hb
+        · -- state = 3
+          have ⟨a0, b0, c0, hab0, hbc0, hc0_lt, ha0_t, hb0_f, hc0_t⟩ := h3 rfl
+          have h30 : ¬ ((3#u8 : Std.U8) = 0#u8) := by decide
+          have h31 : ¬ ((3#u8 : Std.U8) = 1#u8) := by decide
+          have h32 : ¬ ((3#u8 : Std.U8) = 2#u8) := by decide
+          simp only [h30, h31, h32, ↓reduceIte]; apply (WP.spec_ok _).mpr
+          refine ⟨Or.inr (Or.inr (Or.inr rfl)), fun h => absurd h (by decide),
+            fun h => absurd h (by decide), fun h => absurd h (by decide), ?_⟩
+          intro _
+          exact ⟨a0, b0, c0, hab0, hbc0, by omega, ha0_t, hb0_f, hc0_t⟩
+      step with hstep_st as ⟨st1, hst1⟩
+      have hi2_ok : idx.val + 1 ≤ Std.Usize.max := by scalar_tac
+      step as ⟨i2, hi2⟩
+      exact ⟨by omega, hi2 ▸ hst1, by omega⟩
+    · simp only [hlt, ↓reduceIte]
+      apply (WP.spec_ok _).mpr
+      have heq : idx.val = present.length := by scalar_tac
+      exact heq ▸ ⟨hdom, h0, h1, h2, h3⟩
+  · dsimp only
+    have h0z : (0#usize).val = 0 := rfl
+    refine ⟨Nat.zero_le _, Or.inl rfl, fun _ _ h => by omega, fun h => absurd h (by decide),
+      fun h => absurd h (by decide), fun h => absurd h (by decide)⟩
+
+/-- BIG THEOREM P (Anti-Resurrection Exact Iff Spec on ACTUAL extracted `protocol::validate_key_never_resurrected`):
+    `validate_key_never_resurrected(present)` never panics and returns `true` IF AND ONLY IF
+    no retired key ever reappears: `∀ a b c, a < b → b < c → c < present.length →
+    present[a] = true → present[b] = false → present[c] = false`! -/
+theorem validate_key_never_resurrected_iff (present : Slice Bool) :
+    protocol.validate_key_never_resurrected present ⦃ res =>
+      res = true ↔
+        ∀ a b c, a < b → b < c → c < present.length →
+          present.val[a]? = some true → present.val[b]? = some false → present.val[c]? ≠ some true ⦄ := by
+  unfold protocol.validate_key_never_resurrected
+  step with (validate_key_never_resurrected_loop_spec present) as ⟨st, hinv⟩
+  rcases hinv with ⟨hdom, h0, h1, h2, h3⟩
+  rcases hdom with rfl | rfl | rfl | rfl
+  · simp only [bne_iff_ne, ne_eq, show (0#u8 : Std.U8) ≠ 3#u8 by decide, not_false_eq_true,
+      true_iff]
+    intro a b c hab hbc hc ha _
+    exact absurd ha (h0 rfl a (by omega))
+  · simp only [bne_iff_ne, ne_eq, show (1#u8 : Std.U8) ≠ 3#u8 by decide, not_false_eq_true,
+      true_iff]
+    intro a b c hab hbc hc ha hb
+    exact absurd hb ((h1 rfl).2 a b hab (by omega) ha)
+  · simp only [bne_iff_ne, ne_eq, show (2#u8 : Std.U8) ≠ 3#u8 by decide, not_false_eq_true,
+      true_iff]
+    exact (h2 rfl).2
+  · simp only [bne_self_eq_false, Bool.false_eq_true, false_iff, not_forall]
+    have ⟨a, b, c, hab, hbc, hc, ha, hb, hc_t⟩ := h3 rfl
+    exact ⟨a, b, c, hab, hbc, hc, ha, hb, fun hn => hn hc_t⟩
+
 end MlsgitTcb.Verification

@@ -1812,6 +1812,45 @@ fn hostile_host_malleability_all_six_wire_formats_rejected() {
     mlsgit(&alice, &["sync"]);
     assert!(!group_dir.join("mls.sqlite.bak").exists(), "orphaned .bak from deleted worktree must recover cleanly");
 
+    // (4d) Lost-ACK after `mlsgit update` (`CommitAndClear` with stale `identity.toml` pubkey) MUST
+    //      reconcile `identity.toml` from `mls.sqlite`'s live `own_leaf()` so `git commit` works immediately!
+    let old_id_toml = std::fs::read_to_string(group_dir.join("identity.toml")).unwrap();
+    mlsgit(&alice, &["update"]);
+    // Simulate lost-ACK state: `mls.sqlite` & remote are at epoch 2, `.bak` still exists, and
+    // `identity.toml` still holds the deleted epoch-1 Ed25519 public key!
+    std::fs::copy(group_dir.join("mls.sqlite"), group_dir.join("mls.sqlite.bak")).unwrap();
+    std::fs::write(group_dir.join("identity.toml"), &old_id_toml).unwrap();
+    mlsgit(&alice, &["sync"]);
+    std::fs::write(alice.join("post_lost_ack.txt"), "signed with reconciled key\n").unwrap();
+    git(&alice, &["add", "post_lost_ack.txt"]);
+    git(&alice, &["commit", "-m", "post lost-ack commit"]);
+    mlsgit(&alice, &["verify", "HEAD"]);
+
+    // (4e) Forged commit-message `BoxEnvelope` Ed25519 signature (valid structure, bogus sig!) MUST
+    //      be rejected by BOTH `mlsgit verify` AND stateless `mlsgit audit`!
+    let head_raw = String::from_utf8(mlsgit_core::git::cat_file_commit(&alice, "HEAD").unwrap()).unwrap();
+    let (h_part, b_part) = head_raw.split_once("\n\n").unwrap();
+    let mut env_json: serde_json::Value =
+        serde_json::from_str(b_part.trim().strip_prefix("mlsgit:box:").unwrap()).unwrap();
+    env_json["sig"] = serde_json::Value::String(
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==".into(),
+    );
+    let bad_msg_commit = format!("{h_part}\n\nmlsgit:box:{}\n", serde_json::to_string(&env_json).unwrap());
+    let bad_msg_oid = git_stdin(&alice, &["hash-object", "-t", "commit", "-w", "--stdin"], bad_msg_commit.as_bytes());
+    assert!(mlsgit_try(&alice, &["verify", &bad_msg_oid]).is_err());
+    assert!(mlsgit_try(&alice, &["audit", "--expect-group-id", &cfg.group_id, "--expect-genesis", &cfg.genesis_oid, &bad_msg_oid]).is_err());
+
+    // (4f) `mlsgit init` on a repo containing a tracked symlink MUST fail cleanly up front!
+    let sym_repo = tmp.path().join("sym_repo");
+    std::fs::create_dir_all(&sym_repo).unwrap();
+    git(&sym_repo, &["init", "-b", "main"]);
+    git(&sym_repo, &["config", "user.name", "Sym"]);
+    git(&sym_repo, &["config", "user.email", "sym@test"]);
+    let target_blob = git_stdin(&sym_repo, &["hash-object", "-w", "--stdin"], b"target.txt");
+    git(&sym_repo, &["update-index", "--add", "--cacheinfo", &format!("120000,{target_blob},link.txt")]);
+    let sym_err = mlsgit_try(&sym_repo, &["init", "--name", "sym"]).unwrap_err();
+    assert!(sym_err.contains("symlink"), "expected clean symlink rejection on init, got: {sym_err}");
+
     // (5) `BoxEnvelope` JSON malleability (pretty-printed / trailing space with identical valid sig) MUST fail!
     let boxed_out = Command::new(MLSGIT_BIN)
         .args(["box", "--context", "test-canon"])

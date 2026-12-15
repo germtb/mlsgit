@@ -38,8 +38,10 @@ For encrypted Pull Request reviews, inline diffs, Touch ID / biometric RAM key c
 ## Usage
 
 ```bash
-# Initialize an encrypted repo
+# Initialize an encrypted repo (add `origin` first so `mlsgit::<url>` and epoch auto-fetch wire up automatically;
+# if you add `origin` later, run `mlsgit sync` once to configure it)
 git init myproject && cd myproject
+git remote add origin https://github.com/you/myproject.git
 mlsgit init --name alice
 git add . && git commit -m "init mlsgit"
 
@@ -47,7 +49,7 @@ git add . && git commit -m "init mlsgit"
 echo "secret" > notes.txt
 git add notes.txt && git commit -m "add notes"
 mlsgit log --oneline
-git push
+git push -u origin main
 ```
 
 Adding a collaborator (or a second device):
@@ -103,5 +105,5 @@ echo "LGTM" | mlsgit box --context pr-comment-v1 | mlsgit unbox --context pr-com
 ```bash
 make test     # 48 Rust unit, proptest, 5 Stateright BFS models (Models 4 & 5 run real policy.rs + tcb::protocol; Models 1-3 are abstract state machines), real-binary chaos fuzzer, E2E & adversarial tests
 make tamarin  # 10/10 untrusted-host 3-epoch symbolic control-plane & Break-3 theorems (formal/mlsgit.spthy, zero warnings)
-make lean     # hax -> Lean 4 extraction + zero-sorry proofs on 27 extracted pure Rust functions in mlsgit-tcb (does not cover core/ Git I/O glue)
+make lean     # hax -> Lean 4 extraction + zero-sorry proofs on 28 extracted pure Rust functions in mlsgit-tcb (does not cover core/ Git I/O glue)
 ```

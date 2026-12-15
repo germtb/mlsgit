@@ -30,6 +30,9 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
     let has_remote = super::has_origin(root);
     let genesis = sess.genesis();
     if has_remote {
+        if let Ok(bin) = git::resolve_binary() {
+            git::ensure_origin_transport(root, &bin);
+        }
         // Fetch `refs/mlsgit/epoch` and reconcile any unresolved `.bak` BEFORE full branch fetch
         // so an interrupted offline epoch push can NEVER livelock `mlsgit sync`!
         let epoch_fetched = epoch_log::fetch_epoch_ref(root);

@@ -367,6 +367,34 @@ pub fn verify_epoch_chain(
         };
         anyhow::bail!("{}", msg);
     }
+    // Anti-resurrection invariant (Lean-verified `validate_key_never_resurrected`): once any
+    // `(member_id, signature_key)` pair disappears (removed or rotated), it MUST NEVER reappear
+    // in a later epoch (blocks re-welcome backdating bypass of retired-key checkpoints!).
+    let mut unique_pairs: Vec<(&str, &[u8])> = Vec::new();
+    for (_, meta) in &chain {
+        for m in &meta.roster {
+            let pair = (m.member_id.as_str(), m.signature_key.as_slice());
+            if !unique_pairs.contains(&pair) {
+                unique_pairs.push(pair);
+            }
+        }
+    }
+    for (mid, skey) in unique_pairs {
+        let timeline: Vec<bool> = chain
+            .iter()
+            .map(|(_, meta)| {
+                meta.roster
+                    .iter()
+                    .any(|m| m.member_id == mid && m.signature_key.as_slice() == skey)
+            })
+            .collect();
+        if !crate::protocol::validate_key_never_resurrected(&timeline) {
+            anyhow::bail!(
+                "retired signing key for member '{}' was resurrected on refs/mlsgit/epoch",
+                mid
+            );
+        }
+    }
     Ok(chain)
 }
 

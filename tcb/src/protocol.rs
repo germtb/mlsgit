@@ -442,3 +442,27 @@ pub fn canonical_epoch_commit_bytes(
     out.push(b'\n');
     out
 }
+
+/// Pure, Lean-verified anti-resurrection invariant for `(member_id, signature_key)` pairs across
+/// `refs/mlsgit/epoch` (`0..=E`). Once a `(member_id, signature_key)` has been active (`true`)
+/// and later retired/removed (`false`), it MUST NEVER reappear (`true`) in any later epoch —
+/// preventing re-welcome attacks from turning `live_key_matches_seal_epoch` back on for backdating!
+pub fn validate_key_never_resurrected(present_in_epoch: &[bool]) -> bool {
+    // 0 = never seen, 1 = active, 2 = retired, 3 = resurrected (invalid)
+    let mut state: u8 = 0;
+    let mut i: usize = 0;
+    while i < present_in_epoch.len() {
+        let active = present_in_epoch[i];
+        state = if state == 0 {
+            if active { 1 } else { 0 }
+        } else if state == 1 {
+            if active { 1 } else { 2 }
+        } else if state == 2 {
+            if active { 3 } else { 2 }
+        } else {
+            3
+        };
+        i += 1;
+    }
+    state != 3
+}

@@ -670,9 +670,11 @@ enum RecoveryAction {
     /// Multi-epoch `sync_locked` fails mid-step AND hits `ENOSPC` restoring `mls.sqlite.sync.bak`:
     /// MUST keep `mls.sqlite.sync.bak` intact on disk so next `OnlineSync` restores cleanly!
     SyncFailEnospcOnSyncBakRestore,
-    /// `join_phase2` is `SIGKILL`ed or hits `ENOSPC` restoring `mls.sqlite.join.bak`:
-    /// `recover_crashed_epoch_backup` MUST restore & clear `join.bak` cleanly!
+    /// `join_phase2` is `SIGKILL`ed after flushing `mls.sqlite` and BEFORE writing `identity.toml`,
+    /// leaving `mls.sqlite.join.bak` on disk — a retry MUST NOT overwrite `join.bak`!
     JoinSigkillOrEnospcLeavingJoinBak,
+    /// Retry of `join_phase2` while `mls.sqlite.join.bak` already exists (`if !db_bak.exists()` guard).
+    JoinRetryPreservesExistingJoinBak,
     /// The worktree recorded in `epoch.owner.bak` is deleted (`rm -rf`), leaving an orphaned `.bak`:
     /// a second surviving clone MUST recover cleanly online without deadlock or losing accepted commits!
     OwnerWorktreeDeleted,
@@ -839,6 +841,9 @@ impl Model for CrashPartitionRecoveryModel {
         if s.backup.is_some() && !s.backup_owner_deleted {
             actions.push(RecoveryAction::OwnerWorktreeDeleted);
         }
+        if s.join_backup.is_some() {
+            actions.push(RecoveryAction::JoinRetryPreservesExistingJoinBak);
+        }
         if s.backup.is_some()
             && !s.backup_owner_deleted
             && s.local_ref == RefNode::OursE1
@@ -925,6 +930,9 @@ impl Model for CrashPartitionRecoveryModel {
             }
             RecoveryAction::JoinSigkillOrEnospcLeavingJoinBak => {
                 n.join_backup = Some(s.local_db);
+            }
+            RecoveryAction::JoinRetryPreservesExistingJoinBak => {
+                // `if !db_bak.exists()` in `join_phase2` preserves the original pre-join backup!
             }
             RecoveryAction::OwnerWorktreeDeleted => {
                 n.backup_owner_deleted = true;
@@ -1126,9 +1134,9 @@ impl MainCommit {
 
     fn author_and_epoch(self) -> (&'static str, u8, u64) {
         match self {
-            MainCommit::M0 => ("alice", 1, 0),
+            MainCommit::M0 | MainCommit::M2 => ("alice", 1, 0),
             MainCommit::M1 | MainCommit::BRej | MainCommit::CEvil => ("bob", 2, 0),
-            MainCommit::M2 | MainCommit::ActiveFeat => ("alice", 1, 1),
+            MainCommit::ActiveFeat => ("alice", 1, 1),
         }
     }
 }
@@ -1319,11 +1327,14 @@ impl Model for CrossRefCheckpointRaceModel {
                 actions.push(CrossRefAction::HostPushesForgedCEvil);
             }
         }
+        if s.epoch == 0 && s.origin_main == MainCommit::M1 {
+            // Mirrors production `sign_commit`: Alice can sign `M2` atop `M1` while Bob's key is still
+            // live (at E0) — BEFORE Bob is removed! Once E1 checkpoints M0 without M1, `sign_commit`
+            // strictly refuses uncheckpointed retired parents on `main` (see docs/design.md §2 limits).
+            actions.push(CrossRefAction::AliceEndorsesM2OnM1);
+        }
         if s.epoch == 0 {
             actions.push(CrossRefAction::AliceRemovesBobE1);
-        }
-        if s.epoch == 1 && s.origin_main == MainCommit::M1 {
-            actions.push(CrossRefAction::AliceEndorsesM2OnM1);
         }
         if s.epoch == 1 && s.origin_main == MainCommit::M2 {
             actions.push(CrossRefAction::HostSwapsOriginMainToActiveFeat);

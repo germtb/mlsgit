@@ -52,6 +52,28 @@ pub fn recover_crashed_epoch_backup_online(
     }
 }
 
+/// Reconcile `identity.toml`'s `public_key` directly from `mls.sqlite`'s live `own_leaf()` so
+/// lost-ACK / crashed `mlsgit update` recovery NEVER leaves `identity.toml` pointing to a deleted key!
+fn reconcile_identity_pubkey_from_db(
+    paths: &MlsGitPaths,
+    storage_key: &StorageKey,
+    group_id: &[u8],
+) {
+    if let Ok(p) = SqliteProvider::open(&paths.mls_sqlite(), storage_key) {
+        if let Ok(g) = mls::load_group(&p, group_id) {
+            if let Some(leaf) = g.own_leaf() {
+                if let Ok(mut id) = LocalIdentity::read(&paths.identity_toml()) {
+                    let live_b64 = B64.encode(leaf.signature_key().as_slice());
+                    if id.public_key != live_b64 {
+                        id.public_key = live_b64;
+                        let _ = id.write(&paths.identity_toml());
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Atomically copy `src` to `dst` with `0600` permissions via temp-file + `sync_all` + `rename`
 /// so a mid-copy crash can NEVER leave a partial `.bak` or corrupt `mls.sqlite` on disk.
 pub fn atomic_copy_0600(src: &Path, dst: &Path) -> anyhow::Result<()> {
@@ -116,16 +138,7 @@ fn recover_crashed_epoch_backup_inner(
                 })
                 .unwrap_or(false);
             if accepted_on_remote {
-                if let Ok(p) = SqliteProvider::open(&paths.mls_sqlite(), storage_key) {
-                    if let Ok(g) = mls::load_group(&p, group_id) {
-                        if let Some(leaf) = g.own_leaf() {
-                            if let Ok(mut id) = LocalIdentity::read(&paths.identity_toml()) {
-                                id.public_key = B64.encode(leaf.signature_key().as_slice());
-                                let _ = id.write(&paths.identity_toml());
-                            }
-                        }
-                    }
-                }
+                reconcile_identity_pubkey_from_db(paths, storage_key, group_id);
             } else {
                 if atomic_copy_0600(&bak, &paths.mls_sqlite()).is_err() {
                     return;
@@ -237,7 +250,11 @@ fn recover_crashed_epoch_backup_inner(
         crate::policy::RecoveryDecision::KeepIndeterminate => {
             return;
         }
-        crate::policy::RecoveryDecision::CommitAndClear => {}
+        crate::policy::RecoveryDecision::CommitAndClear => {
+            // Lost-ACK after `mlsgit update`: server accepted the rotated leaf key, so reconcile
+            // `identity.toml` from `mls.sqlite`'s live `own_leaf()` before clearing `.bak`!
+            reconcile_identity_pubkey_from_db(paths, storage_key, group_id);
+        }
     }
     if let Ok(meta) = std::fs::metadata(&bak) {
         let _ = std::fs::write(&bak, vec![0u8; meta.len() as usize]);

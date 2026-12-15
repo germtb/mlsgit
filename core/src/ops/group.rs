@@ -126,6 +126,20 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
     git::install_hooks(root, &binary)?;
 
     let all_tracked = git::ls_index_all(root)?;
+    // Reject symlinks (`120000`) and submodules (`160000`) UP FRONT before mutating the index!
+    for f in &all_tracked {
+        if git::is_content_file(f) {
+            let mode = git::index_file_mode(root, f)?;
+            if mode != "100644" && mode != "100755" {
+                anyhow::bail!(
+                    "mlsgit init does not support tracked {} '{}' (mode {}); remove or untrack it first",
+                    if mode == "120000" { "symlink" } else { "submodule/special entry" },
+                    f,
+                    mode
+                );
+            }
+        }
+    }
     let mut migrated = 0usize;
     let mut plaintext_meta = Vec::new();
     for f in &all_tracked {
@@ -295,7 +309,11 @@ fn join_phase2(
     let storage_key = keychain::resolve_storage_key(&identity)?;
 
     let db_bak = paths.state_dir().join("mls.sqlite.join.bak");
-    epoch_log::atomic_copy_0600(&paths.mls_sqlite(), &db_bak)?;
+    // Preserve an existing `mls.sqlite.join.bak` if a prior `join_phase2` was SIGKILLed after
+    // flushing `mls.sqlite` and before writing `identity.toml` (never overwrite with consumed KP DB!).
+    if !db_bak.exists() {
+        epoch_log::atomic_copy_0600(&paths.mls_sqlite(), &db_bak)?;
+    }
     let restore_join_bak = || {
         if epoch_log::atomic_copy_0600(&db_bak, &paths.mls_sqlite()).is_ok() {
             let _ = std::fs::remove_file(&db_bak);
@@ -340,10 +358,9 @@ fn join_phase2(
         anyhow::bail!("Welcome group_id does not match .mlsgit/config.toml");
     }
 
-    // Break 1 + Pass-8 Bug #3 defense (Lean-verified `verify_join_decision`): check bounds & unwrap
-    // with guaranteed `db_bak` restoration on ANY error so a malformed Welcome NEVER bricks KeyPackage!
+    // Step 1: Verify Welcome sender & genesis anti-hijack BEFORE advancing OpenMLS.
     let group_epoch_at_welcome = group.epoch().as_u64();
-    let welcome_check_res = (|| -> anyhow::Result<crate::archive::EpochKeyArchive> {
+    let welcome_auth_res = (|| -> anyhow::Result<(bool, [u8; 32], [u8; 32])> {
         let tip = epoch_log::latest_epoch_ref(root)
             .ok_or_else(|| anyhow::anyhow!("missing refs/mlsgit/epoch"))?;
         let chain = epoch_log::verify_epoch_chain(root, &tip, &config_gid, genesis)?;
@@ -366,19 +383,66 @@ fn join_phase2(
                 .try_into()
                 .unwrap_or([0u8; 32]);
         if group_epoch_at_welcome != welcomed_epoch {
-            anyhow::bail!("Welcome epoch {} does not match refs/mlsgit/epoch commit epoch {}", group_epoch_at_welcome, welcomed_epoch);
+            anyhow::bail!(
+                "Welcome epoch {} does not match refs/mlsgit/epoch commit epoch {}",
+                group_epoch_at_welcome,
+                welcomed_epoch
+            );
         }
+        if !welcome_sender_signed_meta {
+            anyhow::bail!("Join rejected: refs/mlsgit/epoch commit was NOT signed by the authenticated Welcome sender (possible server hijack!)");
+        }
+        if config.genesis_oid.is_empty()
+            || !crate::protocol::bytes_eq_32(&chain_genesis_hash, &config_genesis_hash)
+        {
+            anyhow::bail!("Join rejected: refs/mlsgit/epoch genesis does not match .mlsgit/config.toml genesis_oid");
+        }
+        Ok((welcome_sender_signed_meta, chain_genesis_hash, config_genesis_hash))
+    })();
+    let (welcome_sender_signed_meta, chain_genesis_hash, config_genesis_hash) = match welcome_auth_res {
+        Ok(v) => v,
+        Err(err) => {
+            drop(group);
+            drop(provider);
+            restore_join_bak();
+            return Err(err);
+        }
+    };
+    // Step 2: Advance along any subsequent epochs AFTER `welcomed_epoch` BEFORE checking full
+    // ladder coverage — so a self-healing repair commit pushed at `welcomed_epoch + 1` heals a
+    // poisoned historical `prev_key.enc` for this joiner too!
+    let (full_archive, tip_epoch) = match epoch_log::sync_and_resolve_archive(
+        root,
+        paths,
+        &storage_key,
+        &provider,
+        &mut group,
+        &config_gid,
+        genesis,
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            drop(group);
+            drop(provider);
+            restore_join_bak();
+            return Err(err);
+        }
+    };
+    let ladder_check_res = (|| -> anyhow::Result<()> {
+        let tip = epoch_log::latest_epoch_ref(root)
+            .ok_or_else(|| anyhow::anyhow!("missing refs/mlsgit/epoch"))?;
+        let chain = epoch_log::verify_epoch_chain(root, &tip, &config_gid, genesis)?;
         let live_secret = mls::export_epoch_secret(&provider, &group)?;
-        let (welcome_archive, accepted_rungs) = epoch_log::unwrap_key_ladder_counted(
+        let (_resolved, accepted_rungs) = epoch_log::unwrap_key_ladder_counted(
             root,
             &chain,
-            group_epoch_at_welcome,
+            tip_epoch,
             live_secret,
             &config_gid,
         )?;
         if let Err(code) = crate::protocol::verify_join_decision(
-            welcomed_epoch,
-            group_epoch_at_welcome,
+            tip_epoch,
+            group.epoch().as_u64(),
             welcome_sender_signed_meta,
             !config.genesis_oid.is_empty(),
             &chain_genesis_hash,
@@ -393,39 +457,15 @@ fn join_phase2(
             };
             anyhow::bail!("Join rejected: {}", reason);
         }
-        Ok(welcome_archive)
+        Ok(())
     })();
-    let welcome_archive = match welcome_check_res {
-        Ok(a) => a,
-        Err(err) => {
-            drop(group);
-            drop(provider);
-            restore_join_bak();
-            return Err(err);
-        }
-    };
-    // Advance along any subsequent epochs after `welcomed_epoch` BEFORE deleting `db_bak`
-    // (so any mid-join failure restores the unconsumed KeyPackage cleanly — Bug #6b!).
-    let (full_archive, _) = match epoch_log::sync_and_resolve_archive(
-        root,
-        paths,
-        &storage_key,
-        &provider,
-        &mut group,
-        &config_gid,
-        genesis,
-    ) {
-        Ok(v) => v,
-        Err(err) => {
-            drop(group);
-            drop(provider);
-            if epoch_log::atomic_copy_0600(&db_bak, &paths.mls_sqlite()).is_ok() {
-                let _ = std::fs::remove_file(&db_bak);
-            }
-            return Err(err);
-        }
-    };
-    let _ = (&welcome_archive, &full_archive);
+    if let Err(err) = ladder_check_res {
+        drop(group);
+        drop(provider);
+        restore_join_bak();
+        return Err(err);
+    }
+    let _ = &full_archive;
 
     let epoch = group.epoch().as_u64();
     let member_count = mls::roster(&group)?.len();
@@ -542,8 +582,33 @@ pub fn welcome(root: &Path, member_id: &str, expect_fp: Option<&str>) -> anyhow:
 
     let mid = member_id.to_string();
     let (new_epoch, _secret, own_pk, ()) =
-        super::advance_epoch(root, |provider, group, keys, paths, _| {
+        super::advance_epoch(root, |provider, group, keys, paths, gid| {
             let (kp, _) = mls::parse_key_package(provider, &kp_bytes)?;
+            // Reject welcoming any previously retired `(member_id, signature_key)` pair (matches
+            // Lean-verified `validate_key_never_resurrected` in `verify_epoch_chain`!).
+            let kp_sig_key = kp.leaf_node().signature_key().as_slice();
+            if let Some(tip) = epoch_log::latest_epoch_ref(root) {
+                let gen = RepoConfig::read(&paths.config_toml())
+                    .ok()
+                    .and_then(|c| (!c.genesis_oid.is_empty()).then_some(c.genesis_oid));
+                if let Ok(chain) = epoch_log::verify_epoch_chain(root, &tip, gid, gen.as_deref()) {
+                    let mut timeline: Vec<bool> = chain
+                        .iter()
+                        .map(|(_, m)| {
+                            m.roster.iter().any(|r| {
+                                r.member_id == mid && r.signature_key.as_slice() == kp_sig_key
+                            })
+                        })
+                        .collect();
+                    timeline.push(true);
+                    if !crate::protocol::validate_key_never_resurrected(&timeline) {
+                        anyhow::bail!(
+                            "KeyPackage rejected: (member_id, signature_key) for '{}' was previously retired and cannot be resurrected",
+                            mid
+                        );
+                    }
+                }
+            }
             let (commit_mls, welcome_mls, new_epoch) = mls::add_member(provider, group, keys, kp)?;
             let local_kp = paths.pending_kp(&mid);
             if local_kp.exists() {
