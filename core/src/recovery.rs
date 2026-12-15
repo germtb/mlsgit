@@ -67,8 +67,7 @@ fn recover_crashed_epoch_backup_inner(
     remote_freshly_fetched: bool,
 ) {
     let sync_bak = paths.state_dir().join("mls.sqlite.sync.bak");
-    if sync_bak.exists() {
-        let _ = atomic_copy_0600(&sync_bak, &paths.mls_sqlite());
+    if sync_bak.exists() && atomic_copy_0600(&sync_bak, &paths.mls_sqlite()).is_ok() {
         let _ = std::fs::remove_file(&sync_bak);
     }
 
@@ -313,28 +312,36 @@ pub fn with_sync_backup<T>(
 }
 
 /// Stash a post-commit DB snapshot (`mls.sqlite.pending.<epoch>.<oid>`) when a push fails while
+fn pending_snapshot_key(root: &Path, commit_oid: &str) -> String {
+    use sha2::{Digest, Sha256};
+    crate::git::show_rev_blob(root, commit_oid, "commit.mls")
+        .map(|b| crate::aead::hex_encode(&Sha256::digest(&b)))
+        .unwrap_or_else(|_| commit_oid.to_string())
+}
+
 /// remote still shows our parent epoch — defeats hostile-server `OwnPrivateMessage` bricking if
-/// the server secretly retained our packfile and publishes `<oid>` later!
+/// the server secretly retained our packfile and publishes it later!
 pub fn save_pending_own_commit_db(
     paths: &MlsGitPaths,
     epoch: u64,
     commit_oid: &str,
     new_public_key: Option<&[u8]>,
 ) -> anyhow::Result<()> {
+    let key = pending_snapshot_key(&paths.root, commit_oid);
     let pending_db = paths
         .state_dir()
-        .join(format!("mls.sqlite.pending.{}.{}", epoch, commit_oid));
+        .join(format!("mls.sqlite.pending.{}.{}", epoch, key));
     atomic_copy_0600(&paths.mls_sqlite(), &pending_db)?;
     if let Some(pk) = new_public_key {
         let pending_pk = paths
             .state_dir()
-            .join(format!("pubkey.pending.{}.{}", epoch, commit_oid));
+            .join(format!("pubkey.pending.{}.{}", epoch, key));
         crate::paths::write_file_0600(&pending_pk, B64.encode(pk).as_bytes())?;
     }
     Ok(())
 }
 
-/// If the verified `refs/mlsgit/epoch` chain contains a stashed `mls.sqlite.pending.<epoch>.<oid>`
+/// If the verified `refs/mlsgit/epoch` chain contains a stashed `mls.sqlite.pending.<epoch>.<key>`
 /// for our next epoch (`cur + 1`), restore that exact post-commit DB snapshot so our own delayed
 /// commit never triggers OpenMLS `OwnPrivateMessage` bricking.
 pub fn try_restore_pending_own_commit_db(
@@ -354,13 +361,14 @@ pub fn try_restore_pending_own_commit_db(
     let next_ep = cur_epoch + 1;
     let next_oid = chain.get(next_ep as usize).map(|(oid, _)| oid.as_str());
     if let Some(oid) = next_oid {
+        let key = pending_snapshot_key(&paths.root, oid);
         let pending_db = paths
             .state_dir()
-            .join(format!("mls.sqlite.pending.{}.{}", next_ep, oid));
+            .join(format!("mls.sqlite.pending.{}.{}", next_ep, key));
         if pending_db.exists() && atomic_copy_0600(&pending_db, &paths.mls_sqlite()).is_ok() {
             let pending_pk = paths
                 .state_dir()
-                .join(format!("pubkey.pending.{}.{}", next_ep, oid));
+                .join(format!("pubkey.pending.{}.{}", next_ep, key));
             // Prefer the actual live Ed25519 key from the restored `mls.sqlite` (`own_leaf()`),
             // falling back to `pubkey.pending`, so `identity.toml` NEVER points to a deleted key!
             let restored_pk_b64 = SqliteProvider::open(&paths.mls_sqlite(), storage_key)
@@ -453,8 +461,9 @@ pub fn sync_locked(
             } else {
                 drop(group);
                 drop(provider);
-                let _ = atomic_copy_0600(&sync_bak, &paths.mls_sqlite());
-                let _ = std::fs::remove_file(&sync_bak);
+                if atomic_copy_0600(&sync_bak, &paths.mls_sqlite()).is_ok() {
+                    let _ = std::fs::remove_file(&sync_bak);
+                }
             }
             let _ = lock_file.unlock();
             Err(err)

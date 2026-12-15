@@ -605,7 +605,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
         let sec1 = mlsgit_core::mls::export_epoch_secret(&mal_p, &rogue).unwrap();
         let sc1 = mlsgit_core::archive::compute_secret_commitment(&sec1, &gid, 1);
         let pk1 = mlsgit_core::archive::wrap_prev_epoch_secret(&gid, 1, &auth0, &sec1, &sec0).unwrap();
-        let r1: Vec<_> = mlsgit_core::mls::roster(&rogue)
+        let mut r1: Vec<_> = mlsgit_core::mls::roster(&rogue)
             .unwrap()
             .into_iter()
             .map(|m| mlsgit_core::archive::ArchivedMember {
@@ -614,6 +614,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
                 signature_key: m.signature_key,
             })
             .collect();
+        r1.sort_by(|a, b| a.member_id.cmp(&b.member_id));
         let mut m1 = mlsgit_core::archive::EpochMeta {
             v: 1,
             group_id: cfg.group_id.clone(),
@@ -638,7 +639,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
         let sec2 = mlsgit_core::mls::export_epoch_secret(&mal_p, &rogue).unwrap();
         let sc2 = mlsgit_core::archive::compute_secret_commitment(&sec2, &gid, 2);
         let pk2 = mlsgit_core::archive::wrap_prev_epoch_secret(&gid, 2, &auth1, &sec2, &sec1).unwrap();
-        let r2: Vec<_> = mlsgit_core::mls::roster(&rogue)
+        let mut r2: Vec<_> = mlsgit_core::mls::roster(&rogue)
             .unwrap()
             .into_iter()
             .map(|m| mlsgit_core::archive::ArchivedMember {
@@ -647,6 +648,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
                 signature_key: m.signature_key,
             })
             .collect();
+        r2.sort_by(|a, b| a.member_id.cmp(&b.member_id));
         let mut m2 = mlsgit_core::archive::EpochMeta {
             v: 1,
             group_id: cfg.group_id.clone(),
@@ -849,7 +851,15 @@ fn attack_poisoned_prev_key_preserves_live_and_existing_member_history() {
     git(&bob, &["commit", "-m", "ep1"]);
     git(&bob, &["push", "origin", "main"]);
 
-    // Rogue insider Bob publishes a valid OpenMLS self_update at epoch 2 with POISONED garbage `prev_key.enc`!
+    // Bob performs an honest epoch-2 PCS update and commits `ep2.txt` (Alice stays at epoch 1!).
+    mlsgit(&bob, &["update"]);
+    std::fs::write(bob.join("ep2.txt"), "epoch 2 intermediate history\n").unwrap();
+    git(&bob, &["add", "ep2.txt"]);
+    git(&bob, &["commit", "-m", "ep2"]);
+    git(&bob, &["push", "origin", "main"]);
+
+    // Rogue insider Bob now publishes a valid OpenMLS self_update at epoch 3 with POISONED garbage `prev_key.enc`!
+    // Alice will catch up across 2 epochs (1 -> 2 -> 3) in a single sync; per-step journal persistence MUST save epoch 2!
     let cfg = mlsgit_core::config::RepoConfig::read(&bob.join(".mlsgit/config.toml")).unwrap();
     let gid = cfg.group_id_bytes().unwrap();
     let bob_state = user_home(&bob).join("groups").join(mlsgit_core::crypto::hex_encode(&gid));
@@ -875,7 +885,7 @@ fn attack_poisoned_prev_key_preserves_live_and_existing_member_history() {
     let (cm2, new_ep2, new_pk2) =
         mlsgit_core::mls::self_update_with_new_signer(&bob_p, &mut bob_g, &bob_keys, &bob_cred).unwrap();
     let bob_keys2 = mlsgit_core::mls::load_signing_keys(&bob_p, &new_pk2).unwrap();
-    assert_eq!(new_ep2, 2);
+    assert_eq!(new_ep2, 3);
     let new_sec2 = mlsgit_core::mls::export_epoch_secret(&bob_p, &bob_g).unwrap();
     let new_auth2 = mlsgit_core::mls::tree_hash(&bob_g);
     let roster2: Vec<_> = mlsgit_core::mls::roster(&bob_g)
@@ -913,18 +923,67 @@ fn attack_poisoned_prev_key_preserves_live_and_existing_member_history() {
     let _ = bob_keys2;
     git(&bob, &["push", "origin", "refs/mlsgit/epoch:refs/mlsgit/epoch"]);
 
-    // 1. Honest Alice fetches Bob's poisoned epoch 3 and runs `mlsgit remove <bob>` (epoch 4):
-    //    poisoned `prev_key.enc` at epoch 3 MUST NOT brick `advance_epoch` or control-plane eviction,
-    //    AND Decryption Monotonicity (`epoch_secrets.enc`) guarantees Alice STILL decrypts `ep0.txt`
-    //    and `ep1.txt` even across the poisoned `prev_key.enc`!
+    // 0. Hostile-host malleability check: re-serializing tip `epoch_meta.json` with a trailing space
+    //    (same valid Ed25519 signature, distinct commit OID) MUST be rejected by `verify_epoch_chain`!
+    let tip_oid = git(&bob, &["rev-parse", "refs/mlsgit/epoch"]);
+    let orig_meta = mlsgit_core::git::show_rev_blob(&bob, &tip_oid, "epoch_meta.json").unwrap();
+    let mut padded_meta = orig_meta.clone();
+    padded_meta.push(b' ');
+    let padded_blob = mlsgit_core::git::hash_object_write(&bob, &padded_meta).unwrap();
+    let cm_blob = mlsgit_core::git::hash_object_write(
+        &bob,
+        &mlsgit_core::git::show_rev_blob(&bob, &tip_oid, "commit.mls").unwrap(),
+    )
+    .unwrap();
+    let pk_blob = mlsgit_core::git::hash_object_write(
+        &bob,
+        &mlsgit_core::git::show_rev_blob(&bob, &tip_oid, "prev_key.enc").unwrap(),
+    )
+    .unwrap();
+    let mut tree_entries = vec![
+        format!("100644 blob {cm_blob}\tcommit.mls"),
+        format!("100644 blob {padded_blob}\tepoch_meta.json"),
+        format!("100644 blob {pk_blob}\tprev_key.enc"),
+    ];
+    tree_entries.sort();
+    let forged_tree = mlsgit_core::git::git_run_stdin(
+        &bob,
+        &["mktree"],
+        format!("{}\n", tree_entries.join("\n")).as_bytes(),
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    let forged_raw = format!(
+        "tree {forged_tree}\nparent {parent_oid}\nauthor mlsgit <mlsgit@local> 0 +0000\ncommitter mlsgit <mlsgit@local> 0 +0000\n\nmlsgit epoch {new_ep2}\n"
+    );
+    let forged_tip = mlsgit_core::git::git_run_stdin(
+        &bob,
+        &["hash-object", "-t", "commit", "-w", "--stdin"],
+        forged_raw.as_bytes(),
+    )
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_ne!(forged_tip, tip_oid);
+    assert!(
+        mlsgit_core::epoch_log::verify_epoch_chain(&bob, &forged_tip, &gid, Some(&cfg.genesis_oid))
+            .is_err(),
+        "non-canonical epoch_meta.json whitespace malleability MUST be rejected!"
+    );
+
+    // 1. Honest Alice (still at epoch 1!) fetches Bob's honest epoch 2 + poisoned epoch 3 and runs
+    //    `mlsgit remove <bob>` (epoch 4): multi-epoch catch-up across poisoned `prev_key.enc` at
+    //    epoch 3 MUST NOT brick eviction AND MUST preserve `ep0.txt`, `ep1.txt`, AND intermediate `ep2.txt`!
     git(&alice, &["fetch", "origin"]);
     mlsgit(&alice, &["remove", &bob_id]);
     let st: serde_json::Value = serde_json::from_str(&mlsgit(&alice, &["status", "--json"])).unwrap();
-    assert_eq!(st["epoch"], 3);
+    assert_eq!(st["epoch"], 4);
     assert_eq!(st["members"], 1);
     git(&alice, &["pull", "--ff-only"]);
     assert_eq!(std::fs::read_to_string(alice.join("ep0.txt")).unwrap(), "epoch 0 history\n");
     assert_eq!(std::fs::read_to_string(alice.join("ep1.txt")).unwrap(), "epoch 1 history\n");
+    assert_eq!(std::fs::read_to_string(alice.join("ep2.txt")).unwrap(), "epoch 2 intermediate history\n");
 
     // Verify stateless clean/smudge leaves zero filter cache on disk, while append-only `epoch_secrets.enc` exists.
     assert!(!alice.join(".git/mlsgit/cache").exists(), "no on-disk filter cache should exist");

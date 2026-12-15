@@ -166,7 +166,15 @@ impl CommitSeal {
         if state != 2 || b64.is_empty() {
             anyhow::bail!("empty or malformed mlsgit commit signature block");
         }
-        Ok(serde_json::from_slice(&B64.decode(&b64)?)?)
+        let seal: Self = serde_json::from_slice(&B64.decode(&b64)?)?;
+        // Strict canonical armor & JSON check: blocks hostile-host whitespace/line-wrap/JSON
+        // malleability inside `gpgsig` (which would otherwise mint M' != M with a valid CommitSeal!).
+        let canonical = seal.to_pgp_armor()?;
+        let canonical_no_nl = canonical.strip_suffix('\n').unwrap_or(&canonical);
+        if armor != canonical && armor != canonical_no_nl {
+            anyhow::bail!("non-canonical mlsgit commit signature armor (possible commit malleability)");
+        }
+        Ok(seal)
     }
 }
 
@@ -253,6 +261,12 @@ pub fn parse_git_commit(raw: &[u8]) -> anyhow::Result<ParsedCommit> {
     }
 
     let tree = tree.ok_or_else(|| anyhow::anyhow!("git commit missing `tree` header"))?;
+    if gpgsig_lines
+        .as_ref()
+        .is_some_and(|l| l.last().is_some_and(String::is_empty))
+    {
+        anyhow::bail!("commit `gpgsig` header has trailing blank continuation line (non-canonical)");
+    }
     let mut unsigned_payload = unsigned_headers.join("\n");
     unsigned_payload.push_str(body_with_sep);
 

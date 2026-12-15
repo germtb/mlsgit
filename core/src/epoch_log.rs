@@ -162,12 +162,13 @@ pub fn build_and_write_epoch_commit(
     epoch_secret: &[u8],
     author_id: &str,
     keys: &SignatureKeyPair,
-    roster: Vec<ArchivedMember>,
+    mut roster: Vec<ArchivedMember>,
     checkpoints: BTreeMap<String, String>,
     commit_mls: Option<&[u8]>,
     welcome_mls: Option<(&str, &[u8])>,
     prev_key_enc: Option<&[u8]>,
 ) -> anyhow::Result<String> {
+    roster.sort_by(|a, b| a.member_id.cmp(&b.member_id));
     let prev_meta_hash = match parent_oid {
         Some(p) => hash_meta_bytes(&git::show_rev_blob(root, p, "epoch_meta.json")?),
         None => Vec::new(),
@@ -231,6 +232,17 @@ pub fn verify_epoch_chain(
         let meta: EpochMeta = serde_json::from_slice(&meta_raw)?;
         if meta.v != PROTOCOL_VERSION || meta.group_id != expected_gid_b64 {
             anyhow::bail!("epoch_meta.json version or group_id mismatch on {}", &oid[..8]);
+        }
+        // Strict canonical JSON + sorted roster check: blocks hostile-host whitespace/key/roster
+        // re-serialization malleability on tip `epoch_meta.json` (which would otherwise mint C_E' != C_E
+        // with the exact same Ed25519 signature, causing split-brain or OwnPrivateMessage lockout!).
+        if !meta.roster.windows(2).all(|w| w[0].member_id < w[1].member_id)
+            || meta_raw != serde_json::to_vec(&meta)?
+        {
+            anyhow::bail!(
+                "non-canonical epoch_meta.json on refs/mlsgit/epoch commit {} (possible JSON malleability)",
+                &oid[..8.min(oid.len())]
+            );
         }
         // Strict exact-presence & non-empty check on every `refs/mlsgit/epoch` tree blob:
         // blocks 0-byte `welcome.mls` / `commit.mls` / `prev_key.enc` tree malleability (where an
@@ -606,6 +618,11 @@ pub fn sync_and_resolve_archive(
         mls::process_commit(provider, group, &commit_bytes)?;
         let stepped_sec = mls::export_epoch_secret(provider, group)?;
         check_live(group, meta, &stepped_sec)?;
+        // Persist EVERY intermediate epoch secret into `epoch_secrets.enc` BEFORE OpenMLS steps
+        // to `meta.epoch + 1` and erases it (defends multi-epoch catch-up against poisoned `prev_key.enc`!).
+        let mut step_archive = EpochKeyArchive::default();
+        step_archive.insert(meta.epoch, stepped_sec);
+        merge_archive_with_journal(paths, sk, &chain, group_id, meta.epoch, &mut step_archive)?;
     }
     if group.epoch().as_u64() > cur {
         provider.flush()?;

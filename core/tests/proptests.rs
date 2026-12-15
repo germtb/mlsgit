@@ -58,6 +58,20 @@ proptest! {
 
         let with_junk = format!("{armor}{junk}\n");
         prop_assert!(CommitSeal::from_pgp_armor(&with_junk).is_err());
+
+        // Non-canonical armor (extra blank line / re-wrapped base64 / JSON whitespace) MUST be rejected!
+        let extra_blank = armor.replace("\n\n", "\n\n\n");
+        prop_assert!(CommitSeal::from_pgp_armor(&extra_blank).is_err());
+        let leading_space = format!(" {armor}");
+        prop_assert!(CommitSeal::from_pgp_armor(&leading_space).is_err());
+
+        // Trailing blank continuation line in Git `gpgsig` header MUST be rejected by `parse_git_commit`!
+        let oid = "0123456789abcdef0123456789abcdef01234567";
+        let indented = armor.trim_end_matches('\n').replace('\n', "\n ");
+        let malleable_commit = format!(
+            "tree {oid}\nauthor a <a@a> 0 +0000\ncommitter a <a@a> 0 +0000\ngpgsig {indented}\n \n\nmsg\n"
+        );
+        prop_assert!(parse_git_commit(malleable_commit.as_bytes()).is_err());
     }
 
     /// Any UTF-8 text or raw binary payload round-trips through `encrypt_full` / `decrypt_chain`,
