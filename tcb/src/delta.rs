@@ -318,13 +318,17 @@ fn encode_block(
 }
 
 fn parse_wire(b64: &str) -> anyhow::Result<RecordWire> {
+    let trimmed = b64.trim();
     let json_bytes = B64URL
-        .decode(b64.trim())
+        .decode(trimmed)
         .map_err(|_| anyhow::anyhow!("file is plaintext or not valid mlsgit ciphertext"))?;
     let wire: RecordWire = serde_json::from_slice(&json_bytes)
         .map_err(|_| anyhow::anyhow!("file is plaintext or not valid mlsgit ciphertext"))?;
     if wire.v != PROTOCOL_VERSION {
         anyhow::bail!("unsupported ciphertext block version: {}", wire.v);
+    }
+    if json_bytes != serde_json::to_vec(&wire)? || trimmed != B64URL.encode(&json_bytes) {
+        anyhow::bail!("non-canonical mlsgit ciphertext block (possible JSON/base64 malleability)");
     }
     Ok(wire)
 }

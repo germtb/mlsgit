@@ -356,3 +356,89 @@ pub fn merge_decryptable_epochs(known_before: &[bool], newly_unwrapped: &[bool])
     }
     out
 }
+
+/// Pure, Lean-verified exact canonical tree validator for `refs/mlsgit/epoch` commits.
+/// Tag encoding: `0 = epoch_meta.json`, `1 = commit.mls`, `2 = prev_key.enc`, `3 = welcome.mls`,
+/// `4+ = unknown`. Rejects any non-`100644` mode, unknown path, duplicate path, missing required
+/// blob, or extra 0-byte optional blob (e.g., `welcome.mls` when `expect_welcome == false`).
+pub fn check_epoch_tree_canonical(
+    entries: &[(bool, u8)],
+    epoch: u64,
+    expect_welcome: bool,
+) -> bool {
+    let mut seen_meta = false;
+    let mut seen_commit = false;
+    let mut seen_prev = false;
+    let mut seen_welcome = false;
+    let mut i: usize = 0;
+    while i < entries.len() {
+        let (is_100644, tag) = entries[i];
+        if !is_100644 {
+            return false;
+        }
+        if tag == 0 {
+            if seen_meta {
+                return false;
+            }
+            seen_meta = true;
+        } else if tag == 1 {
+            if seen_commit {
+                return false;
+            }
+            seen_commit = true;
+        } else if tag == 2 {
+            if seen_prev {
+                return false;
+            }
+            seen_prev = true;
+        } else if tag == 3 {
+            if seen_welcome {
+                return false;
+            }
+            seen_welcome = true;
+        } else {
+            return false;
+        }
+        i += 1;
+    }
+    let expect_step = epoch > 0;
+    seen_meta
+        && (seen_commit == expect_step)
+        && (seen_prev == expect_step)
+        && (seen_welcome == expect_welcome)
+}
+
+fn push_bytes(out: &mut Vec<u8>, src: &[u8]) {
+    let mut i: usize = 0;
+    while i < src.len() {
+        out.push(src[i]);
+        i += 1;
+    }
+}
+
+/// Pure, Lean-verified canonical Git commit byte builder for `refs/mlsgit/epoch` commits.
+/// Fixed author/committer (`0 +0000`) + fixed subject (`mlsgit: epoch <n>\n`) make the commit
+/// object strictly injective in `(tree_oid, has_parent, parent_oid, epoch_decimal)`.
+pub fn canonical_epoch_commit_bytes(
+    tree_oid: &[u8],
+    has_parent: bool,
+    parent_oid: &[u8],
+    epoch_decimal: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_bytes(&mut out, b"tree ");
+    push_bytes(&mut out, tree_oid);
+    out.push(b'\n');
+    if has_parent {
+        push_bytes(&mut out, b"parent ");
+        push_bytes(&mut out, parent_oid);
+        out.push(b'\n');
+    }
+    push_bytes(
+        &mut out,
+        b"author mlsgit <mlsgit@local> 0 +0000\ncommitter mlsgit <mlsgit@local> 0 +0000\n\nmlsgit: epoch ",
+    );
+    push_bytes(&mut out, epoch_decimal);
+    out.push(b'\n');
+    out
+}

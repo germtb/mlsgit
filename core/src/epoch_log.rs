@@ -99,18 +99,16 @@ pub fn latest_epoch_number(root: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// Build the canonical, non-malleable Git commit object bytes for a `refs/mlsgit/epoch` commit.
-/// Fixed author/committer/timestamp (`0 +0000`) + fixed subject + signed tree OID + inductive parent
-/// lock every epoch commit `C_e` to ONE unique bit-for-bit Git OID (zero timestamp malleability!).
+/// Build the canonical, non-malleable Git commit object bytes for a `refs/mlsgit/epoch` commit
+/// via Lean-verified `tcb::protocol::canonical_epoch_commit_bytes`.
 fn canonical_epoch_commit_bytes(tree_oid: &str, parent_oid: Option<&str>, epoch: u64) -> Vec<u8> {
-    let mut raw = format!("tree {}\n", tree_oid);
-    if let Some(p) = parent_oid {
-        raw.push_str(&format!("parent {}\n", p));
-    }
-    raw.push_str("author mlsgit <mlsgit@local> 0 +0000\n");
-    raw.push_str("committer mlsgit <mlsgit@local> 0 +0000\n\n");
-    raw.push_str(&format!("mlsgit: epoch {}\n", epoch));
-    raw.into_bytes()
+    let ep_str = epoch.to_string();
+    crate::protocol::canonical_epoch_commit_bytes(
+        tree_oid.as_bytes(),
+        parent_oid.is_some(),
+        parent_oid.unwrap_or("").as_bytes(),
+        ep_str.as_bytes(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -221,13 +219,6 @@ pub fn verify_epoch_chain(
 
     for (idx, oid) in oids.iter().enumerate() {
         let tree_entries = git::ls_tree_entries(root, oid)?;
-        let tree_whitelist_ok = tree_entries.iter().all(|(mode, path)| {
-            mode == "100644"
-                && matches!(
-                    path.as_str(),
-                    "epoch_meta.json" | "commit.mls" | "welcome.mls" | "prev_key.enc"
-                )
-        });
         let meta_raw = git::show_rev_blob(root, oid, "epoch_meta.json")?;
         let meta: EpochMeta = serde_json::from_slice(&meta_raw)?;
         if meta.v != PROTOCOL_VERSION || meta.group_id != expected_gid_b64 {
@@ -244,19 +235,30 @@ pub fn verify_epoch_chain(
                 &oid[..8.min(oid.len())]
             );
         }
-        // Strict exact-presence & non-empty check on every `refs/mlsgit/epoch` tree blob:
-        // blocks 0-byte `welcome.mls` / `commit.mls` / `prev_key.enc` tree malleability (where an
-        // absent blob and a 0-byte blob would otherwise hash identically in `signing_payload_for_blobs`!).
-        let has_entry = |name: &str| tree_entries.iter().any(|(_, p)| p == name);
-        let expect_commit = meta.epoch > 0;
-        let expect_prev = meta.epoch > 0;
+        // Strict Lean-verified exact tree-entry & mode check (`100644`, zero duplicates/unknowns,
+        // exact presence of `epoch_meta.json`, `commit.mls`, `prev_key.enc`, `welcome.mls`).
         let expect_welcome = meta.welcomed_member_id.is_some();
-        if has_entry("commit.mls") != expect_commit
-            || has_entry("prev_key.enc") != expect_prev
-            || has_entry("welcome.mls") != expect_welcome
-        {
+        let tagged_entries: Vec<(bool, u8)> = tree_entries
+            .iter()
+            .map(|(mode, path)| {
+                let tag = match path.as_str() {
+                    "epoch_meta.json" => 0,
+                    "commit.mls" => 1,
+                    "prev_key.enc" => 2,
+                    "welcome.mls" => 3,
+                    _ => 4,
+                };
+                (mode == "100644", tag)
+            })
+            .collect();
+        let tree_whitelist_ok = crate::protocol::check_epoch_tree_canonical(
+            &tagged_entries,
+            meta.epoch,
+            expect_welcome,
+        );
+        if !tree_whitelist_ok {
             anyhow::bail!(
-                "non-canonical blob set on refs/mlsgit/epoch commit {} (possible 0-byte blob malleability)",
+                "non-canonical tree on refs/mlsgit/epoch commit {} (possible mode/0-byte blob malleability)",
                 &oid[..8.min(oid.len())]
             );
         }

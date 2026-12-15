@@ -1635,3 +1635,147 @@ fn attack_pr_merge_multicommit_stale_list_and_own_private_message_bricking() {
         String::from_utf8_lossy(&carol_upd.stderr)
     );
 }
+
+/// Family-wide Hostile-Host Non-Malleability Suite: systematically mutates ALL 6 signed/AEAD
+/// wire formats in `mlsgit` (without breaking any cryptographic signature or AEAD tag) and
+/// asserts 100% rejection — closing the entire wire-malleability bug family!
+#[test]
+fn hostile_host_malleability_all_six_wire_formats_rejected() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine as _};
+
+    let tmp = TempDir::new().unwrap();
+    let (_bare, alice) = setup_repo(tmp.path());
+
+    // Create an epoch-0 file commit + epoch-1 PCS update (non-welcome epoch) + a signed BoxEnvelope.
+    std::fs::write(alice.join("secret.txt"), "hello canonical wire formats\n").unwrap();
+    git(&alice, &["add", "secret.txt"]);
+    git(&alice, &["commit", "-m", "initial commit"]);
+    git(&alice, &["push", "origin", "main"]);
+    mlsgit(&alice, &["update"]);
+
+    let cfg = mlsgit_core::config::RepoConfig::read(&alice.join(".mlsgit/config.toml")).unwrap();
+    let gid = cfg.group_id_bytes().unwrap();
+    let c0_oid = git(&alice, &["rev-parse", "refs/mlsgit/epoch~1"]);
+    let c1_oid = git(&alice, &["rev-parse", "refs/mlsgit/epoch"]);
+    let main_oid = git(&alice, &["rev-parse", "HEAD"]);
+
+    // Baseline: untouched objects MUST verify cleanly.
+    mlsgit_core::epoch_log::verify_epoch_chain(&alice, &c1_oid, &gid, Some(&cfg.genesis_oid))
+        .expect("baseline epoch chain must verify");
+    mlsgit(&alice, &["verify", &main_oid]);
+
+    let meta_bytes = mlsgit_core::git::show_rev_blob(&alice, &c1_oid, "epoch_meta.json").unwrap();
+    let cm_bytes = mlsgit_core::git::show_rev_blob(&alice, &c1_oid, "commit.mls").unwrap();
+    let pk_bytes = mlsgit_core::git::show_rev_blob(&alice, &c1_oid, "prev_key.enc").unwrap();
+    let meta_blob = git_stdin(&alice, &["hash-object", "-w", "--stdin"], &meta_bytes);
+    let cm_blob = git_stdin(&alice, &["hash-object", "-w", "--stdin"], &cm_bytes);
+    let pk_blob = git_stdin(&alice, &["hash-object", "-w", "--stdin"], &pk_bytes);
+    let empty_blob = git_stdin(&alice, &["hash-object", "-w", "--stdin"], b"");
+    let c1_tree = git(&alice, &["rev-parse", &format!("{c1_oid}^{{tree}}")]);
+
+    let mk_epoch_commit = |tree_oid: &str, author_ts: &str, subject: &str| -> String {
+        let raw = format!(
+            "tree {tree_oid}\nparent {c0_oid}\nauthor mlsgit <mlsgit@local> {author_ts}\ncommitter mlsgit <mlsgit@local> {author_ts}\n\n{subject}\n"
+        );
+        git_stdin(&alice, &["hash-object", "-t", "commit", "-w", "--stdin"], raw.as_bytes())
+    };
+    let mk_tree = |mut entries: Vec<String>| -> String {
+        entries.sort();
+        git_stdin(&alice, &["mktree"], format!("{}\n", entries.join("\n")).as_bytes())
+    };
+
+    // (1) `refs/mlsgit/epoch` commit-object malleability (timestamp / subject) MUST fail!
+    let bad_ts = mk_epoch_commit(&c1_tree, "1 +0000", "mlsgit: epoch 1");
+    assert!(mlsgit_core::epoch_log::verify_epoch_chain(&alice, &bad_ts, &gid, Some(&cfg.genesis_oid)).is_err());
+    let bad_subj = mk_epoch_commit(&c1_tree, "0 +0000", "mlsgit: epoch 1 ");
+    assert!(mlsgit_core::epoch_log::verify_epoch_chain(&alice, &bad_subj, &gid, Some(&cfg.genesis_oid)).is_err());
+
+    // (2) `refs/mlsgit/epoch` tree malleability (mode 100755, extra file, 0-byte welcome.mls) MUST fail!
+    let t_mode = mk_tree(vec![
+        format!("100755 blob {cm_blob}\tcommit.mls"),
+        format!("100644 blob {meta_blob}\tepoch_meta.json"),
+        format!("100644 blob {pk_blob}\tprev_key.enc"),
+    ]);
+    let c_mode = mk_epoch_commit(&t_mode, "0 +0000", "mlsgit: epoch 1");
+    assert!(mlsgit_core::epoch_log::verify_epoch_chain(&alice, &c_mode, &gid, Some(&cfg.genesis_oid)).is_err());
+
+    let t_zero_w = mk_tree(vec![
+        format!("100644 blob {cm_blob}\tcommit.mls"),
+        format!("100644 blob {meta_blob}\tepoch_meta.json"),
+        format!("100644 blob {pk_blob}\tprev_key.enc"),
+        format!("100644 blob {empty_blob}\twelcome.mls"),
+    ]);
+    let c_zero_w = mk_epoch_commit(&t_zero_w, "0 +0000", "mlsgit: epoch 1");
+    assert!(mlsgit_core::epoch_log::verify_epoch_chain(&alice, &c_zero_w, &gid, Some(&cfg.genesis_oid)).is_err());
+
+    let t_extra = mk_tree(vec![
+        format!("100644 blob {cm_blob}\tcommit.mls"),
+        format!("100644 blob {meta_blob}\tepoch_meta.json"),
+        format!("100644 blob {pk_blob}\tprev_key.enc"),
+        format!("100644 blob {empty_blob}\textra.txt"),
+    ]);
+    let c_extra = mk_epoch_commit(&t_extra, "0 +0000", "mlsgit: epoch 1");
+    assert!(mlsgit_core::epoch_log::verify_epoch_chain(&alice, &c_extra, &gid, Some(&cfg.genesis_oid)).is_err());
+
+    // (3) `epoch_meta.json` JSON malleability (trailing space / pretty-printed JSON with identical valid sig) MUST fail!
+    let meta_val: serde_json::Value = serde_json::from_slice(&meta_bytes).unwrap();
+    let pretty_meta = serde_json::to_vec_pretty(&meta_val).unwrap();
+    for bad_meta in [pretty_meta, [meta_bytes.as_slice(), b" "].concat()] {
+        let b = git_stdin(&alice, &["hash-object", "-w", "--stdin"], &bad_meta);
+        let t = mk_tree(vec![
+            format!("100644 blob {cm_blob}\tcommit.mls"),
+            format!("100644 blob {b}\tepoch_meta.json"),
+            format!("100644 blob {pk_blob}\tprev_key.enc"),
+        ]);
+        let c = mk_epoch_commit(&t, "0 +0000", "mlsgit: epoch 1");
+        assert!(mlsgit_core::epoch_log::verify_epoch_chain(&alice, &c, &gid, Some(&cfg.genesis_oid)).is_err());
+    }
+
+    // (4) `CommitSeal` `gpgsig` malleability (extra blank line / trailing continuation line) MUST fail!
+    let raw_main = mlsgit_core::git::cat_file_commit(&alice, &main_oid).unwrap();
+    let raw_str = String::from_utf8(raw_main).unwrap();
+    let m_extra_blank = raw_str.replace(
+        "gpgsig -----BEGIN PGP SIGNATURE-----\n \n",
+        "gpgsig -----BEGIN PGP SIGNATURE-----\n \n \n",
+    );
+    assert_ne!(m_extra_blank, raw_str);
+    let m_extra_oid = git_stdin(&alice, &["hash-object", "-t", "commit", "-w", "--stdin"], m_extra_blank.as_bytes());
+    assert!(mlsgit_try(&alice, &["verify", &m_extra_oid]).is_err());
+
+    let m_trailing_cont = raw_str.replace(
+        " -----END PGP SIGNATURE-----\n",
+        " -----END PGP SIGNATURE-----\n \n",
+    );
+    assert_ne!(m_trailing_cont, raw_str);
+    let m_trailing_oid = git_stdin(&alice, &["hash-object", "-t", "commit", "-w", "--stdin"], m_trailing_cont.as_bytes());
+    assert!(mlsgit_try(&alice, &["verify", &m_trailing_oid]).is_err());
+
+    // (5) `BoxEnvelope` JSON malleability (pretty-printed / trailing space with identical valid sig) MUST fail!
+    let boxed_out = Command::new(MLSGIT_BIN)
+        .args(["box", "--context", "test-canon"])
+        .current_dir(&alice)
+        .env("MLSGIT_HOME", user_home(&alice))
+        .env("MLSGIT_MOCK_KEYCHAIN_DIR", tmp.path().join(".mock-keychain"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut c| {
+            use std::io::Write;
+            c.stdin.take().unwrap().write_all(b"secret payload")?;
+            c.wait_with_output()
+        })
+        .unwrap();
+    assert!(boxed_out.status.success());
+    let env_bytes = boxed_out.stdout.strip_suffix(b"\n").unwrap_or(&boxed_out.stdout);
+    assert!(mlsgit_core::box_env::validate_structure(env_bytes, 1, &cfg.group_id, None).is_ok());
+    let env_pretty = serde_json::to_vec_pretty(&serde_json::from_slice::<serde_json::Value>(env_bytes).unwrap()).unwrap();
+    assert!(mlsgit_core::box_env::validate_structure(&env_pretty, 1, &cfg.group_id, None).is_err());
+    assert!(mlsgit_core::box_env::validate_structure(&[env_bytes, b" "].concat(), 1, &cfg.group_id, None).is_err());
+
+    // (6) `SGitChar` `RecordWire` block JSON malleability (pretty-printed JSON inside valid Base64URL) MUST fail!
+    let raw_blob = mlsgit_core::git::show_rev_blob(&alice, &main_oid, "secret.txt").unwrap();
+    let wire_json = B64URL.decode(std::str::from_utf8(&raw_blob).unwrap().trim()).unwrap();
+    let pretty_wire_json = serde_json::to_vec_pretty(&serde_json::from_slice::<serde_json::Value>(&wire_json).unwrap()).unwrap();
+    let malleable_block = B64URL.encode(&pretty_wire_json);
+    assert!(mlsgit_core::delta::block_epochs(malleable_block.as_bytes()).is_err());
+}

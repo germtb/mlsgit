@@ -189,6 +189,9 @@ pub fn validate_structure(
 ) -> anyhow::Result<BoxEnvelope> {
     let env: BoxEnvelope = serde_json::from_slice(bytes)
         .map_err(|e| anyhow::anyhow!("not a valid mlsgit box envelope: {}", e))?;
+    if bytes != serde_json::to_vec(&env)? {
+        anyhow::bail!("non-canonical mlsgit box envelope JSON (possible malleability)");
+    }
     if env.v != expected_version || env.group_id != expected_group_id {
         anyhow::bail!("box envelope version or group_id mismatch");
     }

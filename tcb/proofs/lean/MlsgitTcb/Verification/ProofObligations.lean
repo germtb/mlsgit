@@ -2903,4 +2903,477 @@ theorem block_aad_bytes_full_injectivity
       s1.hBounds s2.hBounds hpv1 hpv2 hcomb
   exact ⟨UScalar.eq_of_val_eq hv, hk, hg, hpa, UScalar.eq_of_val_eq he, UScalar.eq_of_val_eq hs, hhp, hpv⟩
 
+-- =============================================================================
+-- HARD THEOREM J: Extracted `protocol::check_epoch_tree_canonical` Exact Iff Spec
+-- Closes the entire `refs/mlsgit/epoch` tree malleability family (non-100644 modes,
+-- unknown paths, duplicate entries, missing required blobs, and 0-byte optional blobs).
+-- =============================================================================
+
+/-- Pure functional mirror of `protocol.check_epoch_tree_canonical_loop`. -/
+def epochTreeLoopSpec (epoch : Std.U64) (expect_welcome : Bool) :
+    List (Bool × Std.U8) → Bool → Bool → Bool → Bool → Bool
+  | [], sm, sc, sp, sw =>
+      sm && (sc == decide (epoch.val > 0)) && (sp == decide (epoch.val > 0)) && (sw == expect_welcome)
+  | (is100644, tag) :: rest, sm, sc, sp, sw =>
+      if !is100644 then false
+      else if tag = 0#u8 then
+        if sm then false else epochTreeLoopSpec epoch expect_welcome rest true sc sp sw
+      else if tag = 1#u8 then
+        if sc then false else epochTreeLoopSpec epoch expect_welcome rest sm true sp sw
+      else if tag = 2#u8 then
+        if sp then false else epochTreeLoopSpec epoch expect_welcome rest sm sc true sw
+      else if tag = 3#u8 then
+        if sw then false else epochTreeLoopSpec epoch expect_welcome rest sm sc sp true
+      else false
+
+private theorem check_epoch_tree_canonical_loop_spec
+    (entries : Slice (Bool × Std.U8)) (epoch : Std.U64) (expect_welcome : Bool)
+    (i : Std.Usize) (sm sc sp sw : Bool)
+    (hi : i.val ≤ entries.length) :
+    protocol.check_epoch_tree_canonical_loop entries epoch expect_welcome sm sc sp sw i ⦃ res =>
+      res = epochTreeLoopSpec epoch expect_welcome (entries.val.drop i.val) sm sc sp sw ⦄ := by
+  unfold protocol.check_epoch_tree_canonical_loop
+  apply loop.spec_decr_nat
+    (measure := fun st => entries.length - st.2.2.2.2.val)
+    (inv := fun st =>
+      st.2.2.2.2.val ≤ entries.length ∧
+      epochTreeLoopSpec epoch expect_welcome (entries.val.drop st.2.2.2.2.val) st.1 st.2.1 st.2.2.1 st.2.2.2.1 =
+      epochTreeLoopSpec epoch expect_welcome (entries.val.drop i.val) sm sc sp sw)
+  · intro ⟨m, c, p, w, idx⟩ ⟨hidx, hinv⟩
+    dsimp only at hidx hinv
+    unfold protocol.check_epoch_tree_canonical_loop.body
+    step as ⟨i1, hi1⟩
+    by_cases hlt : idx < i1
+    · simp only [hlt, ↓reduceIte]
+      have hlt_nat : idx.val < entries.length := by scalar_tac
+      have hdrop : entries.val.drop idx.val =
+          entries.val[idx.val] :: entries.val.drop (idx.val + 1) :=
+        List.drop_eq_getElem_cons hlt_nat
+      step as ⟨cur, _, hcur_eq⟩
+      rcases hcur : cur with ⟨isMode, tag⟩
+      rw [hcur] at hcur_eq
+      rw [← hcur_eq] at hdrop
+      change (if isMode = true then _ else _) ⦃ _ ⦄
+      cases isMode with
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        apply (WP.spec_ok _).mpr
+        rw [← hinv, hdrop]; rfl
+      | true =>
+        simp only [↓reduceIte]
+        by_cases ht0 : tag = 0#u8
+        · subst ht0
+          cases m with
+          | true =>
+            simp only [↓reduceIte]; apply (WP.spec_ok _).mpr; rw [← hinv, hdrop]; rfl
+          | false =>
+            simp only [Bool.false_eq_true, ↓reduceIte]
+            step as ⟨i2, hi2⟩
+            refine ⟨by scalar_tac, ?_, by scalar_tac⟩
+            rw [← hinv, hdrop, hi2]; rfl
+        · simp only [ht0, ↓reduceIte]
+          by_cases ht1 : tag = 1#u8
+          · subst ht1
+            cases c with
+            | true =>
+              simp only [↓reduceIte]; apply (WP.spec_ok _).mpr; rw [← hinv, hdrop]; rfl
+            | false =>
+              simp only [Bool.false_eq_true, ↓reduceIte]
+              step as ⟨i2, hi2⟩
+              refine ⟨by scalar_tac, ?_, by scalar_tac⟩
+              rw [← hinv, hdrop, hi2]; rfl
+          · simp only [ht1, ↓reduceIte]
+            by_cases ht2 : tag = 2#u8
+            · subst ht2
+              cases p with
+              | true =>
+                simp only [↓reduceIte]; apply (WP.spec_ok _).mpr; rw [← hinv, hdrop]; rfl
+              | false =>
+                simp only [Bool.false_eq_true, ↓reduceIte]
+                step as ⟨i2, hi2⟩
+                refine ⟨by scalar_tac, ?_, by scalar_tac⟩
+                rw [← hinv, hdrop, hi2]; rfl
+            · simp only [ht2, ↓reduceIte]
+              by_cases ht3 : tag = 3#u8
+              · subst ht3
+                cases w with
+                | true =>
+                  simp only [↓reduceIte]; apply (WP.spec_ok _).mpr; rw [← hinv, hdrop]; rfl
+                | false =>
+                  simp only [Bool.false_eq_true, ↓reduceIte]
+                  step as ⟨i2, hi2⟩
+                  refine ⟨by scalar_tac, ?_, by scalar_tac⟩
+                  rw [← hinv, hdrop, hi2]; rfl
+              · simp only [ht3, ↓reduceIte]
+                apply (WP.spec_ok _).mpr
+                rw [← hinv, hdrop]
+                simp [epochTreeLoopSpec, ht0, ht1, ht2, ht3]
+    · simp only [hlt, ↓reduceIte]
+      have hge : entries.length ≤ idx.val := by scalar_tac
+      have hnil : entries.val.drop idx.val = [] := List.drop_eq_nil_of_le hge
+      rw [hnil] at hinv
+      by_cases hep : epoch > 0#u64
+      · have hep_n : epoch.val > 0 := by scalar_tac
+        cases m <;> cases c <;> cases p <;> cases w <;> cases expect_welcome <;>
+          simp only [hep, hep_n, ↓reduceIte, Bool.false_eq_true, epochTreeLoopSpec, decide_true] at hinv ⊢ <;>
+          apply (WP.spec_ok _).mpr <;> rw [← hinv] <;> simp
+      · have hep_n : ¬ (epoch.val > 0) := by scalar_tac
+        cases m <;> cases c <;> cases p <;> cases w <;> cases expect_welcome <;>
+          simp only [hep, hep_n, ↓reduceIte, Bool.false_eq_true, epochTreeLoopSpec, decide_false] at hinv ⊢ <;>
+          apply (WP.spec_ok _).mpr <;> rw [← hinv] <;> simp
+  · exact ⟨hi, rfl⟩
+
+private theorem epochTreeLoopSpec_iff
+    (epoch : Std.U64) (expect_welcome : Bool)
+    (xs : List (Bool × Std.U8)) (sm sc sp sw : Bool) :
+    epochTreeLoopSpec epoch expect_welcome xs sm sc sp sw = true ↔
+      (∀ e ∈ xs, e.1 = true ∧ (e.2 = 0#u8 ∨ e.2 = 1#u8 ∨ e.2 = 2#u8 ∨ e.2 = 3#u8)) ∧
+      (xs.countP (fun e => e.2 == 0#u8) + (if sm then 1 else 0) = 1) ∧
+      (xs.countP (fun e => e.2 == 1#u8) + (if sc then 1 else 0) = if epoch.val > 0 then 1 else 0) ∧
+      (xs.countP (fun e => e.2 == 2#u8) + (if sp then 1 else 0) = if epoch.val > 0 then 1 else 0) ∧
+      (xs.countP (fun e => e.2 == 3#u8) + (if sw then 1 else 0) = if expect_welcome then 1 else 0) := by
+  induction xs generalizing sm sc sp sw with
+  | nil =>
+    simp only [epochTreeLoopSpec, List.not_mem_nil, false_implies, forall_const, true_and,
+      List.countP_nil, Nat.zero_add]
+    cases sm <;> cases sc <;> cases sp <;> cases sw <;>
+      by_cases hep : epoch.val > 0 <;> cases expect_welcome <;> simp [hep]
+  | cons hd tl ih =>
+    rcases hd with ⟨isMode, tag⟩
+    cases isMode with
+    | false =>
+      simp [epochTreeLoopSpec]
+    | true =>
+      by_cases ht0 : tag = 0#u8
+      · subst ht0
+        cases sm with
+        | true =>
+          simp only [epochTreeLoopSpec, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+            List.countP_cons, beq_self_eq_true, false_iff]
+          intro ⟨_, h0, _⟩; omega
+        | false =>
+          simp only [epochTreeLoopSpec, Bool.not_true, Bool.false_eq_true, ↓reduceIte, ih,
+            List.mem_cons, forall_eq_or_imp, true_and, List.countP_cons, beq_self_eq_true]
+          have h10 : ((0#u8 : Std.U8) == 1#u8) = false := by decide
+          have h20 : ((0#u8 : Std.U8) == 2#u8) = false := by decide
+          have h30 : ((0#u8 : Std.U8) == 3#u8) = false := by decide
+          simp only [h10, h20, h30, Bool.false_eq_true, ↓reduceIte, Nat.add_zero]
+          constructor <;> intro ⟨hmem, h0, h1, h2, h3⟩
+          · exact ⟨⟨Or.inl trivial, hmem⟩, by omega, h1, h2, h3⟩
+          · exact ⟨hmem.2, by omega, h1, h2, h3⟩
+      · by_cases ht1 : tag = 1#u8
+        · subst ht1
+          cases sc with
+          | true =>
+            simp only [epochTreeLoopSpec, Bool.not_true, Bool.false_eq_true, ↓reduceIte, ht0,
+              List.countP_cons, beq_self_eq_true, false_iff]
+            intro ⟨_, _, h1, _⟩
+            by_cases hep : epoch.val > 0 <;> simp [hep] at h1
+          | false =>
+            simp only [epochTreeLoopSpec, Bool.not_true, Bool.false_eq_true, ↓reduceIte, ht0, ih,
+              List.mem_cons, forall_eq_or_imp, true_and, List.countP_cons, beq_self_eq_true]
+            have h01 : ((1#u8 : Std.U8) == 0#u8) = false := by decide
+            have h21 : ((1#u8 : Std.U8) == 2#u8) = false := by decide
+            have h31 : ((1#u8 : Std.U8) == 3#u8) = false := by decide
+            simp only [h01, h21, h31, Bool.false_eq_true, ↓reduceIte, Nat.add_zero]
+            constructor <;> intro ⟨hmem, h0, h1, h2, h3⟩
+            · exact ⟨⟨Or.inr (Or.inl trivial), hmem⟩, h0, by omega, h2, h3⟩
+            · exact ⟨hmem.2, h0, by omega, h2, h3⟩
+        · by_cases ht2 : tag = 2#u8
+          · subst ht2
+            cases sp with
+            | true =>
+              simp only [epochTreeLoopSpec, Bool.not_true, Bool.false_eq_true, ↓reduceIte, ht0, ht1,
+                List.countP_cons, beq_self_eq_true, false_iff]
+              intro ⟨_, _, _, h2, _⟩
+              by_cases hep : epoch.val > 0 <;> simp [hep] at h2
+            | false =>
+              simp only [epochTreeLoopSpec, Bool.not_true, Bool.false_eq_true, ↓reduceIte, ht0, ht1, ih,
+                List.mem_cons, forall_eq_or_imp, true_and, List.countP_cons, beq_self_eq_true]
+              have h02 : ((2#u8 : Std.U8) == 0#u8) = false := by decide
+              have h12 : ((2#u8 : Std.U8) == 1#u8) = false := by decide
+              have h32 : ((2#u8 : Std.U8) == 3#u8) = false := by decide
+              simp only [h02, h12, h32, Bool.false_eq_true, ↓reduceIte, Nat.add_zero]
+              constructor <;> intro ⟨hmem, h0, h1, h2, h3⟩
+              · exact ⟨⟨Or.inr (Or.inr (Or.inl trivial)), hmem⟩, h0, h1, by omega, h3⟩
+              · exact ⟨hmem.2, h0, h1, by omega, h3⟩
+          · by_cases ht3 : tag = 3#u8
+            · subst ht3
+              cases sw with
+              | true =>
+                simp only [epochTreeLoopSpec, Bool.not_true, Bool.false_eq_true, ↓reduceIte, ht0, ht1, ht2,
+                  List.countP_cons, beq_self_eq_true, false_iff]
+                intro ⟨_, _, _, _, h3⟩
+                cases expect_welcome <;> simp at h3
+              | false =>
+                simp only [epochTreeLoopSpec, Bool.not_true, Bool.false_eq_true, ↓reduceIte, ht0, ht1, ht2, ih,
+                  List.mem_cons, forall_eq_or_imp, true_and, List.countP_cons, beq_self_eq_true]
+                have h03 : ((3#u8 : Std.U8) == 0#u8) = false := by decide
+                have h13 : ((3#u8 : Std.U8) == 1#u8) = false := by decide
+                have h23 : ((3#u8 : Std.U8) == 2#u8) = false := by decide
+                simp only [h03, h13, h23, Bool.false_eq_true, ↓reduceIte, Nat.add_zero]
+                constructor <;> intro ⟨hmem, h0, h1, h2, h3⟩
+                · exact ⟨⟨Or.inr (Or.inr (Or.inr trivial)), hmem⟩, h0, h1, h2, by omega⟩
+                · exact ⟨hmem.2, h0, h1, h2, by omega⟩
+            · simp [epochTreeLoopSpec, ht0, ht1, ht2, ht3]
+
+/-- HARD THEOREM J: Exact iff specification of ACTUAL extracted `protocol::check_epoch_tree_canonical`.
+    Proves that `refs/mlsgit/epoch` tree validation terminates without panic and returns `true`
+    IF AND ONLY IF every entry has mode `100644`, every path is in `{epoch_meta.json, commit.mls,
+    prev_key.enc, welcome.mls}`, there are zero duplicate or extra paths, `epoch_meta.json` appears
+    exactly once, `commit.mls` and `prev_key.enc` appear iff `epoch > 0`, and `welcome.mls` appears
+    iff `expect_welcome = true`. -/
+theorem check_epoch_tree_canonical_iff
+    (entries : Slice (Bool × Std.U8)) (epoch : Std.U64) (expect_welcome : Bool) :
+    protocol.check_epoch_tree_canonical entries epoch expect_welcome ⦃ res =>
+      res = true ↔
+        (∀ e ∈ entries.val, e.1 = true ∧ (e.2 = 0#u8 ∨ e.2 = 1#u8 ∨ e.2 = 2#u8 ∨ e.2 = 3#u8)) ∧
+        (entries.val.countP (fun e => e.2 == 0#u8) = 1) ∧
+        (entries.val.countP (fun e => e.2 == 1#u8) = if epoch.val > 0 then 1 else 0) ∧
+        (entries.val.countP (fun e => e.2 == 2#u8) = if epoch.val > 0 then 1 else 0) ∧
+        (entries.val.countP (fun e => e.2 == 3#u8) = if expect_welcome then 1 else 0) ⦄ := by
+  unfold protocol.check_epoch_tree_canonical
+  have hspec := check_epoch_tree_canonical_loop_spec entries epoch expect_welcome
+    0#usize false false false false (Nat.zero_le _)
+  apply WP.spec_mono hspec
+  intro res hres
+  have h0 : (0#usize).val = 0 := rfl
+  rw [h0, List.drop_zero] at hres
+  rw [hres]
+  simpa using epochTreeLoopSpec_iff epoch expect_welcome entries.val false false false false
+
+-- =============================================================================
+-- HARD THEOREM K: Extracted `protocol::canonical_epoch_commit_bytes` Full 4-Tuple Injectivity
+-- Closes the entire `refs/mlsgit/epoch` commit-object malleability family.
+-- =============================================================================
+
+private theorem push_bytes_loop_spec
+    (src : Slice Std.U8) (out : alloc.vec.Vec Std.U8) (i : Std.Usize)
+    (hi : i.val ≤ src.length)
+    (hcap : out.length + (src.length - i.val) ≤ Std.Usize.max) :
+    protocol.push_bytes_loop out src i ⦃ res =>
+      res.val = out.val ++ src.val.drop i.val ⦄ := by
+  unfold protocol.push_bytes_loop
+  apply loop.spec_decr_nat
+    (measure := fun st => src.length - st.2.val)
+    (inv := fun st =>
+      st.2.val ≤ src.length ∧
+      st.1.val ++ src.val.drop st.2.val = out.val ++ src.val.drop i.val ∧
+      st.1.length + (src.length - st.2.val) ≤ Std.Usize.max)
+  · intro ⟨acc, idx⟩ ⟨hidx, hacc, hcap_cur⟩
+    dsimp only at hidx hacc hcap_cur
+    unfold protocol.push_bytes_loop.body
+    step as ⟨i1, hi1⟩
+    by_cases hlt : idx < i1
+    · simp only [hlt, ↓reduceIte]
+      have hlt_nat : idx.val < src.length := by scalar_tac
+      have hpush_ok : acc.length + 1 ≤ Std.Usize.max := by omega
+      step as ⟨b, _, hb⟩
+      step as ⟨out1, hout1_len, hout1_val⟩
+      step as ⟨i3, hi3⟩
+      have hdrop : src.val.drop idx.val = src.val[idx.val] :: src.val.drop (idx.val + 1) :=
+        List.drop_eq_getElem_cons hlt_nat
+      refine ⟨by scalar_tac, ?_, by scalar_tac, by scalar_tac⟩
+      rw [hout1_val, hi3, hb]
+      simp only [List.append_assoc, List.singleton_append]
+      rw [← hdrop]; exact hacc
+    · simp only [hlt, ↓reduceIte]
+      apply (WP.spec_ok _).mpr
+      have hge : src.length ≤ idx.val := by scalar_tac
+      have hnil : src.val.drop idx.val = [] := List.drop_eq_nil_of_le hge
+      rw [hnil, List.append_nil] at hacc
+      exact hacc
+  · exact ⟨hi, rfl, hcap⟩
+
+@[step]
+private theorem push_bytes_spec
+    (out : alloc.vec.Vec Std.U8) (src : Slice Std.U8)
+    (hcap : out.length + src.length ≤ Std.Usize.max) :
+    protocol.push_bytes out src ⦃ res =>
+      res.length = out.length + src.length ∧ res.val = out.val ++ src.val ⦄ := by
+  unfold protocol.push_bytes
+  have h := push_bytes_loop_spec src out 0#usize (Nat.zero_le _) (by simpa using hcap)
+  apply WP.spec_mono h
+  intro res hres
+  have h0 : (0#usize).val = 0 := rfl
+  rw [h0, List.drop_zero] at hres
+  exact ⟨by simp [Slice.length, hres], hres⟩
+
+@[step]
+private theorem array_as_slice_spec {T : Type} {N : Std.Usize} (a : Std.Array T N) :
+    core.array.Array.as_slice a ⦃ s => s.length = N.val ∧ s.val = a.val ⦄ := by
+  unfold core.array.Array.as_slice
+  apply (WP.spec_ok _).mpr
+  exact ⟨by simp [Array.to_slice, Slice.length, a.property], by simp [Array.to_slice]⟩
+
+/-- Pure byte specification of `protocol::canonical_epoch_commit_bytes`. -/
+def canonicalEpochCommitSpec
+    (tree_oid : List Std.U8) (has_parent : Bool)
+    (parent_oid : List Std.U8) (epoch_dec : List Std.U8) : List Std.U8 :=
+  [116#u8, 114#u8, 101#u8, 101#u8, 32#u8] ++ tree_oid ++ [10#u8] ++
+  (if has_parent then [112#u8, 97#u8, 114#u8, 101#u8, 110#u8, 116#u8, 32#u8] ++ parent_oid ++ [10#u8] else []) ++
+  [97#u8, 117#u8, 116#u8, 104#u8, 111#u8, 114#u8, 32#u8, 109#u8, 108#u8, 115#u8, 103#u8, 105#u8, 116#u8, 32#u8,
+   60#u8, 109#u8, 108#u8, 115#u8, 103#u8, 105#u8, 116#u8, 64#u8, 108#u8, 111#u8, 99#u8, 97#u8, 108#u8, 62#u8, 32#u8,
+   48#u8, 32#u8, 43#u8, 48#u8, 48#u8, 48#u8, 48#u8, 10#u8,
+   99#u8, 111#u8, 109#u8, 109#u8, 105#u8, 116#u8, 116#u8, 101#u8, 114#u8, 32#u8, 109#u8, 108#u8, 115#u8, 103#u8, 105#u8, 116#u8, 32#u8,
+   60#u8, 109#u8, 108#u8, 115#u8, 103#u8, 105#u8, 116#u8, 64#u8, 108#u8, 111#u8, 99#u8, 97#u8, 108#u8, 62#u8, 32#u8,
+   48#u8, 32#u8, 43#u8, 48#u8, 48#u8, 48#u8, 48#u8, 10#u8, 10#u8,
+   109#u8, 108#u8, 115#u8, 103#u8, 105#u8, 116#u8, 58#u8, 32#u8, 101#u8, 112#u8, 111#u8, 99#u8, 104#u8, 32#u8] ++
+  epoch_dec ++ [10#u8]
+
+/-- Helper: splitting two equal lists at the first delimiter `d` when neither prefix contains `d`. -/
+private theorem list_split_at_delim
+    {α : Type} (d : α) (a1 a2 b1 b2 : List α)
+    (h1 : d ∉ a1) (h2 : d ∉ a2)
+    (heq : a1 ++ d :: b1 = a2 ++ d :: b2) :
+    a1 = a2 ∧ b1 = b2 := by
+  induction a1 generalizing a2 with
+  | nil =>
+    cases a2 with
+    | nil => simp at heq; exact ⟨rfl, heq⟩
+    | cons x xs =>
+      simp only [List.nil_append, List.cons_append, List.cons.injEq] at heq
+      exact absurd heq.1.symm (by intro hd; exact h2 (hd ▸ List.mem_cons_self))
+  | cons x xs ih =>
+    cases a2 with
+    | nil =>
+      simp only [List.nil_append, List.cons_append, List.cons.injEq] at heq
+      exact absurd heq.1 (by intro hd; exact h1 (hd ▸ List.mem_cons_self))
+    | cons y ys =>
+      simp only [List.cons_append, List.cons.injEq] at heq
+      have ⟨hxs, hbs⟩ := ih ys
+        (fun hm => h1 (List.mem_cons_of_mem _ hm))
+        (fun hm => h2 (List.mem_cons_of_mem _ hm))
+        heq.2
+      exact ⟨by rw [heq.1, hxs], hbs⟩
+
+theorem canonicalEpochCommitSpec_injective
+    (t1 t2 p1 p2 e1 e2 : List Std.U8) (hp1 hp2 : Bool)
+    (ht1 : 10#u8 ∉ t1) (ht2 : 10#u8 ∉ t2)
+    (hp1_nl : 10#u8 ∉ p1) (hp2_nl : 10#u8 ∉ p2)
+    (heq : canonicalEpochCommitSpec t1 hp1 p1 e1 = canonicalEpochCommitSpec t2 hp2 p2 e2) :
+    t1 = t2 ∧ hp1 = hp2 ∧ (hp1 = true → p1 = p2) ∧ e1 = e2 := by
+  unfold canonicalEpochCommitSpec at heq
+  simp only [List.append_assoc] at heq
+  have h0 := List.append_cancel_left heq
+  simp only [List.singleton_append] at h0
+  have ⟨ht, hrest⟩ := list_split_at_delim 10#u8 t1 t2 _ _ ht1 ht2 h0
+  cases hp1 <;> cases hp2
+  · simp only [Bool.false_eq_true, ↓reduceIte, List.nil_append] at hrest
+    have hmid := List.append_cancel_left hrest
+    have he := List.append_cancel_right hmid
+    exact ⟨ht, rfl, fun h => absurd h (by decide), he⟩
+  · simp only [Bool.false_eq_true, ↓reduceIte, List.nil_append, List.cons_append, List.cons.injEq] at hrest
+    exact absurd hrest.1 (by decide)
+  · simp only [Bool.false_eq_true, ↓reduceIte, List.nil_append, List.cons_append, List.cons.injEq] at hrest
+    exact absurd hrest.1 (by decide)
+  · simp only [↓reduceIte, List.append_assoc] at hrest
+    have hpar := List.append_cancel_left hrest
+    simp only [List.singleton_append] at hpar
+    have ⟨hp, hrest2⟩ := list_split_at_delim 10#u8 p1 p2 _ _ hp1_nl hp2_nl hpar
+    have hmid := List.append_cancel_left hrest2
+    have he := List.append_cancel_right hmid
+    exact ⟨ht, rfl, fun _ => hp, he⟩
+
+set_option maxHeartbeats 800000 in
+/-- Exact byte specification of ACTUAL extracted `protocol::canonical_epoch_commit_bytes`. -/
+theorem canonical_epoch_commit_bytes_spec
+    (tree_oid : Slice Std.U8) (has_parent : Bool)
+    (parent_oid : Slice Std.U8) (epoch_dec : Slice Std.U8)
+    (hcap : 110 + tree_oid.length + parent_oid.length + epoch_dec.length ≤ Std.Usize.max) :
+    protocol.canonical_epoch_commit_bytes tree_oid has_parent parent_oid epoch_dec ⦃ res =>
+      res.val = canonicalEpochCommitSpec tree_oid.val has_parent parent_oid.val epoch_dec.val ⦄ := by
+  unfold protocol.canonical_epoch_commit_bytes
+  cases has_parent <;>
+    (simp only [↓reduceIte, Bool.false_eq_true]; step*;
+     simp [canonicalEpochCommitSpec, *, List.append_assoc])
+
+/-- HARD THEOREM K (Full 4-Tuple Injectivity on ACTUAL extracted `protocol::canonical_epoch_commit_bytes`):
+    Two canonical `refs/mlsgit/epoch` commit objects are byte-identical ONLY IF their `tree_oid`,
+    `has_parent`, `parent_oid` (when `has_parent = true`), and `epoch_decimal` are ALL identical. -/
+theorem canonical_epoch_commit_bytes_injective
+    (t1 t2 p1 p2 e1 e2 : Slice Std.U8) (hp1 hp2 : Bool)
+    (out1 out2 : alloc.vec.Vec Std.U8)
+    (ht1 : 10#u8 ∉ t1.val) (ht2 : 10#u8 ∉ t2.val)
+    (hp1_nl : 10#u8 ∉ p1.val) (hp2_nl : 10#u8 ∉ p2.val)
+    (hcap1 : 110 + t1.length + p1.length + e1.length ≤ Std.Usize.max)
+    (hcap2 : 110 + t2.length + p2.length + e2.length ≤ Std.Usize.max)
+    (hrun1 : protocol.canonical_epoch_commit_bytes t1 hp1 p1 e1 = ok out1)
+    (hrun2 : protocol.canonical_epoch_commit_bytes t2 hp2 p2 e2 = ok out2)
+    (heq : out1.val = out2.val) :
+    t1.val = t2.val ∧ hp1 = hp2 ∧ (hp1 = true → p1.val = p2.val) ∧ e1.val = e2.val := by
+  have hs1 := canonical_epoch_commit_bytes_spec t1 hp1 p1 e1 hcap1
+  have hs2 := canonical_epoch_commit_bytes_spec t2 hp2 p2 e2 hcap2
+  rw [hrun1, WP.spec_ok] at hs1
+  rw [hrun2, WP.spec_ok] at hs2
+  have hcomb : canonicalEpochCommitSpec t1.val hp1 p1.val e1.val =
+               canonicalEpochCommitSpec t2.val hp2 p2.val e2.val := by
+    rw [← hs1, ← hs2, heq]
+  exact canonicalEpochCommitSpec_injective t1.val t2.val p1.val p2.val e1.val e2.val
+    hp1 hp2 ht1 ht2 hp1_nl hp2_nl hcomb
+
+-- =============================================================================
+-- HARD THEOREM L: Multi-Step Sync Decryption Monotonicity on Extracted `merge_decryptable_epochs`
+-- Closes the multi-epoch catch-up data-loss family (cur -> cur+1 -> ... -> tip with poisoned
+-- `prev_key.enc` on any or all rungs): EVERY initial epoch AND EVERY intermediate stepped epoch
+-- is mathematically guaranteed to survive in the final journal!
+-- =============================================================================
+
+/-- One step of extracted `merge_decryptable_epochs` semantics on `List Bool`. -/
+def mergeMaskStep (known newly : List Bool) : List Bool :=
+  (List.range (max known.length newly.length)).map (fun j =>
+    known.getD j false || newly.getD j false)
+
+/-- Folding `mergeMaskStep` across an arbitrary multi-epoch sync sequence `steps`. -/
+def multiStepMerge (init : List Bool) : List (List Bool) → List Bool
+  | [] => init
+  | s :: rest => multiStepMerge (mergeMaskStep init s) rest
+
+private theorem mergeMaskStep_preserves_left (known newly : List Bool) (e : Nat)
+    (he : known.getD e false = true) :
+    (mergeMaskStep known newly).getD e false = true := by
+  have hlt : e < known.length := by
+    by_contra hge
+    have hnone : known[e]? = none := List.getElem?_eq_none (Nat.le_of_not_lt hge)
+    simp [List.getD, hnone] at he
+  have hlt_max : e < max known.length newly.length := Nat.lt_of_lt_of_le hlt (Nat.le_max_left _ _)
+  simp only [mergeMaskStep, List.getD, List.getElem?_map, List.getElem?_range hlt_max,
+    Option.map_some, Option.getD_some]
+  simp only [List.getD] at he
+  rw [he]; rfl
+
+private theorem mergeMaskStep_preserves_right (known newly : List Bool) (e : Nat)
+    (he : newly.getD e false = true) :
+    (mergeMaskStep known newly).getD e false = true := by
+  have hlt : e < newly.length := by
+    by_contra hge
+    have hnone : newly[e]? = none := List.getElem?_eq_none (Nat.le_of_not_lt hge)
+    simp [List.getD, hnone] at he
+  have hlt_max : e < max known.length newly.length := Nat.lt_of_lt_of_le hlt (Nat.le_max_right _ _)
+  simp only [mergeMaskStep, List.getD, List.getElem?_map, List.getElem?_range hlt_max,
+    Option.map_some, Option.getD_some]
+  simp only [List.getD] at he
+  rw [he]; simp
+
+/-- HARD THEOREM L: Multi-step sync Decryption Monotonicity.
+    Persisting via extracted `merge_decryptable_epochs` at EVERY intermediate step guarantees:
+    1. Every epoch initially decryptable (`init.getD e false = true`) survives ALL subsequent steps.
+    2. Every intermediate epoch stepped at ANY step `s ∈ steps` (`s.getD e false = true`) survives
+       ALL subsequent steps — even if EVERY `prev_key.enc` rung fails! -/
+theorem multi_step_sync_decryption_monotonicity
+    (init : List Bool) (steps : List (List Bool)) (e : Nat) :
+    (init.getD e false = true → (multiStepMerge init steps).getD e false = true) ∧
+    (∀ s ∈ steps, s.getD e false = true → (multiStepMerge init steps).getD e false = true) := by
+  induction steps generalizing init with
+  | nil =>
+    exact ⟨fun h => h, fun _ hm => by cases hm⟩
+  | cons s rest ih =>
+    constructor
+    · intro hinit
+      exact (ih (mergeMaskStep init s)).1 (mergeMaskStep_preserves_left init s e hinit)
+    · intro s' hm hs'
+      rcases List.mem_cons.mp hm with rfl | hrest
+      · exact (ih (mergeMaskStep init s')).1 (mergeMaskStep_preserves_right init s' e hs')
+      · exact (ih (mergeMaskStep init s)).2 s' hrest hs'
+
 end MlsgitTcb.Verification

@@ -188,11 +188,15 @@ fn main() -> anyhow::Result<()> {
         } => {
             let mut buf = Vec::new();
             std::io::stdin().read_to_end(&mut buf)?;
+            let trimmed = buf
+                .strip_suffix(b"\r\n")
+                .or_else(|| buf.strip_suffix(b"\n"))
+                .unwrap_or(&buf);
             let msg = mlsgit_core::ops::session::unbox_message(
                 &root,
                 context.as_deref(),
                 allow_removed,
-                &buf,
+                trimmed,
             )?;
             if json {
                 println!("{}", serde_json::to_string(&msg)?);

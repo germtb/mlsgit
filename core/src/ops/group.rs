@@ -418,8 +418,9 @@ fn join_phase2(
         Err(err) => {
             drop(group);
             drop(provider);
-            let _ = epoch_log::atomic_copy_0600(&db_bak, &paths.mls_sqlite());
-            let _ = std::fs::remove_file(&db_bak);
+            if epoch_log::atomic_copy_0600(&db_bak, &paths.mls_sqlite()).is_ok() {
+                let _ = std::fs::remove_file(&db_bak);
+            }
             return Err(err);
         }
     };
@@ -473,8 +474,9 @@ fn join_phase2(
         Ok(())
     })();
     if let Err(err) = verify_main_res {
-        let _ = epoch_log::atomic_copy_0600(&db_bak, &paths.mls_sqlite());
-        let _ = std::fs::remove_file(&db_bak);
+        if epoch_log::atomic_copy_0600(&db_bak, &paths.mls_sqlite()).is_ok() {
+            let _ = std::fs::remove_file(&db_bak);
+        }
         let _ = prev_identity.write(&paths.identity_toml());
         let _ = std::fs::remove_file(paths.local_group_id_pin());
         return Err(err);

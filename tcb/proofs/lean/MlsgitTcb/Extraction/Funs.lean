@@ -1451,6 +1451,179 @@ def protocol.merge_decryptable_epochs
   protocol.merge_decryptable_epochs_loop known_before newly_unwrapped n out
     0#usize
 
+/-- [mlsgit_tcb::protocol::check_epoch_tree_canonical]: loop body 0:
+    Source: 'tcb/src/protocol.rs', lines 374:4-409:1
+    Visibility: public -/
+@[rust_loop_body]
+def protocol.check_epoch_tree_canonical_loop.body
+  (entries : Slice (Bool × Std.U8)) (epoch : Std.U64) (expect_welcome : Bool)
+  (seen_meta : Bool) (seen_commit : Bool) (seen_prev : Bool)
+  (seen_welcome : Bool) (i : Std.Usize) :
+  RustM (ControlFlow (Bool × Bool × Bool × Bool × Std.Usize) Bool)
+  := do
+  let i1 ← core.slice.Slice.len entries
+  if i < i1
+  then
+    let p ← Slice.index_usize entries i
+    let (is_100644, _) := p
+    let (_, tag) := p
+    if is_100644
+    then
+      if tag = 0#u8
+      then
+        if seen_meta
+        then ok (done false)
+        else
+          let i2 ← i + 1#usize
+          ok (cont (true, seen_commit, seen_prev, seen_welcome, i2))
+      else
+        if tag = 1#u8
+        then
+          if seen_commit
+          then ok (done false)
+          else
+            let i2 ← i + 1#usize
+            ok (cont (seen_meta, true, seen_prev, seen_welcome, i2))
+        else
+          if tag = 2#u8
+          then
+            if seen_prev
+            then ok (done false)
+            else
+              let i2 ← i + 1#usize
+              ok (cont (seen_meta, seen_commit, true, seen_welcome, i2))
+          else
+            if tag = 3#u8
+            then
+              if seen_welcome
+              then ok (done false)
+              else
+                let i2 ← i + 1#usize
+                ok (cont (seen_meta, seen_commit, seen_prev, true, i2))
+            else ok (done false)
+    else ok (done false)
+  else
+    if seen_meta
+    then
+      if seen_commit = (epoch > 0#u64)
+      then
+        if seen_prev = (epoch > 0#u64)
+        then ok (done (seen_welcome = expect_welcome))
+        else ok (done false)
+      else ok (done false)
+    else ok (done false)
+
+/-- [mlsgit_tcb::protocol::check_epoch_tree_canonical]: loop 0:
+    Source: 'tcb/src/protocol.rs', lines 374:4-409:1
+    Visibility: public -/
+@[rust_loop]
+def protocol.check_epoch_tree_canonical_loop
+  (entries : Slice (Bool × Std.U8)) (epoch : Std.U64) (expect_welcome : Bool)
+  (seen_meta : Bool) (seen_commit : Bool) (seen_prev : Bool)
+  (seen_welcome : Bool) (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (seen_meta1, seen_commit1, seen_prev1, seen_welcome1, i1) =>
+      protocol.check_epoch_tree_canonical_loop.body entries epoch
+      expect_welcome seen_meta1 seen_commit1 seen_prev1 seen_welcome1 i1)
+    (seen_meta, seen_commit, seen_prev, seen_welcome, i)
+
+/-- [mlsgit_tcb::protocol::check_epoch_tree_canonical]:
+    Source: 'tcb/src/protocol.rs', lines 364:0-409:1
+    Visibility: public -/
+@[reducible]
+def protocol.check_epoch_tree_canonical
+  (entries : Slice (Bool × Std.U8)) (epoch : Std.U64) (expect_welcome : Bool)
+  :
+  RustM Bool
+  := do
+  protocol.check_epoch_tree_canonical_loop entries epoch expect_welcome false
+    false false false 0#usize
+
+/-- [mlsgit_tcb::protocol::push_bytes]: loop body 0:
+    Source: 'tcb/src/protocol.rs', lines 413:4-416:5 -/
+@[rust_loop_body]
+def protocol.push_bytes_loop.body
+  (src : Slice Std.U8) (out : alloc.vec.Vec Std.U8) (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec Std.U8) × Std.Usize) (alloc.vec.Vec
+    Std.U8))
+  := do
+  let i1 ← core.slice.Slice.len src
+  if i < i1
+  then
+    let i2 ← Slice.index_usize src i
+    let out1 ← alloc.vec.Vec.push out i2
+    let i3 ← i + 1#usize
+    ok (cont (out1, i3))
+  else ok (done out)
+
+/-- [mlsgit_tcb::protocol::push_bytes]: loop 0:
+    Source: 'tcb/src/protocol.rs', lines 413:4-416:5 -/
+@[rust_loop]
+def protocol.push_bytes_loop
+  (out : alloc.vec.Vec Std.U8) (src : Slice Std.U8) (i : Std.Usize) :
+  RustM (alloc.vec.Vec Std.U8)
+  := do
+  loop
+    (fun (out1, i1) => protocol.push_bytes_loop.body src out1 i1)
+    (out, i)
+
+/-- [mlsgit_tcb::protocol::push_bytes]:
+    Source: 'tcb/src/protocol.rs', lines 411:0-417:1 -/
+@[reducible]
+def protocol.push_bytes
+  (out : alloc.vec.Vec Std.U8) (src : Slice Std.U8) :
+  RustM (alloc.vec.Vec Std.U8)
+  := do
+  protocol.push_bytes_loop out src 0#usize
+
+/-- [mlsgit_tcb::protocol::canonical_epoch_commit_bytes]:
+    Source: 'tcb/src/protocol.rs', lines 422:0-444:1
+    Visibility: public -/
+def protocol.canonical_epoch_commit_bytes
+  (tree_oid : Slice Std.U8) (has_parent : Bool) (parent_oid : Slice Std.U8)
+  (epoch_decimal : Slice Std.U8) :
+  RustM (alloc.vec.Vec Std.U8)
+  := do
+  let out ← alloc.vec.Vec.new Std.U8
+  let s ←
+    core.array.Array.as_slice
+      (Array.make 5#usize [ 116#u8, 114#u8, 101#u8, 101#u8, 32#u8 ])
+  let out1 ← protocol.push_bytes out s
+  let out2 ← protocol.push_bytes out1 tree_oid
+  let out3 ← alloc.vec.Vec.push out2 10#u8
+  let out4 ←
+    if has_parent
+    then
+      do
+      let s1 ←
+        core.array.Array.as_slice
+          (Array.make 7#usize [
+            112#u8, 97#u8, 114#u8, 101#u8, 110#u8, 116#u8, 32#u8
+            ])
+      let out5 ← protocol.push_bytes out3 s1
+      let out6 ← protocol.push_bytes out5 parent_oid
+      alloc.vec.Vec.push out6 10#u8
+    else ok out3
+  let s1 ←
+    core.array.Array.as_slice
+      (Array.make 92#usize [
+        97#u8, 117#u8, 116#u8, 104#u8, 111#u8, 114#u8, 32#u8, 109#u8, 108#u8,
+        115#u8, 103#u8, 105#u8, 116#u8, 32#u8, 60#u8, 109#u8, 108#u8, 115#u8,
+        103#u8, 105#u8, 116#u8, 64#u8, 108#u8, 111#u8, 99#u8, 97#u8, 108#u8,
+        62#u8, 32#u8, 48#u8, 32#u8, 43#u8, 48#u8, 48#u8, 48#u8, 48#u8, 10#u8,
+        99#u8, 111#u8, 109#u8, 109#u8, 105#u8, 116#u8, 116#u8, 101#u8, 114#u8,
+        32#u8, 109#u8, 108#u8, 115#u8, 103#u8, 105#u8, 116#u8, 32#u8, 60#u8,
+        109#u8, 108#u8, 115#u8, 103#u8, 105#u8, 116#u8, 64#u8, 108#u8, 111#u8,
+        99#u8, 97#u8, 108#u8, 62#u8, 32#u8, 48#u8, 32#u8, 43#u8, 48#u8, 48#u8,
+        48#u8, 48#u8, 10#u8, 10#u8, 109#u8, 108#u8, 115#u8, 103#u8, 105#u8,
+        116#u8, 58#u8, 32#u8, 101#u8, 112#u8, 111#u8, 99#u8, 104#u8, 32#u8
+        ])
+  let out5 ← protocol.push_bytes out4 s1
+  let out6 ← protocol.push_bytes out5 epoch_decimal
+  alloc.vec.Vec.push out6 10#u8
+
 /-- [mlsgit_tcb::seal::{mlsgit_tcb::seal::LeafKind}::tag]:
     Source: 'tcb/src/seal.rs', lines 29:4-34:5 -/
 def seal.LeafKind.tag (self : seal.LeafKind) : RustM Std.U8 := do
@@ -1582,7 +1755,7 @@ def seal.merkle_node_preimage
   seal.merkle_node_preimage_loop1 right out2 0#usize
 
 /-- [mlsgit_tcb::seal::is_valid_git_oid_bytes::{impl core::ops::function::FnMut<(&'_0 u8,), bool> for mlsgit_tcb::seal::is_valid_git_oid_bytes::{closure}<'_0>}::call_mut]:
-    Source: 'tcb/src/seal.rs', lines 177:17-177:60 -/
+    Source: 'tcb/src/seal.rs', lines 185:17-185:60 -/
 def
   seal.is_valid_git_oid_bytes.closure.Insts.CoreOpsFunctionFnMutTupleShared0U8Bool.call_mut
   (c : seal.is_valid_git_oid_bytes.closure) (tupled_args : Std.U8) :
@@ -1606,7 +1779,7 @@ def
     else ok (false, ())
 
 /-- [mlsgit_tcb::seal::is_valid_git_oid_bytes::{impl core::ops::function::FnOnce<(&'_0 u8,), bool> for mlsgit_tcb::seal::is_valid_git_oid_bytes::{closure}<'_0>}::call_once]:
-    Source: 'tcb/src/seal.rs', lines 177:17-177:60 -/
+    Source: 'tcb/src/seal.rs', lines 185:17-185:60 -/
 def
   seal.is_valid_git_oid_bytes.closure.Insts.CoreOpsFunctionFnOnceTupleShared0U8Bool.call_once
   (c : seal.is_valid_git_oid_bytes.closure) (i : Std.U8) : RustM Bool := do
@@ -1616,7 +1789,7 @@ def
   ok b
 
 /-- Trait implementation: [mlsgit_tcb::seal::is_valid_git_oid_bytes::{impl core::ops::function::FnOnce<(&'_0 u8,), bool> for mlsgit_tcb::seal::is_valid_git_oid_bytes::{closure}<'_0>}]
-    Source: 'tcb/src/seal.rs', lines 177:17-177:60 -/
+    Source: 'tcb/src/seal.rs', lines 185:17-185:60 -/
 @[reducible]
 def
   seal.is_valid_git_oid_bytes.closure.Insts.CoreOpsFunctionFnOnceTupleShared0U8Bool
@@ -1627,7 +1800,7 @@ def
 }
 
 /-- Trait implementation: [mlsgit_tcb::seal::is_valid_git_oid_bytes::{impl core::ops::function::FnMut<(&'_0 u8,), bool> for mlsgit_tcb::seal::is_valid_git_oid_bytes::{closure}<'_0>}]
-    Source: 'tcb/src/seal.rs', lines 177:17-177:60 -/
+    Source: 'tcb/src/seal.rs', lines 185:17-185:60 -/
 @[reducible]
 def
   seal.is_valid_git_oid_bytes.closure.Insts.CoreOpsFunctionFnMutTupleShared0U8Bool
@@ -1640,7 +1813,7 @@ def
 }
 
 /-- [mlsgit_tcb::seal::is_valid_git_oid_bytes]:
-    Source: 'tcb/src/seal.rs', lines 173:0-178:1
+    Source: 'tcb/src/seal.rs', lines 181:0-186:1
     Visibility: public -/
 def seal.is_valid_git_oid_bytes (oid : Slice Std.U8) : RustM Bool := do
   let i ← core.slice.Slice.len oid
@@ -1664,7 +1837,7 @@ def seal.is_valid_git_oid_bytes (oid : Slice Std.U8) : RustM Bool := do
     else ok false
 
 /-- [mlsgit_tcb::seal::find_commit_body_split]: loop body 0:
-    Source: 'tcb/src/seal.rs', lines 195:4-201:5
+    Source: 'tcb/src/seal.rs', lines 203:4-209:5
     Visibility: public -/
 @[rust_loop_body]
 def seal.find_commit_body_split_loop.body
@@ -1693,7 +1866,7 @@ def seal.find_commit_body_split_loop.body
   else ok (done found)
 
 /-- [mlsgit_tcb::seal::find_commit_body_split]: loop 0:
-    Source: 'tcb/src/seal.rs', lines 195:4-201:5
+    Source: 'tcb/src/seal.rs', lines 203:4-209:5
     Visibility: public -/
 @[rust_loop]
 def seal.find_commit_body_split_loop
@@ -1707,7 +1880,7 @@ def seal.find_commit_body_split_loop
     (i, found, seen)
 
 /-- [mlsgit_tcb::seal::find_commit_body_split]:
-    Source: 'tcb/src/seal.rs', lines 189:0-203:1
+    Source: 'tcb/src/seal.rs', lines 197:0-211:1
     Visibility: public -/
 def seal.find_commit_body_split (raw : Slice Std.U8) : RustM Std.Usize := do
   let n ← core.slice.Slice.len raw
