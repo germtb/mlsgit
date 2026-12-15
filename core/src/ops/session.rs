@@ -368,6 +368,7 @@ impl CommitLogSession {
                     self.ctx.epoch,
                     &self.live_roster,
                     None,
+                    None,
                 )
                 .ok()
             })

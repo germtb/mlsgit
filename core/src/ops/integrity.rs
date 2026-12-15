@@ -124,33 +124,6 @@ pub(crate) fn verify_commit_seal_sig(
     live_epoch: u64,
     live_roster: &[crate::archive::ArchivedMember],
     target_ref: Option<&str>,
-) -> anyhow::Result<String> {
-    verify_commit_seal_sig_inner(
-        root,
-        rev,
-        group_id,
-        seal,
-        unsigned_payload,
-        epoch_chain,
-        live_epoch,
-        live_roster,
-        target_ref,
-        None,
-    )
-    .map(|(name, _)| name)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn verify_commit_seal_sig_inner(
-    root: &Path,
-    rev: &str,
-    group_id: &[u8],
-    seal: &CommitSeal,
-    unsigned_payload: &[u8],
-    epoch_chain: &[(String, crate::archive::EpochMeta)],
-    live_epoch: u64,
-    live_roster: &[crate::archive::ArchivedMember],
-    target_ref: Option<&str>,
     live_endorsement_tip: Option<&str>,
 ) -> anyhow::Result<(String, crate::protocol::CommitAuth)> {
     let payload = seal_payload_v2(
@@ -459,6 +432,7 @@ pub fn snapshot_verified_checkpoints(
                 prev_epoch,
                 prev_roster,
                 Some(canonical_ref),
+                None,
             )
             .is_err()
         {
@@ -501,7 +475,7 @@ fn verify_commit_seal_tree_and_msg(
     if epoch_chain.is_empty() {
         anyhow::bail!("cannot verify CommitSeal on {}: verified refs/mlsgit/epoch chain is empty", rev);
     }
-    let (signer_name, auth) = verify_commit_seal_sig_inner(
+    let (signer_name, auth) = verify_commit_seal_sig(
         root,
         rev,
         group_id,

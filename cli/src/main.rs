@@ -123,8 +123,6 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum FilterCommands {
-    Clean { file_path: String },
-    Smudge { file_path: String },
     Process,
     Textconv { file_path: PathBuf },
     Merge {
@@ -228,20 +226,6 @@ fn main() -> anyhow::Result<()> {
         Commands::Filter { command } => {
             let paths = mlsgit_core::paths::MlsGitPaths::new(&root);
             match command {
-                FilterCommands::Clean { file_path } => {
-                    let mut buf = Vec::new();
-                    std::io::stdin().read_to_end(&mut buf)?;
-                    let out = mlsgit_core::filter::clean(&file_path, &buf, &paths)?;
-                    std::io::stdout().write_all(&out)?;
-                    Ok(())
-                }
-                FilterCommands::Smudge { file_path } => {
-                    let mut buf = Vec::new();
-                    std::io::stdin().read_to_end(&mut buf)?;
-                    let out = mlsgit_core::filter::smudge(&file_path, &buf, &paths)?;
-                    std::io::stdout().write_all(&out)?;
-                    Ok(())
-                }
                 FilterCommands::Process => {
                     let stdin = std::io::stdin();
                     let stdout = std::io::stdout();

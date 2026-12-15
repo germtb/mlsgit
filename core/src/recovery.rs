@@ -380,7 +380,6 @@ pub fn with_sync_backup<T>(
     }
 }
 
-/// Stash a post-commit DB snapshot (`mls.sqlite.pending.<epoch>.<oid>`) when a push fails while
 fn pending_snapshot_key(root: &Path, commit_oid: &str) -> String {
     use sha2::{Digest, Sha256};
     crate::git::show_rev_blob(root, commit_oid, "commit.mls")
@@ -388,8 +387,9 @@ fn pending_snapshot_key(root: &Path, commit_oid: &str) -> String {
         .unwrap_or_else(|_| commit_oid.to_string())
 }
 
-/// remote still shows our parent epoch — defeats hostile-server `OwnPrivateMessage` bricking if
-/// the server secretly retained our packfile and publishes it later!
+/// Stash a post-commit DB snapshot (`mls.sqlite.pending.<epoch>.<sha256(commit.mls)>`) when a push
+/// fails while the remote still shows our parent epoch — defeats hostile-server `OwnPrivateMessage`
+/// bricking if the server secretly retained our packfile and publishes it later!
 pub fn save_pending_own_commit_db(
     paths: &MlsGitPaths,
     epoch: u64,
@@ -438,19 +438,7 @@ pub fn try_restore_pending_own_commit_db(
             let pending_pk = paths
                 .state_dir()
                 .join(format!("pubkey.pending.{}.{}", next_ep, key));
-            // Prefer the actual live Ed25519 key from the restored `mls.sqlite` (`own_leaf()`),
-            // falling back to `pubkey.pending`, so `identity.toml` NEVER points to a deleted key!
-            let restored_pk_b64 = SqliteProvider::open(&paths.mls_sqlite(), storage_key)
-                .and_then(|p| mls::load_group(&p, group_id))
-                .ok()
-                .and_then(|g| g.own_leaf().map(|l| B64.encode(l.signature_key().as_slice())))
-                .or_else(|| std::fs::read_to_string(&pending_pk).ok().map(|s| s.trim().to_string()));
-            if let Some(pk_b64) = restored_pk_b64 {
-                if let Ok(mut id) = LocalIdentity::read(&paths.identity_toml()) {
-                    id.public_key = pk_b64;
-                    let _ = id.write(&paths.identity_toml());
-                }
-            }
+            reconcile_identity_pubkey_from_db(paths, storage_key, group_id);
             let _ = std::fs::remove_file(&pending_pk);
             let _ = std::fs::remove_file(&pending_db);
         }

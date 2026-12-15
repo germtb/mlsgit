@@ -48,10 +48,6 @@ pub(crate) fn latest_repo_epoch(paths: &MlsGitPaths) -> u64 {
     epoch_log::latest_epoch_number(&paths.root)
 }
 
-pub fn clean(file_path: &str, plaintext: &[u8], paths: &MlsGitPaths) -> anyhow::Result<Vec<u8>> {
-    clean_with_ctx(&load_context(paths)?, file_path, plaintext, paths)
-}
-
 fn encrypt_next(
     ctx: &FilterContext,
     file_path: &str,
