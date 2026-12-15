@@ -15,7 +15,7 @@ use openmls::prelude::MlsGroup;
 use openmls_basic_credential::SignatureKeyPair;
 
 use crate::archive::{
-    compute_secret_commitment, hash_meta_bytes, unwrap_prev_epoch_secret, ArchivedMember,
+    compute_secret_commitment, hash_meta_bytes, unwrap_prev_epoch_secrets, ArchivedMember,
     EpochKeyArchive, EpochMeta,
 };
 use crate::config::PROTOCOL_VERSION;
@@ -392,7 +392,7 @@ pub fn verify_epoch_signed_by_key(
     verify_ed25519(sender_sig_key, &payload, &meta.sig)
 }
 
-// --- Verifiable Backward Key Ladder (`prev_key.enc`) ---
+// --- Self-Healing Verifiable Backward Key Ladder (`prev_key.enc`) ---
 
 pub fn unwrap_key_ladder_counted(
     root: &Path,
@@ -408,50 +408,126 @@ pub fn unwrap_key_ladder_counted(
             chain.len()
         );
     }
-    let mut archive = EpochKeyArchive::with_secret(local_epoch, live_secret.clone());
+    let mut archive = EpochKeyArchive::with_secret(local_epoch, live_secret);
     for (_, m) in chain.iter().take((local_epoch as usize) + 1) {
         archive.insert_roster(m.epoch, m.roster.clone());
     }
-    let mut cur_secret = live_secret;
-    let mut rungs = Vec::with_capacity(local_epoch as usize);
-    let mut candidates = Vec::with_capacity(local_epoch as usize);
 
+    // Walk backward `local_epoch -> 1`. Each rung `e` decrypts a canonical bundle of
+    // `(target_epoch, secret)` entries (always `e - 1`, plus any self-healing repair entries
+    // `< e - 1` packed by an honest member!). Every entry is checked against `chain[k].secret_commitment`
+    // before entering `archive`, so repaired epochs require zero trust in the repairer!
     for e in (1..=local_epoch as usize).rev() {
+        let Some(cur_secret) = archive.get(e as u64).map(|s| s.to_vec()) else {
+            continue;
+        };
         let (oid_e, meta_e) = &chain[e];
         let (_, meta_prev) = &chain[e - 1];
-        let unwrapped = git::show_rev_blob(root, oid_e, "prev_key.enc").ok().and_then(|blob| {
-            unwrap_prev_epoch_secret(&blob, group_id, meta_e.epoch, &meta_prev.epoch_authenticator, &cur_secret).ok()
-        });
-        let has_commitment = !meta_prev.secret_commitment.is_empty();
-        let expected_commitment = to_arr_32(&meta_prev.secret_commitment);
-        let (decrypt_ok, computed_commitment) = match &unwrapped {
-            Some(s) => (true, to_arr_32(&compute_secret_commitment(s, group_id, meta_prev.epoch))),
-            None => (false, [0u8; 32]),
+        let Ok(blob) = git::show_rev_blob(root, oid_e, "prev_key.enc") else {
+            continue;
         };
-        let chosen = if decrypt_ok && (!has_commitment || computed_commitment == expected_commitment) {
-            unwrapped
-        } else {
-            None
+        let Ok(entries) = unwrap_prev_epoch_secrets(
+            &blob,
+            group_id,
+            meta_e.epoch,
+            &meta_prev.epoch_authenticator,
+            &cur_secret,
+        ) else {
+            continue;
         };
-        if let Some(ref s) = chosen { cur_secret = s.clone(); }
-        rungs.push(crate::protocol::LadderRungData {
-            decrypt_ok, has_commitment, computed_commitment, expected_commitment,
-        });
-        candidates.push((meta_prev.epoch, chosen));
+        for (target_ep, candidate_sec) in entries {
+            let idx = target_ep as usize;
+            if idx >= e || archive.get(target_ep).is_some() {
+                continue;
+            }
+            let target_meta = &chain[idx].1;
+            let has_commitment = !target_meta.secret_commitment.is_empty();
+            let expected = to_arr_32(&target_meta.secret_commitment);
+            let computed = to_arr_32(&compute_secret_commitment(&candidate_sec, group_id, target_ep));
+            if !has_commitment || crate::protocol::bytes_eq_32(&computed, &expected) {
+                archive.insert(target_ep, candidate_sec);
+            }
+        }
     }
 
-    let accepted = crate::protocol::unwrap_ladder_decision(&rungs);
-    for (ep, sec) in candidates.iter().take(accepted) {
-        if let Some(s) = sec { archive.insert(*ep, s.clone()); }
+    // Evaluate final coverage via Lean-verified `unwrap_ladder_decision`.
+    let mut rungs = Vec::with_capacity(local_epoch as usize);
+    for e in (1..=local_epoch as usize).rev() {
+        let target_ep = (e - 1) as u64;
+        let meta_prev = &chain[e - 1].1;
+        let has_commitment = !meta_prev.secret_commitment.is_empty();
+        let expected_commitment = to_arr_32(&meta_prev.secret_commitment);
+        let (decrypt_ok, computed_commitment) = match archive.get(target_ep) {
+            Some(s) => (true, to_arr_32(&compute_secret_commitment(s, group_id, target_ep))),
+            None => (false, [0u8; 32]),
+        };
+        rungs.push(crate::protocol::LadderRungData {
+            decrypt_ok,
+            has_commitment,
+            computed_commitment,
+            expected_commitment,
+        });
     }
+    let accepted = crate::protocol::unwrap_ladder_decision(&rungs);
     if accepted < rungs.len() {
         eprintln!(
-            "mlsgit warning: poisoned prev_key.enc at epoch {}; stopping unwrap (live epoch {} remains operational)",
+            "mlsgit warning: poisoned prev_key.enc at epoch {}; live epoch {} remains operational and next epoch advance will auto-heal from local journal",
             local_epoch - (accepted as u64),
             local_epoch
         );
     }
     Ok((archive, accepted))
+}
+
+/// Detect any historical epochs `0..old_epoch` that are currently unreachable on the on-chain
+/// `refs/mlsgit/epoch` ladder (e.g. after a rogue member pushed a poisoned `prev_key.enc`) and
+/// return commitment-verified repair entries `(epoch, secret)` from our local `epoch_secrets.enc`
+/// journal in strictly descending order so the next epoch commit self-heals onboarding automatically.
+#[allow(clippy::too_many_arguments)]
+pub fn collect_ladder_repairs(
+    root: &Path,
+    paths: &MlsGitPaths,
+    sk: &StorageKey,
+    parent_oid: &str,
+    old_epoch: u64,
+    old_secret: &[u8],
+    group_id: &[u8],
+    expected_genesis_oid: Option<&str>,
+) -> Vec<(u64, Vec<u8>)> {
+    if old_epoch == 0 {
+        return Vec::new();
+    }
+    let Ok(chain) = verify_epoch_chain(root, parent_oid, group_id, expected_genesis_oid) else {
+        return Vec::new();
+    };
+    let Ok((on_chain, accepted)) =
+        unwrap_key_ladder_counted(root, &chain, old_epoch, old_secret.to_vec(), group_id)
+    else {
+        return Vec::new();
+    };
+    if accepted >= old_epoch as usize {
+        return Vec::new();
+    }
+    let Ok(journal) = load_epoch_secrets_journal(paths, sk) else {
+        return Vec::new();
+    };
+    let mut repairs = Vec::new();
+    for ep in (0..old_epoch).rev() {
+        if on_chain.get(ep).is_some() {
+            continue;
+        }
+        if let Some(sec) = journal.get(&ep) {
+            if let Some((_, m)) = chain.get(ep as usize) {
+                let expected = to_arr_32(&m.secret_commitment);
+                let computed = to_arr_32(&compute_secret_commitment(sec, group_id, ep));
+                if m.secret_commitment.is_empty() || crate::protocol::bytes_eq_32(&computed, &expected)
+                {
+                    repairs.push((ep, sec.clone()));
+                }
+            }
+        }
+    }
+    repairs
 }
 
 const SECRETS_JOURNAL_MAGIC: &[u8; 5] = b"MLSK1";

@@ -217,6 +217,112 @@ def aead.write_len_prefixed
   let buf4 ← alloc.vec.Vec.push buf3 i11
   aead.write_len_prefixed_loop buf4 data n 0#usize
 
+/-- [mlsgit_tcb::archive::PREV_KEY_ENTRY_SIZE]
+    Source: 'tcb/src/archive.rs', lines 136:0-136:42
+    Visibility: public -/
+@[global_simps, irreducible]
+def archive.PREV_KEY_ENTRY_SIZE : Std.Usize := 40#usize
+
+/-- [mlsgit_tcb::archive::read_u64_be]:
+    Source: 'tcb/src/archive.rs', lines 138:0-147:1 -/
+def archive.read_u64_be
+  (bytes : Slice Std.U8) (offset : Std.Usize) : RustM Std.U64 := do
+  let i ← Slice.index_usize bytes offset
+  let i1 ← lift (UScalar.cast .U64 i)
+  let i2 ← i1 <<< 56#i32
+  let i3 ← offset + 1#usize
+  let i4 ← Slice.index_usize bytes i3
+  let i5 ← lift (UScalar.cast .U64 i4)
+  let i6 ← i5 <<< 48#i32
+  let i7 ← lift (i2 ||| i6)
+  let i8 ← offset + 2#usize
+  let i9 ← Slice.index_usize bytes i8
+  let i10 ← lift (UScalar.cast .U64 i9)
+  let i11 ← i10 <<< 40#i32
+  let i12 ← lift (i7 ||| i11)
+  let i13 ← offset + 3#usize
+  let i14 ← Slice.index_usize bytes i13
+  let i15 ← lift (UScalar.cast .U64 i14)
+  let i16 ← i15 <<< 32#i32
+  let i17 ← lift (i12 ||| i16)
+  let i18 ← offset + 4#usize
+  let i19 ← Slice.index_usize bytes i18
+  let i20 ← lift (UScalar.cast .U64 i19)
+  let i21 ← i20 <<< 24#i32
+  let i22 ← lift (i17 ||| i21)
+  let i23 ← offset + 5#usize
+  let i24 ← Slice.index_usize bytes i23
+  let i25 ← lift (UScalar.cast .U64 i24)
+  let i26 ← i25 <<< 16#i32
+  let i27 ← lift (i22 ||| i26)
+  let i28 ← offset + 6#usize
+  let i29 ← Slice.index_usize bytes i28
+  let i30 ← lift (UScalar.cast .U64 i29)
+  let i31 ← i30 <<< 8#i32
+  let i32 ← lift (i27 ||| i31)
+  let i33 ← offset + 7#usize
+  let i34 ← Slice.index_usize bytes i33
+  let i35 ← lift (UScalar.cast .U64 i34)
+  ok (i32 ||| i35)
+
+/-- [mlsgit_tcb::archive::validate_prev_key_bundle_bytes]: loop body 0:
+    Source: 'tcb/src/archive.rs', lines 160:4-173:1
+    Visibility: public -/
+@[rust_loop_body]
+def archive.validate_prev_key_bundle_bytes_loop.body
+  (raw : Slice Std.U8) (epoch : Std.U64) (off : Std.Usize) (has_prev : Bool)
+  (prev_ep : Std.U64) :
+  RustM (ControlFlow (Std.Usize × Bool × Std.U64) Bool)
+  := do
+  let i ← core.slice.Slice.len raw
+  if off < i
+  then
+    let ep ← archive.read_u64_be raw off
+    if ep >= epoch
+    then ok (done false)
+    else
+      if has_prev
+      then
+        if ep >= prev_ep
+        then ok (done false)
+        else
+          let off1 ← off + archive.PREV_KEY_ENTRY_SIZE
+          ok (cont (off1, true, ep))
+      else
+        let off1 ← off + archive.PREV_KEY_ENTRY_SIZE
+        ok (cont (off1, true, ep))
+  else ok (done true)
+
+/-- [mlsgit_tcb::archive::validate_prev_key_bundle_bytes]: loop 0:
+    Source: 'tcb/src/archive.rs', lines 160:4-173:1
+    Visibility: public -/
+@[rust_loop]
+def archive.validate_prev_key_bundle_bytes_loop
+  (raw : Slice Std.U8) (epoch : Std.U64) (off : Std.Usize) (has_prev : Bool)
+  (prev_ep : Std.U64) :
+  RustM Bool
+  := do
+  loop
+    (fun (off1, has_prev1, prev_ep1) =>
+      archive.validate_prev_key_bundle_bytes_loop.body raw epoch off1 has_prev1
+      prev_ep1)
+    (off, has_prev, prev_ep)
+
+/-- [mlsgit_tcb::archive::validate_prev_key_bundle_bytes]:
+    Source: 'tcb/src/archive.rs', lines 153:0-173:1
+    Visibility: public -/
+def archive.validate_prev_key_bundle_bytes
+  (raw : Slice Std.U8) (epoch : Std.U64) : RustM Bool := do
+  let i ← core.slice.Slice.len raw
+  if i < archive.PREV_KEY_ENTRY_SIZE
+  then ok false
+  else
+    let i1 ← i % archive.PREV_KEY_ENTRY_SIZE
+    if i1 != 0#usize
+    then ok false
+    else
+      archive.validate_prev_key_bundle_bytes_loop raw epoch 0#usize false 0#u64
+
 /-- [mlsgit_tcb::box_env::BOX_MIN_BUCKET]
     Source: 'tcb/src/box_env.rs', lines 18:0-18:34 -/
 @[global_simps, irreducible]

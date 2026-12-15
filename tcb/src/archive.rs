@@ -132,6 +132,75 @@ fn prev_key_aad(group_id: &[u8], epoch: u64, prev_epoch_authenticator: &[u8]) ->
     out
 }
 
+/// Entry size inside a `prev_key.enc` bundle: `8B epoch (BE) || 32B secret`.
+pub const PREV_KEY_ENTRY_SIZE: usize = 40;
+
+fn read_u64_be(bytes: &[u8], offset: usize) -> u64 {
+    ((bytes[offset] as u64) << 56)
+        | ((bytes[offset + 1] as u64) << 48)
+        | ((bytes[offset + 2] as u64) << 40)
+        | ((bytes[offset + 3] as u64) << 32)
+        | ((bytes[offset + 4] as u64) << 24)
+        | ((bytes[offset + 5] as u64) << 16)
+        | ((bytes[offset + 6] as u64) << 8)
+        | (bytes[offset + 7] as u64)
+}
+
+/// Pure, Lean-verified canonical validator for decrypted `prev_key.enc` bundle plaintext.
+/// Requires `raw` to be a non-empty sequence of 40-byte `(epoch_u64_be || secret_32B)` records
+/// with strictly descending epochs `< epoch` (guaranteeing zero duplicate, out-of-range, or
+/// reordered entries — unique canonical framing for self-healing backward key ladders!).
+pub fn validate_prev_key_bundle_bytes(raw: &[u8], epoch: u64) -> bool {
+    if raw.len() < PREV_KEY_ENTRY_SIZE || raw.len() % PREV_KEY_ENTRY_SIZE != 0 {
+        return false;
+    }
+    let mut off: usize = 0;
+    let mut has_prev = false;
+    let mut prev_ep: u64 = 0;
+    while off < raw.len() {
+        let ep = read_u64_be(raw, off);
+        if ep >= epoch {
+            return false;
+        }
+        if has_prev && ep >= prev_ep {
+            return false;
+        }
+        prev_ep = ep;
+        has_prev = true;
+        off += PREV_KEY_ENTRY_SIZE;
+    }
+    true
+}
+
+/// Wrap one or more historical `(target_epoch, secret_32B)` entries (strictly descending, `< epoch`)
+/// under `current_secret` (`epoch`) for the self-healing immutable backward key ladder.
+pub fn wrap_prev_epoch_secrets(
+    group_id: &[u8],
+    epoch: u64,
+    prev_epoch_authenticator: &[u8],
+    current_secret: &[u8],
+    entries: &[(u64, &[u8])],
+) -> anyhow::Result<Vec<u8>> {
+    let mut pt = Vec::with_capacity(entries.len() * PREV_KEY_ENTRY_SIZE);
+    for &(ep, sec) in entries {
+        if sec.len() != 32 {
+            anyhow::bail!("epoch {} secret must be 32 bytes (got {})", ep, sec.len());
+        }
+        pt.extend_from_slice(&ep.to_be_bytes());
+        pt.extend_from_slice(sec);
+    }
+    if !validate_prev_key_bundle_bytes(&pt, epoch) {
+        anyhow::bail!("invalid or non-canonical prev_key.enc bundle for epoch {}", epoch);
+    }
+    let key = derive_prev_key_wrap_key(current_secret, group_id, epoch);
+    let aad = prev_key_aad(group_id, epoch, prev_epoch_authenticator);
+    let (nonce, ct) = aead_encrypt(&key, &pt, &aad)?;
+    let mut out = Vec::with_capacity(NONCE_SIZE + ct.len());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
 /// Wrap `prev_secret` (`epoch - 1`) under `current_secret` (`epoch`) for the immutable backward key ladder.
 pub fn wrap_prev_epoch_secret(
     group_id: &[u8],
@@ -140,13 +209,42 @@ pub fn wrap_prev_epoch_secret(
     current_secret: &[u8],
     prev_secret: &[u8],
 ) -> anyhow::Result<Vec<u8>> {
+    if epoch == 0 {
+        anyhow::bail!("cannot wrap prev_key.enc for epoch 0");
+    }
+    wrap_prev_epoch_secrets(
+        group_id,
+        epoch,
+        prev_epoch_authenticator,
+        current_secret,
+        &[(epoch - 1, prev_secret)],
+    )
+}
+
+/// Unwrap `prev_key.enc` at `epoch`, returning all canonical `(target_epoch, secret_32B)` records
+/// (the direct predecessor `epoch - 1` plus any self-healing historical repair entries `< epoch - 1`).
+pub fn unwrap_prev_epoch_secrets(
+    data: &[u8],
+    group_id: &[u8],
+    epoch: u64,
+    prev_epoch_authenticator: &[u8],
+    current_secret: &[u8],
+) -> anyhow::Result<Vec<(u64, Vec<u8>)>> {
+    if data.len() < NONCE_SIZE + 16 {
+        anyhow::bail!("prev_key.enc at epoch {} is too short", epoch);
+    }
     let key = derive_prev_key_wrap_key(current_secret, group_id, epoch);
     let aad = prev_key_aad(group_id, epoch, prev_epoch_authenticator);
-    let (nonce, ct) = aead_encrypt(&key, prev_secret, &aad)?;
-    let mut out = Vec::with_capacity(NONCE_SIZE + ct.len());
-    out.extend_from_slice(&nonce);
-    out.extend_from_slice(&ct);
-    Ok(out)
+    let pt = aead_decrypt(&key, &data[..NONCE_SIZE], &data[NONCE_SIZE..], &aad)?;
+    if !validate_prev_key_bundle_bytes(&pt, epoch) {
+        anyhow::bail!("malformed or non-canonical prev_key.enc bundle at epoch {}", epoch);
+    }
+    let mut entries = Vec::with_capacity(pt.len() / PREV_KEY_ENTRY_SIZE);
+    for chunk in pt.chunks_exact(PREV_KEY_ENTRY_SIZE) {
+        let ep = read_u64_be(chunk, 0);
+        entries.push((ep, chunk[8..].to_vec()));
+    }
+    Ok(entries)
 }
 
 /// Unwrap `prev_key.enc` at `epoch` to recover `epoch_secret[epoch - 1]`.
@@ -157,12 +255,15 @@ pub fn unwrap_prev_epoch_secret(
     prev_epoch_authenticator: &[u8],
     current_secret: &[u8],
 ) -> anyhow::Result<Vec<u8>> {
-    if data.len() < NONCE_SIZE + 16 {
-        anyhow::bail!("prev_key.enc at epoch {} is too short", epoch);
+    if epoch == 0 {
+        anyhow::bail!("epoch 0 has no prev_key.enc");
     }
-    let key = derive_prev_key_wrap_key(current_secret, group_id, epoch);
-    let aad = prev_key_aad(group_id, epoch, prev_epoch_authenticator);
-    aead_decrypt(&key, &data[..NONCE_SIZE], &data[NONCE_SIZE..], &aad)
+    let entries = unwrap_prev_epoch_secrets(data, group_id, epoch, prev_epoch_authenticator, current_secret)?;
+    entries
+        .into_iter()
+        .find(|(ep, _)| *ep == epoch - 1)
+        .map(|(_, s)| s)
+        .ok_or_else(|| anyhow::anyhow!("prev_key.enc at epoch {} missing direct predecessor {}", epoch, epoch - 1))
 }
 
 /// Resolved in-memory table of verified epoch secrets and per-epoch authenticated rosters

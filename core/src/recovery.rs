@@ -71,8 +71,13 @@ fn recover_crashed_epoch_backup_inner(
         let _ = std::fs::remove_file(&sync_bak);
     }
     let join_bak = paths.state_dir().join("mls.sqlite.join.bak");
-    if join_bak.exists() && atomic_copy_0600(&join_bak, &paths.mls_sqlite()).is_ok() {
-        let _ = std::fs::remove_file(&join_bak);
+    if join_bak.exists() {
+        let already_joined = SqliteProvider::open(&paths.mls_sqlite(), storage_key)
+            .and_then(|p| mls::load_group(&p, group_id))
+            .is_ok();
+        if !already_joined && atomic_copy_0600(&join_bak, &paths.mls_sqlite()).is_ok() {
+            let _ = std::fs::remove_file(&join_bak);
+        }
     }
 
     let bak = paths.state_dir().join("mls.sqlite.bak");

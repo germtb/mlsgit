@@ -3986,4 +3986,235 @@ theorem signed_commit_total_non_malleability
   exact canonical_signed_commit_split_injective raw1 raw2 g1 s1 g2 s2 hraw1_lt hraw2_lt hsplit1 hsplit2
     hunsigned (hb1 ▸ hb2 ▸ hbeq)
 
+-- =============================================================================
+-- BIG THEOREM O: Extracted `archive::validate_prev_key_bundle_bytes` Exact Iff Spec
+-- Proves canonical framing & strict descending uniqueness of self-healing
+-- `prev_key.enc` backward key-ladder repair bundles!
+-- =============================================================================
+
+/-- Functional mirror of `archive.read_u64_be` (returns exact `Std.U64` value). -/
+def readU64BeU64 (bs : List Std.U8) (off : Nat) : Std.U64 :=
+  let b := fun j => (UScalar.cast .U64 (bs.getD (off + j) 0#u8)).bv
+  UScalar.mk (
+    (((((((b 0 <<< 56) ||| (b 1 <<< 48)) ||| (b 2 <<< 40)) ||| (b 3 <<< 32)) |||
+      (b 4 <<< 24)) ||| (b 5 <<< 16)) ||| (b 6 <<< 8)) ||| b 7)
+
+@[step]
+private theorem read_u64_be_spec (bytes : Slice Std.U8) (offset : Std.Usize)
+    (hbound : offset.val + 8 ≤ bytes.length) :
+    archive.read_u64_be bytes offset ⦃ ep => ep = readU64BeU64 bytes.val offset.val ⦄ := by
+  unfold archive.read_u64_be readU64BeU64
+  have hb0 : offset.val < bytes.length := by omega
+  have hb1 : offset.val + 1 < bytes.length := by omega
+  have hb2 : offset.val + 2 < bytes.length := by omega
+  have hb3 : offset.val + 3 < bytes.length := by omega
+  have hb4 : offset.val + 4 < bytes.length := by omega
+  have hb5 : offset.val + 5 < bytes.length := by omega
+  have hb6 : offset.val + 6 < bytes.length := by omega
+  have hb7 : offset.val + 7 < bytes.length := by omega
+  step*
+  have hg : ∀ j (hj : offset.val + j < bytes.length),
+      bytes.val.getD (offset.val + j) 0#u8 = bytes.val[offset.val + j]'(by simpa [Slice.length] using hj) := by
+    intro j hj
+    have hj' : offset.val + j < bytes.val.length := by simpa [Slice.length] using hj
+    simp [List.getD, List.getElem?_eq_getElem hj']
+  have h0 := hg 0 hb0
+  have h1 := hg 1 hb1
+  have h2 := hg 2 hb2
+  have h3 := hg 3 hb3
+  have h4 := hg 4 hb4
+  have h5 := hg 5 hb5
+  have h6 := hg 6 hb6
+  have h7 := hg 7 hb7
+  simp only [Nat.add_zero] at h0 ⊢
+  rw [h0, h1, h2, h3, h4, h5, h6, h7]
+  apply UScalar.eq_of_val_eq
+  change (i32 ||| i35).bv.toNat = _
+  apply congrArg BitVec.toNat
+  simp only [UScalar.bv_or, i32_post1, i31_post1, i27_post1, i26_post1, i22_post1, i21_post1,
+    i17_post1, i16_post1, i12_post1, i11_post1, i7_post1, i6_post1, i2_post1,
+    i1_post, i5_post, i10_post, i15_post, i20_post, i25_post, i30_post, i35_post,
+    i_post1, i4_post1, i9_post1, i14_post1, i19_post1, i24_post1, i29_post1, i34_post1,
+    i3_post, i8_post, i13_post, i18_post, i23_post, i28_post, i33_post]
+
+private theorem validate_prev_key_bundle_loop_spec
+    (raw : Slice Std.U8) (epoch : Std.U64) (off : Std.Usize) (has_prev : Bool) (prev_ep : Std.U64)
+    (hoff_le : off.val ≤ raw.length)
+    (hmod_off : off.val % 40 = 0)
+    (hmod_len : raw.length % 40 = 0) :
+    archive.validate_prev_key_bundle_bytes_loop raw epoch off has_prev prev_ep ⦃ res =>
+      res = true ↔
+        (∀ k, off.val / 40 ≤ k → k < raw.length / 40 →
+          (readU64BeU64 raw.val (40 * k)).val < epoch.val) ∧
+        (has_prev = true → off.val / 40 < raw.length / 40 →
+          (readU64BeU64 raw.val off.val).val < prev_ep.val) ∧
+        (∀ k, off.val / 40 ≤ k → k + 1 < raw.length / 40 →
+          (readU64BeU64 raw.val (40 * (k + 1))).val < (readU64BeU64 raw.val (40 * k)).val) ⦄ := by
+  unfold archive.validate_prev_key_bundle_bytes_loop
+  apply loop.spec_decr_nat
+    (measure := fun st => raw.length - st.1.val)
+    (inv := fun st =>
+      st.1.val ≤ raw.length ∧ st.1.val % 40 = 0 ∧
+      ((∀ k, st.1.val / 40 ≤ k → k < raw.length / 40 →
+          (readU64BeU64 raw.val (40 * k)).val < epoch.val) ∧
+       (st.2.1 = true → st.1.val / 40 < raw.length / 40 →
+          (readU64BeU64 raw.val st.1.val).val < st.2.2.val) ∧
+       (∀ k, st.1.val / 40 ≤ k → k + 1 < raw.length / 40 →
+          (readU64BeU64 raw.val (40 * (k + 1))).val < (readU64BeU64 raw.val (40 * k)).val) ↔
+       (∀ k, off.val / 40 ≤ k → k < raw.length / 40 →
+          (readU64BeU64 raw.val (40 * k)).val < epoch.val) ∧
+       (has_prev = true → off.val / 40 < raw.length / 40 →
+          (readU64BeU64 raw.val off.val).val < prev_ep.val) ∧
+       (∀ k, off.val / 40 ≤ k → k + 1 < raw.length / 40 →
+          (readU64BeU64 raw.val (40 * (k + 1))).val < (readU64BeU64 raw.val (40 * k)).val)))
+  · intro ⟨cur, hp, pep⟩ ⟨hcur_le, hcur_mod, hinv⟩
+    dsimp only at hcur_le hcur_mod hinv
+    unfold archive.validate_prev_key_bundle_bytes_loop.body
+    step as ⟨i, hi⟩
+    by_cases hlt : cur < i
+    · simp only [hlt, ↓reduceIte]
+      have hcur_lt : cur.val < raw.length := by scalar_tac
+      have hcur40 : cur.val + 40 ≤ raw.length := by omega
+      have hcur8 : cur.val + 8 ≤ raw.length := by omega
+      have hcur_eq : 40 * (cur.val / 40) = cur.val := by omega
+      have hk_lt : cur.val / 40 < raw.length / 40 := by omega
+      step as ⟨ep, hep⟩
+      by_cases hge_ep : ep >= epoch
+      · simp only [hge_ep, ↓reduceIte]
+        apply (WP.spec_ok _).mpr
+        have hnot_lt : ¬ (ep.val < epoch.val) := by scalar_tac
+        rw [← hinv]
+        simp only [Bool.false_eq_true, false_iff, not_and]
+        intro hall _
+        have hlt_ep := hall (cur.val / 40) (Nat.le_refl _) hk_lt
+        rw [hcur_eq, ← hep] at hlt_ep
+        exact absurd hlt_ep hnot_lt
+      · simp only [hge_ep, ↓reduceIte]
+        have hep_lt : ep.val < epoch.val := by scalar_tac
+        have hnext_ok : cur.val + 40 ≤ Std.Usize.max := by scalar_tac
+        cases hp with
+        | false =>
+          simp only [Bool.false_eq_true, ↓reduceIte]
+          have h40 : archive.PREV_KEY_ENTRY_SIZE.val = 40 := by simp [archive.PREV_KEY_ENTRY_SIZE]
+          step as ⟨off1, hoff1⟩
+          refine ⟨by omega, by omega, ?_, by omega⟩
+          rw [← hinv]
+          have hoff1_div : off1.val / 40 = cur.val / 40 + 1 := by omega
+          have hoff1_mul : 40 * (cur.val / 40 + 1) = off1.val := by omega
+          constructor
+          · intro ⟨hall, hfirst, hdesc⟩
+            refine ⟨?_, fun h => absurd h (by decide), ?_⟩
+            · intro k hk1 hk2
+              by_cases hkeq : k = cur.val / 40
+              · subst hkeq; rw [hcur_eq, ← hep]; exact hep_lt
+              · exact hall k (by omega) hk2
+            · intro k hk1 hk2
+              by_cases hkeq : k = cur.val / 40
+              · subst hkeq
+                rw [hcur_eq, ← hep, hoff1_mul]
+                exact hfirst trivial (by omega)
+              · exact hdesc k (by omega) hk2
+          · intro ⟨hall, _, hdesc⟩
+            refine ⟨fun k hk1 hk2 => hall k (by omega) hk2, ?_, fun k hk1 hk2 => hdesc k (by omega) hk2⟩
+            intro _ hlt1
+            have := hdesc (cur.val / 40) (Nat.le_refl _) (by omega)
+            rw [hcur_eq, ← hep, hoff1_mul] at this
+            exact this
+        | true =>
+          simp only [↓reduceIte]
+          by_cases hge_prev : ep >= pep
+          · simp only [hge_prev, ↓reduceIte]
+            apply (WP.spec_ok _).mpr
+            have hnot_lt : ¬ (ep.val < pep.val) := by scalar_tac
+            rw [← hinv]
+            simp only [Bool.false_eq_true, false_iff, not_and]
+            intro _ hfirst _
+            have hlt_p := hfirst trivial hk_lt
+            rw [← hep] at hlt_p
+            exact absurd hlt_p hnot_lt
+          · simp only [hge_prev, ↓reduceIte]
+            have hep_prev : ep.val < pep.val := by scalar_tac
+            have h40 : archive.PREV_KEY_ENTRY_SIZE.val = 40 := by simp [archive.PREV_KEY_ENTRY_SIZE]
+            step as ⟨off1, hoff1⟩
+            refine ⟨by omega, by omega, ?_, by omega⟩
+            rw [← hinv]
+            have hoff1_div : off1.val / 40 = cur.val / 40 + 1 := by omega
+            have hoff1_mul : 40 * (cur.val / 40 + 1) = off1.val := by omega
+            constructor
+            · intro ⟨hall, hfirst, hdesc⟩
+              refine ⟨?_, ?_, ?_⟩
+              · intro k hk1 hk2
+                by_cases hkeq : k = cur.val / 40
+                · subst hkeq; rw [hcur_eq, ← hep]; exact hep_lt
+                · exact hall k (by omega) hk2
+              · intro _ _; rw [← hep]; exact hep_prev
+              · intro k hk1 hk2
+                by_cases hkeq : k = cur.val / 40
+                · subst hkeq
+                  rw [hcur_eq, ← hep, hoff1_mul]
+                  exact hfirst trivial (by omega)
+                · exact hdesc k (by omega) hk2
+            · intro ⟨hall, _, hdesc⟩
+              refine ⟨fun k hk1 hk2 => hall k (by omega) hk2, ?_, fun k hk1 hk2 => hdesc k (by omega) hk2⟩
+              intro _ hlt1
+              have := hdesc (cur.val / 40) (Nat.le_refl _) (by omega)
+              rw [hcur_eq, ← hep, hoff1_mul] at this
+              exact this
+    · simp only [hlt, ↓reduceIte]
+      apply (WP.spec_ok _).mpr
+      have hcur_eq : cur.val = raw.length := by scalar_tac
+      rw [← hinv, hcur_eq]
+      simp only [true_iff]
+      refine ⟨fun k h1 h2 => by omega, fun _ h1 => by omega, fun k h1 h2 => by omega⟩
+  · exact ⟨hoff_le, hmod_off, Iff.rfl⟩
+
+/-- BIG THEOREM O (Self-Healing `prev_key.enc` Canonical Bundle Validator Iff Spec):
+    ACTUAL extracted `archive::validate_prev_key_bundle_bytes` never panics and returns `true`
+    IF AND ONLY IF `raw` is a non-empty multiple of 40 bytes, every record epoch is `< epoch`,
+    and record epochs are **strictly descending** (hence pairwise distinct & uniquely ordered!). -/
+theorem validate_prev_key_bundle_bytes_iff (raw : Slice Std.U8) (epoch : Std.U64) :
+    archive.validate_prev_key_bundle_bytes raw epoch ⦃ res =>
+      res = true ↔
+        40 ≤ raw.length ∧ raw.length % 40 = 0 ∧
+        (∀ k < raw.length / 40, (readU64BeU64 raw.val (40 * k)).val < epoch.val) ∧
+        (∀ k, k + 1 < raw.length / 40 →
+          (readU64BeU64 raw.val (40 * (k + 1))).val < (readU64BeU64 raw.val (40 * k)).val) ⦄ := by
+  unfold archive.validate_prev_key_bundle_bytes
+  have h40 : archive.PREV_KEY_ENTRY_SIZE.val = 40 := by simp [archive.PREV_KEY_ENTRY_SIZE]
+  step as ⟨i, hi⟩
+  by_cases hlt40 : i < archive.PREV_KEY_ENTRY_SIZE
+  · simp only [hlt40, ↓reduceIte]
+    apply (WP.spec_ok _).mpr
+    have hlt : raw.length < 40 := by scalar_tac
+    simp only [Bool.false_eq_true, false_iff, not_and]
+    intro hge _; omega
+  · simp only [hlt40, ↓reduceIte]
+    have hge40 : 40 ≤ raw.length := by scalar_tac
+    have h40_nz : archive.PREV_KEY_ENTRY_SIZE.val ≠ 0 := by omega
+    step as ⟨i1, hi1⟩
+    have hi1_mod : i1.val = raw.length % 40 := by
+      simpa [hi, h40] using hi1
+    by_cases hne0 : i1 != 0#usize
+    · simp only [hne0, ↓reduceIte]
+      apply (WP.spec_ok _).mpr
+      have hnz : raw.length % 40 ≠ 0 := by
+        intro hm
+        have h0z : (0#usize).val = 0 := rfl
+        have heq0 : i1 = 0#usize := UScalar.eq_of_val_eq (by omega)
+        simp [heq0] at hne0
+      simp only [Bool.false_eq_true, false_iff, not_and]
+      intro _ hm _ _; exact hnz hm
+    · simp only [hne0, Bool.false_eq_true, ↓reduceIte]
+      have hmod0 : raw.length % 40 = 0 := by
+        have : i1.val = 0 := by simpa [bne] using hne0
+        omega
+      have hloop := validate_prev_key_bundle_loop_spec raw epoch 0#usize false 0#u64
+        (Nat.zero_le _) (by simp) hmod0
+      apply WP.spec_mono hloop
+      intro res hres
+      rw [hres]
+      have h0div : (0#usize).val / 40 = 0 := rfl
+      simp only [h0div, Nat.zero_le, forall_true_left, Bool.false_eq_true, false_implies, true_and]
+      exact ⟨fun h => ⟨hge40, hmod0, h.1, h.2⟩, fun h => ⟨h.2.2.1, h.2.2.2⟩⟩
+
 end MlsgitTcb.Verification

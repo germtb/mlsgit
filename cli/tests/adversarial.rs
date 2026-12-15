@@ -985,6 +985,30 @@ fn attack_poisoned_prev_key_preserves_live_and_existing_member_history() {
     assert_eq!(std::fs::read_to_string(alice.join("ep1.txt")).unwrap(), "epoch 1 history\n");
     assert_eq!(std::fs::read_to_string(alice.join("ep2.txt")).unwrap(), "epoch 2 intermediate history\n");
 
+    // 1b. Self-healing backward key ladder E2E proof:
+    //     Alice's epoch-4 removal commit AUTOMATICALLY packed commitment-verified repair entries
+    //     for Bob's poisoned epoch-3 rung from her local `epoch_secrets.enc` journal!
+    //     Commit an epoch-4 file, onboard brand-new member Dave at epoch 5, and verify Dave
+    //     joins cleanly (`verify_join_decision` passes!) and decrypts ALL epochs 0, 1, 2, AND 4!
+    std::fs::write(alice.join("ep4.txt"), "epoch 4 post-heal history\n").unwrap();
+    git(&alice, &["add", "ep4.txt"]);
+    git(&alice, &["commit", "-m", "ep4 post-heal"]);
+    git(&alice, &["push", "origin", "main"]);
+
+    let dave = tmp.path().join("dave");
+    git(tmp.path(), &["clone", &bare.to_string_lossy(), "dave"]);
+    git(&dave, &["config", "user.name", "Dave"]);
+    git(&dave, &["config", "user.email", "dave@test.local"]);
+    mlsgit(&dave, &["join", "--name", "dave"]);
+    let dave_id = read_member_id(&dave);
+    git(&dave, &["push", "-u", "origin", &format!("welcome/{dave_id}")]);
+    mlsgit(&alice, &["welcome", &dave_id]);
+    mlsgit(&dave, &["join"]);
+    assert_eq!(std::fs::read_to_string(dave.join("ep0.txt")).unwrap(), "epoch 0 history\n");
+    assert_eq!(std::fs::read_to_string(dave.join("ep1.txt")).unwrap(), "epoch 1 history\n");
+    assert_eq!(std::fs::read_to_string(dave.join("ep2.txt")).unwrap(), "epoch 2 intermediate history\n");
+    assert_eq!(std::fs::read_to_string(dave.join("ep4.txt")).unwrap(), "epoch 4 post-heal history\n");
+
     // Verify stateless clean/smudge leaves zero filter cache on disk, while append-only `epoch_secrets.enc` exists.
     assert!(!alice.join(".git/mlsgit/cache").exists(), "no on-disk filter cache should exist");
     let group_dir = std::fs::read_dir(user_home(&alice).join("groups"))

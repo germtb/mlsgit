@@ -9,7 +9,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use openmls::prelude::MlsGroup;
 use openmls_basic_credential::SignatureKeyPair;
 
-use crate::archive::{wrap_prev_epoch_secret, ArchivedMember, EpochKeyArchive};
+use crate::archive::{wrap_prev_epoch_secrets, ArchivedMember, EpochKeyArchive};
 use crate::config::{LocalIdentity, RepoConfig};
 use crate::epoch_log::{self, EpochTx, EPOCH_REF};
 use crate::git;
@@ -229,18 +229,36 @@ where
         let keys = mls::load_signing_keys(&provider, &identity.public_key_bytes()?)?;
         let old_secret = mls::export_epoch_secret(&provider, &group)?;
         let prev_auth = mls::tree_hash(&group);
+        // Self-healing backward key ladder: detect any earlier epochs unreachable on `refs/mlsgit/epoch`
+        // (e.g. from a rogue member's poisoned `prev_key.enc`) and pack commitment-verified repair
+        // entries from our local `epoch_secrets.enc` journal into the new epoch's `prev_key.enc`!
+        let repairs = epoch_log::collect_ladder_repairs(
+            root,
+            &paths,
+            &storage_key,
+            &parent_oid,
+            old_epoch,
+            &old_secret,
+            &group_id,
+            genesis,
+        );
 
         let mut_out = mutate(&provider, &mut group, &keys, &paths, &group_id)?;
         let new_epoch = mut_out.new_epoch;
         let new_secret = mls::export_epoch_secret(&provider, &group)?;
         let new_auth = mls::tree_hash(&group);
         let new_roster = snapshot_roster(&group)?;
-        let prev_key_enc = wrap_prev_epoch_secret(
+        let mut wrap_entries: Vec<(u64, &[u8])> = Vec::with_capacity(1 + repairs.len());
+        wrap_entries.push((old_epoch, &old_secret));
+        for (ep, sec) in &repairs {
+            wrap_entries.push((*ep, sec.as_slice()));
+        }
+        let prev_key_enc = wrap_prev_epoch_secrets(
             &group_id,
             new_epoch,
             &prev_auth,
             &new_secret,
-            &old_secret,
+            &wrap_entries,
         )?;
         let welcome_pair = mut_out
             .welcomed_member_id
