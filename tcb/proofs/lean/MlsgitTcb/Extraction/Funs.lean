@@ -2173,7 +2173,7 @@ def seal.is_gpgsig_line
   seal.slice_starts_with raw pos «end» s
 
 /-- [mlsgit_tcb::seal::step_signed_header_line]:
-    Source: 'tcb/src/seal.rs', lines 247:0-283:1 -/
+    Source: 'tcb/src/seal.rs', lines 247:0-281:1 -/
 def seal.step_signed_header_line
   (raw : Slice Std.U8) (pos : Std.Usize) (split : Std.Usize)
   (seen_committer : Bool) (in_gpgsig : Bool) (gpgsig_start : Std.Usize)
@@ -2206,24 +2206,36 @@ def seal.step_signed_header_line
         ok (seen_committer, in_gpgsig, gpgsig_start, b)
       else
         do
-        let b ← seal.is_gpgsig_sha256_line raw pos line_end
+        let b ← seal.is_committer_line raw pos line_end
         if b
-        then ok (seen_committer, in_gpgsig, gpgsig_start, false)
+        then ok (true, in_gpgsig, gpgsig_start, ok1)
         else
-          let b1 ← seal.is_committer_line raw pos line_end
-          if b1
-          then ok (true, in_gpgsig, gpgsig_start, ok1)
-          else
-            let b2 ← seal.is_gpgsig_line raw pos line_end
-            let (b3, i, b4) ←
-              if b2
+          let b1 ← seal.is_gpgsig_line raw pos line_end
+          let (b2, i, b3) ←
+            if b1
+            then
+              if seen_committer
+              then
+                if pos = 0#usize
+                then ok (in_gpgsig, gpgsig_start, false)
+                else
+                  do
+                  let i1 ← pos - 1#usize
+                  let i2 ← Slice.index_usize raw i1
+                  if i2 != 10#u8
+                  then ok (in_gpgsig, gpgsig_start, false)
+                  else ok (true, i1, ok1)
+              else ok (in_gpgsig, gpgsig_start, false)
+            else
+              do
+              let b4 ← seal.is_gpgsig_sha256_line raw pos line_end
+              if b4
               then
                 if seen_committer
                 then
                   if pos = 0#usize
                   then ok (in_gpgsig, gpgsig_start, false)
                   else
-                    do
                     let i1 ← pos - 1#usize
                     let i2 ← Slice.index_usize raw i1
                     if i2 != 10#u8
@@ -2231,7 +2243,7 @@ def seal.step_signed_header_line
                     else ok (true, i1, ok1)
                 else ok (in_gpgsig, gpgsig_start, false)
               else ok (in_gpgsig, gpgsig_start, ok1)
-            ok (seen_committer, b3, i, b4)
+          ok (seen_committer, b2, i, b3)
     else ok (seen_committer, in_gpgsig, gpgsig_start, ok1)
   if line_end < split
   then
@@ -2240,7 +2252,7 @@ def seal.step_signed_header_line
   else ok (split, n_committer, n_in, n_start, n_ok)
 
 /-- [mlsgit_tcb::seal::canonical_signed_commit_split]: loop body 0:
-    Source: 'tcb/src/seal.rs', lines 304:4-312:5
+    Source: 'tcb/src/seal.rs', lines 302:4-310:5
     Visibility: public -/
 @[rust_loop_body]
 def seal.canonical_signed_commit_split_loop.body
@@ -2259,7 +2271,7 @@ def seal.canonical_signed_commit_split_loop.body
   else ok (done (in_gpgsig, gpgsig_start, ok1))
 
 /-- [mlsgit_tcb::seal::canonical_signed_commit_split]: loop 0:
-    Source: 'tcb/src/seal.rs', lines 304:4-312:5
+    Source: 'tcb/src/seal.rs', lines 302:4-310:5
     Visibility: public -/
 @[rust_loop]
 def seal.canonical_signed_commit_split_loop
@@ -2275,7 +2287,7 @@ def seal.canonical_signed_commit_split_loop
     (pos, seen_committer, in_gpgsig, gpgsig_start, ok1)
 
 /-- [mlsgit_tcb::seal::canonical_signed_commit_split]:
-    Source: 'tcb/src/seal.rs', lines 294:0-318:1
+    Source: 'tcb/src/seal.rs', lines 292:0-316:1
     Visibility: public -/
 def seal.canonical_signed_commit_split
   (raw : Slice Std.U8) :
@@ -2298,7 +2310,7 @@ def seal.canonical_signed_commit_split
     else ok core.option.Option.None
 
 /-- [mlsgit_tcb::seal::unindent_gpgsig_block]: loop body 0:
-    Source: 'tcb/src/seal.rs', lines 330:4-343:5
+    Source: 'tcb/src/seal.rs', lines 339:4-352:5
     Visibility: public -/
 @[rust_loop_body]
 def seal.unindent_gpgsig_block_loop.body
@@ -2334,7 +2346,7 @@ def seal.unindent_gpgsig_block_loop.body
   else ok (done (out, ok1))
 
 /-- [mlsgit_tcb::seal::unindent_gpgsig_block]: loop 0:
-    Source: 'tcb/src/seal.rs', lines 330:4-343:5
+    Source: 'tcb/src/seal.rs', lines 339:4-352:5
     Visibility: public -/
 @[rust_loop]
 def seal.unindent_gpgsig_block_loop
@@ -2348,28 +2360,44 @@ def seal.unindent_gpgsig_block_loop
     (out, i, ok1)
 
 /-- [mlsgit_tcb::seal::unindent_gpgsig_block]:
-    Source: 'tcb/src/seal.rs', lines 323:0-349:1
+    Source: 'tcb/src/seal.rs', lines 323:0-358:1
     Visibility: public -/
 def seal.unindent_gpgsig_block
-  (block : Slice Std.U8) :
+  (block : Slice Std.U8) (is_sha256 : Bool) :
   RustM (core.option.Option (alloc.vec.Vec Std.U8))
   := do
+  let prefix_len ← if is_sha256
+                     then ok 15#usize
+                     else ok 8#usize
   let i ← core.slice.Slice.len block
-  if i < 8#usize
+  if i < prefix_len
   then ok core.option.Option.None
   else
-    let s ←
-      core.array.Array.as_slice
-        (Array.make 8#usize [
-          10#u8, 103#u8, 112#u8, 103#u8, 115#u8, 105#u8, 103#u8, 32#u8
-          ])
-    let b ← seal.slice_starts_with block 0#usize i s
-    if b
+    let prefix_ok ←
+      if is_sha256
+      then
+        do
+        let s ←
+          core.array.Array.as_slice
+            (Array.make 15#usize [
+              10#u8, 103#u8, 112#u8, 103#u8, 115#u8, 105#u8, 103#u8, 45#u8,
+              115#u8, 104#u8, 97#u8, 50#u8, 53#u8, 54#u8, 32#u8
+              ])
+        seal.slice_starts_with block 0#usize i s
+      else
+        do
+        let s ←
+          core.array.Array.as_slice
+            (Array.make 8#usize [
+              10#u8, 103#u8, 112#u8, 103#u8, 115#u8, 105#u8, 103#u8, 32#u8
+              ])
+        seal.slice_starts_with block 0#usize i s
+    if prefix_ok
     then
-      let i1 ← i - 8#usize
+      let i1 ← i - prefix_len
       let out ← alloc.vec.Vec.with_capacity Std.U8 i1
       let (out1, ok1) ←
-        seal.unindent_gpgsig_block_loop block out 8#usize true
+        seal.unindent_gpgsig_block_loop block out prefix_len true
       if ok1
       then ok (core.option.Option.Some out1)
       else ok core.option.Option.None

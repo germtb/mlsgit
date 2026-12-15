@@ -148,28 +148,25 @@ where
     let genesis = (!genesis_owned.is_empty()).then_some(genesis_owned.as_str());
 
     if has_origin(root) {
-        // Refresh the protected main branch FAIL-CLOSED first so a rogue/unsigned side branch or
-        // annotated tag (`refs/heads/spam`, `refs/tags/*`) can NEVER DoS `mlsgit remove <attacker>`
-        // or `mlsgit update` while still guaranteeing `origin/<main>` checkpoints are fresh!
+        // Refresh `origin/<main>` best-effort so a hostile host or attacker tampering with
+        // `origin/<main>` (unsigned web-UI edit, rollback, etc. rejected by `git-remote-mlsgit`)
+        // can NEVER DoS `mlsgit remove <attacker>` or `mlsgit update`! `snapshot_verified_checkpoints`
+        // independently verifies any candidate against `CommitSeal`, `MerkleDAG`, prior checkpoints,
+        // and local `verified_main`, safely carrying forward the last verified checkpoint on error.
         if let Ok(main_branch) = git::get_main_branch(root) {
             let main_spec = format!("+refs/heads/{}:refs/remotes/origin/{}", main_branch, main_branch);
-            let ls_out = git::git_run(root, &["ls-remote", "--heads", "origin", &main_branch])
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "cannot advance MLS epoch: failed to query origin/{} for accurate checkpoints ({})",
-                        main_branch,
-                        e
-                    )
-                })?;
-            if !ls_out.trim().is_empty() {
-                git::git_run(root, &["fetch", "--no-write-fetch-head", "--quiet", "origin", &main_spec])
-                    .map_err(|e| {
-                        anyhow::anyhow!(
-                            "cannot advance MLS epoch: failed to refresh origin/{} for accurate checkpoints ({})",
-                            main_branch,
-                            e
-                        )
-                    })?;
+            if let Ok(ls_out) = git::git_run(root, &["ls-remote", "--heads", "origin", &main_branch]) {
+                if !ls_out.trim().is_empty() {
+                    if let Err(e) = git::git_run(
+                        root,
+                        &["fetch", "--no-write-fetch-head", "--quiet", "origin", &main_spec],
+                    ) {
+                        eprintln!(
+                            "mlsgit warning: could not refresh origin/{} ({}); keeping last verified checkpoint so revocation/PCS is never blocked",
+                            main_branch, e
+                        );
+                    }
+                }
             }
         }
         // Best-effort refresh of non-protected feature branches for their checkpoints.

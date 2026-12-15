@@ -1851,6 +1851,74 @@ fn hostile_host_malleability_all_six_wire_formats_rejected() {
     let sym_err = mlsgit_try(&sym_repo, &["init", "--name", "sym"]).unwrap_err();
     assert!(sym_err.contains("symlink"), "expected clean symlink rejection on init, got: {sym_err}");
 
+    // (4g) SHA-256 Git repository (`git init --object-format=sha256` using `gpgsig-sha256`) MUST
+    //      work end-to-end (`init`, multi-commit `verify`, `audit`, `update`) AND reject `gpgsig`!
+    let sha256_repo = tmp.path().join("sha256_repo");
+    std::fs::create_dir_all(&sha256_repo).unwrap();
+    git(&sha256_repo, &["init", "--object-format=sha256", "-b", "main"]);
+    git(&sha256_repo, &["config", "user.name", "Sha256"]);
+    git(&sha256_repo, &["config", "user.email", "s256@test"]);
+    mlsgit(&sha256_repo, &["init", "--name", "s256"]);
+    git(&sha256_repo, &["add", "."]);
+    git(&sha256_repo, &["commit", "-m", "init sha256"]);
+    std::fs::write(sha256_repo.join("doc.txt"), "sha256 object format secret\n").unwrap();
+    git(&sha256_repo, &["add", "doc.txt"]);
+    git(&sha256_repo, &["commit", "-m", "second sha256 commit"]);
+    let sha256_head = git(&sha256_repo, &["rev-parse", "HEAD"]);
+    assert_eq!(sha256_head.len(), 64, "expected 64-char SHA-256 commit OID");
+    mlsgit(&sha256_repo, &["verify", "HEAD"]);
+    let s256_cfg = mlsgit_core::config::RepoConfig::read(&sha256_repo.join(".mlsgit/config.toml")).unwrap();
+    mlsgit(
+        &sha256_repo,
+        &["audit", "--expect-group-id", &s256_cfg.group_id, "--expect-genesis", &s256_cfg.genesis_oid, "HEAD"],
+    );
+    mlsgit(&sha256_repo, &["update"]);
+    // Cross-format malleability check: replacing `gpgsig-sha256 ` with `gpgsig ` on a SHA-256 commit MUST fail!
+    let s256_raw = String::from_utf8(mlsgit_core::git::cat_file_commit(&sha256_repo, "HEAD").unwrap()).unwrap();
+    assert!(s256_raw.contains("\ngpgsig-sha256 "));
+    let wrong_hdr = s256_raw.replacen("\ngpgsig-sha256 ", "\ngpgsig ", 1);
+    assert!(mlsgit_core::seal::parse_git_commit(wrong_hdr.as_bytes()).is_err());
+
+    // (4h) Tampered/unsigned commit on `origin/main` (rejected by `git-remote-mlsgit`) MUST NOT DoS
+    //      `mlsgit update` / `mlsgit remove`!
+    let helper_bin = std::path::Path::new(env!("CARGO_BIN_EXE_git-remote-mlsgit"));
+    let helper_dir = helper_bin.parent().unwrap();
+    let mut path_entries = vec![helper_dir.to_path_buf()];
+    if let Some(existing) = std::env::var_os("PATH") {
+        path_entries.extend(std::env::split_paths(&existing));
+    }
+    let helper_path = std::env::join_paths(path_entries).unwrap();
+    let orig_url = git(&alice, &["remote", "get-url", "origin"]);
+    git(&alice, &["remote", "set-url", "origin", &format!("mlsgit::{orig_url}")]);
+    // Put an unsigned rogue commit directly onto bare `refs/heads/main`!
+    let bare_path = std::path::Path::new(&orig_url);
+    let rogue_tree = git(bare_path, &["mktree"]);
+    let rogue_out = Command::new("git")
+        .args(["commit-tree", &rogue_tree, "-m", "unsigned rogue main edit"])
+        .current_dir(bare_path)
+        .env("GIT_AUTHOR_NAME", "Evil")
+        .env("GIT_AUTHOR_EMAIL", "e@e")
+        .env("GIT_COMMITTER_NAME", "Evil")
+        .env("GIT_COMMITTER_EMAIL", "e@e")
+        .output()
+        .unwrap();
+    let rogue_oid = String::from_utf8_lossy(&rogue_out.stdout).trim().to_string();
+    git(bare_path, &["update-ref", "refs/heads/main", &rogue_oid]);
+    let upd_out = Command::new(MLSGIT_BIN)
+        .args(["update"])
+        .current_dir(&alice)
+        .env("PATH", &helper_path)
+        .env("MLSGIT_HOME", user_home(&alice))
+        .env("MLSGIT_MOCK_KEYCHAIN_DIR", tmp.path().join(".mock-keychain"))
+        .output()
+        .unwrap();
+    assert!(
+        upd_out.status.success(),
+        "tampered unsigned origin/main MUST NOT DoS `mlsgit update`/`remove`! stderr={}",
+        String::from_utf8_lossy(&upd_out.stderr)
+    );
+    git(&alice, &["remote", "set-url", "origin", &orig_url]);
+
     // (5) `BoxEnvelope` JSON malleability (pretty-printed / trailing space with identical valid sig) MUST fail!
     let boxed_out = Command::new(MLSGIT_BIN)
         .args(["box", "--context", "test-canon"])

@@ -265,11 +265,9 @@ fn step_signed_header_line(
             } else if line_end == split && line_end == pos + 1 {
                 n_ok = false;
             }
-        } else if is_gpgsig_sha256_line(raw, pos, line_end) {
-            n_ok = false;
         } else if is_committer_line(raw, pos, line_end) {
             n_committer = true;
-        } else if is_gpgsig_line(raw, pos, line_end) {
+        } else if is_gpgsig_line(raw, pos, line_end) || is_gpgsig_sha256_line(raw, pos, line_end) {
             if !n_committer || pos == 0 || raw[pos - 1] != b'\n' {
                 n_ok = false;
             } else {
@@ -317,15 +315,26 @@ pub fn canonical_signed_commit_split(raw: &[u8]) -> Option<(usize, usize)> {
     }
 }
 
-/// Pure, Lean-verified inverse of Git's `gpgsig` header indentation.
-/// Requires `block` to start with `b"\ngpgsig "` and every internal `b'\n'` to be followed by `b' '`.
-/// Proven bit-for-bit injective in Lean 4 (`unindent_gpgsig_block_injective`).
-pub fn unindent_gpgsig_block(block: &[u8]) -> Option<Vec<u8>> {
-    if block.len() < 8 || !slice_starts_with(block, 0, block.len(), b"\ngpgsig ") {
+/// Pure, Lean-verified inverse of Git's `gpgsig` / `gpgsig-sha256` header indentation.
+/// When `is_sha256 == false` (40-char SHA-1 Git repo), strictly requires `b"\ngpgsig "` (8 bytes);
+/// when `is_sha256 == true` (64-char SHA-256 Git repo), strictly requires `b"\ngpgsig-sha256 "` (15 bytes);
+/// and requires every internal `b'\n'` to be followed by `b' '`.
+/// Proven bit-for-bit injective in Lean 4 (`unindent_gpgsig_block_injective`) for BOTH SHA-1 and SHA-256!
+pub fn unindent_gpgsig_block(block: &[u8], is_sha256: bool) -> Option<Vec<u8>> {
+    let prefix_len: usize = if is_sha256 { 15 } else { 8 };
+    if block.len() < prefix_len {
         return None;
     }
-    let mut out = Vec::with_capacity(block.len() - 8);
-    let mut i: usize = 8;
+    let prefix_ok = if is_sha256 {
+        slice_starts_with(block, 0, block.len(), b"\ngpgsig-sha256 ")
+    } else {
+        slice_starts_with(block, 0, block.len(), b"\ngpgsig ")
+    };
+    if !prefix_ok {
+        return None;
+    }
+    let mut out = Vec::with_capacity(block.len() - prefix_len);
+    let mut i: usize = prefix_len;
     let mut ok = true;
     while i < block.len() && ok {
         let b = block[i];
@@ -348,8 +357,9 @@ pub fn unindent_gpgsig_block(block: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// Strictly parse a raw Git commit object (rejects duplicate `tree`/`gpgsig`, `gpgsig-sha256`,
-/// non-canonical `gpgsig` header position, trailing blank continuation lines, or malformed OIDs).
+/// Strictly parse a raw Git commit object (supports both SHA-1 `gpgsig` and SHA-256 `gpgsig-sha256`,
+/// locked strictly to `tree` OID length; rejects duplicate `tree`/`gpgsig`, non-canonical header
+/// position, trailing blank continuation lines, or malformed OIDs).
 pub fn parse_git_commit(raw: &[u8]) -> anyhow::Result<ParsedCommit> {
     let text = std::str::from_utf8(raw)
         .map_err(|_| anyhow::anyhow!("git commit object is not valid UTF-8"))?;
@@ -360,21 +370,16 @@ pub fn parse_git_commit(raw: &[u8]) -> anyhow::Result<ParsedCommit> {
         .split('\n')
         .any(|l| l.starts_with("gpgsig ") || l.starts_with("gpgsig-sha256 "));
 
-    let (gpgsig, unsigned_payload, unsigned_headers_str) = if has_any_gpgsig {
+    let (sig_span, unsigned_payload, unsigned_headers_str) = if has_any_gpgsig {
         let (g_start, s_idx) = canonical_signed_commit_split(raw).ok_or_else(|| {
             anyhow::anyhow!(
                 "non-canonical `gpgsig` header position or format (possible commit malleability)"
             )
         })?;
-        let unindented = unindent_gpgsig_block(&raw[g_start..s_idx]).ok_or_else(|| {
-            anyhow::anyhow!("malformed `gpgsig` continuation lines in commit object")
-        })?;
-        let gpgsig_str = String::from_utf8(unindented)
-            .map_err(|_| anyhow::anyhow!("commit `gpgsig` is not valid UTF-8"))?;
         let mut unsigned = Vec::with_capacity(g_start + (raw.len() - s_idx));
         unsigned.extend_from_slice(&raw[..g_start]);
         unsigned.extend_from_slice(&raw[s_idx..]);
-        (Some(gpgsig_str), unsigned, &text[..g_start])
+        (Some((g_start, s_idx)), unsigned, &text[..g_start])
     } else {
         (None, raw.to_vec(), headers_str)
     };
@@ -399,6 +404,20 @@ pub fn parse_git_commit(raw: &[u8]) -> anyhow::Result<ParsedCommit> {
     }
 
     let tree = tree.ok_or_else(|| anyhow::anyhow!("git commit missing `tree` header"))?;
+    let gpgsig = if let Some((g_start, s_idx)) = sig_span {
+        let is_sha256 = tree.len() == 64;
+        let unindented = unindent_gpgsig_block(&raw[g_start..s_idx], is_sha256).ok_or_else(|| {
+            anyhow::anyhow!(
+                "malformed or wrong-format `gpgsig`/`gpgsig-sha256` header in commit object"
+            )
+        })?;
+        let gpgsig_str = String::from_utf8(unindented)
+            .map_err(|_| anyhow::anyhow!("commit `gpgsig` is not valid UTF-8"))?;
+        Some(gpgsig_str)
+    } else {
+        None
+    };
+
     Ok(ParsedCommit {
         tree,
         parents,

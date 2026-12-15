@@ -3535,15 +3535,23 @@ private theorem step_signed_header_line_spec
               else ok ok1
           ok (seen_committer, in_gpgsig, gpgsig_start, b)
         else do
-          let b ← seal.is_gpgsig_sha256_line raw pos le
-          if b = true then ok (seen_committer, in_gpgsig, gpgsig_start, false)
+          let b ← seal.is_committer_line raw pos le
+          if b = true then ok (true, in_gpgsig, gpgsig_start, ok1)
           else do
-            let b1 ← seal.is_committer_line raw pos le
-            if b1 = true then ok (true, in_gpgsig, gpgsig_start, ok1)
-            else do
-              let b2 ← seal.is_gpgsig_line raw pos le
-              let (b3, i, b4) ←
-                if b2 = true then
+            let b1 ← seal.is_gpgsig_line raw pos le
+            let (b2, i, b3) ←
+              if b1 = true then
+                if seen_committer = true then
+                  if pos = 0#usize then ok (in_gpgsig, gpgsig_start, false)
+                  else do
+                    let i1 ← pos - 1#usize
+                    let i2 ← Slice.index_usize raw i1
+                    if i2 != 10#u8 then ok (in_gpgsig, gpgsig_start, false)
+                    else ok (true, i1, ok1)
+                else ok (in_gpgsig, gpgsig_start, false)
+              else do
+                let b4 ← seal.is_gpgsig_sha256_line raw pos le
+                if b4 = true then
                   if seen_committer = true then
                     if pos = 0#usize then ok (in_gpgsig, gpgsig_start, false)
                     else do
@@ -3553,7 +3561,7 @@ private theorem step_signed_header_line_spec
                       else ok (true, i1, ok1)
                   else ok (in_gpgsig, gpgsig_start, false)
                 else ok (in_gpgsig, gpgsig_start, ok1)
-              ok (seen_committer, b3, i, b4)
+            ok (seen_committer, b2, i, b3)
       else ok (seen_committer, in_gpgsig, gpgsig_start, ok1)) ⦃ st =>
         st.2.1 = true → st.2.2.1.val < split.val ∧ raw.val[st.2.2.1.val]? = some 10#u8 ⦄ := by
     cases ok1 with
@@ -3584,18 +3592,39 @@ private theorem step_signed_header_line_spec
       | false =>
         simp only [Bool.false_eq_true, ↓reduceIte]
         have hle_raw : le.val ≤ raw.length := by omega
-        step as ⟨b_sha⟩
-        cases b_sha with
+        step as ⟨b_com⟩
+        cases b_com with
         | true => simp only [↓reduceIte]; apply (WP.spec_ok _).mpr; exact hinv
         | false =>
           simp only [Bool.false_eq_true, ↓reduceIte]
-          step as ⟨b_com⟩
-          cases b_com with
-          | true => simp only [↓reduceIte]; apply (WP.spec_ok _).mpr; exact hinv
+          step as ⟨b_sig⟩
+          cases b_sig with
+          | true =>
+            simp only [↓reduceIte]
+            cases seen_committer with
+            | false => simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]; apply (WP.spec_ok _).mpr; exact hinv
+            | true =>
+              simp only [↓reduceIte]
+              by_cases hpos0 : pos = 0#usize
+              · simp only [hpos0, ↓reduceIte, bind_ok]; apply (WP.spec_ok _).mpr; exact hinv
+              · simp only [hpos0, ↓reduceIte]
+                have hpos_gt0 : 0 < pos.val := by scalar_tac
+                step as ⟨i1, hi1⟩
+                have hi1_lt : i1.val < raw.length := by omega
+                step as ⟨i2, _, hi2⟩
+                by_cases hnl : i2 != 10#u8
+                · simp only [hnl, ↓reduceIte, bind_ok]; apply (WP.spec_ok _).mpr; exact hinv
+                · simp only [hnl, Bool.false_eq_true, ↓reduceIte, bind_ok]
+                  apply (WP.spec_ok _).mpr
+                  dsimp only
+                  intro _
+                  have hi2_eq : i2 = 10#u8 := UScalar.eq_of_val_eq (by simpa [bne] using hnl)
+                  refine ⟨by omega, ?_⟩
+                  rw [List.getElem?_eq_getElem hi1_lt, ← hi2, hi2_eq]
           | false =>
             simp only [Bool.false_eq_true, ↓reduceIte]
-            step as ⟨b_sig⟩
-            cases b_sig with
+            step as ⟨b_sha⟩
+            cases b_sha with
             | false => simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]; apply (WP.spec_ok _).mpr; exact hinv
             | true =>
               simp only [↓reduceIte]
@@ -3782,21 +3811,29 @@ private theorem reindentGpgsigBody_append_singleton (xs : List Std.U8) (b : Std.
       reindentGpgsigBody xs ++ (if b = 10#u8 then [10#u8, 32#u8] else [b]) := by
   simp [reindentGpgsigBody, List.flatMap_append]
 
+/-- Exact Git `gpgsig` / `gpgsig-sha256` prefix bytes for SHA-1 (`false`) and SHA-256 (`true`). -/
+def gpgsigHeaderPrefix (is_sha256 : Bool) : List Std.U8 :=
+  if is_sha256 then
+    [10#u8, 103#u8, 112#u8, 103#u8, 115#u8, 105#u8, 103#u8, 45#u8,
+     115#u8, 104#u8, 97#u8, 50#u8, 53#u8, 54#u8, 32#u8]
+  else
+    [10#u8, 103#u8, 112#u8, 103#u8, 115#u8, 105#u8, 103#u8, 32#u8]
+
 private theorem unindent_gpgsig_block_loop_spec
-    (block : Slice Std.U8) (out : alloc.vec.Vec Std.U8) (i : Std.Usize)
-    (hi8 : 8 ≤ i.val) (hi_le : i.val ≤ block.length)
-    (hinv0 : reindentGpgsigBody out.val = (block.val.drop 8).take (i.val - 8))
-    (hout_le : out.length ≤ i.val - 8) :
+    (block : Slice Std.U8) (out : alloc.vec.Vec Std.U8) (i : Std.Usize) (plen : Nat)
+    (hi_p : plen ≤ i.val) (hi_le : i.val ≤ block.length)
+    (hinv0 : reindentGpgsigBody out.val = (block.val.drop plen).take (i.val - plen))
+    (hout_le : out.length ≤ i.val - plen) :
     seal.unindent_gpgsig_block_loop block out i true ⦃ res =>
-      res.2 = true → reindentGpgsigBody res.1.val = block.val.drop 8 ⦄ := by
+      res.2 = true → reindentGpgsigBody res.1.val = block.val.drop plen ⦄ := by
   unfold seal.unindent_gpgsig_block_loop
   apply loop.spec_decr_nat
     (measure := fun st => 2 * (block.length - st.2.1.val) + if st.2.2 then 1 else 0)
     (inv := fun st =>
-      8 ≤ st.2.1.val ∧ st.2.1.val ≤ block.length ∧ st.1.length ≤ st.2.1.val - 8 ∧
-      (st.2.2 = true → reindentGpgsigBody st.1.val = (block.val.drop 8).take (st.2.1.val - 8)))
-  · intro ⟨acc, idx, okc⟩ ⟨h8, hle, hacc_le, hinv⟩
-    dsimp only at h8 hle hacc_le hinv
+      plen ≤ st.2.1.val ∧ st.2.1.val ≤ block.length ∧ st.1.length ≤ st.2.1.val - plen ∧
+      (st.2.2 = true → reindentGpgsigBody st.1.val = (block.val.drop plen).take (st.2.1.val - plen)))
+  · intro ⟨acc, idx, okc⟩ ⟨hp, hle, hacc_le, hinv⟩
+    dsimp only at hp hle hacc_le hinv
     unfold seal.unindent_gpgsig_block_loop.body
     step as ⟨i1, hi1⟩
     by_cases hlt : idx < i1
@@ -3818,7 +3855,7 @@ private theorem unindent_gpgsig_block_loop_spec
           · simp only [hge2, ↓reduceIte]
             apply (WP.spec_ok _).mpr
             dsimp only
-            exact ⟨h8, hle, hacc_le, fun h => absurd h (by decide), by simp⟩
+            exact ⟨hp, hle, hacc_le, fun h => absurd h (by decide), by simp⟩
           · simp only [hge2, ↓reduceIte]
             have hi2_lt : i2.val < block.length := by scalar_tac
             step as ⟨i3, _, hi3⟩
@@ -3826,7 +3863,7 @@ private theorem unindent_gpgsig_block_loop_spec
             · simp only [hsp, ↓reduceIte]
               apply (WP.spec_ok _).mpr
               dsimp only
-              exact ⟨h8, hle, hacc_le, fun h => absurd h (by decide), by simp⟩
+              exact ⟨hp, hle, hacc_le, fun h => absurd h (by decide), by simp⟩
             · simp only [hsp, Bool.false_eq_true, ↓reduceIte]
               have hi3_eq : i3 = 32#u8 := UScalar.eq_of_val_eq (by simpa [bne] using hsp)
               have hpush_ok : acc.length + 1 ≤ Std.Usize.max := by scalar_tac
@@ -3837,27 +3874,27 @@ private theorem unindent_gpgsig_block_loop_spec
               intro _
               rw [hout1_val, reindentGpgsigBody_append_singleton]
               simp only [↓reduceIte, hinv_t]
-              have hd_len : (block.val.drop 8).length = block.length - 8 := by simp
-              have hk0 : idx.val - 8 < (block.val.drop 8).length := by omega
-              have hk1 : idx.val - 8 + 1 < (block.val.drop 8).length := by omega
-              have hstep1 : (block.val.drop 8).take (idx.val - 8 + 1) =
-                  (block.val.drop 8).take (idx.val - 8) ++ [(block.val.drop 8)[idx.val - 8]] :=
-                List.take_add_one (l := block.val.drop 8) (i := idx.val - 8) ▸
+              have hd_len : (block.val.drop plen).length = block.length - plen := by simp
+              have hk0 : idx.val - plen < (block.val.drop plen).length := by omega
+              have hk1 : idx.val - plen + 1 < (block.val.drop plen).length := by omega
+              have hstep1 : (block.val.drop plen).take (idx.val - plen + 1) =
+                  (block.val.drop plen).take (idx.val - plen) ++ [(block.val.drop plen)[idx.val - plen]] :=
+                List.take_add_one (l := block.val.drop plen) (i := idx.val - plen) ▸
                   by simp [List.getElem?_eq_getElem hk0]
-              have hstep2 : (block.val.drop 8).take (idx.val - 8 + 2) =
-                  (block.val.drop 8).take (idx.val - 8 + 1) ++ [(block.val.drop 8)[idx.val - 8 + 1]] :=
-                List.take_add_one (l := block.val.drop 8) (i := idx.val - 8 + 1) ▸
+              have hstep2 : (block.val.drop plen).take (idx.val - plen + 2) =
+                  (block.val.drop plen).take (idx.val - plen + 1) ++ [(block.val.drop plen)[idx.val - plen + 1]] :=
+                List.take_add_one (l := block.val.drop plen) (i := idx.val - plen + 1) ▸
                   by simp [List.getElem?_eq_getElem hk1]
-              have hidx4 : i4.val - 8 = idx.val - 8 + 2 := by omega
+              have hidx4 : i4.val - plen = idx.val - plen + 2 := by omega
               rw [hidx4, hstep2, hstep1, List.append_assoc]
               congr 1
-              have he0 : (block.val.drop 8)[idx.val - 8] = 10#u8 := by
+              have he0 : (block.val.drop plen)[idx.val - plen] = 10#u8 := by
                 simp only [List.getElem_drop]
-                have hsum : 8 + (idx.val - 8) = idx.val := by omega
+                have hsum : plen + (idx.val - plen) = idx.val := by omega
                 simpa [hsum, ← hb] using hnl
-              have he1 : (block.val.drop 8)[idx.val - 8 + 1] = 32#u8 := by
+              have he1 : (block.val.drop plen)[idx.val - plen + 1] = 32#u8 := by
                 simp only [List.getElem_drop]
-                have hsum : 8 + (idx.val - 8 + 1) = i2.val := by omega
+                have hsum : plen + (idx.val - plen + 1) = i2.val := by omega
                 simpa [hsum, ← hi3] using hi3_eq
               simp [he0, he1]
         · simp only [hnl, ↓reduceIte]
@@ -3869,12 +3906,12 @@ private theorem unindent_gpgsig_block_loop_spec
           intro _
           rw [hout1_val, reindentGpgsigBody_append_singleton]
           simp only [hnl, ↓reduceIte, hinv_t]
-          have hd_len : (block.val.drop 8).length = block.length - 8 := by simp
-          have hk0 : idx.val - 8 < (block.val.drop 8).length := by omega
-          have hidx2 : i2.val - 8 = idx.val - 8 + 1 := by omega
+          have hd_len : (block.val.drop plen).length = block.length - plen := by simp
+          have hk0 : idx.val - plen < (block.val.drop plen).length := by omega
+          have hidx2 : i2.val - plen = idx.val - plen + 1 := by omega
           rw [hidx2, List.take_add_one, List.getElem?_eq_getElem hk0]
           simp only [Option.toList_some, List.getElem_drop]
-          have hsum : 8 + (idx.val - 8) = idx.val := by omega
+          have hsum : plen + (idx.val - plen) = idx.val := by omega
           simp [hsum, hb]
     · simp only [hlt, ↓reduceIte]
       apply (WP.spec_ok _).mpr
@@ -3882,93 +3919,133 @@ private theorem unindent_gpgsig_block_loop_spec
       have heq_len : idx.val = block.length := by scalar_tac
       have h := hinv hok
       rw [heq_len] at h
-      have htake_all : (block.val.drop 8).take (block.length - 8) = block.val.drop 8 :=
+      have htake_all : (block.val.drop plen).take (block.length - plen) = block.val.drop plen :=
         List.take_of_length_le (by simp)
       rw [htake_all] at h
       exact h
-  · exact ⟨hi8, hi_le, hout_le, fun _ => hinv0⟩
+  · exact ⟨hi_p, hi_le, hout_le, fun _ => hinv0⟩
 
-/-- Exact reconstruction spec of ACTUAL extracted `seal::unindent_gpgsig_block`:
-    if `unindent_gpgsig_block block = ok (Some out)`, then `block` equals
-    `b"\ngpgsig " ++ reindentGpgsigBody out` BIT-FOR-BIT! -/
+/-- Exact reconstruction spec of ACTUAL extracted `seal::unindent_gpgsig_block` for BOTH SHA-1
+    (`is_sha256 = false`, prefix `b"\ngpgsig "`) and SHA-256 (`is_sha256 = true`, prefix
+    `b"\ngpgsig-sha256 "`)! -/
 theorem unindent_gpgsig_block_spec
-    (block : Slice Std.U8) (out : alloc.vec.Vec Std.U8)
-    (hrun : seal.unindent_gpgsig_block block = ok (core.option.Option.Some out)) :
-    block.val =
-      [10#u8, 103#u8, 112#u8, 103#u8, 115#u8, 105#u8, 103#u8, 32#u8] ++
-        reindentGpgsigBody out.val := by
-  have hsp : seal.unindent_gpgsig_block block ⦃ res =>
+    (block : Slice Std.U8) (is_sha256 : Bool) (out : alloc.vec.Vec Std.U8)
+    (hrun : seal.unindent_gpgsig_block block is_sha256 = ok (core.option.Option.Some out)) :
+    block.val = gpgsigHeaderPrefix is_sha256 ++ reindentGpgsigBody out.val := by
+  have hsp : seal.unindent_gpgsig_block block is_sha256 ⦃ res =>
       match res with
       | core.option.Option.None => True
       | core.option.Option.Some o =>
-          block.val =
-            [10#u8, 103#u8, 112#u8, 103#u8, 115#u8, 105#u8, 103#u8, 32#u8] ++
-              reindentGpgsigBody o.val ⦄ := by
+          block.val = gpgsigHeaderPrefix is_sha256 ++ reindentGpgsigBody o.val ⦄ := by
     unfold seal.unindent_gpgsig_block
-    step as ⟨i, hi⟩
-    by_cases hlt8 : i < 8#usize
-    · simp only [hlt8, ↓reduceIte]; apply (WP.spec_ok _).mpr; trivial
-    · simp only [hlt8, ↓reduceIte]
-      have hge8 : 8 ≤ block.length := by scalar_tac
-      step as ⟨s, hs_len, hs_val⟩
-      step as ⟨b, hb⟩
-      cases b with
-      | false => simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; trivial
-      | true =>
-        simp only [↓reduceIte]
-        have ⟨_, hmatch⟩ := hb rfl
-        step as ⟨i1, _⟩
-        step as ⟨out0, hout0_len, hout0_val⟩
-        have hloop := unindent_gpgsig_block_loop_spec block out0 8#usize
-          (by scalar_tac) (by scalar_tac) (by simp [hout0_val, reindentGpgsigBody])
-          (by simp [hout0_len])
-        step with hloop as ⟨out1, ok1, hlres⟩
-        cases ok1 with
+    cases is_sha256 with
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]
+      step as ⟨i, hi⟩
+      by_cases hlt8 : i < 8#usize
+      · simp only [hlt8, ↓reduceIte]; apply (WP.spec_ok _).mpr; trivial
+      · simp only [hlt8, ↓reduceIte]
+        have hge8 : 8 ≤ block.length := by scalar_tac
+        step as ⟨s, hs_len, hs_val⟩
+        step as ⟨b, hb⟩
+        cases b with
         | false => simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; trivial
         | true =>
-          simp only [↓reduceIte]; apply (WP.spec_ok _).mpr
-          have hdrop8 := hlres rfl
-          have htake8 : block.val.take 8 =
-              [10#u8, 103#u8, 112#u8, 103#u8, 115#u8, 105#u8, 103#u8, 32#u8] := by
-            apply List.ext_getElem
-            · simp; omega
-            · intro j hj1 hj2
-              have hm := hmatch j (by simp [hs_len]; omega)
-              simp only [Nat.zero_add, hs_val] at hm
-              have hj_blk : j < block.val.length := by
-                have : j < block.length := by simp at hj2; omega
-                simpa [Slice.length] using this
-              have h1 : block.val[j]? = some (block.val[j]'hj_blk) := List.getElem?_eq_getElem hj_blk
-              have h2 : (Array.make 8#usize
-                  [10#u8, 103#u8, 112#u8, 103#u8, 115#u8, 105#u8, 103#u8, 32#u8]).val[j]? =
-                some ([10#u8, 103#u8, 112#u8, 103#u8, 115#u8, 105#u8, 103#u8, 32#u8][j]'hj2) :=
-                List.getElem?_eq_getElem hj2
-              rw [h1, h2] at hm
-              simpa [List.getElem_take] using Option.some.inj hm
-          dsimp only
-          rw [← List.take_append_drop 8 block.val, htake8, hdrop8]
+          simp only [↓reduceIte]
+          have ⟨_, hmatch⟩ := hb rfl
+          step as ⟨i1, _⟩
+          step as ⟨out0, hout0_len, hout0_val⟩
+          have hloop := unindent_gpgsig_block_loop_spec block out0 8#usize 8
+            (by scalar_tac) (by scalar_tac) (by simp [hout0_val, reindentGpgsigBody])
+            (by simp [hout0_len])
+          step with hloop as ⟨out1, ok1, hlres⟩
+          cases ok1 with
+          | false => simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; trivial
+          | true =>
+            simp only [↓reduceIte]; apply (WP.spec_ok _).mpr
+            have hdrop8 := hlres rfl
+            have htake8 : block.val.take 8 = gpgsigHeaderPrefix false := by
+              apply List.ext_getElem
+              · simp [gpgsigHeaderPrefix]; omega
+              · intro j hj1 hj2
+                have hm := hmatch j (by simp [hs_len]; simp [gpgsigHeaderPrefix] at hj2; omega)
+                simp only [Nat.zero_add, hs_val] at hm
+                have hj_blk : j < block.val.length := by
+                  have : j < block.length := by simp [gpgsigHeaderPrefix] at hj2; omega
+                  simpa [Slice.length] using this
+                have h1 : block.val[j]? = some (block.val[j]'hj_blk) := List.getElem?_eq_getElem hj_blk
+                have h2 : (Array.make 8#usize [10#u8, 103#u8, 112#u8, 103#u8, 115#u8, 105#u8, 103#u8, 32#u8]).val[j]? =
+                  some ((gpgsigHeaderPrefix false)[j]'hj2) :=
+                  List.getElem?_eq_getElem hj2
+                rw [h1, h2] at hm
+                simpa [List.getElem_take] using Option.some.inj hm
+            dsimp only
+            rw [← List.take_append_drop 8 block.val, htake8, hdrop8]
+    | true =>
+      simp only [↓reduceIte, bind_ok]
+      step as ⟨i, hi⟩
+      by_cases hlt15 : i < 15#usize
+      · simp only [hlt15, ↓reduceIte]; apply (WP.spec_ok _).mpr; trivial
+      · simp only [hlt15, ↓reduceIte]
+        have hge15 : 15 ≤ block.length := by scalar_tac
+        step as ⟨s, hs_len, hs_val⟩
+        step as ⟨b, hb⟩
+        cases b with
+        | false => simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; trivial
+        | true =>
+          simp only [↓reduceIte]
+          have ⟨_, hmatch⟩ := hb rfl
+          step as ⟨i1, _⟩
+          step as ⟨out0, hout0_len, hout0_val⟩
+          have hloop := unindent_gpgsig_block_loop_spec block out0 15#usize 15
+            (by scalar_tac) (by scalar_tac) (by simp [hout0_val, reindentGpgsigBody])
+            (by simp [hout0_len])
+          step with hloop as ⟨out1, ok1, hlres⟩
+          cases ok1 with
+          | false => simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; trivial
+          | true =>
+            simp only [↓reduceIte]; apply (WP.spec_ok _).mpr
+            have hdrop15 := hlres rfl
+            have htake15 : block.val.take 15 = gpgsigHeaderPrefix true := by
+              apply List.ext_getElem
+              · simp [gpgsigHeaderPrefix]; omega
+              · intro j hj1 hj2
+                have hm := hmatch j (by simp [hs_len]; simp [gpgsigHeaderPrefix] at hj2; omega)
+                simp only [Nat.zero_add, hs_val] at hm
+                have hj_blk : j < block.val.length := by
+                  have : j < block.length := by simp [gpgsigHeaderPrefix] at hj2; omega
+                  simpa [Slice.length] using this
+                have h1 : block.val[j]? = some (block.val[j]'hj_blk) := List.getElem?_eq_getElem hj_blk
+                have h2 : (Array.make 15#usize
+                    [10#u8, 103#u8, 112#u8, 103#u8, 115#u8, 105#u8, 103#u8, 45#u8,
+                     115#u8, 104#u8, 97#u8, 50#u8, 53#u8, 54#u8, 32#u8]).val[j]? =
+                  some ((gpgsigHeaderPrefix true)[j]'hj2) :=
+                  List.getElem?_eq_getElem hj2
+                rw [h1, h2] at hm
+                simpa [List.getElem_take] using Option.some.inj hm
+            dsimp only
+            rw [← List.take_append_drop 15 block.val, htake15, hdrop15]
   rw [hrun, WP.spec_ok] at hsp
   exact hsp
 
-/-- BIG THEOREM N (Header-Indent Injectivity on ACTUAL extracted `seal::unindent_gpgsig_block`):
-    Two canonical `gpgsig` header blocks that unindent to the same armor bytes are BIT-FOR-BIT IDENTICAL! -/
+/-- BIG THEOREM N (Header-Indent Injectivity on ACTUAL extracted `seal::unindent_gpgsig_block` for BOTH SHA-1 and SHA-256):
+    Two canonical `gpgsig`/`gpgsig-sha256` header blocks for the same object format (`is_sha256`) that
+    unindent to the same armor bytes are BIT-FOR-BIT IDENTICAL! -/
 theorem unindent_gpgsig_block_injective
-    (b1 b2 : Slice Std.U8) (out1 out2 : alloc.vec.Vec Std.U8)
-    (h1 : seal.unindent_gpgsig_block b1 = ok (core.option.Option.Some out1))
-    (h2 : seal.unindent_gpgsig_block b2 = ok (core.option.Option.Some out2))
+    (b1 b2 : Slice Std.U8) (is_sha256 : Bool) (out1 out2 : alloc.vec.Vec Std.U8)
+    (h1 : seal.unindent_gpgsig_block b1 is_sha256 = ok (core.option.Option.Some out1))
+    (h2 : seal.unindent_gpgsig_block b2 is_sha256 = ok (core.option.Option.Some out2))
     (heq : out1.val = out2.val) :
     b1.val = b2.val := by
-  rw [unindent_gpgsig_block_spec b1 out1 h1, unindent_gpgsig_block_spec b2 out2 h2, heq]
+  rw [unindent_gpgsig_block_spec b1 is_sha256 out1 h1,
+      unindent_gpgsig_block_spec b2 is_sha256 out2 h2, heq]
 
-/-- GRAND COROLLARY (Total Signed-Commit Wire Non-Malleability — Theorems M + N Combined):
-    For ANY two raw Git commit objects `raw1` and `raw2` parsed by `canonical_signed_commit_split`
-    and `unindent_gpgsig_block`: if they yield the same `unsigned_payload` and the same unindented
-    `gpgsig` armor (which `CommitSeal::from_pgp_armor` locks canonically to `seal.to_pgp_armor()`),
-    then **`raw1.val = raw2.val` BIT-FOR-BIT** (hence identical Git SHA-1/SHA-256 commit OID!).
-    Mathematically eliminates header-reordering, `encoding`/`mergetag` swapping, blank-line
-    injection, and ALL Git commit-header malleability forever! -/
+/-- GRAND COROLLARY (Total Signed-Commit Wire Non-Malleability — SHA-1 & SHA-256, Theorems M + N Combined):
+    For ANY two raw Git commit objects `raw1` and `raw2` (for either SHA-1 or SHA-256 repos, where
+    `is_sha256` is locked to `tree.len() == 64` inside `unsigned_payload`): if they yield the same
+    `unsigned_payload` and the same unindented `gpgsig` armor, then **`raw1.val = raw2.val` BIT-FOR-BIT**! -/
 theorem signed_commit_total_non_malleability
-    (raw1 raw2 b1 b2 : Slice Std.U8) (g1 s1 g2 s2 : Std.Usize)
+    (raw1 raw2 b1 b2 : Slice Std.U8) (is_sha256 : Bool) (g1 s1 g2 s2 : Std.Usize)
     (armor1 armor2 : alloc.vec.Vec Std.U8)
     (hraw1_lt : raw1.length < Std.Usize.max)
     (hraw2_lt : raw2.length < Std.Usize.max)
@@ -3976,13 +4053,14 @@ theorem signed_commit_total_non_malleability
     (hsplit2 : seal.canonical_signed_commit_split raw2 = ok (core.option.Option.Some (g2, s2)))
     (hb1 : b1.val = (raw1.val.drop g1.val).take (s1.val - g1.val))
     (hb2 : b2.val = (raw2.val.drop g2.val).take (s2.val - g2.val))
-    (hun1 : seal.unindent_gpgsig_block b1 = ok (core.option.Option.Some armor1))
-    (hun2 : seal.unindent_gpgsig_block b2 = ok (core.option.Option.Some armor2))
+    (hun1 : seal.unindent_gpgsig_block b1 is_sha256 = ok (core.option.Option.Some armor1))
+    (hun2 : seal.unindent_gpgsig_block b2 is_sha256 = ok (core.option.Option.Some armor2))
     (hunsigned : raw1.val.take g1.val ++ raw1.val.drop s1.val =
                  raw2.val.take g2.val ++ raw2.val.drop s2.val)
     (harmor : armor1.val = armor2.val) :
     raw1.val = raw2.val := by
-  have hbeq : b1.val = b2.val := unindent_gpgsig_block_injective b1 b2 armor1 armor2 hun1 hun2 harmor
+  have hbeq : b1.val = b2.val :=
+    unindent_gpgsig_block_injective b1 b2 is_sha256 armor1 armor2 hun1 hun2 harmor
   exact canonical_signed_commit_split_injective raw1 raw2 g1 s1 g2 s2 hraw1_lt hraw2_lt hsplit1 hsplit2
     hunsigned (hb1 ▸ hb2 ▸ hbeq)
 

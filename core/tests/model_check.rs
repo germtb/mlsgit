@@ -1098,8 +1098,9 @@ enum MainCommit {
     M1,         // Bob's legitimate E0 commit racing Alice's E1 checkpoint (parent M0)
     BRej,       // Bob's rejected PR on feature-bob (E0, parent M0)
     CEvil,      // Removed Bob's post-removal forged commit (E0, parent M0)
-    M2,         // Alice's E1 live-signed endorsement atop M1 (parent M1, AliceKeyOld)
+    M2,         // Alice's E0 live-signed endorsement atop M1 (parent M1, AliceKeyOld)
     ActiveFeat, // Active Alice's unmerged experimental feature branch (E1, parent M0 — NOT descending from M1/M2!)
+    Unsigned,   // Hostile host's unsigned/tampered commit on `origin/main` (MUST NOT DoS `mlsgit remove`!)
 }
 
 impl MainCommit {
@@ -1111,6 +1112,7 @@ impl MainCommit {
             MainCommit::CEvil => "c_evil",
             MainCommit::M2 => "m2",
             MainCommit::ActiveFeat => "active_feat",
+            MainCommit::Unsigned => "unsigned",
         }
     }
 
@@ -1125,7 +1127,8 @@ impl MainCommit {
                 | MainCommit::BRej
                 | MainCommit::CEvil
                 | MainCommit::M2
-                | MainCommit::ActiveFeat,
+                | MainCommit::ActiveFeat
+                | MainCommit::Unsigned,
             ) => true,
             (MainCommit::M1, MainCommit::M2) => true,
             _ => false,
@@ -1137,6 +1140,7 @@ impl MainCommit {
             MainCommit::M0 | MainCommit::M2 => ("alice", 1, 0),
             MainCommit::M1 | MainCommit::BRej | MainCommit::CEvil => ("bob", 2, 0),
             MainCommit::ActiveFeat => ("alice", 1, 1),
+            MainCommit::Unsigned => ("attacker", 99, 0),
         }
     }
 }
@@ -1161,6 +1165,7 @@ enum CrossRefAction {
     AliceRemovesBobE1,
     HostPromotesRejectedPR,
     HostPushesForgedCEvil,
+    HostTampersOriginMainUnsigned,
     HostSwapsOriginMainToActiveFeat,
     AliceEndorsesM2OnM1,
     AliceCheckpointsE2,
@@ -1225,6 +1230,7 @@ fn id_to_commit(id: &str) -> MainCommit {
         "c_evil" => MainCommit::CEvil,
         "m2" => MainCommit::M2,
         "active_feat" => MainCommit::ActiveFeat,
+        "unsigned" => MainCommit::Unsigned,
         _ => unreachable!(),
     }
 }
@@ -1287,7 +1293,9 @@ fn verify_main_range_in_model(s: &CrossRefState, tip: MainCommit) -> bool {
     // Verify interior ancestors of `tip`!
     let ancestors: &[MainCommit] = match tip {
         MainCommit::M0 => &[],
-        MainCommit::M1 | MainCommit::BRej | MainCommit::CEvil | MainCommit::ActiveFeat => &[MainCommit::M0],
+        MainCommit::M1 | MainCommit::BRej | MainCommit::CEvil | MainCommit::ActiveFeat | MainCommit::Unsigned => {
+            &[MainCommit::M0]
+        }
         MainCommit::M2 => &[MainCommit::M0, MainCommit::M1],
     };
     for &anc in ancestors {
@@ -1322,6 +1330,7 @@ impl Model for CrossRefCheckpointRaceModel {
     fn actions(&self, s: &Self::State, actions: &mut Vec<Self::Action>) {
         if s.origin_main == MainCommit::M0 {
             actions.push(CrossRefAction::BobPushesRacedM1);
+            actions.push(CrossRefAction::HostTampersOriginMainUnsigned);
             if s.epoch >= 1 {
                 actions.push(CrossRefAction::HostPromotesRejectedPR);
                 actions.push(CrossRefAction::HostPushesForgedCEvil);
@@ -1364,6 +1373,9 @@ impl Model for CrossRefCheckpointRaceModel {
             }
             CrossRefAction::HostPushesForgedCEvil => {
                 n.origin_main = MainCommit::CEvil;
+            }
+            CrossRefAction::HostTampersOriginMainUnsigned => {
+                n.origin_main = MainCommit::Unsigned;
             }
             CrossRefAction::HostSwapsOriginMainToActiveFeat => {
                 // Hostile host serves active member's unmerged feature branch during `advance_epoch` force-fetch!
@@ -1427,6 +1439,15 @@ impl Model for CrossRefCheckpointRaceModel {
             }),
             Property::always("verified_main_blocks_active_feature_checkpoint_hijack", |_, s: &CrossRefState| {
                 !s.hijacked_checkpoint_signed
+            }),
+            // Liveness: tampering with `origin/main` (unsigned commit) MUST NEVER DoS `mlsgit remove`!
+            Property::always("revocation_never_blocked_by_tampered_origin_main", |m, s: &CrossRefState| {
+                if s.epoch == 0 && s.origin_main == MainCommit::Unsigned {
+                    let after = m.next_state(s, CrossRefAction::AliceRemovesBobE1).unwrap();
+                    after.epoch == 1 && after.cp_e1_main == Some(MainCommit::M0)
+                } else {
+                    true
+                }
             }),
             Property::sometimes(
                 "raced_m1_recovers_via_m2_and_survives_e3_key_rotation",

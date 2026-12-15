@@ -317,21 +317,27 @@ pub(crate) fn pre_push_inner(
     }
 
     // Auto-publish genesis `refs/mlsgit/epoch` on first `git push -u origin main` after `mlsgit init`.
+    // Fail CLOSED if the Git host rejects `refs/mlsgit/epoch` (prevents pushing encrypted code
+    // without a control plane, which would make the remote unjoinable if local `.git` is lost!).
     if auto_publish_epoch
         && !pushed_epoch_ref
         && epoch_log::resolve_ref(root, EPOCH_REF).is_some()
         && epoch_log::resolve_ref(root, REMOTE_EPOCH_REF).is_none()
         && super::has_origin(root)
     {
-        if git::git_run(
+        git::git_run(
             root,
             &["push", "--no-verify", "origin", &format!("{}:{}", EPOCH_REF, EPOCH_REF)],
         )
-        .is_ok()
-        {
-            if let Some(oid) = epoch_log::resolve_ref(root, EPOCH_REF) {
-                let _ = git::git_run(root, &["update-ref", REMOTE_EPOCH_REF, &oid]);
-            }
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "pre-push blocked: failed to publish genesis {} to origin (refusing to push encrypted commits without a control plane — verify your Git host permits refs/mlsgit/*): {}",
+                EPOCH_REF,
+                e
+            )
+        })?;
+        if let Some(oid) = epoch_log::resolve_ref(root, EPOCH_REF) {
+            let _ = git::git_run(root, &["update-ref", REMOTE_EPOCH_REF, &oid]);
         }
     }
     Ok(())
