@@ -61,7 +61,7 @@ mlsgit join --name bob
 git push -u origin welcome/<member-id>
 
 # Alice verifies Bob's KeyPackage fingerprint out-of-band and welcomes him
-mlsgit review
+mlsgit ls
 mlsgit welcome <member-id> --expect-fp <bob-kp-fp>
 
 # Bob completes join, verifies Alice's signing fingerprint, and decrypts history
@@ -88,11 +88,10 @@ echo "LGTM" | mlsgit box --context pr-comment-v1 | mlsgit unbox --context pr-com
 | `mlsgit status [--json]` | Show local membership, epoch, keychain status, and next steps |
 | `mlsgit box [--context <domain>] [--prev <hash>]` | Pad (`>=256B`), encrypt, and Ed25519-sign stdin bytes into an authenticated envelope |
 | `mlsgit unbox [--context <domain>] [--allow-removed] [--json]` | Verify sender against MLS roster and decrypt a stateless Layer-4 `box` envelope |
-| `mlsgit review [--json]` | List pending and welcomed join requests with KeyPackage fingerprints |
 | `mlsgit welcome <member-id> [--expect-fp <fp>]` | Approve pending KeyPackage and publish Commit + atomic Welcome on `refs/mlsgit/epoch` |
 | `mlsgit remove <member-id>` | Remove member, sign branch `checkpoints`, and advance epoch |
 | `mlsgit update` | Rotate own MLS HPKE leaf key and Ed25519 signing keypair (full PCS) |
-| `mlsgit ls [--json]` | List active members from the OpenMLS roster |
+| `mlsgit ls [--json]` | List active MLS members and pending join requests with fingerprints |
 | `mlsgit sync` | Fetch, verify fast-forward `refs/mlsgit/epoch` chain + `origin/<main>`, pull, verify, decrypt |
 | `mlsgit log [git-log-args...]` | Display commit history with encrypted commit messages decrypted & seal-checked |
 | `mlsgit rebase [git-rebase-args...]` | Rebase wrapper with decrypted commit subjects during interactive rebase |

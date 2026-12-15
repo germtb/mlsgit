@@ -394,6 +394,22 @@ fn validate_encrypted_commit_message(
 
 /// Snapshot verified branch checkpoints (`refs/heads/*`) using Layer-3 `CommitSeal` + `MerkleDAG`
 /// validation (called by `ops::mod::advance_epoch` so Layer-2 `epoch_log` stays decoupled from Layer 3!).
+/// Parse a Git commit object and decode its canonical `CommitSeal` `gpgsig` in one shared step.
+pub(crate) fn parse_signed_commit(
+    root: &Path,
+    rev: &str,
+) -> anyhow::Result<(mlsgit_tcb::seal::ParsedCommit, CommitSeal)> {
+    let parsed = parse_git_commit(&git::cat_file_commit(root, rev)?)?;
+    let armor = parsed
+        .gpgsig
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("commit {} is missing mlsgit signature (gpgsig)", rev))?;
+    let seal = CommitSeal::from_pgp_armor(armor)?;
+    Ok((parsed, seal))
+}
+
+/// Snapshot signed checkpoints for `EpochMeta` by verifying every candidate branch tip against
+/// `CommitSeal` + `MerkleDAG` + parent monotonicity + prior checkpoints + local `verified_main`.
 pub fn snapshot_verified_checkpoints(
     root: &Path,
     parent_epoch_oid: Option<&str>,
@@ -425,10 +441,7 @@ pub fn snapshot_verified_checkpoints(
                 }
             }
         }
-        let Ok(raw) = git::cat_file_commit(root, oid) else { return false };
-        let Ok(parsed) = parse_git_commit(&raw) else { return false };
-        let Some(armor) = parsed.gpgsig.as_deref() else { return false };
-        let Ok(seal) = CommitSeal::from_pgp_armor(armor) else { return false };
+        let Ok((parsed, seal)) = parse_signed_commit(root, oid) else { return false };
         if seal.v != PROTOCOL_VERSION
             || seal.group_id != expected_gid
             || seal.parents != parsed.parents
@@ -644,14 +657,15 @@ impl LoadedVerifyState {
     fn load(root: &Path) -> anyhow::Result<Self> {
         let sess = super::RepoSession::open(root)?;
         let ctx = filter::load_context(&sess.paths)?;
-        let provider = SqliteProvider::open(&sess.paths.mls_sqlite(), &sess.storage_key)?;
-        let group = mls::load_group(&provider, &sess.group_id)?;
-        let live_epoch = group.epoch().as_u64();
-        let live_roster = super::snapshot_roster(&group)?;
         let ep_tip = epoch_log::latest_epoch_ref(root)
             .ok_or_else(|| anyhow::anyhow!("missing control-plane ref refs/mlsgit/epoch"))?;
         let epoch_chain =
             epoch_log::verify_epoch_chain(root, &ep_tip, &sess.group_id, sess.genesis())?;
+        let live_epoch = ctx.epoch;
+        let live_roster = epoch_chain
+            .get(live_epoch as usize)
+            .map(|(_, m)| m.roster.clone())
+            .ok_or_else(|| anyhow::anyhow!("missing live MLS roster at epoch {}", live_epoch))?;
         Ok(Self {
             paths: sess.paths,
             config: sess.config,
@@ -698,12 +712,7 @@ fn verify_revision_loaded(
     let local_group_id = &st.local_group_id;
     let identity = &st.identity;
     let ctx = &st.ctx;
-    let parsed = parse_git_commit(&git::cat_file_commit(root, rev)?)?;
-    let armor = parsed
-        .gpgsig
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("commit {} is missing mlsgit signature (gpgsig)", rev))?;
-    let seal = CommitSeal::from_pgp_armor(armor)?;
+    let (parsed, seal) = parse_signed_commit(root, rev)?;
 
     // Validate `rev:.mlsgit/config.toml` directly from the target commit (NOT just working tree)
     // so pre-checkout verification catches tampered config/genesis/ciphersuite BEFORE checkout!
@@ -1189,13 +1198,8 @@ pub fn audit_with_pins(
                 short, sha_cfg.genesis_oid, pinned_genesis
             );
         }
-        let parsed = parse_git_commit(&git::cat_file_commit(root, sha)?)
+        let (parsed, seal) = parse_signed_commit(root, sha)
             .map_err(|e| anyhow::anyhow!("audit failed on {}: {}", short, e))?;
-        let armor = parsed.gpgsig.as_deref().ok_or_else(|| {
-            anyhow::anyhow!("audit failed on {}: missing mlsgit signature (gpgsig)", short)
-        })?;
-        let seal = CommitSeal::from_pgp_armor(armor)
-            .map_err(|e| anyhow::anyhow!("audit failed on {}: invalid gpgsig ({})", short, e))?;
         let is_tip = sha == &shas[0];
         let commit_target = if is_tip {
             audit_target_ref.as_deref()

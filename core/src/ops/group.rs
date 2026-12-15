@@ -690,79 +690,14 @@ pub fn update(root: &Path) -> anyhow::Result<()> {
 }
 
 #[derive(Serialize)]
-struct ReviewEntry {
+struct PendingEntryJson {
     member_id: String,
     name: String,
     fingerprint: String,
     status: &'static str,
     source: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
     branch: Option<String>,
-}
-
-/// List pending and welcomed-awaiting-join requests with KeyPackage fingerprints.
-pub fn review(root: &Path, json: bool) -> anyhow::Result<()> {
-    let paths = MlsGitPaths::new(root);
-    let active_ids = load_active_member_ids(&paths);
-    let mut entries = Vec::new();
-
-    if paths.pending_dir().exists() {
-        for entry in std::fs::read_dir(paths.pending_dir())? {
-            let p = entry?.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("kp") {
-                let kp = std::fs::read(&p)?;
-                let cred = mls::inspect_key_package(&kp)?;
-                let is_welcomed = active_ids.contains(&cred.member_id);
-                entries.push(ReviewEntry {
-                    member_id: cred.member_id,
-                    name: cred.name,
-                    fingerprint: short_fingerprint(&kp),
-                    status: if is_welcomed { "welcomed" } else { "pending" },
-                    source: "local",
-                    branch: None,
-                });
-            }
-        }
-    }
-    if super::has_origin(root) {
-        let _ = git::git_run(
-            root,
-            &["fetch", "--prune", "origin", "refs/heads/welcome/*:refs/remotes/origin/welcome/*"],
-        );
-    }
-    if let Ok(refs) = git::git_run(root, &["for-each-ref", "--format=%(refname:short)", "refs/remotes/origin/welcome/"]) {
-        for r in refs.lines().map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(id) = r.strip_prefix("origin/welcome/") {
-                if let Ok(kp) = git::show_rev_blob(root, r, &format!(".mlsgit/pending/{}.kp", id)) {
-                    let cred = mls::inspect_key_package(&kp)?;
-                    let is_welcomed = active_ids.contains(&cred.member_id);
-                    entries.push(ReviewEntry {
-                        member_id: cred.member_id,
-                        name: cred.name,
-                        fingerprint: short_fingerprint(&kp),
-                        status: if is_welcomed { "welcomed" } else { "pending" },
-                        source: "remote",
-                        branch: Some(format!("welcome/{}", id)),
-                    });
-                }
-            }
-        }
-    }
-    if json {
-        println!("{}", serde_json::to_string(&entries)?);
-        return Ok(());
-    }
-    if entries.is_empty() {
-        println!("No pending join requests.");
-        return Ok(());
-    }
-    for e in entries {
-        let status_label = if e.status == "welcomed" { "welcomed — awaiting join" } else { "pending" };
-        match e.branch {
-            Some(b) => println!("  {} - {} ({}, branch {})\n    fingerprint: {}", e.member_id, e.name, status_label, b, e.fingerprint),
-            None => println!("  {} - {} ({}, local)\n    fingerprint: {}", e.member_id, e.name, status_label, e.fingerprint),
-        }
-    }
-    Ok(())
 }
 
 #[derive(Serialize)]
@@ -779,18 +714,24 @@ struct LsJson {
     group_id: String,
     epoch: u64,
     members: Vec<LsMemberJson>,
+    pending: Vec<PendingEntryJson>,
 }
 
-/// List active members directly from the authenticated OpenMLS roster.
+/// List active members from the authenticated OpenMLS roster AND pending/welcomed join requests
+/// with KeyPackage fingerprints (replacing the separate `review` command).
 pub fn ls(root: &Path, json: bool) -> anyhow::Result<()> {
     let st = super::open_group_state(root)?;
-    let awaiting = awaiting_join_ids(root, &st.paths);
     let epoch = st.group.epoch().as_u64();
-    let members: Vec<LsMemberJson> = mls::roster(&st.group)?
+    let roster = mls::roster(&st.group)?;
+    let active_ids: HashSet<String> = roster.iter().map(|m| m.member_id.clone()).collect();
+    let pending = collect_pending_requests(root, &st.paths, &active_ids)?;
+    let awaiting: HashSet<&str> = pending.iter().map(|p| p.member_id.as_str()).collect();
+
+    let members: Vec<LsMemberJson> = roster
         .into_iter()
         .map(|m| LsMemberJson {
             is_self: m.member_id == st.identity.member_id,
-            awaiting_join: awaiting.contains(&m.member_id),
+            awaiting_join: awaiting.contains(m.member_id.as_str()),
             fingerprint: short_fingerprint(&m.signature_key),
             member_id: m.member_id,
             name: m.name,
@@ -804,13 +745,14 @@ pub fn ls(root: &Path, json: bool) -> anyhow::Result<()> {
                 group_id: st.config.group_id,
                 epoch,
                 members,
+                pending,
             })?
         );
         return Ok(());
     }
 
     println!("Group {} (epoch {}):", st.config.group_id, epoch);
-    for m in members {
+    for m in &members {
         let mut tags = Vec::new();
         if m.is_self {
             tags.push("you");
@@ -824,10 +766,82 @@ pub fn ls(root: &Path, json: bool) -> anyhow::Result<()> {
             println!("  {} - {} ({}) [{}]", m.member_id, m.name, tags.join(", "), m.fingerprint);
         }
     }
+    if !pending.is_empty() {
+        println!("Pending join requests:");
+        for e in &pending {
+            let status_label = if e.status == "welcomed" {
+                "welcomed — awaiting join"
+            } else {
+                "pending"
+            };
+            match &e.branch {
+                Some(b) => println!(
+                    "  {} - {} ({}, branch {})\n    fingerprint: {}",
+                    e.member_id, e.name, status_label, b, e.fingerprint
+                ),
+                None => println!(
+                    "  {} - {} ({}, local)\n    fingerprint: {}",
+                    e.member_id, e.name, status_label, e.fingerprint
+                ),
+            }
+        }
+    }
     Ok(())
 }
 
 // --- Helpers ---
+
+fn collect_pending_requests(
+    root: &Path,
+    paths: &MlsGitPaths,
+    active_ids: &HashSet<String>,
+) -> anyhow::Result<Vec<PendingEntryJson>> {
+    let mut entries = Vec::new();
+    if paths.pending_dir().exists() {
+        for entry in std::fs::read_dir(paths.pending_dir())? {
+            let p = entry?.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("kp") {
+                let kp = std::fs::read(&p)?;
+                let cred = mls::inspect_key_package(&kp)?;
+                entries.push(PendingEntryJson {
+                    status: if active_ids.contains(&cred.member_id) { "welcomed" } else { "pending" },
+                    member_id: cred.member_id,
+                    name: cred.name,
+                    fingerprint: short_fingerprint(&kp),
+                    source: "local",
+                    branch: None,
+                });
+            }
+        }
+    }
+    if super::has_origin(root) {
+        let _ = git::git_run(
+            root,
+            &["fetch", "--prune", "origin", "refs/heads/welcome/*:refs/remotes/origin/welcome/*"],
+        );
+    }
+    if let Ok(refs) = git::git_run(
+        root,
+        &["for-each-ref", "--format=%(refname:short)", "refs/remotes/origin/welcome/"],
+    ) {
+        for r in refs.lines().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(id) = r.strip_prefix("origin/welcome/") {
+                if let Ok(kp) = git::show_rev_blob(root, r, &format!(".mlsgit/pending/{}.kp", id)) {
+                    let cred = mls::inspect_key_package(&kp)?;
+                    entries.push(PendingEntryJson {
+                        status: if active_ids.contains(&cred.member_id) { "welcomed" } else { "pending" },
+                        member_id: cred.member_id,
+                        name: cred.name,
+                        fingerprint: short_fingerprint(&kp),
+                        source: "remote",
+                        branch: Some(format!("welcome/{}", id)),
+                    });
+                }
+            }
+        }
+    }
+    Ok(entries)
+}
 
 fn fetch_pending_kp(root: &Path, paths: &MlsGitPaths, member_id: &str) -> anyhow::Result<Vec<u8>> {
     let local = paths.pending_kp(member_id);
@@ -845,37 +859,6 @@ fn fetch_pending_kp(root: &Path, paths: &MlsGitPaths, member_id: &str) -> anyhow
     git::show_rev_blob(root, &format!("origin/{}", branch), &rel)
         .or_else(|_| git::show_rev_blob(root, &branch, &rel))
         .map_err(|_| anyhow::anyhow!("no pending KeyPackage found for '{}'", member_id))
-}
-
-fn load_active_member_ids(paths: &MlsGitPaths) -> HashSet<String> {
-    (|| -> Option<HashSet<String>> {
-        let gid = RepoConfig::read(&paths.config_toml()).ok()?.group_id_bytes().ok()?;
-        let id = LocalIdentity::read(&paths.identity_toml()).ok()?;
-        let sk = keychain::resolve_storage_key(&id).ok()?;
-        let p = SqliteProvider::open(&paths.mls_sqlite(), &sk).ok()?;
-        let g = mls::load_group(&p, &gid).ok()?;
-        Some(mls::roster(&g).ok()?.into_iter().map(|m| m.member_id).collect())
-    })()
-    .unwrap_or_default()
-}
-
-fn awaiting_join_ids(root: &Path, paths: &MlsGitPaths) -> HashSet<String> {
-    let mut ids = HashSet::new();
-    if let Ok(refs) = git::git_run(root, &["for-each-ref", "--format=%(refname:short)", "refs/remotes/origin/welcome/"]) {
-        for r in refs.lines().map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(id) = r.strip_prefix("origin/welcome/") {
-                ids.insert(id.to_string());
-            }
-        }
-    }
-    if let Ok(entries) = std::fs::read_dir(paths.pending_dir()) {
-        for e in entries.flatten() {
-            if let Some(stem) = e.path().file_stem().and_then(|s| s.to_str()) {
-                ids.insert(stem.to_string());
-            }
-        }
-    }
-    ids
 }
 
 fn ensure_gitignore(path: &Path) -> anyhow::Result<()> {

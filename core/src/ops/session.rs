@@ -308,27 +308,15 @@ pub fn unbox_message(
     allow_removed: bool,
     envelope_bytes: &[u8],
 ) -> anyhow::Result<UnboxedMessage> {
-    let paths = MlsGitPaths::new(root);
-    let ctx = crate::filter::load_context(&paths)?;
+    let ctx = crate::filter::load_context(&MlsGitPaths::new(root))?;
     let st = super::open_group_state(root)?;
-    unbox_with_loaded_state(root, &ctx, &st, expected_context, allow_removed, false, envelope_bytes)
+    unbox_with_loaded_state(&ctx, &st, expected_context, allow_removed, envelope_bytes)
 }
 
 /// Decrypt an `mlsgit:box:` commit message (called by Layer-5 `mlsgit log` / `rebase_todo`, which
 /// verify the commit's Ed25519 `CommitSeal` + branch checkpoints).
 pub fn unbox_commit_message(root: &Path, envelope_bytes: &[u8]) -> anyhow::Result<UnboxedMessage> {
-    let paths = MlsGitPaths::new(root);
-    let ctx = crate::filter::load_context(&paths)?;
-    let st = super::open_group_state(root)?;
-    unbox_with_loaded_state(
-        root,
-        &ctx,
-        &st,
-        Some(super::hooks::COMMIT_MSG_CONTEXT),
-        true,
-        true,
-        envelope_bytes,
-    )
+    unbox_message(root, Some(super::hooks::COMMIT_MSG_CONTEXT), true, envelope_bytes)
 }
 
 /// Reusable O(1)-loaded session for Layer-5 commit log decryption & seal badge checking.
@@ -341,8 +329,7 @@ pub struct CommitLogSession {
 
 impl CommitLogSession {
     pub fn open(root: &Path) -> anyhow::Result<Self> {
-        let paths = MlsGitPaths::new(root);
-        let ctx = crate::filter::load_context(&paths)?;
+        let ctx = crate::filter::load_context(&MlsGitPaths::new(root))?;
         let st = super::open_group_state(root)?;
         let genesis = st.identity.verify_against_config(&st.config)?;
         let chain = epoch_log::latest_epoch_ref(root)
@@ -352,25 +339,20 @@ impl CommitLogSession {
         Ok(Self { ctx, st, chain, live_roster })
     }
 
-    pub fn unbox_commit_msg(&self, root: &Path, env_bytes: &[u8]) -> anyhow::Result<UnboxedMessage> {
+    pub fn unbox_commit_msg(&self, _root: &Path, env_bytes: &[u8]) -> anyhow::Result<UnboxedMessage> {
         unbox_with_loaded_state(
-            root,
             &self.ctx,
             &self.st,
             Some(super::hooks::COMMIT_MSG_CONTEXT),
-            true,
             true,
             env_bytes,
         )
     }
 
     pub fn verify_seal_only(&self, root: &Path, sha: &str, expected_sender_epoch: Option<(&str, u64)>) -> bool {
-        git::cat_file_commit(root, sha)
+        super::integrity::parse_signed_commit(root, sha)
             .ok()
-            .and_then(|b| mlsgit_tcb::seal::parse_git_commit(&b).ok())
-            .and_then(|p| {
-                let a = p.gpgsig.as_deref()?;
-                let s = mlsgit_tcb::seal::CommitSeal::from_pgp_armor(a).ok()?;
+            .and_then(|(p, s)| {
                 if let Some((sid, ep)) = expected_sender_epoch {
                     if s.author_id != sid || s.epoch != ep {
                         return None;
@@ -394,12 +376,10 @@ impl CommitLogSession {
 }
 
 fn unbox_with_loaded_state(
-    _root: &Path,
     ctx: &crate::filter::FilterContext,
     st: &super::GroupState,
     expected_context: Option<&str>,
     allow_removed: bool,
-    _commit_msg_mode: bool,
     envelope_bytes: &[u8],
 ) -> anyhow::Result<UnboxedMessage> {
     let env = box_env::validate_structure(envelope_bytes, PROTOCOL_VERSION, &st.config.group_id, None)?;

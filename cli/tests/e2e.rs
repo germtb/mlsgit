@@ -130,9 +130,9 @@ fn onboard_member(
     let member_id = read_member_id(&user);
     git(&user, &["push", "-u", "origin", &format!("welcome/{}", member_id)]);
 
-    let review_out = mlsgit(alice, &["review"]);
-    assert!(review_out.contains(&member_id));
-    assert!(review_out.contains("fingerprint:"));
+    let ls_out = mlsgit(alice, &["ls"]);
+    assert!(ls_out.contains(&member_id));
+    assert!(ls_out.contains("fingerprint:"));
 
     mlsgit(alice, &["welcome", &member_id]);
     mlsgit(&user, &["join"]);
@@ -584,7 +584,7 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
     git(&alice, &["commit", "-m", "init"]);
     git(&alice, &["push", "-u", "origin", "main"]);
 
-    // Bob requests join -> Alice verifies `review --json`, welcomes Bob -> Bob joins.
+    // Bob requests join -> Alice verifies `ls --json` pending list, welcomes Bob -> Bob joins.
     let bob = tmp.path().join("bob");
     git(tmp.path(), &["clone", &bare.to_string_lossy(), "bob"]);
     git(&bob, &["config", "user.name", "Bob"]);
@@ -593,9 +593,9 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
     let bob_id = read_member_id(&bob);
     git(&bob, &["push", "-u", "origin", &format!("welcome/{bob_id}")]);
 
-    let review_json: serde_json::Value = serde_json::from_str(&mlsgit(&alice, &["review", "--json"])).unwrap();
-    assert_eq!(review_json.as_array().unwrap()[0]["member_id"], bob_id);
-    assert_eq!(review_json.as_array().unwrap()[0]["status"], "pending");
+    let ls_pending: serde_json::Value = serde_json::from_str(&mlsgit(&alice, &["ls", "--json"])).unwrap();
+    assert_eq!(ls_pending["pending"].as_array().unwrap()[0]["member_id"], bob_id);
+    assert_eq!(ls_pending["pending"].as_array().unwrap()[0]["status"], "pending");
 
     mlsgit(&alice, &["welcome", &bob_id]);
     mlsgit(&bob, &["join"]);

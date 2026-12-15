@@ -56,17 +56,11 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// List pending and welcomed (awaiting join) requests with KeyPackage fingerprints
-    Review {
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
     /// Approve a pending member into the MLS group
     Welcome {
-        /// Member ID from `mlsgit review`
+        /// Member ID from `mlsgit ls`
         member_id: String,
-        /// Expected KeyPackage fingerprint from `mlsgit review` (blocks server substitution TOCTOU)
+        /// Expected KeyPackage fingerprint from `mlsgit ls` (blocks server substitution TOCTOU)
         #[arg(long)]
         expect_fp: Option<String>,
     },
@@ -205,7 +199,6 @@ fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
-        Commands::Review { json } => mlsgit_core::ops::group::review(&root, json),
         Commands::Welcome {
             member_id,
             expect_fp,
