@@ -99,18 +99,34 @@ pub struct SqliteProvider {
     storage_key: StorageKey,
     flushed_changes: Cell<u64>,
     existed_on_open: Cell<bool>,
+    readonly: bool,
 }
 
 impl SqliteProvider {
     /// Open (or create) the encrypted SQLite MLS store with `storage_key` and run schema migrations.
     pub fn open(db_path: &Path, storage_key: &StorageKey) -> anyhow::Result<Self> {
-        if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent)?;
+        Self::open_inner(db_path, storage_key, false)
+    }
+
+    /// Open an isolated in-memory throwaway copy of an existing `MLSE3` database that NEVER writes
+    /// back to disk (used by `git-remote-mlsgit` to dry-run OpenMLS commits before advancing refs!).
+    pub fn open_readonly_memory(db_path: &Path, storage_key: &StorageKey) -> anyhow::Result<Self> {
+        Self::open_inner(db_path, storage_key, true)
+    }
+
+    fn open_inner(db_path: &Path, storage_key: &StorageKey, readonly: bool) -> anyhow::Result<Self> {
+        if !readonly {
+            if let Some(parent) = db_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
         }
         let crypto = LibcruxCrypto::new().map_err(|e| anyhow::anyhow!("libcrux crypto init failed: {:?}", e))?;
         let mut conn = Connection::open_in_memory()?;
         conn.execute_batch("PRAGMA secure_delete = ON;")?;
         let existed_on_open = db_path.exists() && std::fs::metadata(db_path).map(|m| m.len() > 0).unwrap_or(false);
+        if readonly && !existed_on_open {
+            anyhow::bail!("MLS store not found for read-only dry-run");
+        }
         if existed_on_open {
             let raw = std::fs::read(db_path)?;
             let plain_db = decrypt_sqlite_blob(storage_key, &raw)?;
@@ -137,8 +153,9 @@ impl SqliteProvider {
             storage_key: Zeroizing::new(**storage_key),
             flushed_changes: Cell::new(initial_changes),
             existed_on_open: Cell::new(existed_on_open),
+            readonly,
         };
-        if !existed_on_open {
+        if !existed_on_open && !readonly {
             provider.flush()?;
         }
         Ok(provider)
@@ -147,6 +164,9 @@ impl SqliteProvider {
     /// Atomically encrypt and persist the entire SQLite database to disk (`temp + sync_all + rename`).
     /// Updates `flushed_changes` on success so `Drop` never rewrites an already-flushed DB outside `sync.lock`.
     pub fn flush(&self) -> anyhow::Result<()> {
+        if self.readonly {
+            return Ok(());
+        }
         let data = self.conn.serialize(MAIN_DB)?;
         let enc = encrypt_sqlite_blob(&self.storage_key, &data)?;
         crate::paths::write_file_0600(&self.db_path, &enc)?;
@@ -158,7 +178,9 @@ impl SqliteProvider {
 
 impl Drop for SqliteProvider {
     fn drop(&mut self) {
-        if !self.existed_on_open.get() || self.conn.total_changes() > self.flushed_changes.get() {
+        if !self.readonly
+            && (!self.existed_on_open.get() || self.conn.total_changes() > self.flushed_changes.get())
+        {
             let _ = self.flush();
         }
     }

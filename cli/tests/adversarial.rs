@@ -1916,6 +1916,100 @@ fn hostile_host_malleability_all_six_wire_formats_rejected() {
         "tampered unsigned origin/main MUST NOT DoS `mlsgit update`/`remove`! stderr={}",
         String::from_utf8_lossy(&upd_out.stderr)
     );
+
+    // (4i) Corrupt `commit.mls` pushed to `refs/mlsgit/epoch` (valid Ed25519 `EpochMeta` + valid
+    //      outer TLS header, corrupted OpenMLS ciphertext) MUST be rejected by `git-remote-mlsgit`
+    //      OpenMLS dry-run BEFORE advancing `REMOTE_EPOCH_REF`, leaving Alice's local checkout unwedged!
+    let good_ep_oid = git(&alice, &["rev-parse", "refs/mlsgit/epoch"]);
+    let good_ep_meta = mlsgit_core::epoch_log::read_epoch_meta(&alice, &good_ep_oid).unwrap();
+    let cfg_alice = mlsgit_core::config::RepoConfig::read(&alice.join(".mlsgit/config.toml")).unwrap();
+    let alice_gid = cfg_alice.group_id_bytes().unwrap();
+    let alice_state = user_home(&alice).join("groups").join(mlsgit_core::crypto::hex_encode(&alice_gid));
+    let alice_id_rec = mlsgit_core::config::LocalIdentity::read(&alice_state.join("identity.toml")).unwrap();
+    let alice_kc = std::fs::read_to_string(
+        tmp.path().join(".mock-keychain").join(&alice_id_rec.keychain_account),
+    )
+    .unwrap();
+    let alice_sk = mlsgit_core::keychain::parse_key_hex(alice_kc.trim()).unwrap();
+    let alice_p = mlsgit_core::mls::SqliteProvider::open_readonly_memory(&alice_state.join("mls.sqlite"), &alice_sk).unwrap();
+    let alice_keys = mlsgit_core::mls::load_signing_keys(&alice_p, &alice_id_rec.public_key_bytes().unwrap()).unwrap();
+    // Corrupt last byte of an existing valid `commit.mls` (passes TLS wire-header check, fails OpenMLS!).
+    let mut bad_cm = mlsgit_core::git::show_rev_blob(&alice, &good_ep_oid, "commit.mls").unwrap();
+    let last_idx = bad_cm.len() - 1;
+    bad_cm[last_idx] ^= 0xFF;
+    let fake_pk = mlsgit_core::archive::wrap_prev_epoch_secret(
+        &alice_gid,
+        good_ep_meta.epoch + 1,
+        &good_ep_meta.epoch_authenticator,
+        &[0x33; 32],
+        &[0x44; 32],
+    )
+    .unwrap();
+    let poisoned_ep_oid = mlsgit_core::epoch_log::build_and_write_epoch_commit(
+        &alice,
+        Some(&good_ep_oid),
+        &alice_gid,
+        good_ep_meta.epoch + 1,
+        &good_ep_meta.epoch_authenticator,
+        &good_ep_meta.epoch_authenticator,
+        &[0x33; 32],
+        &alice_id_rec.member_id,
+        &alice_keys,
+        good_ep_meta.roster.clone(),
+        std::collections::BTreeMap::new(),
+        Some(&bad_cm),
+        None,
+        Some(&fake_pk),
+    )
+    .unwrap();
+    // Publish poisoned epoch onto bare remote and reset Alice's local `refs/mlsgit/epoch` back to `good_ep_oid`.
+    git(&alice, &["update-ref", "refs/mlsgit/epoch", &good_ep_oid]);
+    git(&alice, &["push", "--no-verify", &orig_url, &format!("{poisoned_ep_oid}:refs/mlsgit/epoch")]);
+    // Alice runs `git fetch` over `mlsgit::<bare>`: OpenMLS dry-run MUST reject BEFORE updating `REMOTE_EPOCH_REF`!
+    let fetch_poisoned = Command::new("git")
+        .args(["fetch", "origin", "refs/mlsgit/epoch:refs/remotes/origin/mlsgit/epoch"])
+        .current_dir(&alice)
+        .env("PATH", &helper_path)
+        .env("MLSGIT_HOME", user_home(&alice))
+        .env("MLSGIT_MOCK_KEYCHAIN_DIR", tmp.path().join(".mock-keychain"))
+        .output()
+        .unwrap();
+    assert!(!fetch_poisoned.status.success(), "git-remote-mlsgit must reject corrupt commit.mls");
+    assert_eq!(
+        git(&alice, &["rev-parse", "refs/remotes/origin/mlsgit/epoch"]),
+        good_ep_oid,
+        "REMOTE_EPOCH_REF MUST NOT advance to poisoned commit.mls!"
+    );
+    // Alice's local checkout stays 100% unwedged (`verify` on pushed commit & `status` still work cleanly)!
+    mlsgit(&alice, &["verify", &main_oid]);
+    mlsgit(&alice, &["status"]);
+    // Also verify invalid checkpoint OID syntax is rejected by `verify_epoch_chain`!
+    let mut bad_cp = std::collections::BTreeMap::new();
+    bad_cp.insert("refs/heads/main".to_string(), "not-a-valid-git-oid".to_string());
+    let bad_cp_oid = mlsgit_core::epoch_log::build_and_write_epoch_commit(
+        &alice,
+        Some(&good_ep_oid),
+        &alice_gid,
+        good_ep_meta.epoch + 1,
+        &good_ep_meta.epoch_authenticator,
+        &good_ep_meta.epoch_authenticator,
+        &[0x33; 32],
+        &alice_id_rec.member_id,
+        &alice_keys,
+        good_ep_meta.roster.clone(),
+        bad_cp,
+        Some(&bad_cm),
+        None,
+        Some(&fake_pk),
+    )
+    .unwrap();
+    git(&alice, &["update-ref", "refs/mlsgit/epoch", &good_ep_oid]);
+    assert!(
+        mlsgit_core::epoch_log::verify_epoch_chain(&alice, &bad_cp_oid, &alice_gid, Some(&cfg.genesis_oid))
+            .is_err(),
+        "invalid checkpoint OID syntax MUST be rejected by verify_epoch_chain!"
+    );
+
     git(&alice, &["remote", "set-url", "origin", &orig_url]);
 
     // (5) `BoxEnvelope` JSON malleability (pretty-printed / trailing space with identical valid sig) MUST fail!

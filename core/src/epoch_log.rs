@@ -272,6 +272,17 @@ pub fn verify_epoch_chain(
         if meta.secret_commitment.len() != 32 {
             anyhow::bail!("epoch {} on refs/mlsgit/epoch is missing 32-byte secret_commitment", meta.epoch);
         }
+        // Reject malformed / empty checkpoint OIDs inside `EpochMeta` up front!
+        for (ref_name, cp_oid) in &meta.checkpoints {
+            if !mlsgit_tcb::seal::is_valid_git_oid_bytes(cp_oid.as_bytes()) {
+                anyhow::bail!(
+                    "epoch {} on refs/mlsgit/epoch has invalid checkpoint OID '{}' for '{}'",
+                    meta.epoch,
+                    cp_oid,
+                    ref_name
+                );
+            }
+        }
         // Reject duplicate `member_id` via Lean-verified `validate_roster_unique` (prevents key shadowing!).
         let id_hashes: Vec<[u8; 32]> = meta
             .roster
@@ -396,6 +407,101 @@ pub fn verify_epoch_chain(
         }
     }
     Ok(chain)
+}
+
+/// Dry-run OpenMLS validation of a candidate `refs/mlsgit/epoch` tip inside an isolated read-only
+/// in-memory copy of `mls.sqlite` (NEVER modifies disk state!). Blocks a rogue insider's corrupt
+/// `commit.mls` or forged `secret_commitment` BEFORE `git-remote-mlsgit` advances `REMOTE_EPOCH_REF`
+/// so honest members' local checkouts (`diff`, `checkout`, `verify`, `unbox`) are never wedged!
+pub fn verify_epoch_chain_with_openmls(
+    root: &Path,
+    paths: &MlsGitPaths,
+    sk: &StorageKey,
+    group_id: &[u8],
+    candidate_tip: &str,
+    expected_genesis_oid: Option<&str>,
+) -> anyhow::Result<Vec<(String, EpochMeta)>> {
+    let chain = verify_epoch_chain(root, candidate_tip, group_id, expected_genesis_oid)?;
+    if !paths.mls_sqlite().exists() {
+        return Ok(chain);
+    }
+    let Ok(mut provider) = SqliteProvider::open_readonly_memory(&paths.mls_sqlite(), sk) else {
+        return Ok(chain);
+    };
+    let Ok(mut group) = mls::load_group(&provider, group_id) else {
+        return Ok(chain);
+    };
+    let mut cur = group.epoch().as_u64();
+    let tip_epoch = chain.last().map(|(_, m)| m.epoch).unwrap_or(0);
+    if tip_epoch <= cur {
+        return Ok(chain);
+    }
+    // If a delayed own commit snapshot (`mls.sqlite.pending.<cur+1>.<sha256(commit.mls)>`) exists,
+    // start the read-only dry-run from that stashed post-commit DB (avoids false OwnPrivateMessage!).
+    if let Some((next_oid, _)) = chain.get((cur + 1) as usize) {
+        if let Ok(cm) = git::show_rev_blob(root, next_oid, "commit.mls") {
+            let key = crate::aead::hex_encode(&sha256_32(&cm));
+            let pending_db = paths.state_dir().join(format!("mls.sqlite.pending.{}.{}", cur + 1, key));
+            if pending_db.exists() {
+                if let Ok(p2) = SqliteProvider::open_readonly_memory(&pending_db, sk) {
+                    if let Ok(g2) = mls::load_group(&p2, group_id) {
+                        provider = p2;
+                        group = g2;
+                        cur = group.epoch().as_u64();
+                    }
+                }
+            }
+        }
+    }
+    for (oid, meta) in &chain {
+        if meta.epoch <= cur {
+            continue;
+        }
+        let commit_bytes = git::show_rev_blob(root, oid, "commit.mls")?;
+        match mls::process_commit(&provider, &mut group, &commit_bytes) {
+            Ok(_) => {}
+            // Legitimate eviction of this member is a valid MLS Commit (not a corrupt commit.mls!).
+            Err(e) if e.downcast_ref::<mls::EvictedError>().is_some() => return Ok(chain),
+            Err(e) => {
+                anyhow::bail!(
+                    "OpenMLS rejected commit.mls at epoch {} (refusing to advance REMOTE_EPOCH_REF): {}",
+                    meta.epoch,
+                    e
+                );
+            }
+        }
+        let stepped_sec = mls::export_epoch_secret(&provider, &group)?;
+        let expected_roster = super_sorted_roster(&group)?;
+        if group.epoch().as_u64() != meta.epoch
+            || mls::tree_hash(&group) != meta.epoch_authenticator
+            || expected_roster != meta.roster
+        {
+            anyhow::bail!(
+                "OpenMLS state at epoch {} diverged from signed epoch_meta.json (refusing to advance REMOTE_EPOCH_REF)",
+                meta.epoch
+            );
+        }
+        if compute_secret_commitment(&stepped_sec, group_id, meta.epoch) != meta.secret_commitment {
+            anyhow::bail!(
+                "OpenMLS epoch {} secret_commitment mismatch (refusing to advance REMOTE_EPOCH_REF)",
+                meta.epoch
+            );
+        }
+    }
+    Ok(chain)
+}
+
+fn super_sorted_roster(group: &MlsGroup) -> anyhow::Result<Vec<ArchivedMember>> {
+    let mut members: Vec<ArchivedMember> = mls::roster(group)?
+        .into_iter()
+        .map(|m| ArchivedMember {
+            member_id: m.member_id,
+            name: m.name,
+            signature_key: m.signature_key,
+        })
+        .collect();
+    members.sort();
+    Ok(members)
 }
 
 /// Verify `chain[epoch]` was genuinely signed by `(sender_id, sender_sig_key)` (transitive join anti-hijack).

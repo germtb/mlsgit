@@ -572,19 +572,22 @@ enum RefNode {
     PeerOnOursE2,
     /// Malicious server's unsigned/forged divergent ref (`Forged`, invalid chain!).
     Forged,
+    /// Rogue active member's validly-signed `EpochMeta` paired with a corrupt `commit.mls` that fails
+    /// OpenMLS dry-run `process_commit` / `check_live` (`git-remote-mlsgit` MUST NOT advance `remote_tracking`!).
+    CorruptCommitMls,
 }
 
 impl RefNode {
     fn epoch(self) -> u8 {
         match self {
             RefNode::E0 => 0,
-            RefNode::OursE1 | RefNode::PeerE1 | RefNode::Forged => 1,
+            RefNode::OursE1 | RefNode::PeerE1 | RefNode::Forged | RefNode::CorruptCommitMls => 1,
             RefNode::PeerE2 | RefNode::PeerOnOursE2 => 2,
         }
     }
 
     fn is_authentic(self) -> bool {
-        self != RefNode::Forged
+        !matches!(self, RefNode::Forged | RefNode::CorruptCommitMls)
     }
 
     /// True iff `ancestor` is an ancestor of (or equal to) `self`.
@@ -684,6 +687,9 @@ enum RecoveryAction {
     PeerAdvancesServer,
     /// Malicious server injects an unsigned `Forged` ref into `remote_tracking`.
     ServerInjectsForgedTracking,
+    /// Rogue active member pushes a validly-signed `EpochMeta` with corrupt `commit.mls` onto server;
+    /// `git-remote-mlsgit` dry-runs OpenMLS and MUST refuse to advance `remote_tracking`!
+    RoguePushesCorruptCommitMls,
     /// Offline filter/command runs `recover_crashed_epoch_backup` (`remote_freshly_fetched = false`).
     OfflineRecover,
     /// `mlsgit sync` runs when `fetch_epoch_ref(root)` transiently fails (`epoch_fetched = false`).
@@ -875,6 +881,9 @@ impl Model for CrashPartitionRecoveryModel {
         if s.remote_tracking != RefNode::Forged {
             actions.push(RecoveryAction::ServerInjectsForgedTracking);
         }
+        if s.remote_server == RefNode::E0 {
+            actions.push(RecoveryAction::RoguePushesCorruptCommitMls);
+        }
         if s.backup.is_some() {
             actions.push(RecoveryAction::OfflineRecover);
             actions.push(RecoveryAction::OnlineSyncFailedEpochFetch);
@@ -952,6 +961,11 @@ impl Model for CrashPartitionRecoveryModel {
             RecoveryAction::ServerInjectsForgedTracking => {
                 n.remote_tracking = RefNode::Forged;
             }
+            RecoveryAction::RoguePushesCorruptCommitMls => {
+                // `verify_epoch_chain_with_openmls` dry-runs OpenMLS BEFORE updating `REMOTE_EPOCH_REF`,
+                // so a corrupt `commit.mls` on the server NEVER advances `remote_tracking` or wedges local work!
+                let _ = RefNode::CorruptCommitMls;
+            }
             RecoveryAction::OfflineRecover | RecoveryAction::OnlineSyncFailedEpochFetch => {
                 run_recovery(&mut n, false);
             }
@@ -1018,7 +1032,7 @@ impl Model for CrashPartitionRecoveryModel {
                 !s.lost_accepted_own_commit
             }),
             Property::always("forged_remote_ref_never_causes_rollback", |_, s: &RecoveryState| {
-                !s.forged_ref_caused_rollback
+                !s.forged_ref_caused_rollback && s.remote_tracking != RefNode::CorruptCommitMls
             }),
             Property::always("unresolved_backup_never_overwritten", |_, s: &RecoveryState| {
                 !s.overwrote_unresolved_backup

@@ -335,7 +335,10 @@ fn handle_list(root: &Path, real_url: &str, for_push: bool, writer: &mut impl Wr
                     );
                 }
                 verify_advertised_branch_tip(root, EPOCH_REF, &epoch_staging, &fetched_ep)?;
-                epoch_log::verify_epoch_chain(root, &fetched_ep, &gid, genesis)?;
+                let sk = mlsgit_core::keychain::resolve_storage_key(&identity)?;
+                epoch_log::verify_epoch_chain_with_openmls(
+                    root, &paths, &sk, &gid, &fetched_ep, genesis,
+                )?;
                 git::git_run(root, &["update-ref", REMOTE_EPOCH_REF, &fetched_ep])?;
             }
             _ => {}
@@ -353,8 +356,15 @@ fn handle_list(root: &Path, real_url: &str, for_push: bool, writer: &mut impl Wr
             if symref.is_some()
                 || name == EPOCH_REF
                 || mlsgit_core::policy::is_protected_branch_ref(name)
-                || git::git_run(root, &["cat-file", "-e", oid]).is_ok()
             {
+                continue;
+            }
+            // Omit GitHub's synthetic unsigned `refs/pull/*` refs immediately without wasted fetch traffic.
+            if name.starts_with("refs/pull/") {
+                unverified_side_refs.insert(name.clone());
+                continue;
+            }
+            if git::git_run(root, &["cat-file", "-e", oid]).is_ok() {
                 continue;
             }
             let stg = format!("{}side-{}", STAGING_PREFIX, unknown_sides.len());
@@ -499,11 +509,14 @@ fn handle_fetch(root: &Path, real_url: &str, specs: &[String]) -> anyhow::Result
     let identity = LocalIdentity::read(&paths.identity_toml())?;
     let genesis = identity.verify_against_config(&config)?;
 
-    // 1. Verify staged `refs/mlsgit/epoch` (strict fast-forward against confirmed epoch + chain
-    //    + commit.mls wire check) before allowing any branch verification or ref update!
+    // 1. Verify staged `refs/mlsgit/epoch` (strict fast-forward + chain + read-only OpenMLS dry-run
+    //    of `commit.mls`) BEFORE advancing `REMOTE_EPOCH_REF` or verifying any code branch!
     if let Some(staged_ep_oid) = epoch_log::resolve_ref(root, &epoch_staging) {
         verify_advertised_branch_tip(root, EPOCH_REF, &epoch_staging, &staged_ep_oid)?;
-        epoch_log::verify_epoch_chain(root, &staged_ep_oid, &gid, genesis)?;
+        let sk = mlsgit_core::keychain::resolve_storage_key(&identity)?;
+        epoch_log::verify_epoch_chain_with_openmls(
+            root, &paths, &sk, &gid, &staged_ep_oid, genesis,
+        )?;
         git::git_run(root, &["update-ref", REMOTE_EPOCH_REF, &staged_ep_oid])?;
     }
 
