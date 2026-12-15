@@ -2814,6 +2814,7 @@ theorem blockAadSpec_injective
     have ⟨hpv_eq, _⟩ := lp_prefix_inj hpv1 hpv2 htail'
     exact ⟨hv_eq, hk_eq, hg_eq, hp_eq, he_eq, hs_eq, rfl, fun _ => hpv_eq⟩
 
+set_option maxHeartbeats 800000 in
 /-- Exact byte specification of ACTUAL extracted `delta::block_aad_bytes`. -/
 theorem block_aad_bytes_spec
     (version : Std.U32) (kind group_id file_path : Slice Std.U8)
