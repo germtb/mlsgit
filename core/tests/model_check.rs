@@ -1170,7 +1170,7 @@ struct CrossRefState {
     forgery_accepted: bool,
     rejected_pr_accepted: bool,
     hijacked_checkpoint_signed: bool,
-    raced_m1_recovered_after_e3_rotation: bool,
+    pre_removal_endorsement_survives_rotation: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1320,6 +1320,15 @@ fn verify_main_range_in_model(s: &CrossRefState, tip: MainCommit) -> bool {
     true
 }
 
+fn checkpoint_in_model(s: &CrossRefState, candidate: MainCommit) -> Option<MainCommit> {
+    let chain = build_chain(s);
+    mlsgit_core::policy::protected_checkpoint(
+        &chain, "refs/heads/main", Some(s.verified_main.id()), None, Some(candidate.id()),
+        |oid| verify_commit_in_model(&chain, s.epoch, id_to_commit(oid), Some("refs/heads/main"), None).is_ok(),
+        |a, b| id_to_commit(b).descends_from(id_to_commit(a)),
+    ).map(id_to_commit)
+}
+
 struct CrossRefCheckpointRaceModel;
 
 impl Model for CrossRefCheckpointRaceModel {
@@ -1337,7 +1346,7 @@ impl Model for CrossRefCheckpointRaceModel {
             forgery_accepted: false,
             rejected_pr_accepted: false,
             hijacked_checkpoint_signed: false,
-            raced_m1_recovered_after_e3_rotation: false,
+            pre_removal_endorsement_survives_rotation: false,
         }]
     }
 
@@ -1363,7 +1372,7 @@ impl Model for CrossRefCheckpointRaceModel {
             actions.push(CrossRefAction::HostSwapsOriginMainToActiveFeat);
             actions.push(CrossRefAction::AliceCheckpointsE2);
         }
-        if s.epoch == 1 && s.origin_main == MainCommit::ActiveFeat {
+        if s.epoch == 1 && matches!(s.origin_main, MainCommit::ActiveFeat | MainCommit::Unsigned) {
             actions.push(CrossRefAction::AliceCheckpointsE2);
         }
         if s.epoch == 2 && s.origin_main == MainCommit::M2 {
@@ -1380,7 +1389,9 @@ impl Model for CrossRefCheckpointRaceModel {
             }
             CrossRefAction::AliceRemovesBobE1 => {
                 n.epoch = 1;
-                n.cp_e1_main = Some(MainCommit::M0);
+                // Ref refresh saw M0 before the race, but the checkout may already have a newer pin.
+                n.cp_e1_main = checkpoint_in_model(s, MainCommit::M0);
+                n.hijacked_checkpoint_signed = !n.cp_e1_main.is_some_and(|c| c.descends_from(s.verified_main));
             }
             CrossRefAction::HostPromotesRejectedPR => {
                 n.origin_main = MainCommit::BRej;
@@ -1399,24 +1410,10 @@ impl Model for CrossRefCheckpointRaceModel {
                 n.origin_main = MainCommit::M2;
             }
             CrossRefAction::AliceCheckpointsE2 => {
-                // Mirrors production `snapshot_verified_checkpoints`: candidate MUST descend from BOTH
-                // prior epoch checkpoints AND local `verified_main`!
-                let cand = s.origin_main;
-                let chain = build_chain(s);
-                let monotonic_chain = mlsgit_core::policy::is_monotonic_checkpoint_candidate(
-                    &chain,
-                    "refs/heads/main",
-                    cand.id(),
-                    |anc, desc| id_to_commit(desc).descends_from(id_to_commit(anc)),
-                );
-                let monotonic_pinned = cand.descends_from(s.verified_main);
-                if monotonic_chain && monotonic_pinned {
-                    n.epoch = 2;
-                    n.cp_e2_main = Some(cand);
-                    if cand == MainCommit::ActiveFeat && s.verified_main == MainCommit::M2 {
-                        n.hijacked_checkpoint_signed = true;
-                    }
-                }
+                let chosen = checkpoint_in_model(s, s.origin_main);
+                n.epoch = 2;
+                n.cp_e2_main = chosen;
+                n.hijacked_checkpoint_signed = !chosen.is_some_and(|c| c.descends_from(s.verified_main));
             }
             CrossRefAction::AliceRotatesKeyE3 => {
                 n.epoch = 3;
@@ -1435,7 +1432,7 @@ impl Model for CrossRefCheckpointRaceModel {
                         && s.cp_e1_main == Some(MainCommit::M0)
                         && s.origin_main == MainCommit::M2
                     {
-                        n.raced_m1_recovered_after_e3_rotation = true;
+                        n.pre_removal_endorsement_survives_rotation = true;
                     }
                 }
             }
@@ -1451,21 +1448,22 @@ impl Model for CrossRefCheckpointRaceModel {
             Property::always("no_rejected_pr_promoted_to_main", |_, s: &CrossRefState| {
                 !s.rejected_pr_accepted
             }),
-            Property::always("verified_main_blocks_active_feature_checkpoint_hijack", |_, s: &CrossRefState| {
+            Property::always("checkpoint_preserves_verified_floor", |_, s: &CrossRefState| {
                 !s.hijacked_checkpoint_signed
             }),
-            // Liveness: tampering with `origin/main` (unsigned commit) MUST NEVER DoS `mlsgit remove`!
-            Property::always("revocation_never_blocked_by_tampered_origin_main", |m, s: &CrossRefState| {
-                if s.epoch == 0 && s.origin_main == MainCommit::Unsigned {
-                    let after = m.next_state(s, CrossRefAction::AliceRemovesBobE1).unwrap();
-                    after.epoch == 1 && after.cp_e1_main == Some(MainCommit::M0)
-                } else {
-                    true
-                }
+            Property::sometimes("unsigned_refresh_retains_signed_floor", |_, s: &CrossRefState| {
+                s.origin_main == MainCommit::Unsigned && s.cp_e2_main == Some(MainCommit::M0)
+            }),
+            // An ancestry check cannot infer whether an active signer intended this branch.
+            Property::sometimes("lagging_pin_allows_active_fast_forward", |_, s: &CrossRefState| {
+                s.verified_main == MainCommit::M0 && s.cp_e2_main == Some(MainCommit::ActiveFeat)
+            }),
+            Property::sometimes("unendorsed_raced_tip_is_blocked", |_, s: &CrossRefState| {
+                s.epoch == 1 && s.origin_main == MainCommit::M1 && !verify_main_range_in_model(s, s.origin_main)
             }),
             Property::sometimes(
-                "raced_m1_recovers_via_m2_and_survives_e3_key_rotation",
-                |_, s: &CrossRefState| s.raced_m1_recovered_after_e3_rotation,
+                "pre_removal_endorsement_survives_e3_rotation",
+                |_, s: &CrossRefState| s.pre_removal_endorsement_survives_rotation,
             ),
         ]
     }

@@ -13,10 +13,12 @@ End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://epri
 These are **explicit requirements of the protocol**, not flaws or oversights:
 
 1. **Full history readability for new members (intentionally NO historical forward secrecy):** A Git repo where new collaborators cannot run `git log` or `git blame` from commit 0 is unusable. `prev_key.enc` intentionally chains secrets backward so new joiners decrypt epochs `0..E`. Post-removal confidentiality protects *future* epochs `>= E_rem` against removed members, and Layer 1 X-Wing (`ML-KEM-768 + X25519`) defends the backward ladder against harvest-now-decrypt-later quantum adversaries.
-2. **Decentralized peer membership (intentionally NO admin / RBAC / quorum):** Mirrors standard decentralized Git — every active member has equal rights (add/remove/rotate). Recovery from active insider vandalism uses any honest member's local copy, exactly like normal Git.
+2. **Decentralized peer membership (intentionally NO admin / RBAC / quorum):** Mirrors standard decentralized Git — every active member has equal rights (add/remove/rotate). An insider can halt the group. Re-seeding from an honest copy does not preserve encrypted history continuity.
 3. **Zero external servers / out-of-band key verification (intentionally NO PKI or transparency log):** Using Git itself as the Delivery Service with zero external infrastructure is a core contribution. Like Signal/WhatsApp, defense against an active first-join MITM or split-view host requires out-of-band fingerprint comparison (`--expect-fp`, `--expect-member-fp`, or comparing `mlsgit status` `genesis_oid` / `epoch_authenticator`).
 4. **Git-compatible structural metadata & hook boundaries (intentionally native Git):** File paths, directory tree, pushed branch names, commit DAG (`parents`/`tree`), and Git `author`/`committer`/`timestamp` headers stay plaintext so standard Git hosting and plumbing work unmodified. Only regular files are permitted (symlinks, submodules, and annotated tags are intentionally rejected). Because `mlsgit` wraps native Git rather than building a custom VCS, file encryption is enforced in the clean filter + `gpg.program` + `pre-push`/`git-remote-mlsgit`, and commit-message encryption is enforced in `gpg.program` + `pre-push` (blocking `git commit --no-verify` plaintext leaks; passing both `--no-verify --no-gpg-sign` still requires `pre-push` / `git-remote-mlsgit` or `mlsgit audit` to block).
 5. **Pre-init history on migrated repos:** Running `mlsgit init` on an existing repo encrypts the current tree and all subsequent commits; pre-init commits remain plaintext (use `mlsgit audit --history` to verify clean history or start fresh).
+
+**Trust boundary:** A signed commit does not prove branch approval. Only `main` and `master` have signed rollback floors. Enroll a second device: stale backups cannot replay your own MLS advances.
 
 See [docs/design.md](docs/design.md) for the specification, threat model, and formal proofs.
 
@@ -102,7 +104,7 @@ echo "LGTM" | mlsgit box --context pr-comment-v1 | mlsgit unbox --context pr-com
 ## Verification
 
 ```bash
-make test     # 48 Rust unit, proptest, 5 Stateright BFS models (Models 4 & 5 run real policy.rs + tcb::protocol; Models 1-3 are abstract state machines), real-binary chaos fuzzer, E2E & adversarial tests
+make test     # Rust unit, proptest, 5 Stateright BFS models (Models 4 & 5 run real policy.rs + tcb::protocol; Models 1-3 are abstract state machines), real-binary chaos fuzzer, E2E & adversarial tests
 make tamarin  # 10/10 untrusted-host 3-epoch symbolic control-plane & Break-3 theorems (formal/mlsgit.spthy, zero warnings)
 make lean     # hax -> Lean 4 extraction + zero-sorry proofs on 28 extracted pure Rust functions in mlsgit-tcb (does not cover core/ Git I/O glue)
 ```

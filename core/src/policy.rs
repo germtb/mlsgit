@@ -51,7 +51,7 @@ pub fn verify_ref_checkpoints_monotonic(
 
 /// Break-4 defense: before signing a checkpoint for a protected ref (`refs/heads/main` / `master`)
 /// into a new `EpochMeta`, verify `candidate_oid` descends from EVERY prior signed checkpoint for
-/// that ref so a hostile host serving a divergent `M_alt` to a lagging member can NEVER stall `main`!
+/// that ref without inferring branch intent from ancestry.
 pub fn is_monotonic_checkpoint_candidate(
     chain: &[(String, EpochMeta)],
     canonical_ref: &str,
@@ -64,14 +64,32 @@ pub fn is_monotonic_checkpoint_candidate(
     verify_ref_checkpoints_monotonic(chain, canonical_ref, candidate_oid, is_ancestor).is_ok()
 }
 
-/// Break-3 + cross-ref race defense: return signed checkpoint OIDs across ALL epochs `> target_epoch`
-/// starting from the first epoch where `(author_id, retired_sig_key)` left the live roster.
-/// - When `target_ref` is `Some(protected)` (e.g. `"refs/heads/main"`), returns ONLY checkpoints
-///   recorded for `target_ref` — NEVER arbitrary unmerged feature-branch checkpoints (blocks a
-///   hostile host from fast-forwarding `main` onto a removed member's rejected PR branch!).
-/// - Including subsequent active-member-signed epochs (`E2 > E1`) ensures that if a legitimate commit
-///   `M1` raced `E1`'s `M0` checkpoint and an active member later endorses `M2` atop `M1` (checkpointed
-///   at `E2`), `M1` remains verifiable even after `M2`'s author rotates keys at `E3`!
+/// Keep the strongest verified floor when a refresh fails, disappears or diverges.
+pub fn protected_checkpoint<'a>(
+    chain: &'a [(String, EpochMeta)],
+    name: &str,
+    pin: Option<&'a str>,
+    before: Option<&'a str>,
+    fresh: Option<&'a str>,
+    mut verify: impl FnMut(&str) -> bool,
+    mut ancestor: impl FnMut(&str, &str) -> bool,
+) -> Option<&'a str> {
+    let mut best = chain.iter().rev().find_map(|(_, m)| m.checkpoints.get(name).map(String::as_str));
+    for oid in [pin, before, fresh].into_iter().flatten() {
+        if best == Some(oid) || pin.is_some_and(|p| p != oid && !ancestor(p, oid)) {
+            continue;
+        }
+        if best.is_some_and(|b| !ancestor(b, oid)) {
+            continue;
+        }
+        if is_monotonic_checkpoint_candidate(chain, name, oid, &mut ancestor) && verify(oid) {
+            best = Some(oid);
+        }
+    }
+    best
+}
+
+/// Named tips require their own checkpoint; historical objects have no destination ref.
 pub fn select_retired_key_checkpoints(
     chain: &[(String, EpochMeta)],
     target_epoch: u64,
@@ -98,7 +116,7 @@ pub fn select_retired_key_checkpoints(
             }
         }
         if retired {
-            if let Some(tref) = target_ref.filter(|r| is_protected_branch_ref(r)) {
+            if let Some(tref) = target_ref {
                 if let Some(cp) = meta.checkpoints.get(tref) {
                     if !out.contains(cp) {
                         out.push(cp.clone());
@@ -286,7 +304,7 @@ mod tests {
             Some("refs/heads/main"),
         );
         assert_eq!(main_cps, vec!["M1".to_string()]);
-        // Verifying a non-main branch still sees both checkpoints so feature-x history remains verifiable.
+        // A feature checkpoint only authorizes that feature tip.
         let feat_cps = select_retired_key_checkpoints(
             &chain,
             0,
@@ -294,7 +312,10 @@ mod tests {
             Some(&[2u8; 32]),
             Some("refs/heads/feature-x"),
         );
-        assert!(feat_cps.contains(&"B1".to_string()));
+        assert_eq!(feat_cps, ["B1"]);
+        for name in ["refs/heads/release", "refs/tags/v1"] {
+            assert!(select_retired_key_checkpoints(&chain, 0, "bob", Some(&[2; 32]), Some(name)).is_empty());
+        }
     }
 
     #[test]
@@ -342,7 +363,7 @@ mod tests {
         }
 
         #[test]
-        fn prop_protected_ref_retired_checkpoints_never_leak_other_branches(
+        fn prop_named_retired_checkpoints_never_leak_other_branches(
             other_branches in proptest::collection::vec(("[a-z]{3,8}", "[a-f0-9]{8}"), 1..6),
         ) {
             let mut cps: Vec<(String, String)> = other_branches
@@ -355,8 +376,10 @@ mod tests {
                 mk_meta(0, &[("alice", 1), ("bob", 2)], &[("refs/heads/main", "MAIN_OID")]),
                 mk_meta(1, &[("alice", 1)], &refs),
             ];
-            let got = select_retired_key_checkpoints(&chain, 0, "bob", Some(&[2u8; 32]), Some("refs/heads/main"));
-            prop_assert_eq!(got, vec!["MAIN_OID".to_string()]);
+            for (name, oid) in &chain[1].1.checkpoints {
+                let got = select_retired_key_checkpoints(&chain, 0, "bob", Some(&[2; 32]), Some(name));
+                prop_assert_eq!(got, vec![oid.clone()]);
+            }
         }
     }
 }

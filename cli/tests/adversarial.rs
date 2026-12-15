@@ -1374,6 +1374,13 @@ fn attack_remote_helper_rejected_pr_unpushed_main_multiclone_bak_and_git_mv() {
     git(&bob, &["push", "-u", "origin", "feature-x"]);
 
     mlsgit(&alice, &["remove", &bob_id]);
+    for name in ["refs/heads/release", "refs/tags/v2"] {
+        git(&alice, &["update-ref", name, &b1_oid]);
+        for cmd in ["verify", "audit"] {
+            let err = mlsgit_try(&alice, &[cmd, name]).unwrap_err();
+            assert!(err.contains("retired key"), "{cmd} {name}: {err}");
+        }
+    }
     // Hostile server promotes Bob's rejected PR `B1` directly onto `refs/heads/main`!
     git(&bare, &["update-ref", "refs/heads/main", &b1_oid]);
 
@@ -2063,4 +2070,31 @@ fn hostile_host_malleability_all_six_wire_formats_rejected() {
     assert_eq!(mlsgit_core::delta::count_deltas(&big_chain), 1, ">256 KiB text edit must produce a line-level delta, not full copy");
     let big_dec = mlsgit_core::delta::decrypt_chain(big_chain.as_bytes(), &|_| Ok(big_sec.to_vec()), &gid, "Cargo.lock").unwrap();
     assert_eq!(big_dec, big_v1.as_bytes());
+}
+
+#[test]
+fn protected_floor_survives_refresh_and_fresh_checkout() {
+    let tmp = TempDir::new().unwrap();
+    let (bare, alice) = setup_repo(tmp.path());
+    let old = git(&alice, &["rev-parse", "HEAD"]);
+    std::fs::write(alice.join("next.txt"), "published").unwrap();
+    git(&alice, &["add", "next.txt"]);
+    git(&alice, &["commit", "-m", "next"]);
+    git(&alice, &["push", "origin", "main"]);
+    let published = git(&alice, &["rev-parse", "HEAD"]);
+    git(&alice, &["remote", "set-url", "origin", &bare.to_string_lossy()]);
+    git(&bare, &["update-ref", "refs/heads/main", &old]);
+    mlsgit(&alice, &["update"]);
+    let meta = mlsgit_core::epoch_log::read_epoch_meta(&alice, "refs/mlsgit/epoch").unwrap();
+    assert_eq!(meta.checkpoints["refs/heads/main"], published);
+    mlsgit(&alice, &["verify", &old]);
+
+    // Reuse the device identity, not its checkout-local pin.
+    std::fs::rename(&alice, tmp.path().join("original")).unwrap();
+    git(tmp.path(), &["clone", &bare.to_string_lossy(), "alice"]);
+    for args in [&["join"][..], &["verify", "HEAD"], &["verify", "main"], &["verify", "origin/main"], &["audit", "main"]] {
+        let err = mlsgit_try(&alice, args).unwrap_err();
+        assert!(err.contains("rollback blocked"), "{args:?}: {err}");
+    }
+    assert!(!alice.join(".git/mlsgit/verified_main").exists());
 }

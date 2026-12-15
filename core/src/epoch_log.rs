@@ -878,31 +878,6 @@ pub use crate::recovery::{
 
 // --- Signed Branch Checkpoints (`EpochMeta.checkpoints`) ---
 
-/// Shared fast-forward ref snapshotter (prefers remote-tracking descendant over stale local ref).
-fn snapshot_refs_ff(
-    root: &Path,
-    prefixes: &[&str],
-    canonicalize: impl Fn(&str, &str) -> Option<String>,
-) -> BTreeMap<String, String> {
-    let mut map: BTreeMap<String, String> = BTreeMap::new();
-    let mut args = vec!["for-each-ref", "--format=%(refname) %(objectname)"];
-    args.extend_from_slice(prefixes);
-    if let Ok(out) = git::git_run(root, &args) {
-        for line in out.lines().map(str::trim).filter(|s| !s.is_empty()) {
-            let Some((refname, oid)) = line.split_once(' ') else { continue };
-            let Some(key) = canonicalize(refname, oid) else { continue };
-            if let Some(existing) = map.get(&key).cloned() {
-                if git::git_run(root, &["merge-base", "--is-ancestor", &existing, oid]).is_ok() {
-                    map.insert(key, oid.to_string());
-                }
-            } else {
-                map.insert(key, oid.to_string());
-            }
-        }
-    }
-    map
-}
-
 /// Enforce that `candidate_oid` on `canonical_ref` (e.g. `"refs/heads/main"`) descends from
 /// EVERY historical signed `EpochMeta.checkpoints[canonical_ref]` in the authenticated `refs/mlsgit/epoch`
 /// chain — prevents a lagging member's epoch advance from ever downgrading an earlier checkpoint!
@@ -933,36 +908,38 @@ pub fn verify_ref_against_signed_checkpoints(
 pub fn snapshot_checkpoints_with(
     root: &Path,
     chain: &[(String, EpochMeta)],
-    verify_commit_candidate: impl Fn(&str, &str) -> bool,
+    before: &BTreeMap<String, String>,
+    verify: impl Fn(&str, &str) -> bool,
 ) -> BTreeMap<String, String> {
-    let prefixes: &[&str] = if crate::ops::has_origin(root) {
-        &["refs/remotes/origin/"]
-    } else {
-        &["refs/heads/"]
-    };
-    snapshot_refs_ff(root, prefixes, |refname, oid| {
-        let branch = refname
-            .strip_prefix("refs/remotes/origin/")
-            .or_else(|| refname.strip_prefix("refs/heads/"))?;
+    let prefix = if crate::ops::has_origin(root) { "refs/remotes/origin/" } else { "refs/heads/" };
+    let mut tips = BTreeMap::new();
+    let refs = git::git_run(root, &["for-each-ref", "--format=%(refname) %(objectname)", prefix])
+        .unwrap_or_default();
+    for line in refs.lines() {
+        let Some((branch, oid)) = line.strip_prefix(prefix).and_then(|s| s.split_once(' ')) else { continue };
         if branch == "HEAD" || branch.starts_with("welcome/") || branch.starts_with("mlsgit/") {
-            return None;
+            continue;
         }
-        let canonical_ref = format!("refs/heads/{}", branch);
-        if !chain.is_empty()
-            && !crate::policy::is_monotonic_checkpoint_candidate(
-                chain,
-                &canonical_ref,
-                oid,
-                |anc, desc| git::git_run(root, &["merge-base", "--is-ancestor", anc, desc]).is_ok(),
-            )
-        {
-            return None;
+        let name = format!("refs/heads/{branch}");
+        if crate::policy::is_protected_branch_ref(&name) || verify(&name, oid) {
+            tips.insert(name, oid.to_owned());
         }
-        if !verify_commit_candidate(&canonical_ref, oid) {
-            return None;
+    }
+    let main = git::get_main_branch(root).ok();
+    let (_, pin) = MlsGitPaths::new(root).read_verified_main();
+    for branch in ["main", "master"] {
+        let name = format!("refs/heads/{branch}");
+        let fresh = tips.remove(&name);
+        let pinned = (main.as_deref() == Some(branch) && !pin.is_empty()).then_some(pin.as_str());
+        if let Some(oid) = crate::policy::protected_checkpoint(
+            chain, &name, pinned, before.get(&name).map(String::as_str), fresh.as_deref(),
+            |oid| verify(&name, oid),
+            |a, b| git::git_run(root, &["merge-base", "--is-ancestor", a, b]).is_ok(),
+        ) {
+            tips.insert(name, oid.to_owned());
         }
-        Some(canonical_ref)
-    })
+    }
+    tips
 }
 
 pub fn find_welcome_for_member(

@@ -147,12 +147,14 @@ where
     let genesis_owned = sess.identity.genesis_oid.clone();
     let genesis = (!genesis_owned.is_empty()).then_some(genesis_owned.as_str());
 
+    let mut before = std::collections::BTreeMap::new();
     if has_origin(root) {
-        // Refresh `origin/<main>` best-effort so a hostile host or attacker tampering with
-        // `origin/<main>` (unsigned web-UI edit, rollback, etc. rejected by `git-remote-mlsgit`)
-        // can NEVER DoS `mlsgit remove <attacker>` or `mlsgit update`! `snapshot_verified_checkpoints`
-        // independently verifies any candidate against `CommitSeal`, `MerkleDAG`, prior checkpoints,
-        // and local `verified_main`, safely carrying forward the last verified checkpoint on error.
+        // A force-fetch can overwrite the last published tip even if its replacement fails verification.
+        for branch in ["main", "master"] {
+            if let Some(oid) = epoch_log::resolve_ref(root, &format!("refs/remotes/origin/{branch}")) {
+                before.insert(format!("refs/heads/{branch}"), oid);
+            }
+        }
         if let Ok(main_branch) = git::get_main_branch(root) {
             let main_spec = format!("+refs/heads/{}:refs/remotes/origin/{}", main_branch, main_branch);
             if let Ok(ls_out) = git::git_run(root, &["ls-remote", "--heads", "origin", &main_branch]) {
@@ -261,7 +263,7 @@ where
             .welcomed_member_id
             .as_deref()
             .zip(mut_out.welcome_mls.as_deref());
-        let checkpoints = integrity::snapshot_verified_checkpoints(root, Some(&parent_oid), &group_id);
+        let checkpoints = integrity::snapshot_after_refresh(root, Some(&parent_oid), &group_id, &before)?;
         let new_oid = epoch_log::build_and_write_epoch_commit(
             root,
             Some(&parent_oid),

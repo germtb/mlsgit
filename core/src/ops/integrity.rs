@@ -365,8 +365,6 @@ fn validate_encrypted_commit_message(
     Err("plaintext commit message")
 }
 
-/// Snapshot verified branch checkpoints (`refs/heads/*`) using Layer-3 `CommitSeal` + `MerkleDAG`
-/// validation (called by `ops::mod::advance_epoch` so Layer-2 `epoch_log` stays decoupled from Layer 3!).
 /// Parse a Git commit object and decode its canonical `CommitSeal` `gpgsig` in one shared step.
 pub(crate) fn parse_signed_commit(
     root: &Path,
@@ -388,58 +386,29 @@ pub fn snapshot_verified_checkpoints(
     parent_epoch_oid: Option<&str>,
     group_id: &[u8],
 ) -> std::collections::BTreeMap<String, String> {
+    snapshot_after_refresh(root, parent_epoch_oid, group_id, &Default::default()).unwrap_or_default()
+}
+
+pub(super) fn snapshot_after_refresh(
+    root: &Path,
+    parent_epoch_oid: Option<&str>,
+    group_id: &[u8],
+    before: &std::collections::BTreeMap<String, String>,
+) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
     let chain_before = match parent_epoch_oid {
-        Some(p) => match epoch_log::verify_epoch_chain(root, p, group_id, None) {
-            Ok(c) if !c.is_empty() => c,
-            // Fail closed: never sign checkpoints against an unverified or broken control-plane chain!
-            _ => return std::collections::BTreeMap::new(),
-        },
-        None => Vec::new(),
+        Some(p) => epoch_log::verify_epoch_chain(root, p, group_id, None)?,
+        None => return Ok(Default::default()),
     };
     let prev_epoch = chain_before.last().map(|(_, m)| m.epoch).unwrap_or(0);
     let prev_roster = chain_before.last().map(|(_, m)| m.roster.as_slice()).unwrap_or(&[]);
     let expected_gid = B64.encode(group_id);
-    let pinned_main_oid = {
-        let s = MlsGitPaths::with_group_id(root, group_id).read_verified_main().1;
-        if s.is_empty() { None } else { Some(s) }
-    };
-    epoch_log::snapshot_checkpoints_with(root, &chain_before, |canonical_ref, oid| {
-        // Bound protected-ref checkpoint candidates by local `verified_main` so a hostile host
-        // cannot trick `advance_epoch` (force-fetch) into signing an active member's unmerged
-        // feature branch onto `refs/heads/main`!
-        if crate::policy::is_protected_branch_ref(canonical_ref) {
-            if let Some(ref pinned) = pinned_main_oid {
-                if git::git_run(root, &["merge-base", "--is-ancestor", pinned, oid]).is_err() {
-                    return false;
-                }
-            }
-        }
+    Ok(epoch_log::snapshot_checkpoints_with(root, &chain_before, before, |canonical_ref, oid| {
         let Ok((parsed, seal)) = parse_signed_commit(root, oid) else { return false };
-        if seal.v != PROTOCOL_VERSION
-            || seal.group_id != expected_gid
-            || seal.parents != parsed.parents
-        {
-            return false;
-        }
-        if !chain_before.is_empty()
-            && verify_commit_seal_sig(
-                root,
-                oid,
-                group_id,
-                &seal,
-                &parsed.unsigned_payload,
-                &chain_before,
-                prev_epoch,
-                prev_roster,
-                Some(canonical_ref),
-                None,
-            )
-            .is_err()
-        {
-            return false;
-        }
-        verify_checkpoint_tree_and_parents(root, oid, &seal, &parsed).is_ok()
-    })
+        verify_commit_seal_tree_and_msg(
+            root, oid, &expected_gid, group_id, &parsed, &seal, &chain_before,
+            prev_epoch, prev_roster, Some(canonical_ref), None, TreeValidation::Stateless,
+        ).is_ok()
+    }))
 }
 
 /// Shared commit verifier used by BOTH stateful `verify_revision_loaded` and stateless `audit_with_pins`
@@ -508,30 +477,6 @@ fn verify_commit_seal_tree_and_msg(
         anyhow::bail!("commit {} failed commit-message check: {}", rev, reason);
     }
     Ok((signer_name, auth))
-}
-
-/// Verify tree MerkleDAG, ciphertext structure, and parent epoch monotonicity for a candidate
-/// checkpoint commit in `epoch_log::snapshot_checkpoints` (prevents signing a broken tree on plain HTTPS!).
-pub(crate) fn verify_checkpoint_tree_and_parents(
-    root: &Path,
-    oid: &str,
-    seal: &CommitSeal,
-    parsed: &mlsgit_tcb::seal::ParsedCommit,
-) -> anyhow::Result<()> {
-    verify_parents_monotonic(root, oid, seal.epoch, &parsed.parents)?;
-    let (computed_root, content_count) =
-        inspect_tree(root, &parsed.tree, TreeValidation::Stateless, Some(seal.epoch))?;
-    if computed_root != seal.root_hash || content_count != seal.file_count {
-        anyhow::bail!(
-            "checkpoint candidate {} Merkle mismatch: computed=({}, {}), seal=({}, {})",
-            &oid[..8.min(oid.len())],
-            computed_root,
-            content_count,
-            seal.root_hash,
-            seal.file_count
-        );
-    }
-    Ok(())
 }
 
 /// Sign a Git commit payload (invoked via `gpg.program`), enforcing file & commit-message airlocks
@@ -653,6 +598,26 @@ impl LoadedVerifyState {
     }
 }
 
+/// Resolve named tips only. Detached HEAD, raw OIDs and ancestry expressions are history queries.
+fn named_tip(root: &Path, rev: &str) -> anyhow::Result<Option<String>> {
+    if mlsgit_tcb::seal::is_valid_git_oid_bytes(rev.as_bytes()) {
+        return Ok(None);
+    }
+    let resolved = git::git_run(root, &["rev-parse", "--symbolic-full-name", "--verify", rev])?;
+    let name = resolved.trim();
+    if let Some(branch) = name.strip_prefix("refs/remotes/origin/") {
+        return Ok(Some(format!("refs/heads/{branch}")));
+    }
+    Ok((name.starts_with("refs/heads/") || name.starts_with("refs/tags/")).then(|| name.to_owned()))
+}
+
+fn check_tip(root: &Path, chain: &[(String, crate::archive::EpochMeta)], name: Option<&str>, oid: &str) -> anyhow::Result<()> {
+    if let Some(r) = name.filter(|r| crate::policy::is_protected_branch_ref(r)) {
+        epoch_log::verify_ref_against_signed_checkpoints(root, chain, r, oid)?;
+    }
+    Ok(())
+}
+
 /// Verify a specific commit's `gpgsig` seal, MerkleDAG, ciphertext blobs, parents, rollback, and signer.
 pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> anyhow::Result<()> {
     verify_revision_for_ref(root, rev, None, verbose, json)
@@ -711,14 +676,16 @@ fn verify_revision_loaded(
             ctx.epoch
         );
     }
-    let main_branch = git::get_main_branch(root).ok();
-    let on_main = main_branch
-        .as_deref()
-        .is_some_and(|m| git::get_current_branch(root).ok().as_deref() == Some(m));
-    let is_remote_main = main_branch
-        .as_deref()
-        .is_some_and(|m| rev == format!("origin/{}", m));
-    let is_main_tip = (rev == "HEAD" && on_main) || is_remote_main;
+    let target_ref_owned = match explicit_target_ref {
+        Some(name) => Some(name.to_owned()),
+        None => named_tip(root, rev)?,
+    };
+    let target = target_ref_owned.as_deref();
+    let main_branch = target.filter(|r| crate::policy::is_protected_branch_ref(r))
+        .and_then(|_| git::get_main_branch(root).ok());
+    let is_main_tip = main_branch.as_deref().is_some_and(|m| {
+        target.and_then(|r| r.strip_prefix("refs/heads/")) == Some(m)
+    });
 
     let (pin_max_epoch, pin_main_oid) = paths.read_verified_main();
     if is_main_tip {
@@ -760,13 +727,7 @@ fn verify_revision_loaded(
             }
         }
     }
-    let target_ref_owned = explicit_target_ref.map(ToString::to_string).or_else(|| {
-        if is_main_tip {
-            main_branch.as_deref().map(|m| format!("refs/heads/{}", m))
-        } else {
-            None
-        }
-    });
+    check_tip(root, &st.epoch_chain, target, rev)?;
     let (signer_name, auth) = verify_commit_seal_tree_and_msg(
         root,
         rev,
@@ -785,7 +746,7 @@ fn verify_revision_loaded(
     // Only persist `verified_main` for commits ALREADY on `origin/<main>` (or in local-only repos
     // without an `origin/<main>`) — NEVER pin an unpushed local commit on `main`, or `git-remote-mlsgit`
     // would falsely report a rollback when fetching/pushing against the older `origin/main`!
-    if is_main_tip {
+    if is_main_tip && !mlsgit_tcb::seal::is_valid_git_oid_bytes(rev.as_bytes()) {
         let target_oid = git::git_run(root, &["rev-parse", "--verify", rev])
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
@@ -796,8 +757,7 @@ fn verify_revision_loaded(
         let safe_to_pin = !target_oid.is_empty()
             && match remote_main_oid.as_deref() {
                 Some(rm) => {
-                    is_remote_main
-                        || target_oid == rm
+                    target_oid == rm
                         || git::git_run(root, &["merge-base", "--is-ancestor", &target_oid, rm]).is_ok()
                 }
                 None => !super::has_origin(root),
@@ -1027,8 +987,7 @@ pub fn verify_branch_against_checkpoints(
     canonical_ref: &str,
     candidate_oid: &str,
 ) -> anyhow::Result<()> {
-    let is_protected_ref = canonical_ref == "refs/heads/main"
-        || canonical_ref == "refs/heads/master";
+    let is_protected_ref = crate::policy::is_protected_branch_ref(canonical_ref);
     if candidate_oid.is_empty() || !is_protected_ref {
         return Ok(());
     }
@@ -1039,7 +998,7 @@ pub fn verify_branch_against_checkpoints(
         return Ok(());
     };
     let ep_chain = epoch_log::verify_epoch_chain(root, &ep_tip, &sess.group_id, sess.genesis())?;
-    epoch_log::verify_ref_against_signed_checkpoints(root, &ep_chain, canonical_ref, candidate_oid)
+    check_tip(root, &ep_chain, Some(canonical_ref), candidate_oid)
 }
 
 /// Stateless audit for CI / bare Git servers (no private keys needed).
@@ -1134,21 +1093,8 @@ pub fn audit_with_pins(
     // 2D defense: when auditing `main`/`master` (or `HEAD` checked out on `main`/`master`),
     // enforce signed `EpochMeta.checkpoints["refs/heads/<main>"]` anti-rollback AND scope
     // retired-key checkpoints strictly to `refs/heads/<main>` (Break-3 defense!).
-    let main_ref = git::get_main_branch(root).unwrap_or_else(|_| "main".to_string());
-    let is_main_rev = !rev_or_range.contains("..")
-        && (rev_or_range == main_ref
-            || rev_or_range == format!("refs/heads/{}", main_ref)
-            || rev_or_range == format!("origin/{}", main_ref)
-            || (rev_or_range == "HEAD"
-                && git::get_current_branch(root).ok().as_deref() == Some(main_ref.as_str())));
-    let audit_target_ref = if is_main_rev {
-        let canonical = format!("refs/heads/{}", main_ref);
-        epoch_log::verify_ref_against_signed_checkpoints(root, &epoch_chain, &canonical, &shas[0])
-            .map_err(|e| anyhow::anyhow!("audit failed: {}", e))?;
-        Some(canonical)
-    } else {
-        None
-    };
+    let audit_target_ref = if rev_or_range.contains("..") { None } else { named_tip(root, rev_or_range)? };
+    check_tip(root, &epoch_chain, audit_target_ref.as_deref(), &shas[0])?;
     let latest_epoch = epoch_chain.last().map(|(_, m)| m.epoch).unwrap_or(0);
     let latest_roster = epoch_chain.last().map(|(_, m)| m.roster.as_slice()).unwrap_or(&[]);
 

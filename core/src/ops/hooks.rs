@@ -30,6 +30,17 @@ pub fn post_checkout(root: &Path, args: &[String]) -> anyhow::Result<()> {
         anyhow::bail!("mlsgit security alert: .mlsgit/config.toml was deleted on checked-out commit HEAD!");
     }
     if let Ok(branch) = git::get_current_branch(root) {
+        // A new local branch may start at a historical commit before it has a remote tip.
+        let head = git::head_commit(root);
+        if !branch.starts_with("welcome/")
+            && !crate::policy::is_protected_branch_ref(&format!("refs/heads/{branch}"))
+            && epoch_log::resolve_ref(root, &format!("refs/remotes/origin/{branch}")).is_none()
+            && ["refs/heads/main", "refs/heads/master"].iter().any(|r| {
+                epoch_log::resolve_ref(root, r).as_deref() == Some(head.as_str())
+            })
+        {
+            return super::integrity::verify_revision(root, &head, false, false);
+        }
         if branch.starts_with("welcome/") {
             // Bug #1 fix: on `welcome/*`, HEAD must be EITHER a fully verified CommitSeal commit
             // OR a valid `.mlsgit/pending/*.kp`-only join commit atop a verified parent!
