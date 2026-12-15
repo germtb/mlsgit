@@ -154,10 +154,17 @@ fn block_aad(
     }
 }
 
-/// Compute an exact, coalesced char-level edit script transforming `old_text` into `new_text`.
+/// Compute an exact, coalesced edit script transforming `old_text` into `new_text`:
+/// char-level (`from_chars`) up to `MAX_CHAR_DELTA_BYTES` (256 KiB), switching to fast line-level
+/// (`from_lines`) for larger UTF-8 text files (lockfiles, large JSON, etc.) so deltas stay tiny and fast.
 pub fn compute_ops(old_text: &str, new_text: &str) -> Vec<EditOp> {
+    let diff = if old_text.len() <= MAX_CHAR_DELTA_BYTES && new_text.len() <= MAX_CHAR_DELTA_BYTES {
+        TextDiff::from_chars(old_text, new_text)
+    } else {
+        TextDiff::from_lines(old_text, new_text)
+    };
     let mut ops: Vec<EditOp> = Vec::new();
-    for change in TextDiff::from_chars(old_text, new_text).iter_all_changes() {
+    for change in diff.iter_all_changes() {
         let s = change.value();
         match change.tag() {
             ChangeTag::Equal => match ops.last_mut() {
@@ -314,36 +321,31 @@ fn encode_block(
         ct: B64URL.encode(ct),
         prev,
     };
-    Ok(B64URL.encode(serde_json::to_vec(&wire)?))
+    Ok(serde_json::to_string(&wire)?)
 }
 
-fn parse_wire(b64: &str) -> anyhow::Result<RecordWire> {
-    let trimmed = b64.trim();
-    let json_bytes = B64URL
-        .decode(trimmed)
-        .map_err(|_| anyhow::anyhow!("file is plaintext or not valid mlsgit ciphertext"))?;
-    let wire: RecordWire = serde_json::from_slice(&json_bytes)
+fn parse_wire(raw: &str) -> anyhow::Result<RecordWire> {
+    let wire: RecordWire = serde_json::from_str(raw)
         .map_err(|_| anyhow::anyhow!("file is plaintext or not valid mlsgit ciphertext"))?;
     if wire.v != PROTOCOL_VERSION {
         anyhow::bail!("unsupported ciphertext block version: {}", wire.v);
     }
-    if json_bytes != serde_json::to_vec(&wire)? || trimmed != B64URL.encode(&json_bytes) {
-        anyhow::bail!("non-canonical mlsgit ciphertext block (possible JSON/base64 malleability)");
+    if raw != serde_json::to_string(&wire)? {
+        anyhow::bail!("non-canonical mlsgit ciphertext block (possible JSON malleability)");
     }
     Ok(wire)
 }
 
-/// Return the `epoch` of every Base64URL-encoded `RecordWire` block in a ciphertext blob.
+/// Return the `epoch` of every canonical `RecordWire` block in a ciphertext blob.
 pub fn block_epochs(ciphertext: &[u8]) -> anyhow::Result<Vec<u64>> {
     let text = std::str::from_utf8(ciphertext)
         .map_err(|_| anyhow::anyhow!("file is plaintext or not valid UTF-8 mlsgit ciphertext"))?;
     let mut epochs = Vec::new();
     for part in text.split(DELTA_SEPARATOR) {
-        let trimmed = part.trim();
-        if trimmed.is_empty() {
-            continue;
+        if part.is_empty() {
+            anyhow::bail!("empty block in mlsgit ciphertext blob");
         }
-        epochs.push(parse_wire(trimmed)?.epoch);
+        epochs.push(parse_wire(part)?.epoch);
     }
     if epochs.is_empty() {
         anyhow::bail!("ciphertext blob has zero blocks");
@@ -507,8 +509,9 @@ pub fn encrypt_full(
     encode_block(kind, plaintext, epoch_secret, group_id, file_path, epoch, 0, None)
 }
 
-/// Append an exact encrypted char-level delta onto an existing ciphertext chain (hash-chained to previous block).
-/// Automatically compacts to a full block if either version exceeds `MAX_CHAR_DELTA_BYTES` (prevents Myers DoS).
+/// Append an exact encrypted delta (char-level <= 256 KiB, line-level > 256 KiB) onto an existing
+/// ciphertext chain (hash-chained to previous block). Automatically compacts to a full block if
+/// the delta would not shrink the payload (e.g. single-line minified file rewrite).
 pub fn encrypt_delta(
     old_text: &str,
     new_text: &str,
@@ -519,7 +522,15 @@ pub fn encrypt_delta(
     epoch: u64,
     seq: u64,
 ) -> anyhow::Result<String> {
-    if old_text.len() > MAX_CHAR_DELTA_BYTES || new_text.len() > MAX_CHAR_DELTA_BYTES {
+    if new_text.len() > MAX_RECONSTRUCTED_BYTES {
+        anyhow::bail!(
+            "file '{}' exceeds maximum supported size of {} bytes",
+            file_path,
+            MAX_RECONSTRUCTED_BYTES
+        );
+    }
+    let delta_bytes = serde_json::to_vec(&compute_ops(old_text, new_text))?;
+    if delta_bytes.len() > new_text.len() && new_text.len() > MAX_CHAR_DELTA_BYTES {
         return encrypt_full(new_text.as_bytes(), epoch_secret, group_id, file_path, epoch);
     }
     let prev_last = prev_ciphertext
@@ -527,7 +538,6 @@ pub fn encrypt_delta(
         .next()
         .ok_or_else(|| anyhow::anyhow!("empty prev_ciphertext"))?;
     let prev_hash = block_digest(prev_last);
-    let delta_bytes = serde_json::to_vec(&compute_ops(old_text, new_text))?;
     let block = encode_block(
         BlockKind::Delta,
         &delta_bytes,

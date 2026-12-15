@@ -1681,8 +1681,6 @@ fn attack_pr_merge_multicommit_stale_list_and_own_private_message_bricking() {
 /// asserts 100% rejection — closing the entire wire-malleability bug family!
 #[test]
 fn hostile_host_malleability_all_six_wire_formats_rejected() {
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine as _};
-
     let tmp = TempDir::new().unwrap();
     let (bare, alice) = setup_repo(tmp.path());
 
@@ -2050,10 +2048,19 @@ fn hostile_host_malleability_all_six_wire_formats_rejected() {
     assert!(mlsgit_core::box_env::validate_structure(&env_pretty, 1, &cfg.group_id, None).is_err());
     assert!(mlsgit_core::box_env::validate_structure(&[env_bytes, b" "].concat(), 1, &cfg.group_id, None).is_err());
 
-    // (6) `SGitChar` `RecordWire` block JSON malleability (pretty-printed JSON inside valid Base64URL) MUST fail!
+    // (6) `SGitChar` `RecordWire` block JSON malleability (pretty-printed JSON / trailing space) MUST fail!
     let raw_blob = mlsgit_core::git::show_rev_blob(&alice, &main_oid, "secret.txt").unwrap();
-    let wire_json = B64URL.decode(std::str::from_utf8(&raw_blob).unwrap().trim()).unwrap();
-    let pretty_wire_json = serde_json::to_vec_pretty(&serde_json::from_slice::<serde_json::Value>(&wire_json).unwrap()).unwrap();
-    let malleable_block = B64URL.encode(&pretty_wire_json);
-    assert!(mlsgit_core::delta::block_epochs(malleable_block.as_bytes()).is_err());
+    let pretty_wire_json = serde_json::to_vec_pretty(&serde_json::from_slice::<serde_json::Value>(&raw_blob).unwrap()).unwrap();
+    assert!(mlsgit_core::delta::block_epochs(&pretty_wire_json).is_err());
+    assert!(mlsgit_core::delta::block_epochs(&[raw_blob.as_slice(), b" "].concat()).is_err());
+
+    // (6b) Large (>256 KiB) UTF-8 file uses fast line-level delta instead of writing a full copy!
+    let big_v0 = "line of lockfile data 0123456789abcdef\n".repeat(8_000); // ~312 KiB > 256 KiB
+    let big_v1 = format!("{}one added line at bottom\n", big_v0);
+    let big_sec = [0x55u8; 32];
+    let big_base = mlsgit_core::delta::encrypt_full(big_v0.as_bytes(), &big_sec, &gid, "Cargo.lock", 0).unwrap();
+    let big_chain = mlsgit_core::delta::encrypt_delta(&big_v0, &big_v1, &big_base, &big_sec, &gid, "Cargo.lock", 0, 1).unwrap();
+    assert_eq!(mlsgit_core::delta::count_deltas(&big_chain), 1, ">256 KiB text edit must produce a line-level delta, not full copy");
+    let big_dec = mlsgit_core::delta::decrypt_chain(big_chain.as_bytes(), &|_| Ok(big_sec.to_vec()), &gid, "Cargo.lock").unwrap();
+    assert_eq!(big_dec, big_v1.as_bytes());
 }
