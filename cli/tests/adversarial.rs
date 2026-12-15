@@ -164,10 +164,26 @@ fn attack_blob_path_swap_and_silent_file_deletion() {
     // `verify` MUST reject path-swapped tree (both ciphertext path AAD and Merkle root catch it).
     assert!(mlsgit_try(&alice, &["verify", &swapped_commit]).is_err());
 
-    // Direct `smudge` of b.txt's blob under path "a.txt" MUST ALSO fail closed.
+    // Direct `filter process` smudge of b.txt's blob under path "a.txt" MUST ALSO fail closed.
     let b_blob = git(&alice, &["show", "HEAD:b.txt"]);
+    let pkt = |s: &[u8]| -> Vec<u8> {
+        let mut out = format!("{:04x}", s.len() + 4).into_bytes();
+        out.extend_from_slice(s);
+        out
+    };
+    let mut proto_in = Vec::new();
+    proto_in.extend_from_slice(&pkt(b"git-filter-client\n"));
+    proto_in.extend_from_slice(&pkt(b"version=2\n"));
+    proto_in.extend_from_slice(b"0000");
+    proto_in.extend_from_slice(&pkt(b"capability=smudge\n"));
+    proto_in.extend_from_slice(b"0000");
+    proto_in.extend_from_slice(&pkt(b"command=smudge\n"));
+    proto_in.extend_from_slice(&pkt(b"pathname=a.txt\n"));
+    proto_in.extend_from_slice(b"0000");
+    proto_in.extend_from_slice(&pkt(b_blob.as_bytes()));
+    proto_in.extend_from_slice(b"0000");
     let mut smudge_child = Command::new(MLSGIT_BIN)
-        .args(["filter", "smudge", "a.txt"])
+        .args(["filter", "process"])
         .current_dir(&alice)
         .env("MLSGIT_BIN", MLSGIT_BIN)
         .env("MLSGIT_HOME", user_home(&alice))
@@ -178,11 +194,11 @@ fn attack_blob_path_swap_and_silent_file_deletion() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    smudge_child.stdin.take().unwrap().write_all(b_blob.as_bytes()).unwrap();
+    smudge_child.stdin.take().unwrap().write_all(&proto_in).unwrap();
     let smudge_out = smudge_child.wait_with_output().unwrap();
     assert!(
-        !smudge_out.status.success(),
-        "smudge of b.txt under path a.txt must fail closed, got stdout: {}",
+        String::from_utf8_lossy(&smudge_out.stdout).contains("status=error"),
+        "filter process smudge of b.txt under path a.txt must fail closed, got stdout: {}",
         String::from_utf8_lossy(&smudge_out.stdout)
     );
 

@@ -211,23 +211,16 @@ fn run_chaos_seed(seed: u64, steps: usize) {
                 history.first().into_iter().chain(history.last()).collect()
             };
             for (sha, path, expected) in to_check {
-                let ct = env.git(&dirs[idx], &["show", &format!("{}:{}", sha, path)]);
-                let smudged = Command::new(MLSGIT_BIN)
-                    .args(["filter", "smudge", path])
+                let res = Command::new("git")
+                    .args(["show", "--textconv", &format!("{}:{}", sha, path)])
                     .current_dir(&dirs[idx])
                     .env("PATH", &env.path_env)
                     .env("MLSGIT_BIN", MLSGIT_BIN)
                     .env("MLSGIT_HOME", env.home(&dirs[idx]))
                     .env("MLSGIT_MOCK_KEYCHAIN_DIR", &env.mock_kc)
                     .env("MLSGIT_SKIP_BIOMETRIC", "1")
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped())
-                    .spawn()
+                    .output()
                     .unwrap();
-                use std::io::Write;
-                smudged.stdin.as_ref().unwrap().write_all(ct.as_bytes()).unwrap();
-                let res = smudged.wait_with_output().unwrap();
                 assert!(
                     res.status.success(),
                     "[seed={seed} step={step}] {} LOST historical decryption of {}:{}! stderr={}",
