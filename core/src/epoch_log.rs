@@ -219,7 +219,8 @@ pub fn verify_epoch_chain(
     let mut steps: Vec<crate::protocol::EpochStepData> = Vec::with_capacity(oids.len());
 
     for (idx, oid) in oids.iter().enumerate() {
-        let tree_whitelist_ok = git::ls_tree_entries(root, oid)?.into_iter().all(|(mode, path)| {
+        let tree_entries = git::ls_tree_entries(root, oid)?;
+        let tree_whitelist_ok = tree_entries.iter().all(|(mode, path)| {
             mode == "100644"
                 && matches!(
                     path.as_str(),
@@ -230,6 +231,29 @@ pub fn verify_epoch_chain(
         let meta: EpochMeta = serde_json::from_slice(&meta_raw)?;
         if meta.v != PROTOCOL_VERSION || meta.group_id != expected_gid_b64 {
             anyhow::bail!("epoch_meta.json version or group_id mismatch on {}", &oid[..8]);
+        }
+        // Strict exact-presence & non-empty check on every `refs/mlsgit/epoch` tree blob:
+        // blocks 0-byte `welcome.mls` / `commit.mls` / `prev_key.enc` tree malleability (where an
+        // absent blob and a 0-byte blob would otherwise hash identically in `signing_payload_for_blobs`!).
+        let has_entry = |name: &str| tree_entries.iter().any(|(_, p)| p == name);
+        let expect_commit = meta.epoch > 0;
+        let expect_prev = meta.epoch > 0;
+        let expect_welcome = meta.welcomed_member_id.is_some();
+        if has_entry("commit.mls") != expect_commit
+            || has_entry("prev_key.enc") != expect_prev
+            || has_entry("welcome.mls") != expect_welcome
+        {
+            anyhow::bail!(
+                "non-canonical blob set on refs/mlsgit/epoch commit {} (possible 0-byte blob malleability)",
+                &oid[..8.min(oid.len())]
+            );
+        }
+        if expect_welcome
+            && git::show_rev_blob(root, oid, "welcome.mls")
+                .map(|b| b.is_empty())
+                .unwrap_or(true)
+        {
+            anyhow::bail!("empty welcome.mls on refs/mlsgit/epoch commit {}", &oid[..8.min(oid.len())]);
         }
         if meta.secret_commitment.len() != 32 {
             anyhow::bail!("epoch {} on refs/mlsgit/epoch is missing 32-byte secret_commitment", meta.epoch);

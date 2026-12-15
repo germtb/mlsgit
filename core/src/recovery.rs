@@ -151,9 +151,17 @@ fn recover_crashed_epoch_backup_inner(
             // post-commit leaf key!).
             if let Some(ref l_oid) = local_oid {
                 if let Ok(meta) = crate::epoch_log::read_epoch_meta(&paths.root, l_oid) {
-                    let new_pk = LocalIdentity::read(&paths.identity_toml())
+                    // Read the ACTUAL live Ed25519 key from `mls.sqlite`'s `own_leaf()` (NOT stale
+                    // `identity.toml`, which isn't updated until after `mlsgit update` push succeeds!).
+                    let new_pk = SqliteProvider::open(&paths.mls_sqlite(), storage_key)
+                        .and_then(|p| mls::load_group(&p, group_id))
                         .ok()
-                        .and_then(|id| id.public_key_bytes().ok());
+                        .and_then(|g| g.own_leaf().map(|l| l.signature_key().as_slice().to_vec()))
+                        .or_else(|| {
+                            LocalIdentity::read(&paths.identity_toml())
+                                .ok()
+                                .and_then(|id| id.public_key_bytes().ok())
+                        });
                     if save_pending_own_commit_db(paths, meta.epoch, l_oid, new_pk.as_deref())
                         .is_err()
                     {
@@ -353,13 +361,20 @@ pub fn try_restore_pending_own_commit_db(
             let pending_pk = paths
                 .state_dir()
                 .join(format!("pubkey.pending.{}.{}", next_ep, oid));
-            if let Ok(pk_b64) = std::fs::read_to_string(&pending_pk) {
+            // Prefer the actual live Ed25519 key from the restored `mls.sqlite` (`own_leaf()`),
+            // falling back to `pubkey.pending`, so `identity.toml` NEVER points to a deleted key!
+            let restored_pk_b64 = SqliteProvider::open(&paths.mls_sqlite(), storage_key)
+                .and_then(|p| mls::load_group(&p, group_id))
+                .ok()
+                .and_then(|g| g.own_leaf().map(|l| B64.encode(l.signature_key().as_slice())))
+                .or_else(|| std::fs::read_to_string(&pending_pk).ok().map(|s| s.trim().to_string()));
+            if let Some(pk_b64) = restored_pk_b64 {
                 if let Ok(mut id) = LocalIdentity::read(&paths.identity_toml()) {
-                    id.public_key = pk_b64.trim().to_string();
+                    id.public_key = pk_b64;
                     let _ = id.write(&paths.identity_toml());
                 }
-                let _ = std::fs::remove_file(&pending_pk);
             }
+            let _ = std::fs::remove_file(&pending_pk);
             let _ = std::fs::remove_file(&pending_db);
         }
     }

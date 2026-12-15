@@ -303,6 +303,9 @@ pub(crate) fn pre_push_inner(
         if is_new_remote_branch && !shas.iter().any(|s| s == local_sha) {
             shas.push(local_sha.to_string());
         }
+        // Block accidental `git push --force origin main` that would break signed protected-ref checkpoints!
+        super::integrity::verify_branch_against_checkpoints(root, remote_ref, local_sha)
+            .map_err(|e| anyhow::anyhow!("pre-push blocked force-push/rollback on '{}': {}", remote_ref, e))?;
         super::integrity::verify_commit_range(
             root,
             &shas,
