@@ -26,6 +26,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: make faults
+      - run: make recovery-test
 
   tamarin:
     name: Tamarin Prover (Symbolic Protocol Proofs)

@@ -1,0 +1,15 @@
+[package]
+name = "mlsgit-recovery"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "mlsgit-recover"
+path = "src/main.rs"
+
+[dependencies]
+mlsgit-tcb = { path = "../tcb" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+keyring = "4"
+zeroize = "1"

@@ -2040,6 +2040,7 @@ dependencies = [
  "base64",
  "clap",
  "mlsgit-core",
+ "mlsgit-recovery",
  "serde_json",
  "stateright",
  "tempfile",
@@ -2084,6 +2085,17 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "mlsgit-recovery"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "keyring",
+ "mlsgit-tcb",
+ "zeroize",
 ]
 
 [[package]]

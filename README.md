@@ -22,7 +22,7 @@ These are **explicit requirements of the protocol**, not flaws or oversights:
 
 **[Publication](docs/publication.md):** One signed log orders every code branch, lightweight tag and MLS change. Push one destination at a time with `git-remote-mlsgit` on PATH. The host must support atomic pushes and both `refs/mlsgit/{epoch,publications}`. A signed publication proves member authorization, not review or global freshness.
 
-**Recovery:** Do not rely on a single device or a clone of `main`. Enroll an independent reserve device and back up both custom refs with all reachable objects, including deleted branches. Test the restore. A stale copy of your writing device cannot replay its own later MLS advances. [Recovery limits and client responsibilities](docs/design.md#recovery-boundary).
+**Recovery:** Do not rely on a single device or a clone of `main`. Enroll an independent reserve device and back up both custom refs with all reachable objects, including deleted branches. Test the restore. A stale copy of your writing device cannot replay its own later MLS advances. For file recovery without membership, [export an independent key archive](recovery/README.md) after each epoch change. [Recovery limits and client responsibilities](docs/design.md#recovery-boundary).
 
 See [docs/design.md](docs/design.md) for the specification, threat model, and formal proofs.
 
@@ -31,7 +31,8 @@ See [docs/design.md](docs/design.md) for the specification, threat model, and fo
 Requires Rust **1.91+** and Git.
 
 ```bash
-cargo install --path cli
+cargo install --path cli --locked
+cargo install --path recovery --locked  # standalone offline reader
 ```
 
 ### Desktop Client
@@ -109,6 +110,7 @@ echo "LGTM" | mlsgit box --context pr-comment-v1 | mlsgit unbox --context pr-com
 
 ```bash
 make test     # Rust unit, proptest, 6 Stateright BFS models (recovery and publication models exercise production TCB decisions; Models 1-3 are abstract state machines), real-binary chaos fuzzer, E2E & adversarial tests
+make recovery-test # restore without the original device, server or MLS state
 make faults   # Unix debug binaries: filesystem failures, restarts and crash-prefix model
 make faults-full # slow: fresh rotation and lifecycle fixtures per trace point and fault
 make tamarin  # MLS/ladder/box theory and publication theory (separate models)

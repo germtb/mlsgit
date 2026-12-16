@@ -1,4 +1,4 @@
-.PHONY: faults faults-full publication-proof mls-proof build install test clean tamarin lean verify-all
+.PHONY: recovery-test faults faults-full publication-proof mls-proof build install test clean tamarin lean verify-all
 
 APPLE_TEAM_ID ?= 95A98B2E76
 SIGN_CERT ?= mlsgit-dev
@@ -8,21 +8,25 @@ build:
 
 install:
 	cargo install --path cli --locked
+	cargo install --path recovery --locked
 	@if [ "$$(uname -s)" = "Darwin" ]; then \
 		DEV_ID=$$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Developer ID Application:.*($(APPLE_TEAM_ID))\)".*/\1/p' | head -n 1); \
 		if [ -n "$$DEV_ID" ]; then \
-			echo "Signing ~/.cargo/bin/mlsgit and git-remote-mlsgit with $$DEV_ID..."; \
-			codesign --force --options runtime --timestamp -s "$$DEV_ID" -i "com.mlsgit.cli" "$$HOME/.cargo/bin/mlsgit"; \
-			[ -x "$$HOME/.cargo/bin/git-remote-mlsgit" ] && codesign --force --options runtime --timestamp -s "$$DEV_ID" -i "com.mlsgit.remote" "$$HOME/.cargo/bin/git-remote-mlsgit" || true; \
+			set -- --options runtime --timestamp -s "$$DEV_ID"; \
 		elif security find-certificate -c "$(SIGN_CERT)" >/dev/null 2>&1; then \
-			echo "Signing ~/.cargo/bin/mlsgit and git-remote-mlsgit with $(SIGN_CERT)..."; \
-			codesign --force -s "$(SIGN_CERT)" -i "com.mlsgit.cli" "$$HOME/.cargo/bin/mlsgit"; \
-			[ -x "$$HOME/.cargo/bin/git-remote-mlsgit" ] && codesign --force -s "$(SIGN_CERT)" -i "com.mlsgit.remote" "$$HOME/.cargo/bin/git-remote-mlsgit" || true; \
-		fi; \
+			set -- -s "$(SIGN_CERT)"; \
+		else exit 0; fi; \
+		for pair in mlsgit:cli git-remote-mlsgit:remote mlsgit-backup:backup mlsgit-recover:recover; do \
+			codesign --force "$$@" -i "com.mlsgit.$${pair#*:}" "$$HOME/.cargo/bin/$${pair%:*}" || exit 1; \
+		done; \
 	fi
 
 test:
 	cargo test --all-targets
+
+recovery-test:
+	cargo build --locked --bins
+	bash recovery/tests/restore.sh
 
 faults:
 	cargo test -p mlsgit --features fs-faults --test e2e fs_faults:: -- --nocapture
