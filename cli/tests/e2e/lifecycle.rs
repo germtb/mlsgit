@@ -47,9 +47,20 @@ fn rollback(delay: bool, fault: &str) -> Vec<String> {
         std::fs::read(&sender).unwrap() == snapshot,
         "rollback replaced the pending sender DB"
     );
+    publish_pair(&bare, &alice, &proposal, &epoch);
+    let observed = if delay {
+        run(&alice, &["sync"], fault)
+    } else {
+        observed
+    };
+    check_after_delay(&bare, &alice);
+    observed
+}
+
+fn publish_pair(bare: &Path, alice: &Path, proposal: &str, epoch: &str) {
     // Publish the exact already-signed pair, without asking the sender to sign again.
     git(
-        &alice,
+        alice,
         &[
             "push",
             "--atomic",
@@ -59,17 +70,45 @@ fn rollback(delay: bool, fault: &str) -> Vec<String> {
             &format!("{epoch}:{EPOCH}"),
         ],
     );
-    let observed = if delay {
-        run(&alice, &["sync"], fault)
-    } else {
-        observed
+}
+
+fn check_after_delay(bare: &Path, alice: &Path) {
+    mlsgit(alice, &["sync"]);
+    check_member(bare, alice);
+    git(alice, &["commit", "--allow-empty", "-m", "after delay"]);
+    git(alice, &["push", "origin", "main"]);
+    mlsgit(bare, &["audit", "--history", "main"]);
+}
+
+#[test]
+fn publication_during_rollback_then_peer_advance() {
+    let (tmp, bare, alice) = fixture();
+    let (bob, _) = onboard_member(&bare, tmp.path(), &alice, "bob", "bob");
+    let (proposal, epoch) = staged_rotation(&alice);
+    let state = state_dir(&alice);
+    let sender = std::fs::read(state.join("mls.sqlite")).unwrap();
+    let signer = || {
+        LocalIdentity::read(&state.join("identity.toml"))
+            .unwrap()
+            .public_key
     };
-    mlsgit(&alice, &["sync"]);
-    check_member(&bare, &alice);
-    git(&alice, &["commit", "--allow-empty", "-m", "after delay"]);
-    git(&alice, &["push", "origin", "main"]);
-    mlsgit(&bare, &["audit", "--history", "main"]);
-    observed
+    let old_signer = signer();
+    run(&alice, &["sync"], "crash:rename:identity.toml");
+    // Parent DB is back but the local ref still names the tentative epoch.
+    assert!(
+        std::fs::read(state.join("mls.sqlite")).unwrap()
+            == std::fs::read(state.join("mls.sqlite.bak")).unwrap()
+    );
+    assert_eq!(git(&alice, &["rev-parse", EPOCH]), epoch);
+    publish_pair(&bare, &alice, &proposal, &epoch);
+    mlsgit(&bob, &["sync"]);
+    mlsgit(&bob, &["update"]);
+    // Interrupt the sender restore too: DB installed, signer and journal still stale.
+    run(&alice, &["sync"], "crash:rename:identity.toml");
+    assert!(!state.join("mls.sqlite.bak").exists());
+    assert!(std::fs::read(state.join("mls.sqlite")).unwrap() == sender);
+    assert_eq!(signer(), old_signer);
+    check_after_delay(&bare, &alice);
 }
 
 #[test]

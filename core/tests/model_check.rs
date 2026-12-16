@@ -616,7 +616,7 @@ impl RefNode {
 struct RecoveryState {
     /// Authentic tip currently stored on the real remote server.
     remote_server: RefNode,
-    /// Local `refs/remotes/origin/mlsgit/epoch` tracking ref (may be stale or server-forged!).
+    /// Local `refs/mlsgit/observed-epoch` tracking ref (may be stale or server-forged!).
     remote_tracking: RefNode,
     /// Local `refs/mlsgit/epoch`.
     local_ref: RefNode,
@@ -633,7 +633,7 @@ struct RecoveryState {
     /// Preserved `mls.sqlite.join.bak` if `join_phase2` was `SIGKILL`ed or hit `ENOSPC` on restore!
     join_backup: Option<RefNode>,
     /// Stashed post-commit DB (`mls.sqlite.pending.<ep>.<sha256(commit.mls)>`) with live `own_leaf_pk`.
-    pending_own_commit: Option<(RefNode, u8)>,
+    pending_own_commit: Option<RefNode>,
     /// True if a hostile server secretly retained our aborted `OursE1` packfile to publish later.
     server_stole_aborted_ours: bool,
     /// Append-only local epoch-secret journal bitmask (`[e0, e1, e2]`) updated via production `merge_decryptable_epochs`.
@@ -663,11 +663,14 @@ enum RecoveryAction {
     PushLostAck,
     /// Push never reaches server & verification fetch fails (`guard.disarm_keep_backups()`).
     PushDropped,
-    /// Hostile server steals our `OursE1` packfile, aborts push, and serves old `E0` during `tmp-push-check`
-    /// (client stashes `mls.sqlite.pending.1.<sha256(commit.mls)>` before rolling back!).
+    /// The server retains our proposal but reports E0, so the writer rolls back.
     HostileServerAbortKeepingPack,
     /// Hostile server steals `OursE1`, aborts push, and serves a FORGED divergent ref on `tmp-push-check`.
     HostileServerAbortWithForgedPushCheck,
+    /// Rollback restored the parent DB but not the epoch ref. The signed proposal can still land.
+    CrashDuringRollback,
+    /// The sender DB has been installed, but identity and journal are not finalized yet.
+    CrashDuringSenderRestore,
     /// Rollback hits `ENOSPC` during `atomic_copy_0600` (`core/src/recovery.rs`): MUST keep `.bak` intact!
     OnlineSyncEnospcOnRestore,
     /// Multi-epoch `sync_locked` fails mid-step AND hits `ENOSPC` restoring `mls.sqlite.sync.bak`:
@@ -725,17 +728,20 @@ fn apply_decryptable_merge(s: &mut RecoveryState, live_epoch: u8, poisoned_prev_
     }
 }
 
-struct CrashPartitionRecoveryModel;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CrashPartitionRecoveryModel {
+    Production,
+    RestashOnRollback,
+    SkipInstalledSender,
+}
 
-fn run_recovery(s: &mut RecoveryState, remote_freshly_fetched: bool) {
+fn run_recovery(model: &CrashPartitionRecoveryModel, s: &mut RecoveryState, remote_freshly_fetched: bool) {
     // Reconcile any leftover `mls.sqlite.sync.bak` or `mls.sqlite.join.bak` from SIGKILL / ENOSPC!
     if let Some(sb) = s.sync_backup.take() {
         s.local_db = sb;
-        s.identity_pk = s.local_db.own_leaf_pk();
     }
     if let Some(jb) = s.join_backup.take() {
         s.local_db = jb;
-        s.identity_pk = s.local_db.own_leaf_pk();
     }
     let Some((bak_db, bak_ref, bak_pk)) = s.backup else {
         return;
@@ -786,9 +792,8 @@ fn run_recovery(s: &mut RecoveryState, remote_freshly_fetched: bool) {
             if s.ours_accepted_by_server && !db_ahead {
                 s.lost_accepted_own_commit = true;
             }
-            // Mirrors `recovery.rs`: stash post-commit DB + ACTUAL `own_leaf()` pubkey BEFORE restoring `.bak`!
-            if s.local_ref == RefNode::OursE1 {
-                s.pending_own_commit = Some((s.local_db, s.local_db.own_leaf_pk()));
+            if *model == CrashPartitionRecoveryModel::RestashOnRollback && l == RefNode::OursE1 {
+                s.pending_own_commit = Some(s.local_db);
             }
             s.local_db = bak_db;
             s.local_ref = bak_ref;
@@ -853,9 +858,11 @@ impl Model for CrashPartitionRecoveryModel {
         if s.backup.is_some()
             && !s.backup_owner_deleted
             && s.local_ref == RefNode::OursE1
+            && s.local_db == RefNode::OursE1
             && !s.ours_accepted_by_server
         {
             if s.remote_server == RefNode::E0 {
+                actions.push(RecoveryAction::CrashDuringRollback);
                 actions.push(RecoveryAction::PushAcked);
                 actions.push(RecoveryAction::PushLostAck);
                 actions.push(RecoveryAction::HostileServerAbortKeepingPack);
@@ -866,7 +873,11 @@ impl Model for CrashPartitionRecoveryModel {
         if s.backup.is_some() {
             actions.push(RecoveryAction::OnlineSyncEnospcOnRestore);
         }
-        if s.backup.is_none()
+        if s.local_db == RefNode::E0 && s.remote_server.descends_from(RefNode::OursE1) {
+            if s.pending_own_commit == Some(RefNode::OursE1) {
+                actions.push(RecoveryAction::CrashDuringSenderRestore);
+            }
+        } else if s.backup.is_none()
             && s.sync_backup.is_none()
             && s.remote_server.epoch() > s.local_db.epoch()
         {
@@ -901,6 +912,7 @@ impl Model for CrashPartitionRecoveryModel {
                 n.backup = Some((s.local_db, s.local_ref, s.identity_pk));
                 n.local_db = RefNode::OursE1;
                 n.local_ref = RefNode::OursE1;
+                n.pending_own_commit = Some(n.local_db); // Durable before transport.
                 // `identity.toml` is NOT updated until push succeeds (models real `advance_epoch`!).
             }
             RecoveryAction::SigkillMidAdvance => {
@@ -924,12 +936,15 @@ impl Model for CrashPartitionRecoveryModel {
             RecoveryAction::HostileServerAbortKeepingPack
             | RecoveryAction::HostileServerAbortWithForgedPushCheck => {
                 n.server_stole_aborted_ours = true;
-                // Stash post-commit DB + live `own_leaf()` pubkey keyed by `sha256(commit.mls)`!
-                n.pending_own_commit = Some((RefNode::OursE1, RefNode::OursE1.own_leaf_pk()));
                 n.local_db = RefNode::E0;
                 n.local_ref = RefNode::E0;
                 n.identity_pk = 0;
                 n.backup = None;
+            }
+            RecoveryAction::CrashDuringRollback => {
+                n.server_stole_aborted_ours = true;
+                n.remote_tracking = n.remote_server;
+                n.local_db = s.backup.unwrap().0;
             }
             RecoveryAction::OnlineSyncEnospcOnRestore => {
                 n.remote_tracking = n.remote_server;
@@ -945,6 +960,7 @@ impl Model for CrashPartitionRecoveryModel {
             }
             RecoveryAction::OwnerWorktreeDeleted => {
                 n.backup_owner_deleted = true;
+                n.local_ref = s.backup.unwrap().1; // Surviving clone still points at the parent.
             }
             RecoveryAction::HostileServerPublishesStolenOurs => {
                 n.remote_server = RefNode::OursE1;
@@ -967,7 +983,7 @@ impl Model for CrashPartitionRecoveryModel {
                 let _ = RefNode::CorruptCommitMls;
             }
             RecoveryAction::OfflineRecover | RecoveryAction::OnlineSyncFailedEpochFetch => {
-                run_recovery(&mut n, false);
+                run_recovery(self, &mut n, false);
             }
             RecoveryAction::AttemptSecondAdvance => {
                 if n.backup.is_none() {
@@ -975,27 +991,37 @@ impl Model for CrashPartitionRecoveryModel {
                 }
             }
             RecoveryAction::AttemptOfflineDataCommit => {
-                run_recovery(&mut n, false);
+                run_recovery(self, &mut n, false);
                 if n.backup.is_none() && n.local_db == RefNode::OursE1 && !n.ours_accepted_by_server {
                     n.committed_under_unconfirmed_epoch = true;
                 }
             }
-            RecoveryAction::OnlineSync | RecoveryAction::OnlineSyncPoisonedPrevKey => {
+            RecoveryAction::OnlineSync | RecoveryAction::OnlineSyncPoisonedPrevKey
+            | RecoveryAction::CrashDuringSenderRestore => {
                 let poisoned = action == RecoveryAction::OnlineSyncPoisonedPrevKey;
                 n.remote_tracking = n.remote_server;
-                run_recovery(&mut n, true);
+                run_recovery(self, &mut n, true);
                 if n.remote_tracking.is_authentic()
                     && n.remote_tracking.descends_from(n.local_ref)
                     && n.backup.is_none()
                 {
-                    if n.local_db == RefNode::E0 && n.remote_tracking.descends_from(RefNode::OursE1) {
-                        if let Some((RefNode::OursE1, restored_pk)) = n.pending_own_commit {
-                            n.local_db = RefNode::OursE1;
-                            n.identity_pk = restored_pk;
-                            n.pending_own_commit = None;
+                    if n.remote_tracking.descends_from(RefNode::OursE1) {
+                        let install = n.local_db == RefNode::E0;
+                        if n.pending_own_commit == Some(RefNode::OursE1)
+                            && (install || *self != Self::SkipInstalledSender)
+                        {
+                            if install {
+                                n.local_db = n.pending_own_commit.unwrap();
+                                if action == RecoveryAction::CrashDuringSenderRestore {
+                                    return Some(n);
+                                }
+                            }
+                            n.identity_pk = n.local_db.own_leaf_pk();
                             apply_decryptable_merge(&mut n, 1, poisoned);
-                        } else {
+                            n.pending_own_commit = None;
+                        } else if install {
                             n.own_private_message_lockout = true;
+                            return Some(n);
                         }
                     }
                     // Multi-epoch stepping loop (mirrors `core/src/epoch_log.rs::sync_and_resolve_archive`):
@@ -1009,13 +1035,12 @@ impl Model for CrashPartitionRecoveryModel {
                     }
                     n.local_ref = n.remote_tracking;
                     n.local_db = n.remote_tracking;
-                    n.identity_pk = n.local_db.own_leaf_pk();
                     for ep in 0..=tip_ep {
                         if !n.decryptable_epochs[ep as usize] {
                             n.multi_step_intermediate_secret_lost = true;
                         }
                     }
-                    if let Some((p, _)) = n.pending_own_commit {
+                    if let Some(p) = n.pending_own_commit {
                         if n.local_db.epoch() >= p.epoch() {
                             n.pending_own_commit = None;
                         }
@@ -1049,10 +1074,18 @@ impl Model for CrashPartitionRecoveryModel {
             Property::always("multi_step_intermediate_secret_never_lost", |_, s: &RecoveryState| {
                 !s.multi_step_intermediate_secret_lost
             }),
+            Property::sometimes("publication_overtakes_interrupted_rollback", |_, s: &RecoveryState| {
+                s.backup.is_some() && s.local_db == RefNode::E0 && s.local_ref == RefNode::OursE1
+                    && s.remote_server == RefNode::PeerOnOursE2
+            }),
+            Property::sometimes("installed_sender_still_needs_finalization", |_, s: &RecoveryState| {
+                s.backup.is_none() && s.local_db == RefNode::OursE1 && s.identity_pk == 0
+            }),
             Property::always("identity_pubkey_never_desyncs_when_settled", |_, s: &RecoveryState| {
                 s.backup.is_some()
                     || s.sync_backup.is_some()
                     || s.join_backup.is_some()
+                    || s.pending_own_commit == Some(s.local_db)
                     || s.identity_pk == s.local_db.own_leaf_pk()
             }),
             // Liveness: from EVERY reachable state (incl. ENOSPC, join.bak SIGKILL, deleted owner worktree),
@@ -1092,6 +1125,15 @@ impl Model for CrashPartitionRecoveryModel {
 
 #[test]
 fn model_check_crash_partition_and_forged_ref_recovery() {
-    let checker = CrashPartitionRecoveryModel.checker().spawn_bfs().join();
+    use CrashPartitionRecoveryModel::*;
+    let checker = Production.checker().spawn_bfs().join();
     checker.assert_properties();
+    println!("{} recovery states", checker.unique_state_count());
+    for (broken, invariant) in [
+        (RestashOnRollback, "no_own_private_message_lockout"),
+        (SkipInstalledSender, "identity_pubkey_never_desyncs_when_settled"),
+    ] {
+        let checker = broken.checker().spawn_bfs().join();
+        assert!(checker.discoveries().contains_key(invariant), "missed {broken:?}");
+    }
 }
