@@ -1818,6 +1818,135 @@ def protocol.walk_import
   let pending1 ← alloc.vec.Vec.push pending tip
   protocol.walk_import_loop ImportGraphInst pending1 graph
 
+/-- [mlsgit_tcb::protocol::same_bytes]: loop body 0:
+    Source: 'tcb/src/protocol.rs', lines 495:4-502:1
+    Visibility: public -/
+@[rust_loop_body]
+def protocol.same_bytes_loop.body
+  (a : Slice Std.U8) (b : Slice Std.U8) (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize Bool)
+  := do
+  let i1 ← core.slice.Slice.len a
+  if i < i1
+  then
+    let i2 ← Slice.index_usize a i
+    let i3 ← Slice.index_usize b i
+    if i2 != i3
+    then ok (done false)
+    else let i4 ← i + 1#usize
+         ok (cont i4)
+  else ok (done true)
+
+/-- [mlsgit_tcb::protocol::same_bytes]: loop 0:
+    Source: 'tcb/src/protocol.rs', lines 495:4-502:1
+    Visibility: public -/
+@[rust_loop]
+def protocol.same_bytes_loop
+  (a : Slice Std.U8) (b : Slice Std.U8) (i : Std.Usize) : RustM Bool := do
+  loop
+    (fun i1 => protocol.same_bytes_loop.body a b i1)
+    i
+
+/-- [mlsgit_tcb::protocol::same_bytes]:
+    Source: 'tcb/src/protocol.rs', lines 490:0-502:1
+    Visibility: public -/
+def protocol.same_bytes
+  (a : Slice Std.U8) (b : Slice Std.U8) : RustM Bool := do
+  let i ← core.slice.Slice.len a
+  let i1 ← core.slice.Slice.len b
+  if i != i1
+  then ok false
+  else protocol.same_bytes_loop a b 0#usize
+
+/-- [mlsgit_tcb::protocol::valid_translation]:
+    Source: 'tcb/src/protocol.rs', lines 505:0-510:1
+    Visibility: public -/
+def protocol.valid_translation
+  (old : Slice Std.U8) (ops : Slice delta.EditOp) (intended : Slice Std.U8) :
+  RustM Bool
+  := do
+  let r ← delta.apply_ops_bytes old ops
+  match r with
+  | core.result.Result.Ok out =>
+    let s ← alloc.vec.Vec.Insts.CoreOpsDerefDerefSlice.deref out
+    protocol.same_bytes s intended
+  | core.result.Result.Err _ => ok false
+
+/-- [mlsgit_tcb::protocol::common_prefix]: loop body 0:
+    Source: 'tcb/src/protocol.rs', lines 515:4-517:5
+    Visibility: public -/
+@[rust_loop_body]
+def protocol.common_prefix_loop.body
+  («matches» : Slice Bool) (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize Std.Usize)
+  := do
+  let i1 ← core.slice.Slice.len «matches»
+  if i < i1
+  then
+    let b ← Slice.index_usize «matches» i
+    if b
+    then let i2 ← i + 1#usize
+         ok (cont i2)
+    else ok (done i)
+  else ok (done i)
+
+/-- [mlsgit_tcb::protocol::common_prefix]: loop 0:
+    Source: 'tcb/src/protocol.rs', lines 515:4-517:5
+    Visibility: public -/
+@[rust_loop]
+def protocol.common_prefix_loop
+  («matches» : Slice Bool) (i : Std.Usize) : RustM Std.Usize := do
+  loop
+    (fun i1 => protocol.common_prefix_loop.body «matches» i1)
+    i
+
+/-- [mlsgit_tcb::protocol::common_prefix]:
+    Source: 'tcb/src/protocol.rs', lines 513:0-519:1
+    Visibility: public -/
+@[reducible]
+def protocol.common_prefix («matches» : Slice Bool) : RustM Std.Usize := do
+  protocol.common_prefix_loop «matches» 0#usize
+
+/-- [mlsgit_tcb::protocol::archive_offset]:
+    Source: 'tcb/src/protocol.rs', lines 522:0-527:1
+    Visibility: public -/
+def protocol.archive_offset
+  (len : Std.Usize) (epoch : Std.U64) :
+  RustM (core.option.Option Std.Usize)
+  := do
+  let i ← len % 32#usize
+  if i != 0#usize
+  then ok core.option.Option.None
+  else
+    let i1 ← len / 32#usize
+    let i2 ← lift (UScalar.cast .U64 i1)
+    if epoch >= i2
+    then ok core.option.Option.None
+    else
+      let i3 ← lift (UScalar.cast .Usize epoch)
+      let i4 ← i3 * 32#usize
+      ok (core.option.Option.Some i4)
+
+/-- [mlsgit_tcb::protocol::worktree_action]:
+    Source: 'tcb/src/protocol.rs', lines 538:0-545:1
+    Visibility: public -/
+def protocol.worktree_action
+  (pending : Bool) (disk : Slice Std.U8) (raw : Slice Std.U8)
+  (plain : Slice Std.U8) :
+  RustM protocol.WorktreeAction
+  := do
+  let b ← protocol.same_bytes disk plain
+  let b1 ← protocol.same_bytes disk raw
+  if b
+  then ok protocol.WorktreeAction.Reuse
+  else
+    if b1
+    then ok protocol.WorktreeAction.Hydrate
+    else
+      if pending
+      then ok protocol.WorktreeAction.Conflict
+      else ok protocol.WorktreeAction.Encrypt
+
 /-- [mlsgit_tcb::seal::{mlsgit_tcb::seal::LeafKind}::tag]:
     Source: 'tcb/src/seal.rs', lines 29:4-34:5 -/
 def seal.LeafKind.tag (self : seal.LeafKind) : RustM Std.U8 := do

@@ -129,11 +129,8 @@ impl Archive {
         delta::decrypt_chain(
             ciphertext,
             &|epoch| {
-                ensure!(
-                    epoch < (self.secrets.len() / 32) as u64,
-                    "archive does not cover epoch {epoch}"
-                );
-                let offset = epoch as usize * 32;
+                let offset = mlsgit_tcb::protocol::archive_offset(self.secrets.len(), epoch)
+                    .with_context(|| format!("archive does not cover epoch {epoch}"))?;
                 Ok(self.secrets[offset..offset + 32].to_vec())
             },
             &self.group,

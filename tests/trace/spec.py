@@ -94,6 +94,52 @@ def check_intervals(calls, accepted):
     require(all(c["result"] != "ok" for c in pending), "missing acknowledged publication")
 
 
+def verify_tree(git, oid, seal, parents):
+    # Independent tree, mode and block checks for generated histories, not pre-init migration.
+    leaves = []
+    content = 0
+    for entry in git("ls-tree", "-rz", oid).split(b"\0")[:-1]:
+        info, path = entry.split(b"\t", 1)
+        mode, kind, obj = info.split()
+        require(mode in (b"100644", b"100755") and kind == b"blob", "file mode")
+        data = git("cat-file", "blob", obj.decode())
+        metadata = path in {
+            b".gitignore",
+            b".gitattributes",
+            b".mlsgit/.gitattributes",
+            b".mlsgit/config.toml",
+            b".mlsgit/README.md",
+        }
+        key = mode + b":" + path
+        tag = b"\x02" if metadata else b"\x01"
+        leaves.append((tag, key, digest(b"\0" + tag + framed(key) + digest(data))))
+        if metadata:
+            continue
+        content += 1
+        blocks = data.split(b"\n---MLSGIT-DELTA---\n")
+        prior = [
+            git("cat-file", "blob", p.decode() + ":" + path.decode()).split(b"\n---MLSGIT-DELTA---\n")
+            for p in parents
+        ]
+        for i, raw in enumerate(blocks):
+            block = json.loads(raw)
+            require(block["seq"] == i and block["path"].encode() == path, "block binding")
+            require(len(decode(block["iv"])) == 12 and len(decode(block["ct"])) >= 16, "block framing")
+            if i:
+                require(decode(block["prev"]) == digest(blocks[i - 1]), "block link")
+            if not any(p[: i + 1] == blocks[: i + 1] for p in prior):
+                require(block["epoch"] == seal["epoch"], "new block epoch")
+    level = [h for _, _, h in sorted(leaves)]
+    while len(level) > 1:
+        if len(level) % 2:
+            level.append(level[-1])
+        level = [digest(b"\x01" + a + b) for a, b in zip(level[::2], level[1::2])]
+    require(
+        level and level[0].hex() == seal["root_hash"] and content == seal["file_count"],
+        "authenticated tree",
+    )
+
+
 class History:
     def __init__(self, directory, genesis, group):
         self.scratch = directory
@@ -177,6 +223,12 @@ class History:
             parents = [line[7:] for line in unsigned.splitlines() if line.startswith(b"parent ")]
             require([p.decode() for p in parents] == seal["parents"], "code parents")
             require(seal["group_id"] == self.group and seal["epoch"] == self.number, "first import epoch")
+            verify_tree(git, oid, seal, parents)
+            require(body.startswith(b"mlsgit:box:"), "plaintext generated message")
+            message = json.loads(body.removeprefix(b"mlsgit:box:"))
+            require(
+                message["epoch"] == self.number and message["group_id"] == self.group, "message epoch/group"
+            )
             author = seal["author_id"]
             require(author in self.keys, "inactive code author")
             payload = (

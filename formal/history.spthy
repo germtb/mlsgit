@@ -1,0 +1,41 @@
+theory History
+begin
+builtins: symmetric-encryption, hashing
+
+// Post-removal exporters are fresh. The model even permits wrapping any two
+// post-removal keys together rather than requiring a single linear chain.
+rule Remove:
+  [ Fr(~g), Fr(~old), Fr(~vault) ]
+  --[ Removed(~g,~old) ]->
+  [ !Vault(~g,~vault,~old), Out(<~g,~old>) ]
+
+rule NewEpoch:
+  [ !Vault(g,v,old), Fr(~s) ]
+  --[ Epoch(g,~s) ]->
+  [ !Key(g,~s), Out(<senc(old,h(<'prev',g,~s>)),senc(~s,v)>) ]
+
+rule Wrap:
+  [ !Key(g,s), !Key(g,next) ]
+  --[ Wrapped(g,s,next) ]->
+  [ Out(senc(s,h(<'prev',g,next>))) ]
+
+rule Write:
+  [ !Key(g,s), Fr(~payload), In(path) ]
+  --[ Wrote(g,s,~payload) ]->
+  [ Out(senc(~payload,h(<'file',g,path,s>))) ]
+
+rule OpenVault:
+  [ !Vault(g,v,old) ] --[ Exposed(g) ]-> [ Out(v) ]
+
+lemma archive_exposure_is_real:
+  exists-trace
+  "Ex g s next m #i #j #k #l. Wrote(g,s,m) @i & Wrapped(g,s,next) @j & Exposed(g) @k & K(m) @l
+    & i < j & j < k & k < l & not (s=next)"
+
+lemma protected_key [use_induction, reuse]:
+  "All g s #i #j. Epoch(g,s) @i & KU(s) @j ==> Ex #k. Exposed(g) @k & k < j"
+
+lemma protected_content:
+  "All g s m #i #j. Wrote(g,s,m) @i & K(m) @j ==> Ex #k. Exposed(g) @k & k < j"
+
+end

@@ -485,3 +485,61 @@ pub fn walk_import<Id, Error, G: ImportGraph<Id, Error>>(
     }
     Ok(())
 }
+
+/// Exact comparison for public lengths and local file content, not cryptographic keys.
+pub fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Check the decoded wire script against the intended bytes, independent of the diff generator.
+pub fn valid_translation(old: &[u8], ops: &[crate::delta::EditOp], intended: &[u8]) -> bool {
+    match crate::delta::apply_ops_bytes(old, ops) {
+        Ok(out) => same_bytes(&out, intended),
+        Err(_) => false,
+    }
+}
+
+/// Count only a contiguous, byte-identical inherited prefix, never matching later blocks in isolation.
+pub fn common_prefix(matches: &[bool]) -> usize {
+    let mut i = 0;
+    while i < matches.len() && matches[i] {
+        i += 1;
+    }
+    i
+}
+
+/// An epoch occupies exactly one complete 32-byte slot of an authenticated MLSR1 body.
+pub fn archive_offset(len: usize, epoch: u64) -> Option<usize> {
+    if len % 32 != 0 || epoch >= (len / 32) as u64 {
+        return None;
+    }
+    Some((epoch as usize) * 32)
+}
+
+/// Classification against an authenticated Git blob, shared by attachment and clean filters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorktreeAction {
+    Reuse,
+    Hydrate,
+    Encrypt,
+    Conflict,
+}
+
+pub fn worktree_action(pending: bool, disk: &[u8], raw: &[u8], plain: &[u8]) -> WorktreeAction {
+    match (same_bytes(disk, plain), same_bytes(disk, raw), pending) {
+        (true, _, _) => WorktreeAction::Reuse,
+        (_, true, _) => WorktreeAction::Hydrate,
+        (_, _, true) => WorktreeAction::Conflict,
+        _ => WorktreeAction::Encrypt,
+    }
+}

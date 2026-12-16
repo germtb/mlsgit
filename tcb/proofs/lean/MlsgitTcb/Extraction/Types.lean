@@ -95,6 +95,16 @@ structure protocol.ImportGraph (Self : Type _) (Id : Type _) (Error : Type _)
   verify : Self → Id → RustM (core.result.Result (alloc.vec.Vec Id) Error)
   mark : Self → Id → RustM Self
 
+/-- [mlsgit_tcb::protocol::WorktreeAction]
+    Source: 'tcb/src/protocol.rs', lines 531:0-536:1
+    Visibility: public -/
+@[discriminant isize]
+inductive protocol.WorktreeAction where
+| Reuse : protocol.WorktreeAction
+| Hydrate : protocol.WorktreeAction
+| Encrypt : protocol.WorktreeAction
+| Conflict : protocol.WorktreeAction
+
 /-- [mlsgit_tcb::seal::LeafKind]
     Source: 'tcb/src/seal.rs', lines 23:0-26:1
     Visibility: public -/

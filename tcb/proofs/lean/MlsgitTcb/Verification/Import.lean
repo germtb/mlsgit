@@ -155,6 +155,100 @@ private theorem credit_le (parents : ι → List ι) (s : ι → Bool) (nodes : 
   | nil => exact le_rfl
   | cons x xs ih => simp only [credit, Bool.false_eq_true, ↓reduceIte]; split <;> omega
 
+private theorem iteration (contract : Adapter api seen parents permit)
+    (nodes : List ι) (covers : ∀ x, Reach parents tip x → x ∈ nodes)
+    (v : alloc.vec.Vec ι) (st : G) (inv : Inv parents permit old tip (seen st) v.val)
+    (bound : v.val.length + credit parents (seen st) nodes ≤ Std.Usize.max) :
+    protocol.walk_import_loop.body api v st ⦃ r => match r with
+      | .done y => match y.1 with
+        | .Ok _ => Allowed parents permit old tip ∧
+            ∀ x, seen y.2 x = true ↔ old x ∨ Reach parents tip x
+        | .Err _ => ¬Allowed parents permit old tip
+      | .cont (w,h) =>
+        (Inv parents permit old tip (seen h) w.val ∧
+          w.val.length + credit parents (seen h) nodes ≤ Std.Usize.max) ∧
+          w.val.length + credit parents (seen h) nodes < v.val.length + credit parents (seen st) nodes ⦄ := by
+  unfold protocol.walk_import_loop.body
+  apply WP.spec_bind (pop_spec v)
+  intro ⟨o,rest⟩ popped
+  cases o with
+  | none =>
+    change v.val = [] at popped
+    rw [popped] at inv
+    apply (WP.spec_ok _).mpr
+    exact finish inv
+  | some x =>
+    change v.val = rest.val ++ [x] at popped
+    rw [popped] at inv bound
+    simp only [List.length_append, List.length_singleton] at bound
+    have hk : api.known st x ⦃ b => seen st x = b ⦄ := by rw [contract.known, WP.spec_ok]
+    apply WP.spec_bind hk
+    intro b hx
+    cases b with
+    | true =>
+      apply (WP.spec_ok _).mpr
+      exact ⟨⟨skip inv hx, by omega⟩, by simp [popped]⟩
+    | false =>
+      apply WP.spec_bind (contract.verify st x hx)
+      intro r hr
+      cases r with
+      | Err e =>
+        apply (WP.spec_ok _).mpr
+        intro good
+        exact hr (good x (inv.pending x (by simp)) (fun h => by have := inv.keep x h; simp [hx] at this))
+      | Ok ps =>
+        obtain ⟨good, hp⟩ := hr
+        have mem := covers x (inv.pending x (by simp))
+        have room : rest.val.length + ps.val.length ≤ Std.Usize.max := by
+          obtain ⟨t, marks⟩ := WP.spec_exists (contract.mark st x)
+          have := (spend (parents := parents) hx marks nodes).2 mem
+          rw [hp]; omega
+        apply WP.spec_bind (append_spec rest ps room)
+        intro ⟨next,_⟩ hn
+        apply WP.spec_bind (contract.mark st x)
+        intro st' marked
+        apply (WP.spec_ok _).mpr
+        change next.val = rest.val ++ ps.val at hn
+        rw [hp] at hn
+        have cost := (spend (parents := parents) hx marked nodes).2 mem
+        have decrease : next.val.length + credit parents (seen st') nodes <
+            v.val.length + credit parents (seen st) nodes := by
+          simp only [hn, popped, List.length_append, List.length_singleton]; omega
+        refine ⟨⟨?_, Nat.le_of_lt (Nat.lt_of_lt_of_le decrease ?_)⟩, decrease⟩
+        · rw [hn]; exact expand inv good marked
+        · simpa [popped] using bound
+
+-- Count actual continuing iterations (successful pops) before the final empty pop or Err.
+inductive Steps (api : protocol.ImportGraph G ι E) : alloc.vec.Vec ι → G → Nat → Prop where
+  | stop {v g} : Steps api v g 0
+  | more {v g n w h} : protocol.walk_import_loop.body api v g = ok (.cont (w,h)) →
+      Steps api w h n → Steps api v g (n+1)
+
+theorem linear_work (contract : Adapter api seen parents permit)
+    (nodes : List ι) (covers : ∀ x, Reach parents tip x → x ∈ nodes)
+    (cap : 1 + credit parents (fun _ => false) nodes ≤ Std.Usize.max)
+    (v : alloc.vec.Vec ι) (g : G) (n : Nat) (start : v.val = [tip])
+    (closed : ∀ x, seen g x = true → ∀ y ∈ parents x, seen g y = true)
+    (steps : Steps api v g n) : n ≤ 1 + credit parents (seen g) nodes := by
+  have go {s t k} (run : Steps api s t k)
+      (inv : Inv parents permit (fun x => seen g x = true) tip (seen t) s.val)
+      (bound : s.val.length + credit parents (seen t) nodes ≤ Std.Usize.max) :
+      k ≤ s.val.length + credit parents (seen t) nodes := by
+    induction run with
+    | stop => omega
+    | more head tail ih =>
+      have spec := iteration contract nodes covers _ _ inv bound
+      rw [head, WP.spec_ok] at spec
+      obtain ⟨⟨a,b⟩,decr⟩ := spec
+      exact Nat.succ_le_of_lt (Nat.lt_of_le_of_lt (ih a b) decr)
+  have init : Inv parents permit (fun x => seen g x = true) tip (seen g) v.val := by
+    rw [start]
+    refine ⟨fun _ h => h, fun _ h => .inl h, by simp [Reach.root], .inr (by simp), ?_⟩
+    exact fun x hx y hy => .inl (closed x hx y hy)
+  have size : v.val.length = 1 := by simp [start]
+  rw [← size]
+  exact go steps init (by have := credit_le parents (seen g) nodes; omega)
+
 -- Total correctness of the extracted Vec::pop / Vec::append Rust loop.
 theorem walk_spec (contract : Adapter api seen parents permit) (fits : Fits parents tip)
     (g : G) (prior : ∀ x, seen g x = true ↔ old x)
@@ -182,56 +276,8 @@ theorem walk_spec (contract : Adapter api seen parents permit) (fits : Fits pare
     (inv := fun (v, st) => Inv parents permit old tip (seen st) v.val ∧
       v.val.length + credit parents (seen st) nodes ≤ Std.Usize.max)
   · intro ⟨v,st⟩ ⟨inv, bound⟩
-    dsimp only at inv bound ⊢
-    unfold protocol.walk_import_loop.body
-    apply WP.spec_bind (pop_spec v)
-    intro ⟨o,rest⟩ popped
-    cases o with
-    | none =>
-      change v.val = [] at popped
-      rw [popped] at inv
-      apply (WP.spec_ok _).mpr
-      exact finish inv
-    | some x =>
-      change v.val = rest.val ++ [x] at popped
-      rw [popped] at inv bound
-      simp only [List.length_append, List.length_singleton] at bound
-      have hk : api.known st x ⦃ b => seen st x = b ⦄ := by rw [contract.known, WP.spec_ok]
-      apply WP.spec_bind hk
-      intro b hx
-      cases b with
-      | true =>
-        apply (WP.spec_ok _).mpr
-        exact ⟨⟨skip inv hx, by dsimp only; omega⟩, by simp [popped]⟩
-      | false =>
-        apply WP.spec_bind (contract.verify st x hx)
-        intro r hr
-        cases r with
-        | Err e =>
-          apply (WP.spec_ok _).mpr
-          intro good
-          exact hr (good x (inv.pending x (by simp)) (fun h => by have := inv.keep x h; simp [hx] at this))
-        | Ok ps =>
-          obtain ⟨good, hp⟩ := hr
-          have mem := covers x (inv.pending x (by simp))
-          have room : rest.val.length + ps.val.length ≤ Std.Usize.max := by
-            obtain ⟨t, marks⟩ := WP.spec_exists (contract.mark st x)
-            have := (spend (parents := parents) hx marks nodes).2 mem
-            rw [hp]; omega
-          apply WP.spec_bind (append_spec rest ps room)
-          intro ⟨next,_⟩ hn
-          apply WP.spec_bind (contract.mark st x)
-          intro st' marked
-          apply (WP.spec_ok _).mpr
-          change next.val = rest.val ++ ps.val at hn
-          rw [hp] at hn
-          have cost := (spend (parents := parents) hx marked nodes).2 mem
-          have decrease : next.val.length + credit parents (seen st') nodes <
-              v.val.length + credit parents (seen st) nodes := by
-            simp only [hn, popped, List.length_append, List.length_singleton]; omega
-          refine ⟨⟨?_, Nat.le_of_lt (Nat.lt_of_lt_of_le decrease ?_)⟩, decrease⟩
-          · rw [hn]; exact expand inv good marked
-          · simpa [popped] using bound
+    apply WP.spec_mono (iteration contract nodes covers v st inv bound)
+    rintro (out | ⟨w,h⟩) hs <;> exact hs
   · dsimp only
     rw [he]
     refine ⟨⟨fun x => (prior x).mpr, fun x h => .inl ((prior x).mp h), ?_,
@@ -256,7 +302,7 @@ def Full (p xs : List Entry) : Prop :=
   ∀ a e b, xs = a ++ e :: b → ∀ x, Covered parents (p ++ a ++ [e]) x →
     ¬Covered parents (p ++ a) x → permit (p ++ a) e x
 
-private theorem full_cons (p : List Entry) (e : Entry) (xs : List Entry) :
+theorem full_cons (p : List Entry) (e : Entry) (xs : List Entry) :
     Full parents permit p (e :: xs) ↔
     (∀ x, Covered parents (p ++ [e]) x → ¬Covered parents p x → permit p e x) ∧
     Full parents permit (p ++ [e]) xs := by

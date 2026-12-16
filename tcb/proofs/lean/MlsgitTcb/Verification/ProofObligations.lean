@@ -637,7 +637,7 @@ private theorem u8_eq_of_val_eq {x y : Std.U8} (h : x.val = y.val) : x = y := by
 
 private theorem u32_max_val : core.num.U32.MAX.val = 2 ^ 32 - 1 := by
   unfold core.num.U32.MAX
-  native_decide
+  decide +kernel
 
 @[step]
 theorem write_len_prefixed_loop_spec

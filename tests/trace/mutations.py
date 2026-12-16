@@ -10,6 +10,12 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 MUTANTS = [
+    (
+        "tcb/src/delta.rs",
+        "compute_ops(old_text, new_text)",
+        "compute_ops(old_text, old_text)",
+        "delta does not reconstruct intended content",
+    ),
     ("core/src/filter.rs", "                new_text,", "                old_text,", "live plaintext"),
     ("recovery/src/main.rs", "write_all(&plain)?", "write_all(&plain[1..])?", "offline plaintext"),
     (
@@ -48,7 +54,9 @@ def main():
             if reason == "live plaintext":
                 args.append("--minimize")
             result = subprocess.run(args, cwd=tree, env=env, capture_output=True, text=True)
-            if result.returncode != 1 or "Violation: " + reason + "\n" not in result.stderr:
+            # Bad diff output must fail during staging, before the independent readback oracle.
+            expected = "Error: " + reason if path == "tcb/src/delta.rs" else "Violation: " + reason
+            if result.returncode != 1 or expected + "\n" not in result.stderr:
                 raise RuntimeError(f"{path} survived or failed for wrong reason: {result.stderr[-900:]}")
             print("caught:", reason, flush=True)
             if "--minimize" in args:

@@ -533,6 +533,11 @@ pub fn encrypt_delta(
     if delta_bytes.len() > new_text.len() && new_text.len() > MAX_CHAR_DELTA_BYTES {
         return encrypt_full(new_text.as_bytes(), epoch_secret, group_id, file_path, epoch);
     }
+    let decoded: Vec<EditOp> = serde_json::from_slice(&delta_bytes)?;
+    anyhow::ensure!(
+        crate::protocol::valid_translation(old_text.as_bytes(), &decoded, new_text.as_bytes()),
+        "delta does not reconstruct intended content"
+    );
     let prev_last = prev_ciphertext
         .rsplit(DELTA_SEPARATOR)
         .next()

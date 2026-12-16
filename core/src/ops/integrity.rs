@@ -798,11 +798,7 @@ impl crate::protocol::ImportGraph<String, anyhow::Error> for CodeImport<'_> {
             let blob = git::show_rev_blob(root, sha, fpath)?;
             let blob_str = std::str::from_utf8(&blob)
                 .map_err(|_| anyhow::anyhow!("{} blocked commit {}: non-UTF8 ciphertext in '{}'", label, short, fpath))?;
-            let cur_raw: Vec<&str> = blob_str
-                .split(mlsgit_tcb::DELTA_SEPARATOR)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect();
+            let cur_raw: Vec<&str> = blob_str.split(mlsgit_tcb::DELTA_SEPARATOR).collect();
             let all_epochs = delta::block_epochs(&blob)?;
             let parent_blobs: Vec<String> = parsed
                 .parents
@@ -812,12 +808,7 @@ impl crate::protocol::ImportGraph<String, anyhow::Error> for CodeImport<'_> {
                 .collect();
             let parent_raw: Vec<Vec<&str>> = parent_blobs
                 .iter()
-                .map(|s| {
-                    s.split(mlsgit_tcb::DELTA_SEPARATOR)
-                        .map(str::trim)
-                        .filter(|part| !part.is_empty())
-                        .collect()
-                })
+                .map(|s| s.split(mlsgit_tcb::DELTA_SEPARATOR).collect())
                 .collect();
             let new_epochs =
                 crate::policy::uninherited_block_epochs(&cur_raw, &all_epochs, &parent_raw);
