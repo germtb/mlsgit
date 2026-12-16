@@ -9,7 +9,7 @@ jobs:
   rust-tests:
     name: Rust Unit, Proptest, Stateright, E2E & Adversarial (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 75 || 30 }}
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
