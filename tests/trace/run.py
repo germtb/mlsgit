@@ -82,6 +82,33 @@ def setup(root, compact):
     return origin, plain, a, b, History(root, cfg["genesis_oid"], cfg["group_id"])
 
 
+def enroll(origin, repo, sponsor, publish):
+    git(repo.parent, "clone", str(origin), repo.name)
+    command(repo, "mlsgit", "join", "--name", repo.name)
+    member = identity(repo)
+    git(repo, "push", "-u", "origin", f"welcome/{member}")
+    publish((sponsor, ["welcome", member], ["mlsgit", "welcome", member]))
+    command(repo, "mlsgit", "join")
+
+
+def invoke(op, barrier=None):
+    repo, action, args = op
+    actor = identity(repo)
+    if barrier:
+        barrier.wait(timeout=30)
+    start = time.monotonic_ns()
+    result = command(repo, *args, check=False)
+    end = time.monotonic_ns()
+    if result.returncode and barrier is not None and barrier.parties == 1:
+        print(f"{repo.name} {action}: {result.stderr.decode(errors='replace')[-900:]}", flush=True)
+    return dict(
+        operation=[actor, *action],
+        start=start,
+        end=end,
+        result="ok" if not result.returncode else "rejected",
+    )
+
+
 def audit_cost(repo):
     with tempfile.TemporaryDirectory() as tmp:
         trace = Path(tmp) / "git.json"
@@ -91,7 +118,7 @@ def audit_cost(repo):
         return starts
 
 
-def execute(plan, root, compact, record):
+def execute(plan, root, compact, record, writers):
     origin, plain, a, b, history = setup(root, compact)
     record("anchor", dict(genesis=history.tip, group=history.group))
     ledger = []
@@ -100,21 +127,8 @@ def execute(plan, root, compact, record):
     def publish(*ops):
         barrier = threading.Barrier(len(ops))
 
-        def invoke(op):
-            repo, action, args = op
-            actor = identity(repo)
-            barrier.wait(timeout=30)
-            start = time.monotonic_ns()
-            result = command(repo, *args, check=False)
-            return dict(
-                operation=[actor, *action],
-                start=start,
-                end=time.monotonic_ns(),
-                result="ok" if not result.returncode else "rejected",
-            )
-
         with concurrent.futures.ThreadPoolExecutor(len(ops)) as pool:
-            calls = list(pool.map(invoke, ops))
+            calls = list(pool.map(lambda op: invoke(op, barrier), ops))
         record("calls", calls)
         if len(calls) > 1:
             require(
@@ -124,73 +138,110 @@ def execute(plan, root, compact, record):
         record("accepted", dict(tip=history.tip, order=accepted))
         require(any(c["result"] == "ok" for c in calls), "no successful writer")
 
-    def commit(value, branch=MAIN):
+    def prepare(writer, branch=MAIN):
+        value = len(ledger)
         files = {
             "text": ("α\n" * 128 + str(value) + "\n").encode(),
             "data.bin": bytes([0, 255]) + value.to_bytes(4, "big"),
         }
         expected = {p: hashlib.sha256(v).hexdigest() for p, v in files.items()}
         record("intent", expected)
-        for repo in (plain, a):
+        for repo in (plain, writer):
+            if branch != MAIN:
+                git(repo, "checkout", "-b", branch.removeprefix("refs/heads/"))
             for path, data in files.items():
                 (repo / path).write_bytes(data)
             git(repo, "add", ".")
             git(repo, "commit", "-m", f"revision {len(ledger)}")
-        oid = rev(a, "HEAD")
+        oid = rev(writer, "HEAD")
         for path, data in files.items():
-            require(git(a, "cat-file", "--filters", oid + ":" + path) == data, "live plaintext")
-        depth = git(a, "cat-file", "blob", oid + ":text").count(b"\n---MLSGIT-DELTA---\n")
+            require(git(writer, "cat-file", "--filters", oid + ":" + path) == data, "live plaintext")
+        blocks = git(writer, "cat-file", "blob", oid + ":text").split(b"\n---MLSGIT-DELTA---\n")
+        epoch = json.loads(blocks[-1])["epoch"]
+        require(epoch == max(0, history.number), "writer used stale epoch")
+        depth = len(blocks) - 1
         depths.append(depth)
-        publish((a, [branch, oid], ["git", "push", "origin", f"HEAD:{branch}"]))
         ledger.append((rev(plain, "HEAD"), oid, expected))
-        record("revision", dict(oid=oid, epoch=history.number, depth=depth))
+        record("revision", dict(oid=oid, epoch=epoch, depth=depth))
 
-    commit(0)
-    git(root, "clone", str(origin), "bob")
-    command(b, "mlsgit", "join", "--name", "bob")
-    bob = identity(b)
-    git(b, "push", "-u", "origin", f"welcome/{bob}")
-    publish((a, ["welcome", bob], ["mlsgit", "welcome", bob]))
-    command(b, "mlsgit", "join")
+        if branch != MAIN:
+            for repo in (plain, writer):
+                git(repo, "checkout", "main")
+        return writer, [branch, oid], ["git", "push", "origin", f"{oid}:{branch}"]
+
+    active = [a, b] + [root / f"writer-{n}" for n in range(2, writers)]
+    retired = {}
+
+    def retire(peer):
+        member = identity(peer)
+        command(peer, "mlsgit", "sync")
+        name = f"refs/heads/frozen-{peer.name}"
+        removal = (a, ["remove", member], ["mlsgit", "remove", member])
+        publish((peer, [name, rev(peer, "HEAD")], ["git", "push", "origin", f"HEAD:{name}"]), removal)
+        if member in history.keys:
+            command(a, "mlsgit", "sync")
+            publish(removal)
+        require(member not in history.keys, "removal not applied")
+        denied = command(peer, "git", "push", "origin", "HEAD:refs/heads/after-removal", check=False)
+        history.observe(lambda *args: git(origin, *args), [])
+        require(denied.returncode != 0, "removed writer not refused")
+        require(b"removed from this mlsgit group" in denied.stderr, "misleading removal error")
+        retired[peer] = len(ledger)
+
+    publish(prepare(a))
+    for peer in active[1:]:
+        enroll(origin, peer, a, publish)
     for i, action in enumerate(plan, 1):
         record("action", action)
         if action == "edit":
-            commit(i)
-        elif action == "branch":
-            name = f"refs/heads/draft-{i}"
-            for repo in (plain, a):
-                git(repo, "checkout", "-b", f"draft-{i}")
-            commit(i, name)
-            for repo in (plain, a):
-                git(repo, "checkout", "main")
-            publish((a, [name, None], ["git", "push", "origin", "--delete", f"draft-{i}"]))
-        elif action in ("rotate", "race"):
-            writers = (a, b) if action == "race" else (a,)
-            publish(*[(repo, ["rotate"], ["mlsgit", "update"]) for repo in writers])
-            for repo in writers:
-                command(repo, "mlsgit", "sync")
+            publish(prepare(a))
+        elif action == "peer":
+            writer = active[1 + (i - 1) % (writers - 1)]
+            command(writer, "mlsgit", "sync")
+            publish(prepare(writer))
+            command(a, "mlsgit", "sync")
+        elif action in ("branch", "fanout"):
+            # Race genuinely different code on distinct refs. Retry each loser with its exact OID.
+            batch = []
+            for writer in active if action == "fanout" else [a]:
+                if writer != a:
+                    command(writer, "mlsgit", "sync")
+                batch.append(prepare(writer, f"refs/heads/draft-{i}-{writer.name}"))
+            publish(*batch)
+            for op in batch:
+                _, (name, oid), _ = op
+                if name not in history.refs:
+                    publish(op)
+                require(history.refs.get(name) == oid, "missing raced code")
+            for _, (name, _), _ in batch:
+                publish((a, [name, None], ["git", "push", "origin", f":{name}"]))
+        elif action in ("rotate", "race", "mixed"):
+            batch = []
+            for n, writer in enumerate(active if action != "rotate" else [a]):
+                if action == "mixed" and n % 2:
+                    name = f"refs/heads/mixed-{i}-{n}"
+                    batch.append(
+                        (writer, [name, rev(writer, "HEAD")], ["git", "push", "origin", f"HEAD:{name}"])
+                    )
+                else:
+                    batch.append((writer, ["rotate"], ["mlsgit", "update"]))
+            publish(*batch)
+            for writer, _, _ in batch:
+                command(writer, "mlsgit", "sync")
+        elif action == "churn":
+            peer = active.pop(1)
+            retire(peer)
+            replacement = root / f"replacement-{i}"
+            enroll(origin, replacement, a, publish)
+            active.append(replacement)
         elif action == "gc":
             git(origin, "gc", "--prune=now")
         else:
             raise ValueError("unknown test action")
-    command(b, "mlsgit", "sync")
-    # A code publication by an outgoing member must either precede removal or fail.
-    name = "refs/heads/frozen"
-    head = rev(b, "HEAD")
-    publish(
-        (b, [name, head], ["git", "push", "origin", f"HEAD:{name}"]),
-        (a, ["remove", bob], ["mlsgit", "remove", bob]),
-    )
-    if bob in history.keys:
-        command(a, "mlsgit", "sync")
-        publish((a, ["remove", bob], ["mlsgit", "remove", bob]))
-    require(bob not in history.keys, "removal not applied")
-    # Bob has now lost write access, but his already published history remains readable.
-    denied = command(b, "git", "push", "origin", "HEAD:refs/heads/after-removal", check=False)
-    history.observe(lambda *args: git(origin, *args), [])
-    require(denied.returncode != 0, "removed writer not refused")
-    require(b"removed from this mlsgit group" in denied.stderr, "misleading removal error")
-    # Read each original revision through both members before discarding all private state.
+    retire(active.pop(1))
+    for writer in active:
+        command(writer, "mlsgit", "sync")
+    # Check every revision available to each device, including before it joined.
     key = secrets.token_hex(32).encode()
     archive = root / "archive"
     coverage = command(a, "mlsgit-backup", archive, data=key).stdout.decode().split()
@@ -202,18 +253,44 @@ def execute(plan, root, compact, record):
     processes = audit_cost(mirror)
     record("cost", {"git_processes": processes, "epochs": history.number + 1, "revisions": len(ledger)})
     require(processes <= 40 + 35 * len(ledger) + 8 * history.number, "audit process budget")
-    recovered = []
+    # Git reports ciphertext sizes even with --filters. Compare complete framed output
+    # against the independent plaintext oracle, not a parser using those sizes.
+    inputs, outputs = [], []
     for original, oid, expected in ledger:
+        request, response = bytearray(), bytearray()
         for path, sha in expected.items():
-            require(
-                hashlib.sha256(git(plain, "cat-file", "blob", original + ":" + path)).hexdigest() == sha,
-                "git plaintext",
-            )
-            for repo in (a, b):
-                observed = git(repo, "cat-file", "--filters", oid + ":" + path)
-                require(hashlib.sha256(observed).hexdigest() == sha, "live plaintext")
-    for path in (a, b, origin, root / "alice-state", root / "bob-state", root / "kc"):
+            data = git(plain, "cat-file", "blob", original + ":" + path)
+            require(hashlib.sha256(data).hexdigest() == sha, "git plaintext")
+            request.extend(f"{oid}:{path} {path}\n".encode())
+            response.extend(rev(mirror, oid + ":" + path).encode() + b"\n" + data + b"\n")
+        inputs.append(request)
+        outputs.append(response)
+    readers = {repo: len(ledger) for repo in active} | retired
+    for repo, limit in readers.items():
+        live = command(
+            repo, "git", "cat-file", "--filters", "--batch=%(objectname)", data=b"".join(inputs[:limit])
+        )
+        require(live.stdout == b"".join(outputs[:limit]), "live plaintext")
+        for _, oid, expected in ledger[limit:]:
+            for path in expected:
+                # Supply the actual object; absence from the clone would be a false positive.
+                raw = git(mirror, "cat-file", "blob", oid + ":" + path)
+                obj = command(repo, "git", "hash-object", "-w", "--stdin", data=raw).stdout.decode().strip()
+                result = command(repo, "git", "cat-file", "--filters", f"--path={path}", obj, check=False)
+                require(
+                    result.returncode != 0 and not result.stdout and b"removed" in result.stderr,
+                    "post-removal read",
+                )
+    record(
+        "coverage",
+        {repo.name: dict(readable=limit, denied=len(ledger) - limit) for repo, limit in readers.items()},
+    )
+    for repo in readers:
+        shutil.rmtree(repo)
+        shutil.rmtree(root / (repo.name + "-state"))
+    for path in (origin, root / "kc"):
         shutil.rmtree(path)
+    recovered = []
     for _, oid, expected in ledger:
         for path, sha in expected.items():
             blob = rev(mirror, oid + ":" + path)
@@ -224,19 +301,20 @@ def execute(plan, root, compact, record):
     return recovered, depths
 
 
-def run(plan, output, compare):
+def run(plan, output, compare, writers):
     def record(event, value):
         if output:
             print(json.dumps({event: value}), file=output, flush=True)
 
     record("plan", plan)
     record("compare", compare)
+    record("writers", writers)
     with tempfile.TemporaryDirectory() as tmp:
-        expected, depths = execute(plan, Path(tmp), False, record)
+        expected, depths = execute(plan, Path(tmp), False, record, writers)
     if compare:
         record("variant", "compact")
         with tempfile.TemporaryDirectory() as tmp:
-            actual, flat = execute(plan, Path(tmp), True, record)
+            actual, flat = execute(plan, Path(tmp), True, record, writers)
             require(actual == expected, "representation mismatch")
             require(not any(flat) and (len(depths) == 1 or any(depths)), "compaction not exercised")
     record("passed", True)
@@ -257,12 +335,13 @@ def shrink(plan, reproduces):
 
 
 def main():
-    actions = ["edit", "branch", "rotate", "race", "gc"]
+    actions = ["edit", "branch", "rotate", "race", "gc", "fanout", "peer", "churn", "mixed"]
     parser = argparse.ArgumentParser()
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--plan", nargs="*", choices=actions)
     inputs.add_argument("--seed", type=int)
     inputs.add_argument("--replay", type=Path)
+    parser.add_argument("--writers", type=int, default=2)
     parser.add_argument("--steps", type=int, default=6)
     parser.add_argument("--trace", type=Path, default=Path("target/history.jsonl"))
     parser.add_argument("--compare", action="store_true")
@@ -275,16 +354,19 @@ def main():
         with args.replay.open() as stream:
             plan = json.loads(next(stream))["plan"]
             args.compare |= json.loads(next(stream))["compare"]
+            args.writers = json.loads(next(stream, "{}")).get("writers", 2)
         if args.replay.resolve() == args.trace.resolve():
             parser.error("choose a different --trace for replay")
     elif plan is None:
         plan = ["edit", "race", "branch", "rotate", "edit", "gc"]
+    if type(args.writers) is not int or not 2 <= args.writers <= 16:
+        parser.error("expected 2 to 16 writers")
     if not isinstance(plan, list) or not all(x in actions for x in plan):
         parser.error("unknown action")
-    print("plan:", plan, "trace:", args.trace, flush=True)
+    print("writers:", args.writers, "plan:", plan, "trace:", args.trace, flush=True)
     try:
         with args.trace.open("w") as out:
-            run(plan, out, args.compare)
+            run(plan, out, args.compare, args.writers)
     except Violation as failure:
         with args.trace.open("a") as out:
             print(json.dumps({"failure": str(failure)}), file=out)
@@ -293,7 +375,7 @@ def main():
 
             def reproduces(trial):
                 try:
-                    run(trial, None, args.compare)
+                    run(trial, None, args.compare, args.writers)
                 except Violation as observed:
                     return observed.args == signature
                 return False
@@ -302,7 +384,7 @@ def main():
             path = args.trace.with_suffix(".min.jsonl")
             try:
                 with path.open("w") as out:
-                    run(minimal, out, args.compare)
+                    run(minimal, out, args.compare, args.writers)
             except Violation as observed:
                 if observed.args == signature:
                     print("minimized:", path, minimal)

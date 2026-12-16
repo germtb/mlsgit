@@ -1,4 +1,4 @@
-.PHONY: trace trace-disk trace-mutations recovery-test faults faults-full publication-proof mls-proof build install test clean tamarin lean verify-all
+.PHONY: trace trace-stress trace-disk trace-mutations recovery-test faults faults-full publication-proof mls-proof build install test clean tamarin lean verify-all
 
 APPLE_TEAM_ID ?= 95A98B2E76
 SIGN_CERT ?= mlsgit-dev
@@ -28,7 +28,13 @@ trace:
 	cargo build --locked --bins
 	python3 -B -m unittest discover -s tests/trace
 	python3 -B tests/trace/run.py --compare
+	python3 -B tests/trace/run.py --writers 3 --trace target/churn.jsonl --plan churn mixed rotate peer
 	python3 -B tests/trace/scale.py
+
+trace-stress:
+	cargo build --locked --bins
+	python3 -B tests/trace/run.py --writers 4 --trace target/writers.jsonl --plan race fanout mixed churn peer gc
+	python3 -B tests/trace/run.py --trace target/membership.jsonl --plan edit rotate rotate rotate rotate churn edit rotate rotate rotate rotate churn peer rotate rotate rotate rotate edit gc
 
 trace-disk:
 	cargo build --locked --bins
