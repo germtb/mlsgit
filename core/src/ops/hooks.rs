@@ -35,6 +35,9 @@ pub fn post_checkout(root: &Path, args: &[String]) -> anyhow::Result<()> {
                 .or_else(|_| verify_welcome_commit(root, "HEAD"));
         }
     }
+    if args.get(2).is_some_and(|flag| flag == "1") {
+        return super::integrity::verify_checkout(root);
+    }
     super::integrity::verify_revision(root, "HEAD", false, false)
 }
 
@@ -115,6 +118,7 @@ pub fn verify_welcome_commit(root: &Path, rev: &str) -> anyhow::Result<()> {
 /// Pre-commit hook: transparently re-encrypts staged `git mv` renamed content files under their new path.
 pub fn pre_commit(root: &Path) -> anyhow::Result<()> {
     let paths = MlsGitPaths::new(root);
+    paths.require_attached()?;
     if !paths.identity_toml().exists() {
         return Ok(());
     }

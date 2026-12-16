@@ -941,3 +941,51 @@ fn publication_rejects_batches_and_unsigned_destination_changes() {
     assert!(git_try(&alice, &["fetch", "origin"]).is_err());
     assert_eq!(git(&alice, &["rev-parse", log]), pinned);
 }
+
+#[test]
+fn interrupted_attachment_never_publishes_nested_ciphertext() {
+    let tmp = TempDir::new().unwrap();
+    let (bare, alice) = setup_bare_and_alice(tmp.path());
+    let text = b"original text\n";
+    let binary = b"\0\xff\x81\x03";
+    std::fs::write(alice.join("a.txt"), text).unwrap();
+    std::fs::write(alice.join("b.bin"), binary).unwrap();
+    git(&alice, &["add", "a.txt", "b.bin"]);
+    git(&alice, &["commit", "-m", "original"]);
+    git(&alice, &["push", "origin", "main"]);
+    let (bob, _) = onboard_member(&bare, tmp.path(), &alice, "bob", "Bob");
+    std::fs::rename(&alice, tmp.path().join("first")).unwrap();
+    let alice = clone_user(&bare, tmp.path(), "alice");
+    let originals = git(&alice, &["ls-tree", "HEAD", "a.txt", "b.bin"]);
+    // Force an I/O failure after installing the filter and signing wrapper.
+    let hooks = alice.join(".git/hooks");
+    std::fs::rename(&hooks, alice.join(".git/saved-hooks")).unwrap();
+    std::fs::write(&hooks, b"not a directory").unwrap();
+    assert!(mlsgit_try(&alice, &["join"]).is_err());
+    std::fs::remove_file(hooks).unwrap();
+    assert!(mlsgit_try(&alice, &["verify"])
+        .unwrap_err()
+        .contains("attachment incomplete"));
+    assert!(git_try(&alice, &["add", "--renormalize", "."]).is_err());
+    let raw = std::fs::read(alice.join("b.bin")).unwrap();
+    std::fs::write(alice.join("b.bin"), b"unsaved edit").unwrap();
+    assert!(mlsgit_try(&alice, &["sync"])
+        .unwrap_err()
+        .contains("changed during attachment"));
+    assert_eq!(std::fs::read(alice.join("a.txt")).unwrap(), text);
+    assert_eq!(std::fs::read(alice.join("b.bin")).unwrap(), b"unsaved edit");
+    std::fs::write(alice.join("b.bin"), raw).unwrap();
+    mlsgit(&alice, &["sync"]);
+    assert_eq!(std::fs::read(alice.join("b.bin")).unwrap(), binary);
+    std::fs::write(alice.join("unrelated"), b"other").unwrap();
+    git(&alice, &["add", "-A"]);
+    git(&alice, &["commit", "-m", "unrelated"]);
+    assert_eq!(
+        git(&alice, &["ls-tree", "HEAD", "a.txt", "b.bin"]),
+        originals
+    );
+    git(&alice, &["push", "origin", "main"]);
+    git(&bob, &["pull", "--ff-only"]);
+    assert_eq!(std::fs::read(bob.join("a.txt")).unwrap(), text);
+    assert_eq!(std::fs::read(bob.join("b.bin")).unwrap(), binary);
+}

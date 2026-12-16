@@ -53,6 +53,18 @@ impl MlsGitPaths {
         write_file_0600(&self.local_group_id_pin(), group_id_b64.as_bytes())
     }
 
+    pub fn attaching(&self) -> PathBuf {
+        self.local_dir().join("attaching")
+    }
+
+    pub fn require_attached(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.attaching().try_exists()?,
+            "checkout attachment incomplete; run `mlsgit sync` or `mlsgit join` to resume"
+        );
+        Ok(())
+    }
+
     pub fn gpg_wrapper(&self) -> PathBuf {
         #[cfg(windows)]
         { self.local_dir().join("gpg-sign.cmd") }
@@ -65,7 +77,8 @@ impl MlsGitPaths {
 
     pub fn ensure_dirs(&self) -> anyhow::Result<()> {
         for dir in [self.mlsgit_dir(), self.state_dir(), self.local_dir()] {
-            std::fs::create_dir_all(dir)?;
+            std::fs::create_dir_all(&dir)?;
+            sync_parent(&dir)?;
         }
         Ok(())
     }
@@ -91,29 +104,37 @@ pub fn mlsgit_home_dir() -> PathBuf {
 /// writes to a unique sibling temp file (`mode(0o600)`), calls `sync_all()`, then atomically
 /// `rename()`s into place so a mid-write crash or `SIGKILL` can NEVER truncate or delete `path`!
 pub fn write_file_0600(path: &Path, data: &[u8]) -> anyhow::Result<()> {
+    write_atomic(path, data, false, path.parent().unwrap_or(Path::new(".")))
+}
+
+pub(crate) fn write_atomic(
+    path: &Path,
+    data: &[u8],
+    executable: bool,
+    staging: &Path,
+) -> anyhow::Result<()> {
     use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let fname = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("mlsgit");
-    let tmp_path = path.with_file_name(format!(".{}.tmp.{}.{}", fname, std::process::id(), seq));
-
-    let write_res = (|| -> anyhow::Result<()> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+        if !parent.try_exists()? {
+            std::fs::create_dir_all(parent)?;
+            sync_parent(parent)?;
         }
-        let mut f = opts.open(&tmp_path)?;
+    }
+    let tmp_path = staging.join(format!(
+        ".mlsgit-{}.tmp",
+        hex_encode(&crate::crypto::random_bytes::<16>())
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(if executable { 0o700 } else { 0o600 });
+    }
+    #[cfg(not(unix))]
+    let _ = executable;
+    let mut f = opts.open(&tmp_path)?;
+    let write_res = (move || -> anyhow::Result<()> {
         f.write_all(data)?;
         f.sync_all()?;
         Ok(())
@@ -122,23 +143,33 @@ pub fn write_file_0600(path: &Path, data: &[u8]) -> anyhow::Result<()> {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e);
     }
-    set_mode_0600(&tmp_path);
     if let Err(e) = std::fs::rename(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e.into());
     }
-    Ok(())
+    if Some(staging) != path.parent() {
+        sync_parent(&tmp_path)?;
+    }
+    sync_parent(path)
 }
 
-/// Enforce `0600` owner-only permissions on sensitive local files (Unix).
-pub fn set_mode_0600(path: &Path) {
+fn sync_parent(path: &Path) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        std::fs::File::open(parent)?.sync_all()?;
     }
     #[cfg(not(unix))]
     let _ = path;
+    Ok(())
+}
+
+pub(crate) fn remove_durable(path: &Path) -> anyhow::Result<()> {
+    std::fs::remove_file(path)?;
+    sync_parent(path)
 }
 
 fn resolve_state_dir(root: &Path, git_dir: &Path, explicit_gid: Option<&[u8]>) -> PathBuf {

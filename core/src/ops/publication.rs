@@ -16,6 +16,7 @@ pub struct History {
     pub spine: Vec<String>,
     pub view: View,
     pub published: HashSet<String>,
+    pub(super) destinations: HashSet<(String, String)>,
 }
 
 fn empty_tree(root: &Path) -> Result<String> {
@@ -44,10 +45,14 @@ fn replay(root: &Path, chain: &Chain, head: &str, pin: Option<&str>) -> Result<H
     let tree = empty_tree(root)?;
     let mut view = View::genesis(genesis);
     let mut published = HashSet::new();
+    let mut destinations = HashSet::new();
     for oid in ids {
         let entry = Signed::parse(&git::cat_file_commit(root, oid)?, &tree)?;
         if entry.transition.destination != EPOCH_REF {
             git_run(root, &["check-ref-format", &entry.transition.destination])?;
+            if let Some(id) = &entry.transition.new {
+                destinations.insert((entry.transition.destination.clone(), id.clone()));
+            }
         }
         view.apply(chain, oid, entry, |parent, new, epoch| {
             super::integrity::verify_import(root, parent, new, chain, epoch, &mut published)
@@ -60,6 +65,7 @@ fn replay(root: &Path, chain: &Chain, head: &str, pin: Option<&str>) -> Result<H
     Ok(History {
         view,
         published,
+        destinations,
         spine: spine.lines().map(str::to_owned).collect(),
     })
 }
@@ -229,6 +235,7 @@ pub fn push_code(
     ensure!(is_code_ref(name), "unsupported publication destination");
     git_run(root, &["check-ref-format", name])?;
     let sess = super::RepoSession::open(root)?;
+    sess.paths.require_attached()?;
     let bootstrap = !advertised.contains_key(LOG)
         && !advertised.contains_key(EPOCH_REF)
         && resolve_ref(root, REMOTE_EPOCH_REF).is_none();

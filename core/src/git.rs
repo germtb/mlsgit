@@ -102,14 +102,6 @@ pub fn ls_tree_all(root: &Path, rev: &str) -> anyhow::Result<Vec<String>> {
         .collect())
 }
 
-/// List tracked content files in the index (excluding .mlsgit/, .gitattributes, .gitignore).
-pub fn ls_content_files(root: &Path) -> anyhow::Result<Vec<String>> {
-    Ok(ls_index_all(root)?
-        .into_iter()
-        .filter(|p| is_content_file(p))
-        .collect())
-}
-
 pub fn is_content_file(path: &str) -> bool {
     let file_name = path.rsplit('/').next().unwrap_or(path);
     !path.starts_with(".mlsgit/") && file_name != ".gitattributes" && file_name != ".gitignore"
@@ -377,25 +369,6 @@ pub fn resolve_binary() -> anyhow::Result<String> {
         }
     }
     Ok(std::env::current_exe()?.to_string_lossy().to_string())
-}
-
-/// Force git to re-checkout tracked content files through the smudge filter.
-pub fn recheckout_content_files(root: &Path) -> anyhow::Result<()> {
-    let files = ls_content_files(root)?;
-    for f in &files {
-        let p = root.join(f);
-        if p.exists() {
-            let _ = std::fs::remove_file(&p);
-        }
-    }
-    for chunk in files.chunks(200) {
-        let mut args = vec!["checkout", "--"];
-        for f in chunk {
-            args.push(f.as_str());
-        }
-        git_run(root, &args)?;
-    }
-    Ok(())
 }
 
 /// Delete a remote branch (best-effort).

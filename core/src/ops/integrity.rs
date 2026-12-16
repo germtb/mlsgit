@@ -430,6 +430,7 @@ fn verify_commit_seal_tree_and_msg(
 pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String> {
     let sess = super::RepoSession::open(root)?;
     let paths = &sess.paths;
+    paths.require_attached()?;
     let config = &sess.config;
     let group_id = &sess.group_id;
     let parsed = parse_git_commit(commit_payload)?;
@@ -578,8 +579,28 @@ fn check_tip(
     anyhow::bail!("publication mismatch or rollback blocked on {name}: {oid}")
 }
 
+/// A local branch switch may visit its own published ancestor without declaring it current.
+pub(super) fn verify_checkout(root: &Path) -> anyhow::Result<()> {
+    let st = LoadedVerifyState::load(root)?;
+    let oid = git::head_commit(root);
+    if let Some(name) = named_tip(root, "HEAD")? {
+        if let Some(tip) = st.history.view.heads.get(&name) {
+            if tip != &oid
+                && st.history.destinations.contains(&(name, oid.clone()))
+                && git::git_run(root, &["merge-base", "--is-ancestor", &oid, tip]).is_ok()
+            {
+                verify_revision_loaded(root, &st, &oid, None, false, false)?;
+                eprintln!("mlsgit: local branch is behind its published tip; run `mlsgit sync`");
+                return Ok(());
+            }
+        }
+    }
+    verify_revision_loaded(root, &st, "HEAD", None, false, false).map(|_| ())
+}
+
 /// Verify a specific commit's `gpgsig` seal, MerkleDAG, ciphertext blobs, parents, rollback, and signer.
 pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> anyhow::Result<()> {
+    crate::paths::MlsGitPaths::new(root).require_attached()?;
     verify_revision_for_ref(root, rev, None, verbose, json)
 }
 

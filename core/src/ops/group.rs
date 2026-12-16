@@ -212,7 +212,7 @@ pub fn join(root: &Path, name: Option<&str>, expect_member_fp: Option<&str>) -> 
             return join_phase1(root, &paths, name);
         }
         if !identity.group_id.is_empty() {
-            if !paths.gpg_wrapper().exists() {
+            if paths.attaching().try_exists()? || !paths.gpg_wrapper().exists() {
                 return super::session::attach(root);
             }
             anyhow::bail!("you are already a member of this group");
@@ -286,7 +286,7 @@ fn join_phase2(
     mut identity: LocalIdentity,
     expect_member_fp: Option<&str>,
 ) -> anyhow::Result<()> {
-    // Guard against silently discarding uncommitted edits during final `recheckout_content_files`.
+    // Guard against silently discarding uncommitted edits during checkout attachment.
     if !git::git_run(root, &["status", "--porcelain", "--untracked-files=no"])?
         .trim()
         .is_empty()
@@ -314,7 +314,12 @@ fn join_phase2(
     let db_bak = paths.state_dir().join("mls.sqlite.join.bak");
     // Preserve an existing `mls.sqlite.join.bak` if a prior `join_phase2` was SIGKILLed after
     // flushing `mls.sqlite` and before writing `identity.toml` (never overwrite with consumed KP DB!).
-    if !db_bak.exists() {
+    if db_bak.try_exists()? {
+        epoch_log::atomic_copy_0600(&db_bak, &paths.mls_sqlite())?;
+        if paths.attaching().try_exists()? {
+            crate::paths::remove_durable(&paths.attaching())?;
+        }
+    } else {
         epoch_log::atomic_copy_0600(&paths.mls_sqlite(), &db_bak)?;
     }
     let restore_join_bak = || {
@@ -480,60 +485,30 @@ fn join_phase2(
     let prev_identity = identity.clone();
     identity.group_id = config.group_id.clone();
     identity.genesis_oid = config.genesis_oid.clone();
-    identity.write(&paths.identity_toml())?;
-    paths.pin_local_group_id(&config.group_id)?;
     provider.flush()?;
     drop(group);
     drop(provider);
-
-    let verify_main_res = (|| -> anyhow::Result<()> {
-        if super::has_origin(root) {
-            let canonical_main = format!("refs/heads/{}", main_branch);
-            // Verify full reachable mlsgit ancestry on `origin/<main>` before checking out (not just tip!).
-            let all_main_shas: Vec<String> =
-                git::git_run(root, &["rev-list", "--reverse", &remote_main])?
-                    .lines()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-                    .collect();
-            super::integrity::verify_commit_range(
-                root,
-                &all_main_shas,
-                &remote_main,
-                &canonical_main,
-            )?;
-        }
-        Ok(())
-    })();
-    if let Err(err) = verify_main_res {
-        if epoch_log::atomic_copy_0600(&db_bak, &paths.mls_sqlite()).is_ok() {
-            let _ = std::fs::remove_file(&db_bak);
-        }
-        let _ = prev_identity.write(&paths.identity_toml());
+    let target = epoch_log::resolve_ref(root, &remote_main)
+        .ok_or_else(|| anyhow::anyhow!("missing published default branch"))?;
+    super::session::record_attachment(paths, &main_branch, &target)?;
+    paths.pin_local_group_id(&config.group_id)?;
+    identity.write(&paths.identity_toml())?;
+    let name = format!("refs/heads/{main_branch}");
+    if let Err(err) = super::session::verify_join_history(root, &target, &name) {
+        prev_identity.write(&paths.identity_toml())?;
+        crate::paths::remove_durable(&paths.attaching())?;
+        restore_join_bak();
         let _ = std::fs::remove_file(paths.local_group_id_pin());
         return Err(err);
     }
-    let _ = std::fs::remove_file(&db_bak);
-
-    let binary = git::resolve_binary()?;
-    git::install_git_config(root, &binary)?;
-    git::install_hooks(root, &binary)?;
-    if git::get_current_branch(root)? != main_branch {
-        git::git_run(root, &["checkout", &main_branch])?;
-    }
-    if super::has_origin(root)
-        && git::git_run(root, &["rev-parse", "--verify", &remote_main]).is_ok()
-    {
-        git::git_run(root, &["merge", "--ff-only", &remote_main])?;
-    }
+    crate::paths::remove_durable(&db_bak)?;
+    super::session::materialize(paths, &main_branch, &target)?;
 
     let _ = git::git_run(root, &["branch", "-D", &welcome_branch]);
     if super::has_origin(root) {
         git::delete_remote_branch(root, &welcome_branch);
     }
 
-    git::recheckout_content_files(root)?;
     super::integrity::verify(root)?;
 
     println!("Successfully joined group!");

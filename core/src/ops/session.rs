@@ -20,6 +20,9 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
     if let Some(ep) = sess.identity.evicted_at_epoch {
         return Err(mls::EvictedError(ep).into());
     }
+    if sess.paths.attaching().try_exists()? || !sess.paths.gpg_wrapper().try_exists()? {
+        attach(root)?;
+    }
     let before_epoch = {
         let p = mls::SqliteProvider::open(&sess.paths.mls_sqlite(), &sess.storage_key)?;
         mls::load_group(&p, &sess.group_id)?.epoch().as_u64()
@@ -128,7 +131,7 @@ pub fn status(root: &Path, json: bool) -> anyhow::Result<()> {
             } else if let Some(ev) = identity.evicted_at_epoch {
                 s.status = "removed";
                 s.epoch = Some(ev);
-            } else if !paths.gpg_wrapper().exists() {
+            } else if paths.attaching().try_exists()? || !paths.gpg_wrapper().exists() {
                 s.status = "detached";
             } else {
                 let sk = keychain::resolve_storage_key(&identity)?;
@@ -202,40 +205,152 @@ pub fn attach(root: &Path) -> anyhow::Result<()> {
         anyhow::bail!("local identity is incomplete (run `mlsgit join` to complete onboarding)");
     }
 
-    // Fail closed if the working tree has ANY uncommitted tracked edits (even on a brand-new
-    // unattached clone!) so `recheckout_content_files` can NEVER silently destroy unstaged work.
+    if paths.attaching().try_exists()? {
+        return resume_attachment(&paths);
+    }
     if !git::git_run(root, &["status", "--porcelain", "--untracked-files=no"])?
         .trim()
         .is_empty()
     {
-        anyhow::bail!(
-            "working tree has uncommitted changes; commit or stash them before running `mlsgit join`"
-        );
+        anyhow::bail!("working tree has uncommitted changes; commit or stash them before running `mlsgit join`");
     }
-    std::fs::create_dir_all(paths.local_dir())?;
     paths.pin_local_group_id(&config.group_id)?;
-    let binary = git::resolve_binary()?;
-    git::install_git_config(root, &binary)?;
-    git::install_hooks(root, &binary)?;
     if super::has_origin(root) {
         super::publication::refresh(root, &super::publication::origin(root)?, false)?;
     }
-
-    let _ctx = crate::filter::load_context(&paths)?;
-    // Bug #5 fix: verify HEAD cryptographically BEFORE smudging plaintext files to disk!
-    if !git::head_commit(root).is_empty() {
-        let branch = git::get_current_branch(root)?;
-        super::integrity::verify_revision_for_ref(
-            root,
-            "HEAD",
-            Some(&format!("refs/heads/{branch}")),
-            false,
-            false,
-        )?;
-    }
-    git::recheckout_content_files(root)?;
-    println!("Attached checkout to existing MLS identity '{}' ({})", identity.name, identity.member_id);
+    let branch = git::get_current_branch(root)?;
+    let head = git::head_commit(root);
+    super::integrity::verify_revision_for_ref(
+        root,
+        &head,
+        Some(&format!("refs/heads/{branch}")),
+        false,
+        false,
+    )?;
+    record_attachment(&paths, &branch, &head)?;
+    materialize(&paths, &branch, &head)?;
+    println!(
+        "Attached checkout to existing MLS identity '{}' ({})",
+        identity.name, identity.member_id
+    );
     Ok(())
+}
+
+/// Record the verified destination before enabling filters or changing any worktree bytes.
+pub(super) fn record_attachment(
+    paths: &MlsGitPaths,
+    branch: &str,
+    oid: &str,
+) -> anyhow::Result<()> {
+    paths.require_attached()?;
+    crate::paths::write_file_0600(&paths.attaching(), format!("{oid}\n{branch}").as_bytes())
+}
+
+pub(super) fn verify_join_history(root: &Path, oid: &str, name: &str) -> anyhow::Result<()> {
+    let shas = git::git_run(root, &["rev-list", "--reverse", oid])?
+        .lines()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    super::integrity::verify_commit_range(root, &shas, oid, name)
+}
+
+fn resume_attachment(paths: &MlsGitPaths) -> anyhow::Result<()> {
+    let root = &paths.root;
+    let marker = std::fs::read_to_string(paths.attaching())?;
+    let (oid, branch) = marker
+        .split_once('\n')
+        .ok_or_else(|| anyhow::anyhow!("invalid attachment marker"))?;
+    anyhow::ensure!(
+        crate::seal::is_valid_git_oid_bytes(oid.as_bytes()),
+        "invalid attachment target"
+    );
+    git::git_run(root, &["check-ref-format", "--branch", branch])?;
+    let name = format!("refs/heads/{branch}");
+    let backup = paths.state_dir().join("mls.sqlite.join.bak");
+    if backup.try_exists()? {
+        verify_join_history(root, oid, &name)?;
+        crate::paths::remove_durable(&backup)?;
+    } else {
+        super::integrity::verify_revision_for_ref(root, oid, Some(&name), false, false)?;
+    }
+    materialize(paths, branch, oid)
+}
+
+pub(super) fn materialize(paths: &MlsGitPaths, branch: &str, oid: &str) -> anyhow::Result<()> {
+    let root = &paths.root;
+    let current = git::get_current_branch(root)?;
+    if current != branch {
+        anyhow::ensure!(
+            current.starts_with("welcome/"),
+            "branch changed during attachment"
+        );
+        git::git_run(root, &["checkout", branch])?;
+    }
+    if git::head_commit(root) != oid {
+        git::git_run(root, &["merge", "--ff-only", oid])?;
+    }
+    anyhow::ensure!(
+        git::head_commit(root) == oid,
+        "HEAD changed during attachment"
+    );
+    let binary = git::resolve_binary()?;
+    git::install_git_config(root, &binary)?;
+    git::install_hooks(root, &binary)?;
+    let ctx = crate::filter::load_context(paths)?;
+    git::git_run(root, &["diff-index", "--cached", "--quiet", oid, "--"])?;
+    // Never leave a partial plaintext temp file in Git's set of stageable paths.
+    let staging = paths.local_dir();
+    let mut files = Vec::new();
+    for (mode, blob, file) in git::ls_tree_entries_with_oid(root, oid)? {
+        if !git::is_content_file(&file) {
+            continue;
+        }
+        files.extend_from_slice(file.as_bytes());
+        files.push(0);
+        let mut path = root.clone();
+        for part in Path::new(&file).components() {
+            anyhow::ensure!(
+                matches!(part, std::path::Component::Normal(_)),
+                "invalid checkout path: {file}"
+            );
+            path.push(part);
+            anyhow::ensure!(
+                !std::fs::symlink_metadata(&path)?.is_symlink(),
+                "symlink in checkout: {file}"
+            );
+        }
+        anyhow::ensure!(path.is_file(), "not a regular file: {file}");
+        let raw = git::cat_file_blob(root, &blob)?;
+        let plain = crate::filter::decrypt_with_ctx(&ctx, &file, &raw)?;
+        let disk = std::fs::read(&path)?;
+        use crate::policy::{worktree_action, WorktreeAction::*};
+        match worktree_action(true, &disk, &raw, &plain) {
+            Reuse => continue,
+            Hydrate => crate::paths::write_atomic(&path, &plain, mode == "100755", &staging)?,
+            _ => anyhow::bail!("{file} changed during attachment; save your edits before retrying"),
+        }
+    }
+    anyhow::ensure!(
+        git::head_commit(root) == oid,
+        "HEAD changed during attachment"
+    );
+    git::git_run(root, &["diff-index", "--cached", "--quiet", oid, "--"])?;
+    // Atomic replacements changed the worktree stat data; refresh it through the clean filter.
+    if !files.is_empty() {
+        git::git_run_stdin(
+            root,
+            &[
+                "--literal-pathspecs",
+                "add",
+                "--renormalize",
+                "--pathspec-from-file=-",
+                "--pathspec-file-nul",
+            ],
+            &files,
+        )?;
+        git::git_run(root, &["diff-index", "--cached", "--quiet", oid, "--"])?;
+    }
+    crate::paths::remove_durable(&paths.attaching())
 }
 
 // --- Layer 3b: Standalone Signed + Encrypted Envelopes (`box` / `unbox`, pure crypto in `tcb::box_env`) ---

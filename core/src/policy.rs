@@ -7,6 +7,24 @@
 /// Re-export Lean-verified crash/partition recovery decision from `mlsgit-tcb`.
 pub use crate::protocol::{decide_recovery_action, RecoveryDecision};
 
+/// Classification against an authenticated Git blob, shared by attachment and clean filters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorktreeAction {
+    Reuse,
+    Hydrate,
+    Encrypt,
+    Conflict,
+}
+
+pub fn worktree_action(pending: bool, disk: &[u8], raw: &[u8], plain: &[u8]) -> WorktreeAction {
+    match (disk == plain, disk == raw, pending) {
+        (true, _, _) => WorktreeAction::Reuse,
+        (_, true, _) => WorktreeAction::Hydrate,
+        (_, _, true) => WorktreeAction::Conflict,
+        _ => WorktreeAction::Encrypt,
+    }
+}
+
 /// Error returned by `validate_outgoing_commit_freshness`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutgoingFreshnessError {

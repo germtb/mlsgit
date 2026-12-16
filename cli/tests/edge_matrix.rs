@@ -172,9 +172,13 @@ fn feature_branch_behind_main_autosync_box_unbox_status_and_no_false_rollback() 
     let diff = git(&bob, &["diff", "origin/main", "--", "app.txt"]);
     assert!(diff.contains("v3 on main") && diff.contains("v0"), "diff was:\n{diff}");
 
-    // 6. Switch to main, pull & verify (sets max_verified_epoch = 3), then switch BACK to feat/b
+    // 6. Switch to main, pull & verify at epoch 3, then switch BACK to feat/b
     //    (epoch 1!): `mlsgit verify` and `mlsgit sync` MUST NOT trigger false epoch rollback!
     git(&bob, &["checkout", "main"]);
+    // Switching to a behind local branch does not certify it as the current published tip.
+    let stale = run(&bob, MLSGIT_BIN, &["verify", "HEAD"], None);
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("rollback blocked"));
     git(&bob, &["pull", "--ff-only"]);
     mlsgit(&bob, &["verify"]);
 

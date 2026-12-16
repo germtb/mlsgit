@@ -90,7 +90,7 @@ fn recover_crashed_epoch_backup_inner(
 ) {
     let sync_bak = paths.state_dir().join("mls.sqlite.sync.bak");
     if sync_bak.exists() && atomic_copy_0600(&sync_bak, &paths.mls_sqlite()).is_ok() {
-        let _ = std::fs::remove_file(&sync_bak);
+        let _ = crate::paths::remove_durable(&sync_bak);
     }
     let join_bak = paths.state_dir().join("mls.sqlite.join.bak");
     if join_bak.exists() {
@@ -147,7 +147,9 @@ fn recover_crashed_epoch_backup_inner(
                     return;
                 }
             }
-            let _ = std::fs::remove_file(&bak);
+            if crate::paths::remove_durable(&bak).is_err() {
+                return;
+            }
             let _ = std::fs::remove_file(&id_bak);
             let _ = std::fs::remove_file(&oid_bak);
             let _ = std::fs::remove_file(&owner_bak);
@@ -256,10 +258,9 @@ fn recover_crashed_epoch_backup_inner(
             reconcile_identity_pubkey_from_db(paths, storage_key, group_id);
         }
     }
-    if let Ok(meta) = std::fs::metadata(&bak) {
-        let _ = std::fs::write(&bak, vec![0u8; meta.len() as usize]);
+    if crate::paths::remove_durable(&bak).is_err() {
+        return;
     }
-    let _ = std::fs::remove_file(&bak);
     let _ = std::fs::remove_file(&id_bak);
     let _ = std::fs::remove_file(&oid_bak);
     let _ = std::fs::remove_file(&owner_bak);
@@ -296,10 +297,11 @@ impl EpochTx {
             .unwrap_or_else(|_| paths.git_dir().to_path_buf())
             .to_string_lossy()
             .into_owned();
-        atomic_copy_0600(&db_path, &bak_path)?;
         atomic_copy_0600(&id_path, &id_bak_path)?;
         crate::paths::write_file_0600(&oid_bak_path, old_epoch_oid.as_bytes())?;
         crate::paths::write_file_0600(&owner_bak_path, owner_git_dir.as_bytes())?;
+        // The primary backup is the transaction marker. Publish it last and unlink it first.
+        atomic_copy_0600(&db_path, &bak_path)?;
         Ok(Self {
             root: root.to_path_buf(),
             db_path,
@@ -313,15 +315,13 @@ impl EpochTx {
         })
     }
 
-    pub fn commit(mut self) {
+    pub fn commit(mut self) -> anyhow::Result<()> {
         self.committed = true;
-        if let Ok(meta) = std::fs::metadata(&self.bak_path) {
-            let _ = std::fs::write(&self.bak_path, vec![0u8; meta.len() as usize]);
-        }
-        let _ = std::fs::remove_file(&self.bak_path);
+        crate::paths::remove_durable(&self.bak_path)?;
         let _ = std::fs::remove_file(&self.id_bak_path);
         let _ = std::fs::remove_file(&self.oid_bak_path);
         let _ = std::fs::remove_file(&self.owner_bak_path);
+        Ok(())
     }
 
     pub fn disarm_keep_backups(mut self) {
@@ -340,7 +340,9 @@ impl EpochTx {
         if git::git_run(&self.root, &["update-ref", EPOCH_REF, &self.old_epoch_oid]).is_err() {
             return;
         }
-        let _ = std::fs::remove_file(&self.bak_path);
+        if crate::paths::remove_durable(&self.bak_path).is_err() {
+            return;
+        }
         let _ = std::fs::remove_file(&self.id_bak_path);
         let _ = std::fs::remove_file(&self.oid_bak_path);
         let _ = std::fs::remove_file(&self.owner_bak_path);
@@ -365,15 +367,19 @@ pub fn with_sync_backup<T>(
     f: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     let sync_bak = paths.state_dir().join("mls.sqlite.sync.bak");
+    anyhow::ensure!(
+        !sync_bak.try_exists()?,
+        "cannot replace unresolved sync backup"
+    );
     atomic_copy_0600(&paths.mls_sqlite(), &sync_bak)?;
     match f() {
         Ok(val) => {
-            let _ = std::fs::remove_file(&sync_bak);
+            crate::paths::remove_durable(&sync_bak)?;
             Ok(val)
         }
         Err(err) => {
             if atomic_copy_0600(&sync_bak, &paths.mls_sqlite()).is_ok() {
-                let _ = std::fs::remove_file(&sync_bak);
+                let _ = crate::paths::remove_durable(&sync_bak);
             }
             Err(err)
         }
@@ -462,11 +468,6 @@ fn cleanup_pending_own_commit_dbs(paths: &MlsGitPaths, local_epoch: u64) {
             continue;
         }
         let p = entry.path();
-        if s.starts_with("mls.sqlite.pending.") {
-            if let Ok(meta) = std::fs::metadata(&p) {
-                let _ = std::fs::write(&p, vec![0u8; meta.len() as usize]);
-            }
-        }
         let _ = std::fs::remove_file(&p);
     }
 }
@@ -486,12 +487,16 @@ pub fn sync_locked(
 
     let mut identity = LocalIdentity::read(&paths.identity_toml())?;
     let sync_bak = paths.state_dir().join("mls.sqlite.sync.bak");
+    anyhow::ensure!(
+        !sync_bak.try_exists()?,
+        "cannot replace unresolved sync backup"
+    );
     atomic_copy_0600(&paths.mls_sqlite(), &sync_bak)?;
     let provider = SqliteProvider::open(&paths.mls_sqlite(), storage_key)?;
     let mut group = mls::load_group(&provider, group_id)?;
 
     if identity.evicted_at_epoch.is_some() && allow_evicted_fallback {
-        let _ = std::fs::remove_file(&sync_bak);
+        let _ = crate::paths::remove_durable(&sync_bak);
         let archive = evicted_archive(paths, storage_key, &provider, &group, group_id, genesis)?;
         let _ = lock_file.unlock();
         return Ok((provider, group, identity, archive));
@@ -499,14 +504,14 @@ pub fn sync_locked(
 
     match sync_and_resolve_archive(&paths.root, paths, storage_key, &provider, &mut group, group_id, genesis) {
         Ok((archive, _)) => {
-            let _ = std::fs::remove_file(&sync_bak);
+            crate::paths::remove_durable(&sync_bak)?;
             cleanup_pending_own_commit_dbs(paths, group.epoch().as_u64());
             let _ = lock_file.unlock();
             Ok((provider, group, identity, archive))
         }
         Err(err) => {
             if let Some(ev) = err.downcast_ref::<mls::EvictedError>() {
-                let _ = std::fs::remove_file(&sync_bak);
+                let _ = crate::paths::remove_durable(&sync_bak);
                 identity.evicted_at_epoch = Some(ev.0);
                 let _ = identity.write(&paths.identity_toml());
                 if allow_evicted_fallback {
@@ -519,7 +524,7 @@ pub fn sync_locked(
                 drop(group);
                 drop(provider);
                 if atomic_copy_0600(&sync_bak, &paths.mls_sqlite()).is_ok() {
-                    let _ = std::fs::remove_file(&sync_bak);
+                    let _ = crate::paths::remove_durable(&sync_bak);
                 }
             }
             let _ = lock_file.unlock();

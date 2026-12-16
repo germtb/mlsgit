@@ -2,7 +2,7 @@
 //!
 //! Covers everyday workflows where encrypted-git tools usually break:
 //!   1. `rm -rf repo && git clone` + `mlsgit join` same-machine re-attach on same Mac with Touch ID.
-//!   2. Multi-machine usage: Mac #1 (--touchid) -> Mac #2 multi-device join, AND Mac #1 dead -> Mac #3 `backup`/`restore`.
+//!   2. Independent reserve catches up after primary device loss.
 //!   3. `mlsgit init` inside an existing Git repo that already has committed plaintext files.
 //!   4. `git mv old.txt new_dir/renamed.txt` silent rename re-encryption (plus `--no-verify` guidance).
 //!   5. Everyday Git edge cases: `git stash`/`pop`, empty files, `chmod +x`, spaces & Unicode filenames,
@@ -169,7 +169,7 @@ fn same_machine_rm_rf_reclone_and_second_checkout() {
 }
 
 #[test]
-fn multi_machine_device_link_and_disaster_recovery_backup_restore() {
+fn offline_reserve_recovers_after_writer_loss() {
     let tmp = TempDir::new().unwrap();
     let bare = init_bare(tmp.path());
 
@@ -214,23 +214,44 @@ fn multi_machine_device_link_and_disaster_recovery_backup_restore() {
         "top secret from mac1\n"
     );
 
-    // Mac #1 rotates keys (full PCS) + pushes -> Mac #2 pulls seamlessly; then Mac #2 edits & pushes!
+    // Keep the independent reserve offline during two rotations and deletion of a draft branch.
+    let mac1_id = read_member_id(&mac1, &mac1_home);
+    let writer = |args: &[&str]| git_as(&mac1, &mac1_home, &mac1_kc, args);
     mlsgit_as(&mac1, &mac1_home, &mac1_kc, &["update"]);
-    std::fs::write(mac1.join("post_update.txt"), "created after PCS update\n").unwrap();
-    git_as(&mac1, &mac1_home, &mac1_kc, &["add", "post_update.txt"]);
-    git_as(&mac1, &mac1_home, &mac1_kc, &["commit", "-m", "post-update secret"]);
-    git_as(&mac1, &mac1_home, &mac1_kc, &["push", "origin", "main"]);
+    writer(&["checkout", "-b", "draft"]);
+    std::fs::write(mac1.join("draft.bin"), b"\xff\0retained").unwrap();
+    writer(&["add", "draft.bin"]);
+    writer(&["commit", "-m", "draft"]);
+    let draft = writer(&["rev-parse", "HEAD"]);
+    writer(&["push", "origin", "draft"]);
+    writer(&["checkout", "main"]);
+    writer(&["push", "origin", "--delete", "draft"]);
+    mlsgit_as(&mac1, &mac1_home, &mac1_kc, &["update"]);
+    std::fs::write(mac1.join("vault.txt"), "top secret from mac1\nnew epoch\n").unwrap();
+    writer(&["add", "vault.txt"]);
+    writer(&["commit", "-m", "new epoch"]);
+    writer(&["push", "origin", "main"]);
 
-    git_as(&mac2, &mac2_home, &mac2_kc, &["pull", "--ff-only"]);
-    assert_eq!(
-        std::fs::read_to_string(mac2.join("post_update.txt")).unwrap(),
-        "created after PCS update\n"
-    );
-
-    // Destroy Mac #1 completely: Mac #2 removes Mac #1 cleanly!
+    // Lose the writer and its keychain BEFORE the reserve comes back online.
     std::fs::remove_dir_all(&mac1).unwrap();
     std::fs::remove_dir_all(&mac1_home).unwrap();
     std::fs::remove_dir_all(&mac1_kc).unwrap();
+    git_as(&bare, &mac2_home, &mac2_kc, &["gc", "--prune=now"]);
+    mlsgit_as(&mac2, &mac2_home, &mac2_kc, &["sync"]);
+    assert_eq!(
+        std::fs::read(mac2.join("vault.txt")).unwrap(),
+        b"top secret from mac1\nnew epoch\n"
+    );
+    let restored = run_as(
+        &mac2,
+        &mac2_home,
+        &mac2_kc,
+        "git",
+        &["show", "--textconv", &format!("{draft}:draft.bin")],
+    );
+    assert!(restored.status.success());
+    assert_eq!(restored.stdout, b"\xff\0retained");
+    mlsgit_as(&mac2, &mac2_home, &mac2_kc, &["remove", &mac1_id]);
     std::fs::write(mac2.join("vault.txt"), "updated from mac2!\n").unwrap();
     git_as(&mac2, &mac2_home, &mac2_kc, &["add", "vault.txt"]);
     git_as(&mac2, &mac2_home, &mac2_kc, &["commit", "-m", "edit from mac2"]);

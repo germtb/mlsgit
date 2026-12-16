@@ -130,6 +130,7 @@ where
     ) -> anyhow::Result<EpochMutation<T>>,
 {
     let sess = RepoSession::open(root)?;
+    sess.paths.require_attached()?;
     let paths = sess.paths;
     let group_id = sess.group_id;
     let storage_key = sess.storage_key;
@@ -323,7 +324,7 @@ where
     // Remote accepted `new_oid` — commit the rollback guard FIRST so a local `identity.toml` write
     // error can NEVER roll back an already-published epoch (open_group_state reconciles `public_key`
     // from OpenMLS's `own_leaf()` automatically if `identity.toml` write fails!).
-    guard.commit();
+    let cleanup = guard.commit();
     let mut additions = std::collections::BTreeMap::new();
     additions.insert(new_epoch, new_secret.clone());
     let persisted = epoch_log::persist_epoch_secrets_journal(&paths, &storage_key, &additions);
@@ -333,6 +334,7 @@ where
     }
     let _ = lock_file.unlock();
 
+    cleanup.map_err(|e| anyhow::anyhow!("epoch {new_epoch} committed, but backup cleanup failed; sync before retrying: {e}"))?;
     persisted.map_err(|e| anyhow::anyhow!("epoch {new_epoch} committed, but journal persistence failed; sync before retrying: {e}"))?;
     Ok((new_epoch, new_secret, own_pk, extra))
 }

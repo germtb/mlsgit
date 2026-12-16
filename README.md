@@ -20,7 +20,9 @@ These are **explicit requirements of the protocol**, not flaws or oversights:
 
 **Repository format 2 is incompatible with format 1.** Start a new group; keep old binaries, device state and repositories for old history. Do not change the version field by hand.
 
-**[Publication](docs/publication.md):** One signed log orders every code branch, lightweight tag and MLS change. Push one destination at a time with `git-remote-mlsgit` on PATH. The host must support atomic pushes and both `refs/mlsgit/{epoch,publications}`. A signed publication proves member authorization, not review or global freshness. Enroll a second device: stale backups cannot replay your own MLS advances.
+**[Publication](docs/publication.md):** One signed log orders every code branch, lightweight tag and MLS change. Push one destination at a time with `git-remote-mlsgit` on PATH. The host must support atomic pushes and both `refs/mlsgit/{epoch,publications}`. A signed publication proves member authorization, not review or global freshness.
+
+**Recovery:** Do not rely on a single device or a clone of `main`. Enroll an independent reserve device and back up both custom refs with all reachable objects, including deleted branches. Test the restore. A stale copy of your writing device cannot replay its own later MLS advances. [Recovery limits and client responsibilities](docs/design.md#recovery-boundary).
 
 See [docs/design.md](docs/design.md) for the specification, threat model, and formal proofs.
 
@@ -106,7 +108,7 @@ echo "LGTM" | mlsgit box --context pr-comment-v1 | mlsgit unbox --context pr-com
 ## Verification
 
 ```bash
-make test     # Rust unit, proptest, 5 Stateright BFS models (recovery and publication models exercise production TCB decisions; Models 1-3 are abstract state machines), real-binary chaos fuzzer, E2E & adversarial tests
+make test     # Rust unit, proptest, 6 Stateright BFS models (recovery and publication models exercise production TCB decisions; Models 1-3 are abstract state machines), real-binary chaos fuzzer, E2E & adversarial tests
 make tamarin  # MLS/ladder/box theory and publication theory (separate models)
 make lean     # hax -> Lean 4 extraction + zero-sorry proofs on 28 extracted pure Rust functions in mlsgit-tcb (does not cover core/ Git I/O glue)
 ```

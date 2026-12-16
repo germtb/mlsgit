@@ -90,8 +90,17 @@ fn clean_with_ctx(
     // and branch switches return the exact existing ciphertext verbatim (zero on-disk cache state!).
     if let Ok(index_ct) = git::show_index_blob(&paths.root, file_path) {
         if let Ok(index_plain) = decrypt_with_ctx(ctx, file_path, &index_ct) {
-            if index_plain == plaintext {
-                return Ok(index_ct);
+            use crate::policy::{worktree_action, WorktreeAction::*};
+            match worktree_action(
+                paths.attaching().try_exists()?,
+                plaintext,
+                &index_ct,
+                &index_plain,
+            ) {
+                Reuse => return Ok(index_ct),
+                Hydrate => anyhow::bail!("{file_path} contains index ciphertext; refusing to encrypt twice"),
+                Conflict => anyhow::bail!("attachment incomplete; save your edits and run `mlsgit sync`"),
+                Encrypt => {}
             }
             // Break-1 defense: if the index blob contains any pre-current-epoch block from an
             // unpushed local commit (not yet on origin/*), compact to a fresh `ctx.epoch` base block
@@ -108,6 +117,7 @@ fn clean_with_ctx(
             }
         }
     }
+    paths.require_attached()?;
     Ok(delta::encrypt_full(plaintext, &ctx.epoch_secret, &ctx.group_id, file_path, ctx.epoch)?.into_bytes())
 }
 
