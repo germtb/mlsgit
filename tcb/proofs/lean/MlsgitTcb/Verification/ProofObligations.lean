@@ -2603,7 +2603,7 @@ private theorem merge_decryptable_epochs_loop_spec
   · exact ⟨hi, hout_len, hprev⟩
 
 /-- HARD PROTOCOL THEOREM G (Decryption Monotonicity on ACTUAL extracted `protocol::merge_decryptable_epochs`,
-    called by `epoch_log::sync_and_resolve_archive` & `evicted_archive`):
+    called by `epoch_log::sync_and_resolve_archive` & `local_archive`):
     Given caller-verified boolean masks `known_before` (from the local append-only `epoch_secrets.enc`
     journal, verified against `secret_commitment`) and `newly_unwrapped` (from `prev_key.enc` + live MLS):
       1. `∀ e < known_before.length, known_before[e] = true → res[e] = true`  (`S_before ⊆ S_after`)
@@ -2645,7 +2645,7 @@ theorem decryption_monotonicity
     exact h
 
 /-- HARD PROTOCOL THEOREM H (Crash & Partition Recovery Soundness on ACTUAL extracted
-    `protocol::decide_recovery_action`, called by `core/src/recovery.rs` & Stateright Model 4):
+    `protocol::decide_recovery_action`, called by `core/src/recovery.rs` & Stateright recovery model):
     Proves:
       1. Accepted own commit (`local_in_remote = true, db_ahead = false`) NEVER rolls back (`CommitAndClear`).
       2. Forged divergent remote ref (`!local_in_remote, !remote_in_local, !remote_authentic, !db_ahead`)
@@ -3257,70 +3257,6 @@ theorem canonical_epoch_commit_bytes_injective
     rw [← hs1, ← hs2, heq]
   exact canonicalEpochCommitSpec_injective t1.val t2.val p1.val p2.val e1.val e2.val
     hp1 hp2 ht1 ht2 hp1_nl hp2_nl hcomb
-
--- =============================================================================
--- HARD THEOREM L: Multi-Step Sync Decryption Monotonicity on Extracted `merge_decryptable_epochs`
--- Closes the multi-epoch catch-up data-loss family (cur -> cur+1 -> ... -> tip with poisoned
--- `prev_key.enc` on any or all rungs): EVERY initial epoch AND EVERY intermediate stepped epoch
--- is mathematically guaranteed to survive in the final journal!
--- =============================================================================
-
-/-- One step of extracted `merge_decryptable_epochs` semantics on `List Bool`. -/
-def mergeMaskStep (known newly : List Bool) : List Bool :=
-  (List.range (max known.length newly.length)).map (fun j =>
-    known.getD j false || newly.getD j false)
-
-/-- Folding `mergeMaskStep` across an arbitrary multi-epoch sync sequence `steps`. -/
-def multiStepMerge (init : List Bool) : List (List Bool) → List Bool
-  | [] => init
-  | s :: rest => multiStepMerge (mergeMaskStep init s) rest
-
-private theorem mergeMaskStep_preserves_left (known newly : List Bool) (e : Nat)
-    (he : known.getD e false = true) :
-    (mergeMaskStep known newly).getD e false = true := by
-  have hlt : e < known.length := by
-    by_contra hge
-    have hnone : known[e]? = none := List.getElem?_eq_none (Nat.le_of_not_lt hge)
-    simp [List.getD, hnone] at he
-  have hlt_max : e < max known.length newly.length := Nat.lt_of_lt_of_le hlt (Nat.le_max_left _ _)
-  simp only [mergeMaskStep, List.getD, List.getElem?_map, List.getElem?_range hlt_max,
-    Option.map_some, Option.getD_some]
-  simp only [List.getD] at he
-  rw [he]; rfl
-
-private theorem mergeMaskStep_preserves_right (known newly : List Bool) (e : Nat)
-    (he : newly.getD e false = true) :
-    (mergeMaskStep known newly).getD e false = true := by
-  have hlt : e < newly.length := by
-    by_contra hge
-    have hnone : newly[e]? = none := List.getElem?_eq_none (Nat.le_of_not_lt hge)
-    simp [List.getD, hnone] at he
-  have hlt_max : e < max known.length newly.length := Nat.lt_of_lt_of_le hlt (Nat.le_max_right _ _)
-  simp only [mergeMaskStep, List.getD, List.getElem?_map, List.getElem?_range hlt_max,
-    Option.map_some, Option.getD_some]
-  simp only [List.getD] at he
-  rw [he]; simp
-
-/-- HARD THEOREM L: Multi-step sync Decryption Monotonicity.
-    Persisting via extracted `merge_decryptable_epochs` at EVERY intermediate step guarantees:
-    1. Every epoch initially decryptable (`init.getD e false = true`) survives ALL subsequent steps.
-    2. Every intermediate epoch stepped at ANY step `s ∈ steps` (`s.getD e false = true`) survives
-       ALL subsequent steps — even if EVERY `prev_key.enc` rung fails! -/
-theorem multi_step_sync_decryption_monotonicity
-    (init : List Bool) (steps : List (List Bool)) (e : Nat) :
-    (init.getD e false = true → (multiStepMerge init steps).getD e false = true) ∧
-    (∀ s ∈ steps, s.getD e false = true → (multiStepMerge init steps).getD e false = true) := by
-  induction steps generalizing init with
-  | nil =>
-    exact ⟨fun h => h, fun _ hm => by cases hm⟩
-  | cons s rest ih =>
-    constructor
-    · intro hinit
-      exact (ih (mergeMaskStep init s)).1 (mergeMaskStep_preserves_left init s e hinit)
-    · intro s' hm hs'
-      rcases List.mem_cons.mp hm with rfl | hrest
-      · exact (ih (mergeMaskStep init s')).1 (mergeMaskStep_preserves_right init s' e hs')
-      · exact (ih (mergeMaskStep init s)).2 s' hrest hs'
 
 -- =============================================================================
 -- BIG THEOREMS M & N + GRAND COROLLARY: Total Signed-Commit Non-Malleability
