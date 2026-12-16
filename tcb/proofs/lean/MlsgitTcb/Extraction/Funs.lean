@@ -643,7 +643,7 @@ def delta.MAX_RECONSTRUCTED_BYTES : RustM Std.Usize := do
   i * 1024#usize
 
 /-- [mlsgit_tcb::delta::block_aad_bytes]:
-    Source: 'tcb/src/delta.rs', lines 66:0-122:1
+    Source: 'tcb/src/delta.rs', lines 65:0-121:1
     Visibility: public -/
 def delta.block_aad_bytes
   (version : Std.U32) (kind : Slice Std.U8) (group_id : Slice Std.U8)
@@ -767,7 +767,7 @@ def delta.block_aad_bytes
   else ok aad38
 
 /-- [mlsgit_tcb::delta::apply_one_op]: loop body 0:
-    Source: 'tcb/src/delta.rs', lines 207:32-210:33 -/
+    Source: 'tcb/src/delta.rs', lines 206:32-209:33 -/
 @[rust_loop_body]
 def delta.apply_one_op_loop0.body
   (old_bytes : Slice Std.U8) («end» : Std.Usize) (out : alloc.vec.Vec Std.U8)
@@ -784,7 +784,7 @@ def delta.apply_one_op_loop0.body
   else ok (done out)
 
 /-- [mlsgit_tcb::delta::apply_one_op]: loop 0:
-    Source: 'tcb/src/delta.rs', lines 207:32-210:33 -/
+    Source: 'tcb/src/delta.rs', lines 206:32-209:33 -/
 @[rust_loop]
 def delta.apply_one_op_loop0
   (old_bytes : Slice Std.U8) (out : alloc.vec.Vec Std.U8) («end» : Std.Usize)
@@ -796,7 +796,7 @@ def delta.apply_one_op_loop0
     (out, k)
 
 /-- [mlsgit_tcb::delta::apply_one_op]: loop body 1:
-    Source: 'tcb/src/delta.rs', lines 239:24-242:25 -/
+    Source: 'tcb/src/delta.rs', lines 238:24-241:25 -/
 @[rust_loop_body]
 def delta.apply_one_op_loop1.body
   (bytes : Slice Std.U8) (out : alloc.vec.Vec Std.U8) (k : Std.Usize) :
@@ -813,7 +813,7 @@ def delta.apply_one_op_loop1.body
   else ok (done out)
 
 /-- [mlsgit_tcb::delta::apply_one_op]: loop 1:
-    Source: 'tcb/src/delta.rs', lines 239:24-242:25 -/
+    Source: 'tcb/src/delta.rs', lines 238:24-241:25 -/
 @[rust_loop]
 def delta.apply_one_op_loop1
   (out : alloc.vec.Vec Std.U8) (bytes : Slice Std.U8) (k : Std.Usize) :
@@ -824,7 +824,7 @@ def delta.apply_one_op_loop1
     (out, k)
 
 /-- [mlsgit_tcb::delta::apply_one_op]:
-    Source: 'tcb/src/delta.rs', lines 187:0-249:1 -/
+    Source: 'tcb/src/delta.rs', lines 186:0-248:1 -/
 def delta.apply_one_op
   (old_bytes : Slice Std.U8) (op : delta.EditOp) (out : alloc.vec.Vec Std.U8)
   (pos : Std.Usize) :
@@ -876,7 +876,7 @@ def delta.apply_one_op
         ok (0#u8, out1, pos)
 
 /-- [mlsgit_tcb::delta::apply_ops_bytes]: loop body 0:
-    Source: 'tcb/src/delta.rs', lines 263:4-266:5
+    Source: 'tcb/src/delta.rs', lines 262:4-265:5
     Visibility: public -/
 @[rust_loop_body]
 def delta.apply_ops_bytes_loop.body
@@ -899,7 +899,7 @@ def delta.apply_ops_bytes_loop.body
   else ok (done (out, pos, err_code))
 
 /-- [mlsgit_tcb::delta::apply_ops_bytes]: loop 0:
-    Source: 'tcb/src/delta.rs', lines 263:4-266:5
+    Source: 'tcb/src/delta.rs', lines 262:4-265:5
     Visibility: public -/
 @[rust_loop]
 def delta.apply_ops_bytes_loop
@@ -914,7 +914,7 @@ def delta.apply_ops_bytes_loop
     (out, pos, err_code, idx)
 
 /-- [mlsgit_tcb::delta::apply_ops_bytes]:
-    Source: 'tcb/src/delta.rs', lines 252:0-283:1
+    Source: 'tcb/src/delta.rs', lines 251:0-282:1
     Visibility: public -/
 def delta.apply_ops_bytes
   (old_bytes : Slice Std.U8) (ops : Slice delta.EditOp) :
@@ -2087,6 +2087,103 @@ def protocol.append_archive_key
                 protocol.append_archive_key_loop body secret 0#usize
               ok (true, body1)
             else ok (false, body)
+
+/-- [mlsgit_tcb::protocol::checked_epoch]:
+    Source: 'tcb/src/protocol.rs', lines 588:0-618:1
+    Visibility: public -/
+def protocol.checked_epoch
+  (path : Slice Std.U8) (expected : Slice Std.U8) (seq : Std.U64)
+  (index : Std.U64) (link : Slice Std.U8) (previous : Slice Std.U8)
+  (delta1 : Bool) (binary : Bool) (last : Bool) (epoch : Std.U64)
+  (floor : Std.U64) (iv : Std.Usize) (ct : Std.Usize) :
+  RustM (core.option.Option Std.U64)
+  := do
+  let bound ← protocol.same_bytes path expected
+  let linked ← protocol.same_bytes link previous
+  if bound
+  then
+    if linked
+    then
+      if seq = index
+      then
+        if delta1 = (index != 0#u64)
+        then
+          if binary
+          then
+            if last
+            then
+              if epoch >= floor
+              then
+                if iv = 12#usize
+                then
+                  if ct >= 16#usize
+                  then ok (core.option.Option.Some epoch)
+                  else ok core.option.Option.None
+                else ok core.option.Option.None
+              else ok core.option.Option.None
+            else ok core.option.Option.None
+          else
+            if epoch >= floor
+            then
+              if iv = 12#usize
+              then
+                if ct >= 16#usize
+                then ok (core.option.Option.Some epoch)
+                else ok core.option.Option.None
+              else ok core.option.Option.None
+            else ok core.option.Option.None
+        else ok core.option.Option.None
+      else ok core.option.Option.None
+    else ok core.option.Option.None
+  else ok core.option.Option.None
+
+/-- [mlsgit_tcb::protocol::publication_evidence]:
+    Source: 'tcb/src/protocol.rs', lines 622:0-638:1
+    Visibility: public -/
+def protocol.publication_evidence
+  (group : Slice Std.U8) (expected : Slice Std.U8) (signer : Slice Std.U8)
+  (member : Slice Std.U8) (verified : Bool) (membership : Bool)
+  (new : Slice Std.U8) (next : Slice Std.U8) (author : Slice Std.U8) :
+  RustM Bool
+  := do
+  let group_ok ← protocol.same_bytes group expected
+  let member_ok ← protocol.same_bytes signer member
+  let target_ok ← protocol.same_bytes new next
+  let author_ok ← protocol.same_bytes signer author
+  if verified
+  then
+    if group_ok
+    then
+      if member_ok
+      then
+        if membership
+        then if target_ok
+             then ok author_ok
+             else ok false
+        else ok true
+      else ok false
+    else ok false
+  else ok false
+
+/-- [mlsgit_tcb::protocol::finalize]:
+    Source: 'tcb/src/protocol.rs', lines 648:0-659:1
+    Visibility: public -/
+def protocol.finalize
+  {E : Type _} {F : Type _} (FinalizeInst : protocol.Finalize F E) (io : F) :
+  RustM ((core.result.Result Unit E) × F)
+  := do
+  let (r, io1) ← FinalizeInst.identity io
+  match r with
+  | core.result.Result.Ok _ =>
+    let (r1, io2) ← FinalizeInst.journal io1
+    match r1 with
+    | core.result.Result.Ok _ =>
+      let (r2, io3) ← FinalizeInst.sync io2
+      match r2 with
+      | core.result.Result.Ok _ => FinalizeInst.clear io3
+      | core.result.Result.Err _ => ok (r2, io3)
+    | core.result.Result.Err _ => ok (r1, io2)
+  | core.result.Result.Err _ => ok (r, io1)
 
 /-- [mlsgit_tcb::seal::{mlsgit_tcb::seal::LeafKind}::tag]:
     Source: 'tcb/src/seal.rs', lines 29:4-34:5 -/

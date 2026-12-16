@@ -52,26 +52,61 @@ pub fn recover_crashed_epoch_backup_online(
     }
 }
 
-/// Complete accepted MLS state before retiring any recovery marker, including after restart.
+struct Accepted<'a> {
+    paths: &'a MlsGitPaths,
+    storage_key: &'a StorageKey,
+    group: MlsGroup,
+    provider: SqliteProvider,
+    marker: &'a Path,
+}
+
+impl crate::protocol::Finalize<anyhow::Error> for Accepted<'_> {
+    fn identity(&mut self) -> anyhow::Result<()> {
+        let leaf = self
+            .group
+            .own_leaf()
+            .ok_or_else(|| anyhow::anyhow!("no local MLS leaf"))?;
+        let path = self.paths.identity_toml();
+        let mut id = LocalIdentity::read(&path)?;
+        let key = B64.encode(leaf.signature_key().as_slice());
+        if id.public_key != key {
+            id.public_key = key;
+            id.write(&path)?;
+        }
+        Ok(())
+    }
+
+    fn journal(&mut self) -> anyhow::Result<()> {
+        let secret = mls::export_epoch_secret(&self.provider, &self.group)?;
+        let additions = std::collections::BTreeMap::from([(self.group.epoch().as_u64(), secret)]);
+        crate::epoch_log::persist_epoch_secrets_journal(self.paths, self.storage_key, &additions)
+    }
+
+    fn sync(&mut self) -> anyhow::Result<()> {
+        // A previous crash may have left visible but not yet durable renames.
+        crate::paths::sync_parent(&self.paths.identity_toml())
+    }
+
+    fn clear(&mut self) -> anyhow::Result<()> {
+        crate::paths::remove_durable(self.marker)
+    }
+}
+
 fn finalize_from_db(
     paths: &MlsGitPaths,
     storage_key: &StorageKey,
     group_id: &[u8],
+    marker: &Path,
 ) -> anyhow::Result<()> {
     let provider = SqliteProvider::open_readonly_memory(&paths.mls_sqlite(), storage_key)?;
     let group = mls::load_group(&provider, group_id)?;
-    let leaf = group.own_leaf().ok_or_else(|| anyhow::anyhow!("no local MLS leaf"))?;
-    let mut id = LocalIdentity::read(&paths.identity_toml())?;
-    let key = B64.encode(leaf.signature_key().as_slice());
-    if id.public_key != key {
-        id.public_key = key;
-        id.write(&paths.identity_toml())?;
-    }
-    let secret = mls::export_epoch_secret(&provider, &group)?;
-    let additions = std::collections::BTreeMap::from([(group.epoch().as_u64(), secret)]);
-    crate::epoch_log::persist_epoch_secrets_journal(paths, storage_key, &additions)?;
-    // A previous crash may have left visible but not yet durable renames.
-    crate::paths::sync_parent(&paths.identity_toml())
+    crate::protocol::finalize(&mut Accepted {
+        paths,
+        storage_key,
+        group,
+        provider,
+        marker,
+    })
 }
 
 /// Atomically copy `src` to `dst` with `0600` permissions via temp-file + `sync_all` + `rename`
@@ -113,67 +148,62 @@ fn recover_crashed_epoch_backup_inner(
     // roll back using this clone's potentially stale `refs/mlsgit/epoch`. If that owning worktree
     // was deleted (`!Path::new(owner).exists()`), reconcile safely once `remote_freshly_fetched` by
     // comparing `mls.sqlite`'s live `epoch_authenticator` against the verified remote epoch chain!
-    if let Ok(owner) = std::fs::read_to_string(&owner_bak) {
-        let owner_trimmed = owner.trim();
-        let this_git_dir = std::fs::canonicalize(paths.git_dir())
-            .unwrap_or_else(|_| paths.git_dir().to_path_buf())
-            .to_string_lossy()
-            .into_owned();
-        if !owner_trimmed.is_empty() && owner_trimmed != this_git_dir {
-            if Path::new(owner_trimmed).exists() {
+    let Ok(owner) = std::fs::read_to_string(&owner_bak) else { return };
+    if owner.is_empty() { return; }
+    let this_git_dir = std::fs::canonicalize(paths.git_dir())
+        .unwrap_or_else(|_| paths.git_dir().to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    if owner != this_git_dir {
+        if Path::new(&owner).try_exists().unwrap_or(true) {
+            return;
+        }
+        if !remote_freshly_fetched {
+            return;
+        }
+        // Owning checkout was deleted: check online whether remote accepted `mls.sqlite`'s epoch.
+        let Some(accepted_on_remote) = resolve_ref(&paths.root, REMOTE_EPOCH_REF)
+            .and_then(|r_oid| verify_epoch_chain(&paths.root, &r_oid, group_id, genesis).ok())
+            .and_then(|chain| {
+                let p = SqliteProvider::open_readonly_memory(&paths.mls_sqlite(), storage_key).ok()?;
+                let g = mls::load_group(&p, group_id).ok()?;
+                let ep = g.epoch().as_u64() as usize;
+                let auth = mls::tree_hash(&g);
+                Some(chain.get(ep).is_some_and(|(_, m)| m.epoch_authenticator == auth))
+            }) else { return };
+        if accepted_on_remote {
+            if finalize_from_db(paths, storage_key, group_id, &bak).is_err() {
                 return;
             }
-            if !remote_freshly_fetched {
+        } else {
+            if atomic_copy_0600(&bak, &paths.mls_sqlite()).is_err() {
                 return;
             }
-            // Owning checkout was deleted: check online whether remote accepted `mls.sqlite`'s epoch.
-            let accepted_on_remote = resolve_ref(&paths.root, REMOTE_EPOCH_REF)
-                .and_then(|r_oid| verify_epoch_chain(&paths.root, &r_oid, group_id, genesis).ok())
-                .and_then(|chain| {
-                    let p = SqliteProvider::open(&paths.mls_sqlite(), storage_key).ok()?;
-                    let g = mls::load_group(&p, group_id).ok()?;
-                    let ep = g.epoch().as_u64() as usize;
-                    let auth = mls::tree_hash(&g);
-                    Some(chain.get(ep).is_some_and(|(_, m)| m.epoch_authenticator == auth))
-                })
-                .unwrap_or(false);
-            if accepted_on_remote {
-                if finalize_from_db(paths, storage_key, group_id).is_err() {
-                    return;
-                }
-            } else {
-                if atomic_copy_0600(&bak, &paths.mls_sqlite()).is_err() {
-                    return;
-                }
-                if id_bak.exists() && atomic_copy_0600(&id_bak, &paths.identity_toml()).is_err() {
-                    return;
-                }
+            if atomic_copy_0600(&id_bak, &paths.identity_toml()).is_err() {
+                return;
             }
             if crate::paths::remove_durable(&bak).is_err() {
                 return;
             }
-            let _ = std::fs::remove_file(&id_bak);
-            let _ = std::fs::remove_file(&oid_bak);
-            let _ = std::fs::remove_file(&owner_bak);
-            return;
         }
+        let _ = std::fs::remove_file(&id_bak);
+        let _ = std::fs::remove_file(&oid_bak);
+        let _ = std::fs::remove_file(&owner_bak);
+        return;
     }
 
     let local_oid = resolve_ref(&paths.root, EPOCH_REF);
     let remote_oid = resolve_ref(&paths.root, REMOTE_EPOCH_REF);
-    let local_ref_epoch = local_oid
+    let Some(local_ref_epoch) = local_oid
         .as_deref()
         .and_then(|o| crate::epoch_log::read_epoch_meta(&paths.root, o).ok())
-        .map(|m| m.epoch)
-        .unwrap_or(0);
+        .map(|m| m.epoch) else { return };
     // Compare `mls.sqlite`'s epoch strictly against `local_ref_epoch` (`EPOCH_REF`), NOT `REMOTE_EPOCH_REF`:
     // if `SIGKILL` struck mid-advance (DB at E+1, `EPOCH_REF` still E) while a peer simultaneously pushed
     // a competing sibling `PeerE1` (epoch E+1) to `REMOTE_EPOCH_REF`, `db_ahead` MUST still be `true`!
-    // Fail-safe on transient open error: `.unwrap_or(false)` never rolls back an accepted commit on I/O blip.
-    let db_ahead = SqliteProvider::open(&paths.mls_sqlite(), storage_key)
+    let Ok(db_ahead) = SqliteProvider::open_readonly_memory(&paths.mls_sqlite(), storage_key)
         .and_then(|p| mls::load_group(&p, group_id))
-        .map(|g| g.epoch().as_u64() > local_ref_epoch)
-        .unwrap_or(false);
+        .map(|g| g.epoch().as_u64() > local_ref_epoch) else { return };
     let decision = match (local_oid.as_deref(), remote_oid.as_deref()) {
         (Some(l), Some(r)) if l != r => {
             let local_in_remote =
@@ -214,19 +244,14 @@ fn recover_crashed_epoch_backup_inner(
 
     match decision {
         crate::policy::RecoveryDecision::RollbackAndClear => {
-            // The sender snapshot predates send. On retry the live DB may already be the parent.
-            if atomic_copy_0600(&bak, &paths.mls_sqlite()).is_err() {
-                // Keep `.bak` files intact if restore fails (e.g. ENOSPC) so user can retry!
+            let Ok(old) = std::fs::read_to_string(&oid_bak) else { return };
+            if !mlsgit_tcb::seal::is_valid_git_oid_bytes(old.as_bytes())
+                || atomic_copy_0600(&bak, &paths.mls_sqlite()).is_err()
+                || atomic_copy_0600(&id_bak, &paths.identity_toml()).is_err()
+                || git::git_run(&paths.root, &["update-ref", EPOCH_REF, &old]).is_err()
+                || crate::paths::remove_durable(&bak).is_err()
+            {
                 return;
-            }
-            if id_bak.exists() && atomic_copy_0600(&id_bak, &paths.identity_toml()).is_err() {
-                return;
-            }
-            if let Ok(old_oid) = std::fs::read_to_string(&oid_bak) {
-                let o = old_oid.trim();
-                if !o.is_empty() && git::git_run(&paths.root, &["update-ref", EPOCH_REF, o]).is_err() {
-                    return;
-                }
             }
         }
         crate::policy::RecoveryDecision::KeepIndeterminate => {
@@ -235,13 +260,10 @@ fn recover_crashed_epoch_backup_inner(
         crate::policy::RecoveryDecision::CommitAndClear => {
             // Lost-ACK after `mlsgit update`: server accepted the rotated leaf key, so reconcile
             // `identity.toml` from `mls.sqlite`'s live `own_leaf()` before clearing `.bak`!
-            if finalize_from_db(paths, storage_key, group_id).is_err() {
+            if finalize_from_db(paths, storage_key, group_id, &bak).is_err() {
                 return;
             }
         }
-    }
-    if crate::paths::remove_durable(&bak).is_err() {
-        return;
     }
     let _ = std::fs::remove_file(&id_bak);
     let _ = std::fs::remove_file(&oid_bak);
@@ -300,8 +322,7 @@ impl EpochTx {
     pub fn commit(mut self, paths: &MlsGitPaths, sk: &StorageKey, gid: &[u8]) -> anyhow::Result<()> {
         // Disarm rollback on acceptance, but retain the recovery marker until finalization succeeds.
         self.committed = true;
-        finalize_from_db(paths, sk, gid)?;
-        crate::paths::remove_durable(&self.bak_path)?;
+        finalize_from_db(paths, sk, gid, &self.bak_path)?;
         let _ = std::fs::remove_file(&self.id_bak_path);
         let _ = std::fs::remove_file(&self.oid_bak_path);
         let _ = std::fs::remove_file(&self.owner_bak_path);
@@ -417,8 +438,7 @@ pub fn try_restore_pending_own_commit_db(
             if ep > cur {
                 atomic_copy_0600(&pending, &paths.mls_sqlite())?;
             }
-            finalize_from_db(paths, storage_key, group_id)?;
-            crate::paths::remove_durable(&pending)?;
+            finalize_from_db(paths, storage_key, group_id, &pending)?;
         }
     }
     Ok(())

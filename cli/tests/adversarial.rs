@@ -1162,7 +1162,7 @@ fn attack_poisoned_prev_key_preserves_live_and_existing_member_history() {
 ///   1. Migrated repo pre-init commit pushed directly to a new branch (`<pre-init-sha>:refs/heads/leaked`) MUST fail.
 ///   2. Rebased offline commit after member removal: stale `mlsgit:box:` commit message AND stale reused file blob
 ///      OID MUST BOTH be caught by `pre-push`, succeeding only once both are re-encrypted at the live epoch.
-///   3. Merge commit introducing a stale-epoch file MUST be caught via `git diff-tree -m`.
+///   3. Merge commit introducing a stale-epoch file MUST be caught during full-tree inspection.
 ///   4. Tampered `rev:.mlsgit/config.toml` (wrong `cipher_suite`) inside an un-checked-out commit MUST fail `verify`.
 ///   5. Unresolved `mls.sqlite.bak` MUST fail-closed on `box` / `clean` while read-only `verify` / `log` keep working.
 #[test]
@@ -1258,7 +1258,7 @@ fn attack_post_removal_rebase_merge_preinit_config_and_bak_guards() {
     git(&bob, &["commit", "--amend", "-m", "fresh epoch-3 commit"]);
     git(&bob, &["push", "-u", "origin", "feat"]);
 
-    // 3a. Merge commit introducing a stale-epoch file from an UNPUSHED branch MUST be blocked (`diff-tree -m`)!
+    // 3a. Merge commit introducing a stale-epoch file from an UNPUSHED branch MUST be blocked!
     git(&bob, &["checkout", "-b", "merged", "origin/main"]);
     git(&bob, &["merge", "--no-ff", "old-merge", "-m", "merge old branch"]);
     let merge_err = git_try(&bob, &["push", "-u", "origin", "merged"])
@@ -1787,8 +1787,16 @@ fn hostile_host_malleability_all_six_wire_formats_rejected() {
     let main_oid = git(&alice, &["rev-parse", "HEAD"]);
 
     // Baseline: untouched objects MUST verify cleanly.
-    mlsgit_core::epoch_log::verify_epoch_chain(&alice, &c1_oid, &gid, Some(&cfg.genesis_oid))
+    let chain = mlsgit_core::epoch_log::verify_epoch_chain(&alice, &c1_oid, &gid, Some(&cfg.genesis_oid))
         .expect("baseline epoch chain must verify");
+    // Keep the signed publication unchanged; substitute only the supplied successor evidence.
+    use mlsgit_core::ops::publication::local;
+    local(&alice, &chain).unwrap();
+    let mut wrong = chain.clone();
+    wrong[1].1.author_id.push('x');
+    assert!(local(&alice, &wrong).is_err());
+    wrong[1] = (main_oid.clone(), chain[1].1.clone());
+    assert!(local(&alice, &wrong).is_err());
     mlsgit(&alice, &["verify", &main_oid]);
 
     let meta_bytes = mlsgit_core::git::show_rev_blob(&alice, &c1_oid, "epoch_meta.json").unwrap();
@@ -1922,6 +1930,7 @@ fn hostile_host_malleability_all_six_wire_formats_rejected() {
     // Simulate lost-ACK state: `mls.sqlite` & remote are at epoch 2, `.bak` still exists, and
     // `identity.toml` still holds the deleted epoch-1 Ed25519 public key!
     std::fs::copy(group_dir.join("mls.sqlite"), group_dir.join("mls.sqlite.bak")).unwrap();
+    std::fs::write(group_dir.join("epoch.owner.bak"), alice.join(".git").canonicalize().unwrap().to_str().unwrap()).unwrap();
     std::fs::write(group_dir.join("identity.toml"), &old_id_toml).unwrap();
     mlsgit(&alice, &["sync"]);
     std::fs::write(alice.join("post_lost_ack.txt"), "signed with reconciled key\n").unwrap();
@@ -2152,8 +2161,9 @@ fn hostile_host_malleability_all_six_wire_formats_rejected() {
     // (6) `SGitChar` `RecordWire` block JSON malleability (pretty-printed JSON / trailing space) MUST fail!
     let raw_blob = mlsgit_core::git::show_rev_blob(&alice, &main_oid, "secret.txt").unwrap();
     let pretty_wire_json = serde_json::to_vec_pretty(&serde_json::from_slice::<serde_json::Value>(&raw_blob).unwrap()).unwrap();
-    assert!(mlsgit_core::delta::block_epochs(&pretty_wire_json).is_err());
-    assert!(mlsgit_core::delta::block_epochs(&[raw_blob.as_slice(), b" "].concat()).is_err());
+    use mlsgit_core::delta::validate_ciphertext_structure;
+    assert!(validate_ciphertext_structure(&pretty_wire_json, "secret.txt").is_err());
+    assert!(validate_ciphertext_structure(&[raw_blob.as_slice(), b" "].concat(), "secret.txt").is_err());
 
     // (6b) Large (>256 KiB) UTF-8 file uses fast line-level delta instead of writing a full copy!
     let big_v0 = "line of lockfile data 0123456789abcdef\n".repeat(8_000); // ~312 KiB > 256 KiB

@@ -26,7 +26,7 @@ set_option maxRecDepth 2048
 namespace mlsgit_tcb
 
 /-- [mlsgit_tcb::delta::EditOp]
-    Source: 'tcb/src/delta.rs', lines 34:0-41:1
+    Source: 'tcb/src/delta.rs', lines 33:0-40:1
     Visibility: public -/
 @[discriminant isize]
 inductive delta.EditOp where
@@ -104,6 +104,15 @@ inductive protocol.WorktreeAction where
 | Hydrate : protocol.WorktreeAction
 | Encrypt : protocol.WorktreeAction
 | Conflict : protocol.WorktreeAction
+
+/-- Trait declaration: [mlsgit_tcb::protocol::Finalize]
+    Source: 'tcb/src/protocol.rs', lines 640:0-645:1
+    Visibility: public -/
+structure protocol.Finalize (Self : Type _) (E : Type _) where
+  identity : Self → RustM ((core.result.Result Unit E) × Self)
+  journal : Self → RustM ((core.result.Result Unit E) × Self)
+  sync : Self → RustM ((core.result.Result Unit E) × Self)
+  clear : Self → RustM ((core.result.Result Unit E) × Self)
 
 /-- [mlsgit_tcb::seal::LeafKind]
     Source: 'tcb/src/seal.rs', lines 23:0-26:1

@@ -3,13 +3,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use similar::{ChangeTag, TextDiff};
 
-use crate::aead::{aead_siv_decrypt, aead_siv_encrypt, derive_file_key, write_len_prefixed, NONCE_SIZE};
+use crate::aead::{aead_siv_decrypt, aead_siv_encrypt, derive_file_key, write_len_prefixed};
 use crate::{DELTA_SEPARATOR, PROTOCOL_VERSION};
 
 const MAX_RECONSTRUCTED_BYTES: usize = 64 * 1024 * 1024;
 /// Above 256 KiB, char-level Myers diff becomes O(N*D)-slow on lockfiles/JSON; compact to a full block.
 const MAX_CHAR_DELTA_BYTES: usize = 256 * 1024;
-const GCM_TAG_SIZE: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -336,148 +335,64 @@ fn parse_wire(raw: &str) -> anyhow::Result<RecordWire> {
     Ok(wire)
 }
 
-/// Return the `epoch` of every canonical `RecordWire` block in a ciphertext blob.
-pub fn block_epochs(ciphertext: &[u8]) -> anyhow::Result<Vec<u64>> {
-    let text = std::str::from_utf8(ciphertext)
-        .map_err(|_| anyhow::anyhow!("file is plaintext or not valid UTF-8 mlsgit ciphertext"))?;
-    let mut epochs = Vec::new();
-    for part in text.split(DELTA_SEPARATOR) {
-        if part.is_empty() {
-            anyhow::bail!("empty block in mlsgit ciphertext blob");
-        }
-        epochs.push(parse_wire(part)?.epoch);
-    }
-    if epochs.is_empty() {
-        anyhow::bail!("ciphertext blob has zero blocks");
-    }
-    Ok(epochs)
+/// The exact slices used for inheritance, paired by index with their checked epochs.
+pub fn validate_ciphertext_structure<'a>(
+    ciphertext: &'a [u8],
+    path: &str,
+) -> anyhow::Result<(Vec<&'a str>, Vec<u64>)> {
+    visit_chain(ciphertext, path, |_, _, _| Ok(()))
 }
 
-fn decode_block(
-    b64: &str,
-    get_epoch_secret: &dyn Fn(u64) -> anyhow::Result<Vec<u8>>,
-    group_id: &[u8],
-    file_path: &str,
-    expected_seq: u64,
-    expected_prev: Option<&str>,
-) -> anyhow::Result<(BlockKind, u64, Vec<u8>)> {
-    let wire = parse_wire(b64)?;
-    if wire.path != file_path {
-        anyhow::bail!(
-            "ciphertext path mismatch: block claims '{}', expected '{}'",
-            wire.path,
-            file_path
-        );
-    }
-    if wire.seq != expected_seq {
-        anyhow::bail!("ciphertext seq mismatch: expected {}, got {}", expected_seq, wire.seq);
-    }
-    if expected_seq == 0 {
-        if wire.prev.is_some() {
-            anyhow::bail!("base block cannot carry prev hash");
-        }
-    } else if let Some(exp) = expected_prev {
-        match wire.prev.as_deref() {
-            Some(actual) if actual == exp => {}
-            Some(_) => anyhow::bail!("delta chain hash link mismatch at seq {} (spliced chain)", expected_seq),
-            None => anyhow::bail!("delta block at seq {} is missing mandatory prev hash link", expected_seq),
-        }
-    }
-    let iv = B64URL.decode(&wire.iv)?;
-    let ct = B64URL.decode(&wire.ct)?;
-    let secret = get_epoch_secret(wire.epoch)?;
-    let key = derive_file_key(&secret, group_id, file_path, wire.epoch);
-    let aad = block_aad(
-        wire.v,
-        wire.kind,
-        group_id,
-        file_path,
-        wire.epoch,
-        wire.seq,
-        wire.prev.as_deref(),
-    );
-    let padded = aead_siv_decrypt(&key, &iv, &ct, &aad)?;
-    let plaintext = crate::box_env::unpad_plaintext(&padded)?;
-    Ok((wire.kind, wire.epoch, plaintext))
-}
-
-/// Stateless structural ciphertext validation (no keys needed — for CI / server `audit`).
-pub fn validate_ciphertext_structure(ciphertext: &[u8], expected_path: &str) -> anyhow::Result<()> {
-    let ct_str = std::str::from_utf8(ciphertext)
-        .map_err(|_| anyhow::anyhow!("blob for '{}' is not valid UTF-8 ciphertext", expected_path))?;
-    let blocks: Vec<&str> = ct_str.split(DELTA_SEPARATOR).collect();
-    if blocks.is_empty() || blocks[0].trim().is_empty() {
-        anyhow::bail!("empty ciphertext for '{}'", expected_path);
-    }
-    let first = parse_wire(blocks[0])?;
-    validate_wire_fields(&first, expected_path, 0, None)?;
-    match first.kind {
-        BlockKind::Delta => anyhow::bail!("chain for '{}' cannot start with delta", expected_path),
-        BlockKind::Binary if blocks.len() != 1 => {
-            anyhow::bail!("binary blob '{}' cannot have delta blocks", expected_path)
-        }
-        BlockKind::Binary => Ok(()),
-        BlockKind::Base => {
-            let mut prev_epoch = first.epoch;
-            for (i, block) in blocks.iter().enumerate().skip(1) {
-                let w = parse_wire(block)?;
-                let exp_prev = block_digest(blocks[i - 1]);
-                validate_wire_fields(&w, expected_path, i as u64, Some(&exp_prev))?;
-                if w.kind != BlockKind::Delta {
-                    anyhow::bail!("expected delta block at seq {} for '{}'", i, expected_path);
-                }
-                if w.epoch < prev_epoch {
-                    anyhow::bail!(
-                        "epoch downgrade in delta chain for '{}': seq {} epoch {} < previous {}",
-                        expected_path,
-                        i,
-                        w.epoch,
-                        prev_epoch
-                    );
-                }
-                prev_epoch = w.epoch;
+fn visit_chain<'a>(
+    ciphertext: &'a [u8],
+    path: &str,
+    mut visit: impl FnMut(&RecordWire, &[u8], &[u8]) -> anyhow::Result<()>,
+) -> anyhow::Result<(Vec<&'a str>, Vec<u64>)> {
+    let blocks: Vec<_> = std::str::from_utf8(ciphertext)?
+        .split(DELTA_SEPARATOR)
+        .collect();
+    let mut epochs = Vec::with_capacity(blocks.len());
+    for (i, raw) in blocks.iter().enumerate() {
+        let wire = parse_wire(raw)?;
+        let prev = if i == 0 {
+            String::new()
+        } else {
+            block_digest(blocks[i - 1])
+        };
+        anyhow::ensure!(wire.prev.is_some() == (i != 0), "invalid prev at seq {i}");
+        let iv = B64URL.decode(&wire.iv)?;
+        let ct = B64URL.decode(&wire.ct)?;
+        let epoch = crate::protocol::checked_epoch(
+            wire.path.as_bytes(),
+            path.as_bytes(),
+            wire.seq,
+            i as u64,
+            wire.prev.as_deref().unwrap_or_default().as_bytes(),
+            prev.as_bytes(),
+            wire.kind == BlockKind::Delta,
+            wire.kind == BlockKind::Binary,
+            i + 1 == blocks.len(),
+            wire.epoch,
+            epochs.last().copied().unwrap_or(0),
+            iv.len(),
+            ct.len(),
+        )
+        .ok_or_else(|| {
+            if wire.path != path {
+                anyhow::anyhow!(
+                    "ciphertext path mismatch: block claims '{}', expected '{path}'",
+                    wire.path
+                )
+            } else if wire.prev.as_deref().unwrap_or_default() != prev {
+                anyhow::anyhow!("delta chain hash link mismatch at seq {i} (spliced chain)")
+            } else {
+                anyhow::anyhow!("invalid ciphertext block or chain link at seq {i} for '{path}'")
             }
-            Ok(())
-        }
+        })?;
+        visit(&wire, &iv, &ct)?;
+        epochs.push(epoch);
     }
-}
-
-fn validate_wire_fields(
-    wire: &RecordWire,
-    expected_path: &str,
-    expected_seq: u64,
-    expected_prev: Option<&str>,
-) -> anyhow::Result<()> {
-    if wire.path != expected_path {
-        anyhow::bail!(
-            "ciphertext path mismatch: block claims '{}', expected '{}'",
-            wire.path,
-            expected_path
-        );
-    }
-    if wire.seq != expected_seq {
-        anyhow::bail!("ciphertext seq mismatch: expected {}, got {}", expected_seq, wire.seq);
-    }
-    if expected_seq == 0 {
-        if wire.prev.is_some() {
-            anyhow::bail!("base block cannot carry prev hash");
-        }
-    } else if let Some(exp) = expected_prev {
-        match wire.prev.as_deref() {
-            Some(actual) if actual == exp => {}
-            Some(_) => anyhow::bail!("delta chain hash link mismatch at seq {} (spliced chain)", expected_seq),
-            None => anyhow::bail!("delta block at seq {} is missing mandatory prev hash link", expected_seq),
-        }
-    }
-    let iv = B64URL.decode(&wire.iv).map_err(|_| anyhow::anyhow!("invalid IV base64"))?;
-    if iv.len() != NONCE_SIZE {
-        anyhow::bail!("invalid IV length: {}", iv.len());
-    }
-    let ct = B64URL.decode(&wire.ct).map_err(|_| anyhow::anyhow!("invalid ct base64"))?;
-    if ct.len() < GCM_TAG_SIZE {
-        anyhow::bail!("ciphertext shorter than 16B GCM tag");
-    }
-    Ok(())
+    Ok((blocks, epochs))
 }
 
 /// Extract self-described file path from block 0 (for `textconv` & `pre-commit` rename detection).
@@ -563,64 +478,70 @@ pub fn decrypt_chain(
     group_id: &[u8],
     file_path: &str,
 ) -> anyhow::Result<Vec<u8>> {
-    let ct_str = std::str::from_utf8(ciphertext)
-        .map_err(|_| anyhow::anyhow!("ciphertext for '{}' is not valid UTF-8", file_path))?;
-    let blocks: Vec<&str> = ct_str.split(DELTA_SEPARATOR).collect();
-    if blocks.is_empty() || blocks[0].trim().is_empty() {
-        anyhow::bail!("empty ciphertext for '{}'", file_path);
-    }
+    Ok(decrypt_with_epochs(ciphertext, get_epoch_secret, group_id, file_path)?.0)
+}
 
-    let (first_kind, first_epoch, first_plain) =
-        decode_block(blocks[0], get_epoch_secret, group_id, file_path, 0, None)?;
-
-    match first_kind {
-        BlockKind::Binary if blocks.len() != 1 => {
-            anyhow::bail!("binary ciphertext '{}' cannot have deltas", file_path)
-        }
-        BlockKind::Binary => Ok(first_plain),
-        BlockKind::Delta => anyhow::bail!("chain '{}' cannot start with delta", file_path),
-        BlockKind::Base => {
-            if first_plain.len() > MAX_RECONSTRUCTED_BYTES {
-                anyhow::bail!(
-                    "base block for '{}' exceeds maximum allowed text size ({} bytes)",
-                    file_path,
-                    MAX_RECONSTRUCTED_BYTES
+pub fn decrypt_with_epochs(
+    ciphertext: &[u8],
+    get_epoch_secret: &dyn Fn(u64) -> anyhow::Result<Vec<u8>>,
+    group_id: &[u8],
+    file_path: &str,
+) -> anyhow::Result<(Vec<u8>, Vec<u64>)> {
+    let mut cur = Vec::new();
+    let (_, epochs) = visit_chain(ciphertext, file_path, |wire, iv, ct| {
+        let secret = get_epoch_secret(wire.epoch)?;
+        let key = derive_file_key(&secret, group_id, file_path, wire.epoch);
+        let aad = block_aad(
+            wire.v,
+            wire.kind,
+            group_id,
+            file_path,
+            wire.epoch,
+            wire.seq,
+            wire.prev.as_deref(),
+        );
+        let padded = aead_siv_decrypt(&key, iv, ct, &aad)?;
+        let plain = crate::box_env::unpad_plaintext(&padded)?;
+        cur = match wire.kind {
+            BlockKind::Binary => plain,
+            BlockKind::Base => {
+                anyhow::ensure!(
+                    plain.len() <= MAX_RECONSTRUCTED_BYTES,
+                    "base block for '{file_path}' exceeds maximum allowed text size"
                 );
+                std::str::from_utf8(&plain)?;
+                plain
             }
-            std::str::from_utf8(&first_plain)?;
-            let mut cur = first_plain;
-            let mut prev_epoch = first_epoch;
-            for (i, block) in blocks.iter().enumerate().skip(1) {
-                let exp_prev = block_digest(blocks[i - 1]);
-                let (kind, epoch, delta_bytes) = decode_block(
-                    block,
-                    get_epoch_secret,
-                    group_id,
-                    file_path,
-                    i as u64,
-                    Some(&exp_prev),
-                )?;
-                if kind != BlockKind::Delta {
-                    anyhow::bail!("expected delta at seq {} for '{}'", i, file_path);
-                }
-                if epoch < prev_epoch {
-                    anyhow::bail!(
-                        "non-monotonic delta epoch {} < {} at seq {} for '{}'",
-                        epoch,
-                        prev_epoch,
-                        i,
-                        file_path
-                    );
-                }
-                prev_epoch = epoch;
-                cur = apply_ops_json(&cur, &delta_bytes)?;
-            }
-            Ok(cur)
-        }
-    }
+            BlockKind::Delta => apply_ops_json(&cur, &plain)?,
+        };
+        Ok(())
+    })?;
+    Ok((cur, epochs))
 }
 
 /// Count delta blocks in a ciphertext chain (0 = single base/binary block).
 pub fn count_deltas(ciphertext: &str) -> usize {
     ciphertext.matches(DELTA_SEPARATOR).count()
+}
+
+#[test]
+fn checked_epochs_follow_the_exact_chain() -> anyhow::Result<()> {
+    let key = [7; 32];
+    let base = encrypt_full(b"a", &key, b"group", "file", 2)?;
+    let append = |epoch, seq| encrypt_delta("a", "ab", &base, &key, b"group", "file", epoch, seq);
+    let chain = append(4, 1)?;
+    let (blocks, epochs) = validate_ciphertext_structure(chain.as_bytes(), "file")?;
+    assert_eq!(blocks.join(DELTA_SEPARATOR), chain);
+    assert_eq!(epochs, [2, 4]);
+    for invalid in [
+        append(1, 1)?,
+        append(4, 2)?,
+        format!("{chain}{DELTA_SEPARATOR}"),
+    ] {
+        assert!(validate_ciphertext_structure(invalid.as_bytes(), "file").is_err());
+        assert!(
+            decrypt_chain(invalid.as_bytes(), &|_| Ok(key.to_vec()), b"group", "file").is_err()
+        );
+    }
+    Ok(())
 }

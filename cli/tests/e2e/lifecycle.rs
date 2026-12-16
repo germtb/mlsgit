@@ -486,3 +486,23 @@ fn rejected_push_does_not_confirm_failed_rollback() {
     mlsgit(&alice, &["sync"]);
     check_member(&bare, &alice);
 }
+
+#[test]
+fn rollback_requires_owner_and_saved_ref() {
+    let (_tmp, bare, alice) = fixture();
+    let parent = git(&alice, &["rev-parse", EPOCH]);
+    let (_, tentative) = staged_rotation(&alice);
+    let state = state_dir(&alice);
+    for name in ["epoch.owner.bak", "epoch.parent.bak"] {
+        let saved = state.join(name);
+        let bytes = std::fs::read(&saved).unwrap();
+        std::fs::remove_file(&saved).unwrap();
+        let _ = mlsgit_try(&alice, &["sync"]);
+        assert!(state.join("mls.sqlite.bak").exists());
+        assert_eq!(git(&alice, &["rev-parse", EPOCH]), tentative);
+        std::fs::write(saved, bytes).unwrap();
+    }
+    mlsgit(&alice, &["sync"]);
+    assert_eq!(git(&alice, &["rev-parse", EPOCH]), parent);
+    check_member(&bare, &alice);
+}

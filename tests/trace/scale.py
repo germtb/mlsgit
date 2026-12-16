@@ -28,7 +28,7 @@ def measure(width, steps):
 
 if __name__ == "__main__":
     narrow, wide = measure(2, 3), measure(32, 3)
-    # First import reads each changed path. Later commits only change one file.
-    require(wide[-1] - narrow[-1] <= 32, "per-tree subprocess regression")
+    # ObjectReader batches both the current tree and same-path parent reads.
+    require(wide == narrow, "per-file subprocess regression")
     for sample in (narrow, wide):
         require(all(y - x <= 30 for x, y in zip(sample, sample[1:])), "replay process slope")

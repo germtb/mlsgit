@@ -18,6 +18,10 @@ enum TreeValidation<'a> {
     Full(&'a FilterContext),
     /// Stateless ciphertext structure check (no keys needed — used by CI/server `audit`).
     Stateless,
+    Publication {
+        parents: &'a std::collections::HashMap<String, Vec<String>>,
+        changes: &'a mut crate::policy::Outgoing,
+    },
 }
 
 /// Shared tree validator & domain-separated SHA-256 MerkleDAG builder for `sign`, `verify`, and `audit`.
@@ -27,7 +31,7 @@ enum TreeValidation<'a> {
 fn inspect_tree(
     root: &Path,
     tree_oid: &str,
-    mode: TreeValidation<'_>,
+    mut mode: TreeValidation<'_>,
     max_block_epoch: Option<u64>,
 ) -> anyhow::Result<(String, usize)> {
     // Bug #1 fix: strict UTF-8 tree enumeration + read every blob directly by its exact Git OID
@@ -56,7 +60,7 @@ fn inspect_tree(
         }
         if git::is_content_file(path) {
             let blob = blobs.read("blob", blob_oid)?;
-            match mode {
+            let epochs = match &mut mode {
                 TreeValidation::Full(ctx) => {
                     filter::validate_ciphertext(ctx, path, &blob).map_err(|e| {
                         let err_str = e.to_string();
@@ -76,16 +80,31 @@ fn inspect_tree(
                                 path, err_str, path, path
                             )
                         }
-                    })?;
+                    })?
                 }
-                TreeValidation::Stateless => {
-                    delta::validate_ciphertext_structure(&blob, path).map_err(|e| {
+                _ => {
+                    let (blocks, epochs) = delta::validate_ciphertext_structure(&blob, path).map_err(|e| {
                         anyhow::anyhow!("unencrypted or invalid content file '{}': {}", path, e)
                     })?;
+                    if let TreeValidation::Publication { parents, changes } = &mut mode {
+                        let ids = parents.get(path).map(Vec::as_slice).unwrap_or_default();
+                        if ids.contains(blob_oid) {
+                            changes.add(path, &blocks, &epochs, std::slice::from_ref(&blocks))?;
+                        } else {
+                            let mut prior = Vec::new();
+                            for oid in ids {
+                                prior.push(String::from_utf8(blobs.read("blob", oid)?)?);
+                            }
+                            let prefixes: Vec<Vec<_>> = prior.iter()
+                                .map(|s| s.split(mlsgit_tcb::DELTA_SEPARATOR).collect()).collect();
+                            changes.add(path, &blocks, &epochs, &prefixes)?;
+                        }
+                    }
+                    epochs
                 }
-            }
+            };
             if let Some(max_ep) = max_block_epoch {
-                for b_ep in delta::block_epochs(&blob)? {
+                for b_ep in epochs {
                     if b_ep > max_ep {
                         anyhow::bail!(
                             "file '{}' contains block encrypted at epoch {} > commit seal epoch {}",
@@ -752,6 +771,17 @@ impl crate::protocol::ImportGraph<String, anyhow::Error> for CodeImport<'_> {
             "publication config mismatch"
         );
         let (parsed, seal) = parse_signed_commit(root, sha)?;
+        // Pre-init parents supply neither encrypted history nor inherited blocks.
+        let parents_to_verify: Vec<_> = parsed.parents.iter()
+            .filter(|p| !self.bootstrap || ever_had_mlsgit_config(root, p))
+            .cloned().collect();
+        let mut changes = crate::policy::Outgoing::default();
+        let mut parents = std::collections::HashMap::<String, Vec<String>>::new();
+        for parent in &parents_to_verify {
+            for (_, oid, path) in git::ls_tree_entries_with_oid(root, parent)? {
+                parents.entry(path).or_default().push(oid);
+            }
+        }
         verify_commit_seal_tree_and_msg(
             root,
             sha,
@@ -763,7 +793,7 @@ impl crate::protocol::ImportGraph<String, anyhow::Error> for CodeImport<'_> {
             meta.epoch,
             &meta.roster,
             false,
-            TreeValidation::Stateless,
+            TreeValidation::Publication { parents: &parents, changes: &mut changes },
         )?;
         let msg = commit_message_body(&parsed.unsigned_payload).unwrap_or("");
         let msg_ep_opt = validate_encrypted_commit_message(msg, &meta.group_id, None)
@@ -772,46 +802,7 @@ impl crate::protocol::ImportGraph<String, anyhow::Error> for CodeImport<'_> {
         let seal_ep = seal.epoch;
         let label = "publication";
         let short = &sha[..8];
-        let mut changes = crate::policy::Outgoing::default();
-        let changed = git::git_run(
-            root,
-            &[
-                "diff-tree",
-                "-z",
-                "-m",
-                "--no-commit-id",
-                "--name-only",
-                "-r",
-                "--diff-filter=AM",
-                "--root",
-                sha,
-            ],
-        )?;
-        let mut seen_paths = std::collections::HashSet::new();
-        for fpath in changed
-            .split('\0')
-            .filter(|p| !p.is_empty() && git::is_content_file(p))
-        {
-            if !seen_paths.insert(fpath) {
-                continue;
-            }
-            let blob = git::show_rev_blob(root, sha, fpath)?;
-            let blob_str = std::str::from_utf8(&blob)
-                .map_err(|_| anyhow::anyhow!("{} blocked commit {}: non-UTF8 ciphertext in '{}'", label, short, fpath))?;
-            let cur_raw: Vec<&str> = blob_str.split(mlsgit_tcb::DELTA_SEPARATOR).collect();
-            let all_epochs = delta::block_epochs(&blob)?;
-            let parent_blobs: Vec<String> = parsed
-                .parents
-                .iter()
-                .filter_map(|p| git::show_rev_blob(root, p, fpath).ok())
-                .filter_map(|b| String::from_utf8(b).ok())
-                .collect();
-            let parent_raw: Vec<Vec<&str>> = parent_blobs
-                .iter()
-                .map(|s| s.split(mlsgit_tcb::DELTA_SEPARATOR).collect())
-                .collect();
-            changes.add(fpath, &cur_raw, &all_epochs, &parent_raw)?;
-        }
+        anyhow::ensure!(changes.file_count() == seal.file_count, "incomplete freshness inspection");
         if let Err(err) = changes.check(req_ep, seal_ep, msg_ep_opt) {
             match err {
                 crate::policy::OutgoingFreshnessError::StaleSeal {
@@ -845,12 +836,7 @@ impl crate::protocol::ImportGraph<String, anyhow::Error> for CodeImport<'_> {
                 }
             }
         }
-        let mut parents = parsed.parents;
-        // Only the bootstrap publication may end at verified pre-init history.
-        if self.bootstrap {
-            parents.retain(|p| ever_had_mlsgit_config(root, p));
-        }
-        Ok(parents)
+        Ok(parents_to_verify)
     }
 }
 

@@ -582,3 +582,78 @@ pub fn append_archive_key(
     }
     true
 }
+
+/// Return only the epoch of the checked record. Empty link denotes the first block.
+#[allow(clippy::too_many_arguments)]
+pub fn checked_epoch(
+    path: &[u8],
+    expected: &[u8],
+    seq: u64,
+    index: u64,
+    link: &[u8],
+    previous: &[u8],
+    delta: bool,
+    binary: bool,
+    last: bool,
+    epoch: u64,
+    floor: u64,
+    iv: usize,
+    ct: usize,
+) -> Option<u64> {
+    let bound = same_bytes(path, expected);
+    let linked = same_bytes(link, previous);
+    if bound
+        && linked
+        && seq == index
+        && delta == (index != 0)
+        && (!binary || last)
+        && epoch >= floor
+        && iv == 12
+        && ct >= 16
+    {
+        Some(epoch)
+    } else {
+        None
+    }
+}
+
+/// Bind the signed transition to the verifying member and, for advances, the MLS successor.
+#[allow(clippy::too_many_arguments)]
+pub fn publication_evidence(
+    group: &[u8],
+    expected: &[u8],
+    signer: &[u8],
+    member: &[u8],
+    verified: bool,
+    membership: bool,
+    new: &[u8],
+    next: &[u8],
+    author: &[u8],
+) -> bool {
+    let group_ok = same_bytes(group, expected);
+    let member_ok = same_bytes(signer, member);
+    let target_ok = same_bytes(new, next);
+    let author_ok = same_bytes(signer, author);
+    verified && group_ok && member_ok && (!membership || (target_ok && author_ok))
+}
+
+pub trait Finalize<E> {
+    fn identity(&mut self) -> Result<(), E>;
+    fn journal(&mut self) -> Result<(), E>;
+    fn sync(&mut self) -> Result<(), E>;
+    fn clear(&mut self) -> Result<(), E>;
+}
+
+/// Only the last operation can remove the recovery marker.
+pub fn finalize<E, F: Finalize<E>>(io: &mut F) -> Result<(), E> {
+    if let Err(e) = io.identity() {
+        return Err(e);
+    }
+    if let Err(e) = io.journal() {
+        return Err(e);
+    }
+    if let Err(e) = io.sync() {
+        return Err(e);
+    }
+    io.clear()
+}

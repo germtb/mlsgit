@@ -89,7 +89,7 @@ fn clean_with_ctx(
     // Stateless index-first clean: check Git's own immutable index blob so racy-git stat ties
     // and branch switches return the exact existing ciphertext verbatim (zero on-disk cache state!).
     if let Ok(index_ct) = git::show_index_blob(&paths.root, file_path) {
-        if let Ok((index_plain, renamed)) = decrypt_checkout(ctx, file_path, &index_ct, paths) {
+        if let Ok((index_plain, renamed, epochs)) = decrypt_checkout(ctx, file_path, &index_ct, paths) {
             use crate::policy::{worktree_action, WorktreeAction::*};
             match worktree_action(
                 paths.attaching().try_exists()?,
@@ -116,8 +116,7 @@ fn clean_with_ctx(
             // Break-1 defense: if the index blob contains any pre-current-epoch block from an
             // unpushed local commit (not yet on origin/*), compact to a fresh `ctx.epoch` base block
             // instead of appending an epoch-E delta onto an unpushed epoch-(E-1) base!
-            let has_stale_block = delta::block_epochs(&index_ct)
-                .is_ok_and(|eps| eps.iter().any(|&e| e < ctx.epoch));
+            let has_stale_block = epochs.iter().any(|&e| e < ctx.epoch);
             if has_stale_block && !git::git_run(&paths.root, &["branch", "-r", "--contains", "HEAD"])
                 .is_ok_and(|out| out.lines().any(|l| l.trim().starts_with("origin/"))) {
                 return Ok(delta::encrypt_full(plaintext, &ctx.epoch_secret, &ctx.group_id, file_path, ctx.epoch)?.into_bytes());
@@ -153,15 +152,15 @@ fn is_unjoined_clone(paths: &MlsGitPaths) -> anyhow::Result<bool> {
     Ok(LocalIdentity::read(&paths.identity_toml())?.group_id.is_empty())
 }
 
-/// Return plaintext and whether it belongs to a staged rename awaiting pre-commit rebinding.
+/// Return plaintext, staged-rename status and authenticated block epochs.
 fn decrypt_checkout(
     ctx: &FilterContext,
     file_path: &str,
     ciphertext: &[u8],
     paths: &MlsGitPaths,
-) -> anyhow::Result<(Vec<u8>, bool)> {
-    match decrypt_with_ctx(ctx, file_path, ciphertext) {
-        Ok(pt) => Ok((pt, false)),
+) -> anyhow::Result<(Vec<u8>, bool, Vec<u64>)> {
+    match decrypt_with_epochs(ctx, file_path, ciphertext) {
+        Ok((pt, epochs)) => Ok((pt, false, epochs)),
         Err(err) => {
             if let Some(old) = delta::peek_path(ciphertext) {
                 let root = &paths.root;
@@ -170,7 +169,8 @@ fn decrypt_checkout(
                     && (moved(root, &old, Some(file_path), false)
                         || moved(root, &old, Some(file_path), true))
                 {
-                    return Ok((decrypt_with_ctx(ctx, &old, ciphertext)?, true));
+                    let (pt, epochs) = decrypt_with_epochs(ctx, &old, ciphertext)?;
+                    return Ok((pt, true, epochs));
                 }
             }
             Err(err)
@@ -209,9 +209,12 @@ pub fn textconv(file_on_disk: &Path, paths: &MlsGitPaths) -> anyhow::Result<Vec<
 }
 
 /// Verify a blob is authentic mlsgit ciphertext bound to `file_path`.
-pub fn validate_ciphertext(ctx: &FilterContext, file_path: &str, blob: &[u8]) -> anyhow::Result<()> {
-    decrypt_with_ctx(ctx, file_path, blob)?;
-    Ok(())
+pub fn validate_ciphertext(
+    ctx: &FilterContext,
+    file_path: &str,
+    blob: &[u8],
+) -> anyhow::Result<Vec<u64>> {
+    Ok(decrypt_with_epochs(ctx, file_path, blob)?.1)
 }
 
 /// Custom 3-way encrypted merge driver (`%O %A %B %P`). Returns true on clean merge, false on conflict.
@@ -416,7 +419,15 @@ pub(crate) fn decrypt_with_ctx(
     file_path: &str,
     ciphertext: &[u8],
 ) -> anyhow::Result<Vec<u8>> {
-    delta::decrypt_chain(
+    Ok(decrypt_with_epochs(ctx, file_path, ciphertext)?.0)
+}
+
+fn decrypt_with_epochs(
+    ctx: &FilterContext,
+    file_path: &str,
+    ciphertext: &[u8],
+) -> anyhow::Result<(Vec<u8>, Vec<u64>)> {
+    delta::decrypt_with_epochs(
         ciphertext,
         &|epoch| {
             if let Some(secret) = ctx.archive.get(epoch) {

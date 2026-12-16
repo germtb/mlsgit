@@ -166,6 +166,71 @@ theorem converges {a d} (run : Prefix a d) :
   refine ⟨h,all a d h,?_⟩
   rw [all a d h]; apply all; cases a <;> simp [safe,ready]
 
+-- Each callback may report failure before or after its durable effect. Track a successful
+-- directory barrier separately: its absence must preclude marker removal even on retry.
+structure Store where
+  disk : Disk
+  synced : Bool
+
+def Effect {E : Type} (op : Store → RustM ((core.result.Result Unit E) × Store))
+    (s t : Store) := op s ⦃ r => r.2 = t ∨ (r.2 = s ∧ r.1 ≠ .Ok ()) ⦄
+
+theorem finalization {E : Type} (io : protocol.Finalize Store E) (d : Disk)
+    (run : Prefix true d) (installed : d.child = true)
+    (identity : Effect io.identity ⟨d,false⟩ ⟨{d with signer := true},false⟩)
+    (journal : Effect io.journal ⟨{d with signer := true},false⟩
+      ⟨{d with signer := true, journal := true},false⟩)
+    (sync : Effect io.sync ⟨{d with signer := true, journal := true},false⟩
+      ⟨{d with signer := true, journal := true},true⟩)
+    (clear : Effect io.clear ⟨{d with signer := true, journal := true},true⟩
+      ⟨next true {d with signer := true, journal := true},true⟩) :
+    protocol.finalize io ⟨d,false⟩ ⦃ r =>
+      safe true r.2.disk ∧ finish true r.2.disk = ready true ∧
+      (r.1 = .Ok () ∨ r.2.disk.backup ≠ d.backup ∨ r.2.disk.sender ≠ d.sender →
+        r.2.synced = true ∧ r.2.disk.signer = true ∧ r.2.disk.journal = true) ⦄ := by
+  have signed : Prefix true {d with signer := true} := by
+    by_cases h : d.signer = true
+    · rw [show {d with signer := true} = d by rw [← h]]; exact run
+    · simpa [next,step,installed,h] using Prefix.write run
+  have logged : Prefix true {d with signer := true, journal := true} := by
+    by_cases h : d.journal = true
+    · simpa [h] using signed
+    · simpa [next,step,installed,h] using Prefix.write signed
+  have a := converges run
+  have b := converges signed
+  have c := converges logged
+  have z := converges (Prefix.write logged)
+  unfold protocol.finalize
+  apply WP.spec_bind identity
+  rintro ⟨r,s⟩ hs
+  cases r with
+  | Err => apply (WP.spec_ok _).mpr; grind
+  | Ok u =>
+    cases u
+    have eq : s = ⟨{d with signer := true},false⟩ := by grind
+    subst s
+    apply WP.spec_bind journal
+    rintro ⟨r,s⟩ ht
+    cases r with
+    | Err => apply (WP.spec_ok _).mpr; grind
+    | Ok u =>
+      cases u
+      have eq : s = ⟨{d with signer := true, journal := true},false⟩ := by grind
+      subst s
+      apply WP.spec_bind sync
+      rintro ⟨r,s⟩ hu
+      cases r with
+      | Err => apply (WP.spec_ok _).mpr; grind
+      | Ok u =>
+        cases u
+        have eq : s = ⟨{d with signer := true, journal := true},true⟩ := by grind
+        subst s
+        apply WP.spec_mono clear
+        rintro ⟨r,s⟩ (h | ⟨h, _⟩) <;> simp only at h <;> subst s
+        · refine ⟨z.1,z.2.1,?_⟩
+          simp [next,step,installed]; split <;> simp
+        · exact ⟨c.1,c.2.1,by simp⟩
+
 end Recovery
 
 namespace Preservation

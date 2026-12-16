@@ -144,14 +144,74 @@ private theorem collect (out : alloc.vec.Vec Std.U64) (epochs : Slice Std.U64) (
       simpa [List.drop_eq_nil_of_le (show epochs.val.length ≤ i.val by scalar_tac)] using inv
   · rfl
 
+structure Wire where
+  path : Buffer
+  seq : Std.U64
+  link : Buffer
+  deltaBlock : Bool
+  binary : Bool
+  epoch : Std.U64
+  iv : Std.Usize
+  ct : Std.Usize
+
+def check (w : Wire) (path prev : Buffer) (index floor : Std.U64) (last : Bool) :=
+  protocol.checked_epoch w.path path w.seq index w.link prev w.deltaBlock w.binary last
+    w.epoch floor w.iv w.ct
+
+theorem binding (w : Wire) (path prev : Buffer) (index floor : Std.U64) (last : Bool) :
+    check w path prev index floor last ⦃ r => ∀ e, r = .Some e ↔
+      w.path.val = path.val ∧ w.link.val = prev.val ∧ w.seq = index ∧
+      w.deltaBlock = (index != 0#u64) ∧ (w.binary = true → last = true) ∧
+      floor ≤ w.epoch ∧ w.iv = 12#usize ∧ 16#usize ≤ w.ct ∧ e = w.epoch ⦄ := by
+  unfold check protocol.checked_epoch
+  apply WP.spec_bind (same w.path path)
+  intro p hp
+  apply WP.spec_bind (same w.link prev)
+  intro l hl
+  simp only [← hp, ← hl]
+  split_ifs <;> simp only [WP.spec_ok] <;> grind
+
+-- One successful visit per raw slice; decoding and digest are the external codecs.
+inductive Read (decode : Buffer → Wire) (digest : Buffer → Buffer) (path : Buffer) :
+    Nat → Buffer → Std.U64 → Blob → List Std.U64 → Prop where
+  | stop {i prev floor} : Read decode digest path i prev floor [] []
+  | visit {i : Std.U64} {prev floor b bs e es}
+      (checked : check (decode b) path prev i floor bs.isEmpty = ok (.Some e))
+      (rest : Read decode digest path (i.val + 1) (digest b) e bs es) :
+      Read decode digest path i.val prev floor (b :: bs) (e :: es)
+
+theorem read_spec {decode digest path i prev floor bs es}
+    (run : Read decode digest path i prev floor bs es) :
+    es = bs.map (fun b => (decode b).epoch) ∧
+    ∀ j b, bs[j]? = some b → (decode b).path.val = path.val ∧
+      (decode b).seq.val = i + j ∧ floor ≤ (decode b).epoch := by
+  induction run with
+  | stop => simp
+  | @visit i prev floor b bs e es checked _ ih =>
+    have h := binding (decode b) path prev i floor bs.isEmpty
+    rw [checked, WP.spec_ok] at h
+    obtain ⟨p,_,seq,_,_,le,_,_,eq⟩ := (h e).mp rfl
+    refine ⟨by simp [eq,ih.1], ?_⟩
+    intro j x atJ
+    cases j with
+    | zero => simp at atJ; subst x; simp [p,seq,le]
+    | succ k =>
+      obtain ⟨hp,hs,hf⟩ := ih.2 k x (by simpa using atJ)
+      exact ⟨hp,by omega,le_trans le (eq ▸ hf)⟩
+
 structure File where
   current : Blob
   parents : List (Comparison current)
-  epoch : Buffer → Std.U64
+  decode : Buffer → Wire
+  digest : Buffer → Buffer
+  path : Buffer
+  empty : Buffer
   epochs : Slice Std.U64
   cuts : Slice Std.Usize
-  parsed : epochs.val = current.map epoch
+  read : Read decode digest path 0 empty 0#u64 current epochs.val
   compared : cuts.val = parents.map (fun c => c.count)
+
+def File.epoch (f : File) := fun b => (f.decode b).epoch
 
 def File.newEpochs (f : File) := (f.current.drop (firstNew f.parents)).map f.epoch
 
@@ -177,7 +237,8 @@ theorem appended (f : File) (out : alloc.vec.Vec Std.U64)
     omega
   apply WP.spec_mono (collect out f.epochs n cap)
   intro r hr
-  simpa [eq, f.parsed, File.newEpochs, List.map_drop] using hr
+  have parsed : f.epochs.val = f.current.map f.epoch := (read_spec f.read).1
+  simpa [eq, parsed, File.newEpochs, List.map_drop] using hr
 
 -- Each step is a successful extracted append. A file with no new blocks is a no-op.
 inductive Batch : List File → alloc.vec.Vec Std.U64 → Prop where
@@ -213,10 +274,28 @@ theorem post_removal {files out} (batch : Batch files out) (f : File) (member : 
   rw [← eq]
   exact Nat.le_trans adopted ((valid.mp rfl).2.2 k hk)
 
+-- A single inspection may emit at most one freshness input per leaf, in tree order.
+theorem sealed_tree {tree files : List File} {out} (batch : Batch files out)
+    (ordered : files.Sublist tree) (count : files.length = tree.length)
+    (required sealedEpoch msg : Std.U64) (hasMsg : Bool)
+    (accepted : protocol.verify_outgoing_epochs_decision required sealedEpoch hasMsg msg out =
+      ok (core.result.Result.Ok ())) (removed : Nat) (adopted : removed ≤ required.val)
+    (f : File) (leaf : f ∈ tree) (i : Nat) (b : Buffer) (atIndex : f.current[i]? = some b)
+    (introduced : ¬Inherited f.current f.parents i) :
+    (f.decode b).path.val = f.path.val ∧ (f.decode b).seq.val = i ∧
+      removed ≤ (f.decode b).epoch.val := by
+  obtain ⟨path,seq,_⟩ := (read_spec f.read).2 i b atIndex
+  have mem : f ∈ files := by rw [ordered.eq_of_length count]; exact leaf
+  exact ⟨path, by simpa using seq, post_removal batch f mem required sealedEpoch msg hasMsg
+    accepted removed adopted i b atIndex introduced⟩
+
 structure Site (removed : Nat) where
   file : File
   files : List File
-  member : file ∈ files
+  tree : List File
+  leaf : file ∈ tree
+  ordered : files.Sublist tree
+  count : files.length = tree.length
   required : Std.U64
   sealedEpoch : Std.U64
   msg : Std.U64
@@ -254,9 +333,9 @@ theorem hybrid (removed budget : Nat) (experiment : List (Nat × Bytes) → Nat)
         (experiment (before ++ (e,s.right) :: after)) budget := by
       by_cases old : Inherited s.file.current s.file.parents s.i
       · simp [s.historical old, Close]
-      exact single before after e _ _ (post_removal s.batch s.file s.member s.required
-        s.sealedEpoch s.msg s.hasMsg s.accepted removed s.adopted s.i
-        s.block s.position old) s.sameLeakage
+      exact single before after e _ _ (sealed_tree s.batch s.ordered s.count s.required
+        s.sealedEpoch s.msg s.hasMsg s.accepted removed s.adopted s.file s.leaf s.i
+        s.block s.position old).2.2 s.sameLeakage
     have rest := ih (before ++ [(e,s.right)])
     simp only [Close, List.map_cons, List.length_cons, Nat.succ_mul, List.append_assoc,
       List.singleton_append, after, e] at first rest ⊢

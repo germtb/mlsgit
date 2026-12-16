@@ -26,17 +26,17 @@ pub enum OutgoingFreshnessError {
     },
 }
 
-/// One freshness input per commit. File boundaries are for diagnostics only.
+/// One end offset per content leaf, including fully inherited files.
 #[derive(Default)]
-pub struct Outgoing<'a> {
+pub struct Outgoing {
     epochs: Vec<u64>,
-    ends: Vec<(usize, &'a str)>,
+    ends: Vec<(usize, String)>,
 }
 
-impl<'a> Outgoing<'a> {
+impl Outgoing {
     pub fn add(
         &mut self,
-        path: &'a str,
+        path: &str,
         blocks: &[&str],
         epochs: &[u64],
         parents: &[Vec<&str>],
@@ -57,8 +57,12 @@ impl<'a> Outgoing<'a> {
             })
             .collect();
         crate::protocol::append_new_epochs(&mut self.epochs, epochs, &prefixes);
-        self.ends.push((self.epochs.len(), path));
+        self.ends.push((self.epochs.len(), path.to_owned()));
         Ok(())
+    }
+
+    pub fn file_count(&self) -> usize {
+        self.ends.len()
     }
 
     pub fn check(
@@ -94,7 +98,7 @@ impl<'a> Outgoing<'a> {
                         self.ends
                             .iter()
                             .find(|(end, _)| i < *end)
-                            .map(|&(_, path)| (path, ep))
+                            .map(|(_, path)| (path.as_str(), ep))
                     })
                     .unwrap_or(("?", 0));
                 Err(StaleBlobBlock {

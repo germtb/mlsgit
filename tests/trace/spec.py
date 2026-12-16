@@ -98,6 +98,11 @@ def verify_tree(git, oid, seal, parents):
     # Independent tree, mode and block checks for generated histories, not pre-init migration.
     leaves = []
     content = 0
+    prior_trees = []
+    for parent in parents:
+        entries = git("ls-tree", "-rz", parent.decode()).split(b"\0")[:-1]
+        pairs = (entry.split(b"\t", 1) for entry in entries)
+        prior_trees.append({path: info.split()[2] for info, path in pairs})
     for entry in git("ls-tree", "-rz", oid).split(b"\0")[:-1]:
         info, path = entry.split(b"\t", 1)
         mode, kind, obj = info.split()
@@ -118,14 +123,21 @@ def verify_tree(git, oid, seal, parents):
         content += 1
         blocks = data.split(b"\n---MLSGIT-DELTA---\n")
         prior = [
-            git("cat-file", "blob", p.decode() + ":" + path.decode()).split(b"\n---MLSGIT-DELTA---\n")
-            for p in parents
+            git("cat-file", "blob", tree[path].decode()).split(b"\n---MLSGIT-DELTA---\n")
+            for tree in prior_trees if path in tree
         ]
+        floor = 0
         for i, raw in enumerate(blocks):
             block = json.loads(raw)
             require(block["seq"] == i and block["path"].encode() == path, "block binding")
             require(len(decode(block["iv"])) == 12 and len(decode(block["ct"])) >= 16, "block framing")
-            if i:
+            require(floor <= block["epoch"] <= seal["epoch"], "block epoch range")
+            floor = block["epoch"]
+            if not i:
+                base = block["kind"] == "base" or (block["kind"] == "binary" and len(blocks) == 1)
+                require("prev" not in block and base, "base block")
+            else:
+                require(block["kind"] == "delta", "delta block")
                 require(decode(block["prev"]) == digest(blocks[i - 1]), "block link")
             if not any(p[: i + 1] == blocks[: i + 1] for p in prior):
                 require(block["epoch"] == seal["epoch"], "new block epoch")

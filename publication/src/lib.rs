@@ -98,15 +98,33 @@ impl View {
         let (epoch, meta) = chain
             .get(self.epoch)
             .ok_or_else(|| anyhow::anyhow!("unknown publication epoch"))?;
-        ensure!(t.group == meta.group_id, "publication group mismatch");
         let key = meta
             .roster
             .iter()
             .find(|m| m.member_id == t.signer)
             .ok_or_else(|| anyhow::anyhow!("inactive publication signer"))?;
-        let authorized = verify_ed25519(&key.signature_key, &t.payload()?, &entry.signature)?;
+        let verified = verify_ed25519(&key.signature_key, &t.payload()?, &entry.signature)?;
         let name = &t.destination;
         let membership = name == EPOCH;
+        let (next, author) = if membership {
+            let (oid, successor) = chain
+                .get(self.epoch + 1)
+                .ok_or_else(|| anyhow::anyhow!("missing epoch successor"))?;
+            (oid.as_bytes(), successor.author_id.as_bytes())
+        } else {
+            (b"".as_slice(), b"".as_slice())
+        };
+        let authorized = mlsgit_tcb::protocol::publication_evidence(
+            t.group.as_bytes(),
+            meta.group_id.as_bytes(),
+            t.signer.as_bytes(),
+            key.member_id.as_bytes(),
+            verified,
+            membership,
+            t.new.as_deref().unwrap_or_default().as_bytes(),
+            next,
+            author,
+        );
         let current = if membership {
             Some(epoch.as_str())
         } else {
@@ -137,13 +155,6 @@ impl View {
             "unauthorized or stale publication for {name}"
         );
         if membership {
-            let (next, successor) = chain
-                .get(self.epoch + 1)
-                .ok_or_else(|| anyhow::anyhow!("missing epoch successor"))?;
-            ensure!(
-                t.new.as_ref() == Some(next) && successor.author_id == t.signer,
-                "publication does not match MLS successor"
-            );
             self.epoch += 1;
         } else {
             ensure!(is_code_ref(name), "invalid publication destination");
