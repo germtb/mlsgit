@@ -17,7 +17,9 @@ use super::EpochMutation;
 
 /// Initialize mlsgit at epoch 0 on `refs/mlsgit/epoch`, migrating any pre-existing tracked files in the index.
 pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
-    if MlsGitPaths::new(root).mlsgit_dir().exists() {
+    if MlsGitPaths::new(root).mlsgit_dir().try_exists()?
+        || epoch_log::resolve_ref(root, super::publication::LOG).is_some()
+    {
         anyhow::bail!("mlsgit is already initialized in this repository");
     }
     let group_id = random_bytes::<16>();
@@ -56,16 +58,6 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
         None,
         None,
     )?;
-    git::git_run(
-        root,
-        &[
-            "update-ref",
-            super::publication::LOG,
-            &config.genesis_oid,
-            "",
-        ],
-    )?;
-
     let mut init_journal = std::collections::BTreeMap::new();
     init_journal.insert(epoch, epoch_secret.clone());
     epoch_log::persist_epoch_secrets_journal(&paths, &storage_key, &init_journal)?;
@@ -74,8 +66,6 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
     provider.flush()?;
     drop(group);
     drop(provider);
-
-    config.write(&paths.config_toml())?;
 
     LocalIdentity {
         member_id: member_id.clone(),
@@ -88,6 +78,19 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
     }
     .write(&paths.identity_toml())?;
     paths.pin_local_group_id(&config.group_id)?;
+
+    // Publish the initialization marker only after all private state is durable.
+    std::fs::create_dir(paths.mlsgit_dir())?;
+    config.write(&paths.config_toml())?;
+    git::git_run(
+        root,
+        &[
+            "update-ref",
+            super::publication::LOG,
+            &config.genesis_oid,
+            "",
+        ],
+    )?;
 
     // Preserve any existing user `.gitattributes` rules instead of truncating the file.
     {
@@ -195,7 +198,7 @@ pub fn join(root: &Path, name: Option<&str>, expect_member_fp: Option<&str>) -> 
     if !paths.config_toml().exists() {
         anyhow::bail!("this repository is not initialized with mlsgit");
     }
-    if !paths.identity_toml().exists() {
+    if !paths.identity_toml().try_exists()? {
         let name = name.ok_or_else(|| anyhow::anyhow!("--name is required for initial join"))?;
         join_phase1(root, &paths, name)
     } else {
@@ -217,13 +220,26 @@ pub fn join(root: &Path, name: Option<&str>, expect_member_fp: Option<&str>) -> 
             }
             anyhow::bail!("you are already a member of this group");
         }
+        let request = paths.state_dir().join("enrolling");
+        if request.try_exists()? {
+            let bytes = std::fs::read(&request)?;
+            return commit_request(root, &paths, &identity.member_id, &identity.name, &bytes);
+        }
         join_phase2(root, &paths, identity, expect_member_fp)
     }
 }
 
 fn join_phase1(root: &Path, paths: &MlsGitPaths, name: &str) -> anyhow::Result<()> {
     std::fs::create_dir_all(paths.state_dir())?;
-    std::fs::create_dir_all(paths.pending_dir())?;
+    let lock = std::fs::OpenOptions::new().create(true).write(true).open(paths.sync_lock())?;
+    lock.lock()?;
+    anyhow::ensure!(!paths.identity_toml().try_exists()?, "enrollment already started");
+    let request = paths.state_dir().join("enrolling");
+    if paths.mls_sqlite().try_exists()? {
+        anyhow::ensure!(request.try_exists()?, "refusing to replace an existing MLS store");
+        crate::paths::remove_durable(&paths.mls_sqlite())?;
+    }
+    crate::paths::write_file_0600(&request, &[])?;
     // Clear any stale journal from an earlier discarded identity before creating a fresh StorageKey.
     let _ = std::fs::remove_file(paths.state_dir().join("epoch_secrets.enc"));
 
@@ -239,6 +255,7 @@ fn join_phase1(root: &Path, paths: &MlsGitPaths, name: &str) -> anyhow::Result<(
     let pub_key_bytes = keys.to_public_vec();
     provider.flush()?;
     drop(provider);
+    crate::paths::write_file_0600(&request, &kp_bytes)?;
 
     LocalIdentity {
         member_id: member_id.clone(),
@@ -251,22 +268,40 @@ fn join_phase1(root: &Path, paths: &MlsGitPaths, name: &str) -> anyhow::Result<(
     }
     .write(&paths.identity_toml())?;
 
-    let branch = format!("welcome/{}", member_id);
-    git::git_run(root, &["checkout", "-b", &branch])?;
-    std::fs::write(paths.pending_kp(&member_id), &kp_bytes)?;
-    git::git_run(root, &["add", "-f", &format!(".mlsgit/pending/{}.kp", member_id)])?;
-    git::git_run(
-        root,
-        &[
-            "commit",
-            "--no-verify",
-            "--no-gpg-sign",
-            "-m",
-            &format!("mlsgit: join request for {}", name),
-        ],
-    )?;
+    commit_request(root, paths, &member_id, name, &kp_bytes)
+}
 
-    let fp = short_fingerprint(&kp_bytes);
+fn commit_request(
+    root: &Path,
+    paths: &MlsGitPaths,
+    member_id: &str,
+    name: &str,
+    kp_bytes: &[u8],
+) -> anyhow::Result<()> {
+    let branch = format!("welcome/{member_id}");
+    if git::get_current_branch(root)? != branch {
+        git::git_run(root, &["checkout", "-b", &branch])?;
+    }
+    let file = format!(".mlsgit/pending/{member_id}.kp");
+    if git::show_rev_blob(root, "HEAD", &file).as_deref().ok() != Some(kp_bytes) {
+        std::fs::create_dir_all(paths.pending_dir())?;
+        crate::paths::write_file_0600(&paths.pending_kp(member_id), kp_bytes)?;
+        git::git_run(root, &["add", "-f", &file])?;
+        git::git_run(
+            root,
+            &[
+                "commit",
+                "--no-verify",
+                "--no-gpg-sign",
+                "-m",
+                &format!("mlsgit: join request for {name}"),
+                "--",
+                &file,
+            ],
+        )?;
+    }
+    crate::paths::remove_durable(&paths.state_dir().join("enrolling"))?;
+    let fp = short_fingerprint(kp_bytes);
     println!("Join request created for '{}'", name);
     println!("  Member ID:   {}", member_id);
     println!("  Branch:      {}", branch);
@@ -586,7 +621,6 @@ pub fn welcome(root: &Path, member_id: &str, expect_fp: Option<&str>) -> anyhow:
                 new_epoch,
                 welcome_mls: Some(welcome_mls),
                 welcomed_member_id: Some(mid),
-                new_public_key: None,
                 extra: (),
             })
         })?;
@@ -618,7 +652,6 @@ pub fn remove(root: &Path, member_id: &str) -> anyhow::Result<()> {
                 new_epoch,
                 welcome_mls: None,
                 welcomed_member_id: None,
-                new_public_key: None,
                 extra: target.name,
             })
         })?;
@@ -646,7 +679,6 @@ pub fn update(root: &Path) -> anyhow::Result<()> {
                 new_epoch,
                 welcome_mls: None,
                 welcomed_member_id: None,
-                new_public_key: Some(new_pub),
                 extra: fp,
             })
         })?;

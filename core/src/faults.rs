@@ -27,6 +27,10 @@ pub fn step<T>(path: &Path, op: &str, run: impl FnOnce() -> io::Result<T>) -> io
     if target == point || target.parse::<usize>() == Ok(index) {
         eprintln!("fs-fault {index} {point} {mode}");
         match mode {
+            "pause" => {
+                let _ = io::stdin().read_line(&mut String::new());
+                std::process::exit(86);
+            }
             "crash" => std::process::exit(86), // no unwinding, no Rust Drop guards
             "full" => return Err(io::ErrorKind::StorageFull.into()),
             "error" => return Err(io::Error::other("injected I/O failure")),

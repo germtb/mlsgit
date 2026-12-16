@@ -26,9 +26,10 @@ test:
 
 faults:
 	cargo test -p mlsgit --features fs-faults --test e2e fs_faults:: -- --nocapture
+	cargo test -p mlsgit --features fs-faults --test adversarial attack_poisoned_prev_key
 
 faults-full: faults
-	cargo test -p mlsgit --features fs-faults --test e2e fs_faults::rotation_sweep -- --ignored --nocapture
+	cargo test -p mlsgit --features fs-faults --test e2e fs_faults:: -- --ignored --nocapture
 
 publication-proof: formal/publication.spthy
 mls-proof: formal/mlsgit.spthy

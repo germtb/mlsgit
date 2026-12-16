@@ -110,7 +110,7 @@ echo "LGTM" | mlsgit box --context pr-comment-v1 | mlsgit unbox --context pr-com
 ```bash
 make test     # Rust unit, proptest, 6 Stateright BFS models (recovery and publication models exercise production TCB decisions; Models 1-3 are abstract state machines), real-binary chaos fuzzer, E2E & adversarial tests
 make faults   # Unix debug binaries: filesystem failures, restarts and crash-prefix model
-make faults-full # slow: repeat a fresh rotation for each trace point and applicable fault
+make faults-full # slow: fresh rotation and lifecycle fixtures per trace point and fault
 make tamarin  # MLS/ladder/box theory and publication theory (separate models)
 make lean     # hax -> Lean 4 extraction + zero-sorry proofs on 28 extracted pure Rust functions in mlsgit-tcb (does not cover core/ Git I/O glue)
 ```

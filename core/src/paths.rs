@@ -76,7 +76,7 @@ impl MlsGitPaths {
     pub fn gitignore(&self) -> PathBuf { self.root.join(".gitignore") }
 
     pub fn ensure_dirs(&self) -> anyhow::Result<()> {
-        for dir in [self.mlsgit_dir(), self.state_dir(), self.local_dir()] {
+        for dir in [self.state_dir(), self.local_dir()] {
             std::fs::create_dir_all(&dir)?;
             sync_parent(&dir)?;
         }

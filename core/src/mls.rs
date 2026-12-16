@@ -487,6 +487,8 @@ pub fn process_commit(
     let proto_msg = msg_in
         .try_into_protocol_message()
         .map_err(|e| anyhow::anyhow!("MLS message is not a ProtocolMessage: {}", e))?;
+    // Processing consumes a receive secret even for self-removal. Keep eviction replayable.
+    let receive = provider.conn.unchecked_transaction()?;
     let processed = group
         .process_message(provider, proto_msg)
         .map_err(|e| {
@@ -506,6 +508,7 @@ pub fn process_commit(
                 // Leave local SQLite at the last authorized epoch so `git reset --hard HEAD` works.
                 return Err(EvictedError(group.epoch().as_u64() + 1).into());
             }
+            receive.commit()?;
             group
                 .merge_staged_commit(provider, *staged)
                 .map_err(|e| anyhow::anyhow!("MLS merge_staged_commit failed: {}", e))?;
@@ -737,6 +740,15 @@ mod tests {
             remove_member(&ap, &mut ag, &ak, bob_idx).unwrap()
         };
         assert_eq!(e4, 4);
+
+        // A restart before identity.toml records eviction must recognize the same removal.
+        for _ in 0..2 {
+            let bp = SqliteProvider::open(&bob_db, &bob_key).unwrap();
+            let mut bg = load_group(&bp, &gid).unwrap();
+            let err = process_commit(&bp, &mut bg, &c4).unwrap_err();
+            assert_eq!(err.downcast_ref::<EvictedError>().unwrap().0, e4);
+            bp.flush().unwrap();
+        }
 
         let alice_secret = {
             let ap = SqliteProvider::open(&alice_db, &alice_key).unwrap();

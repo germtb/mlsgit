@@ -449,7 +449,7 @@ pub fn verify_epoch_chain_with_openmls(
     Ok(chain)
 }
 
-fn check_live(
+pub(crate) fn check_live(
     group: &MlsGroup,
     meta: &EpochMeta,
     secret: &[u8],
@@ -717,6 +717,7 @@ fn merge_archive_with_journal(
     group_id: &[u8],
     local_epoch: u64,
     archive: &mut EpochKeyArchive,
+    persist: bool,
 ) -> anyhow::Result<()> {
     let journal = load_epoch_secrets_journal(paths, sk)?;
     let len = (local_epoch as usize) + 1;
@@ -756,7 +757,8 @@ fn merge_archive_with_journal(
             to_persist.insert(ep, s.clone());
         }
     }
-    persist_epoch_secrets_journal(paths, sk, &to_persist)
+    if persist { persist_epoch_secrets_journal(paths, sk, &to_persist)?; }
+    Ok(())
 }
 
 pub fn sync_and_resolve_archive(
@@ -789,7 +791,7 @@ pub fn sync_and_resolve_archive(
         let cur_sec = mls::export_epoch_secret(provider, group)?;
         let (mut pre_archive, _) =
             unwrap_key_ladder_counted(root, &chain, cur, cur_sec, group_id)?;
-        merge_archive_with_journal(paths, sk, &chain, group_id, cur, &mut pre_archive)?;
+        merge_archive_with_journal(paths, sk, &chain, group_id, cur, &mut pre_archive, true)?;
     }
 
     for (oid, meta) in &chain {
@@ -802,7 +804,7 @@ pub fn sync_and_resolve_archive(
         // to `meta.epoch + 1` and erases it (defends multi-epoch catch-up against poisoned `prev_key.enc`!).
         let mut step_archive = EpochKeyArchive::default();
         step_archive.insert(meta.epoch, stepped_sec);
-        merge_archive_with_journal(paths, sk, &chain, group_id, meta.epoch, &mut step_archive)?;
+        merge_archive_with_journal(paths, sk, &chain, group_id, meta.epoch, &mut step_archive, true)?;
     }
     if group.epoch().as_u64() > cur {
         provider.flush()?;
@@ -816,11 +818,11 @@ pub fn sync_and_resolve_archive(
     check_live(group, local_meta, &live_secret, group_id)?;
     let _ = git::git_run(root, &["update-ref", EPOCH_REF, local_oid]);
     let (mut archive, _) = unwrap_key_ladder_counted(root, &chain, local_epoch, live_secret, group_id)?;
-    merge_archive_with_journal(paths, sk, &chain, group_id, local_epoch, &mut archive)?;
+    merge_archive_with_journal(paths, sk, &chain, group_id, local_epoch, &mut archive, true)?;
     Ok((archive, tip_epoch))
 }
 
-pub(crate) fn evicted_archive(
+pub(crate) fn local_archive(
     paths: &MlsGitPaths,
     sk: &StorageKey,
     provider: &SqliteProvider,
@@ -832,8 +834,10 @@ pub(crate) fn evicted_archive(
     let chain = verify_epoch_chain(&paths.root, &tip, group_id, genesis)?;
     let secret = mls::export_epoch_secret(provider, group)?;
     let local_epoch = group.epoch().as_u64();
+    let (_, meta) = chain.get(local_epoch as usize).ok_or_else(|| anyhow::anyhow!("local MLS state ahead of checkout"))?;
+    check_live(group, meta, &secret, group_id)?;
     let (mut archive, _) = unwrap_key_ladder_counted(&paths.root, &chain, local_epoch, secret, group_id)?;
-    let _ = merge_archive_with_journal(paths, sk, &chain, group_id, local_epoch, &mut archive);
+    let _ = merge_archive_with_journal(paths, sk, &chain, group_id, local_epoch, &mut archive, false);
     Ok(archive)
 }
 

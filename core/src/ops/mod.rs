@@ -62,12 +62,11 @@ pub(crate) fn open_group_state(root: &Path) -> anyhow::Result<GroupState> {
     let mut sess = RepoSession::open(root)?;
     let provider = SqliteProvider::open(&sess.paths.mls_sqlite(), &sess.storage_key)?;
     let group = mls::load_group(&provider, &sess.group_id)?;
-    // Crash-atomic self-heal: reconcile `identity.public_key` from OpenMLS's own leaf if needed.
+    // Only locked recovery may persist a signer change.
     if let Some(leaf) = group.own_leaf() {
         let leaf_pk_b64 = B64.encode(leaf.signature_key().as_slice());
         if sess.identity.public_key != leaf_pk_b64 {
             sess.identity.public_key = leaf_pk_b64;
-            let _ = sess.identity.write(&sess.paths.identity_toml());
         }
     }
     Ok(GroupState {
@@ -109,8 +108,6 @@ pub(crate) struct EpochMutation<T> {
     pub new_epoch: u64,
     pub welcome_mls: Option<Vec<u8>>,
     pub welcomed_member_id: Option<String>,
-    /// Set when `self_update_with_new_signer` rotated the local member's Ed25519 signing keypair.
-    pub new_public_key: Option<Vec<u8>>,
     pub extra: T,
 }
 
@@ -154,7 +151,7 @@ where
         .open(paths.sync_lock())?;
     lock_file.lock()?;
     epoch_log::recover_crashed_epoch_backup(&paths, &storage_key, &group_id, genesis);
-    epoch_log::try_restore_pending_own_commit_db(&paths, &storage_key, &group_id, genesis);
+    epoch_log::try_restore_pending_own_commit_db(&paths, &storage_key, &group_id, genesis)?;
 
     let sync_res = epoch_log::with_sync_backup(&paths, || {
         let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
@@ -198,7 +195,7 @@ where
     );
     let guard = EpochTx::begin(root, &paths, &parent_oid)?;
     let identity = LocalIdentity::read(&paths.identity_toml())?;
-    let (new_oid, proposal, new_epoch, new_secret, own_pk, new_public_key, extra) = {
+    let (new_oid, proposal, new_epoch, new_secret, own_pk, extra) = {
         let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
         let mut group = mls::load_group(&provider, &group_id)?;
         let keys = mls::load_signing_keys(&provider, &identity.public_key_bytes()?)?;
@@ -272,19 +269,13 @@ where
             new_epoch,
             new_secret,
             keys.to_public_vec(),
-            mut_out.new_public_key,
             mut_out.extra,
         )
     }; // `provider` & `group` cleanly closed here BEFORE push or rollback!
 
     if let Some(url) = remote {
         // Keep a recoverable sender state even if the owner checkout disappears during transport.
-        epoch_log::save_pending_own_commit_db(
-            &paths,
-            new_epoch,
-            &new_oid,
-            new_public_key.as_deref(),
-        )?;
+        epoch_log::save_pending_own_commit_db(&paths, new_epoch, &new_oid)?;
         if let Err(e) = publication::send(root, &url, &proposal, false) {
             let Ok(observed) = publication::refresh(root, &url, false) else {
                 // Network error: outcome on remote is unknown — keep local state AND keep `.bak` files

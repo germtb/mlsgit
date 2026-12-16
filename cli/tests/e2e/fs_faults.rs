@@ -6,10 +6,14 @@ use mlsgit_core::{
 use std::process::Output;
 
 fn injected(dir: &Path, command: &str, fault: &str) -> Output {
+    invoke(dir, &[command], fault).output().unwrap()
+}
+
+fn invoke(dir: &Path, args: &[&str], fault: &str) -> Command {
     let mut path = vec![Path::new(MLSGIT_BIN).parent().unwrap().to_owned()];
     path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
-    Command::new(MLSGIT_BIN)
-        .arg(command)
+    let mut cmd = Command::new(MLSGIT_BIN);
+    cmd.args(args)
         .current_dir(dir)
         .env("PATH", std::env::join_paths(path).unwrap())
         .env("MLSGIT_BIN", MLSGIT_BIN)
@@ -18,9 +22,8 @@ fn injected(dir: &Path, command: &str, fault: &str) -> Output {
             "MLSGIT_MOCK_KEYCHAIN_DIR",
             dir.parent().unwrap().join(".mock-keychain"),
         )
-        .env("MLSGIT_FS_TEST", format!("{command}:{fault}"))
-        .output()
-        .unwrap()
+        .env("MLSGIT_FS_TEST", format!("{}:{fault}", args[0]));
+    cmd
 }
 
 fn fixture() -> (TempDir, PathBuf, PathBuf) {
@@ -73,13 +76,30 @@ fn check_restart(bare: &Path, alice: &Path, fault: &str) {
     assert_eq!(git(alice, &["rev-parse", log]), after);
     let epoch = git(bare, &["rev-parse", "refs/mlsgit/epoch"]);
     assert_eq!(git(alice, &["rev-parse", "refs/mlsgit/epoch"]), epoch);
+    check_member(bare, alice);
+    git(alice, &["commit", "--allow-empty", "-m", "after restart"]);
+    git(alice, &["push", "origin", "main"]);
+    mlsgit(bare, &["audit", "--history", "main"]);
+}
+
+fn state_dir(alice: &Path) -> PathBuf {
     let gid = RepoConfig::read(&alice.join(".mlsgit/config.toml"))
         .unwrap()
         .group_id_bytes()
         .unwrap();
-    let state = user_home(alice)
+    user_home(alice)
         .join("groups")
-        .join(mlsgit_core::crypto::hex_encode(&gid));
+        .join(mlsgit_core::crypto::hex_encode(&gid))
+}
+
+fn check_member(bare: &Path, alice: &Path) {
+    let epoch = git(bare, &["rev-parse", "refs/mlsgit/epoch"]);
+    let state = state_dir(alice);
+    assert_eq!(git(alice, &["rev-parse", "refs/mlsgit/epoch"]), epoch);
+    assert_eq!(
+        git(alice, &["rev-parse", "refs/mlsgit/publications"]),
+        git(bare, &["rev-parse", "refs/mlsgit/publications"])
+    );
     assert!(!state.join("mls.sqlite.bak").exists());
     let id = LocalIdentity::read(&state.join("identity.toml")).unwrap();
     let meta = read_epoch_meta(bare, &epoch).unwrap();
@@ -92,14 +112,11 @@ fn check_restart(bare: &Path, alice: &Path, fault: &str) {
     assert_eq!(
         id.public_key_bytes().unwrap(),
         me.signature_key,
-        "stale signer after {fault}"
+        "stale signer after restart"
     );
     let file = run_cmd(alice, "git", &["show", "--textconv", "HEAD:data.bin"]);
     assert!(file.status.success());
     assert_eq!(file.stdout, b"\0\xfforiginal");
-    git(alice, &["commit", "--allow-empty", "-m", "after restart"]);
-    git(alice, &["push", "origin", "main"]);
-    mlsgit(bare, &["audit", "--history", "main"]);
 }
 
 #[test]
@@ -119,10 +136,24 @@ fn sender_faults() {
 fn rotation_trace() -> Vec<String> {
     let (_tmp, _, alice) = fixture();
     let output = injected(&alice, "update", "trace");
+    let trace = events(&output, "trace");
+    assert!(trace.iter().any(|s| s == "accepted:publication"));
+    trace
+}
+
+fn events(output: &Output, fault: &str) -> Vec<String> {
     let log = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{log}");
+    if fault == "trace" {
+        assert!(output.status.success(), "{log}");
+    } else {
+        assert!(log.contains("fs-fault "), "missed {fault}: {log}");
+        if fault.starts_with("crash:") {
+            assert_eq!(output.status.code(), Some(86), "{log}");
+        }
+    }
     let trace: Vec<_> = log
         .lines()
+        .take_while(|l| !l.starts_with("fs-fault "))
         .filter_map(|l| l.strip_prefix("fs-ok "))
         .enumerate()
         .map(|(index, line)| {
@@ -131,7 +162,6 @@ fn rotation_trace() -> Vec<String> {
             point.to_owned()
         })
         .collect();
-    assert!(trace.iter().any(|s| s == "accepted:publication"));
     trace
 }
 
@@ -382,3 +412,5 @@ fn atomic_replace() {
         }
     }
 }
+
+mod lifecycle;

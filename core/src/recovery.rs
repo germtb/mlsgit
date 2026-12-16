@@ -11,7 +11,7 @@ use openmls::prelude::MlsGroup;
 
 use crate::config::LocalIdentity;
 use crate::epoch_log::{
-    evicted_archive, latest_epoch_ref, resolve_ref, sync_and_resolve_archive, verify_epoch_chain,
+    local_archive, latest_epoch_ref, resolve_ref, sync_and_resolve_archive, verify_epoch_chain,
     EPOCH_REF, REMOTE_EPOCH_REF,
 };
 use crate::git;
@@ -214,29 +214,7 @@ fn recover_crashed_epoch_backup_inner(
 
     match decision {
         crate::policy::RecoveryDecision::RollbackAndClear => {
-            // Unconditionally stash the post-commit DB as `mls.sqlite.pending.<ep>.<local_oid>`
-            // BEFORE restoring `.bak` (if stashing fails, keep `.bak` rather than destroying our
-            // post-commit leaf key!).
-            if let Some(ref l_oid) = local_oid {
-                if let Ok(meta) = crate::epoch_log::read_epoch_meta(&paths.root, l_oid) {
-                    // Read the ACTUAL live Ed25519 key from `mls.sqlite`'s `own_leaf()` (NOT stale
-                    // `identity.toml`, which isn't updated until after `mlsgit update` push succeeds!).
-                    let new_pk = SqliteProvider::open(&paths.mls_sqlite(), storage_key)
-                        .and_then(|p| mls::load_group(&p, group_id))
-                        .ok()
-                        .and_then(|g| g.own_leaf().map(|l| l.signature_key().as_slice().to_vec()))
-                        .or_else(|| {
-                            LocalIdentity::read(&paths.identity_toml())
-                                .ok()
-                                .and_then(|id| id.public_key_bytes().ok())
-                        });
-                    if save_pending_own_commit_db(paths, meta.epoch, l_oid, new_pk.as_deref())
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-            }
+            // The sender snapshot predates send. On retry the live DB may already be the parent.
             if atomic_copy_0600(&bak, &paths.mls_sqlite()).is_err() {
                 // Keep `.bak` files intact if restore fails (e.g. ENOSPC) so user can retry!
                 return;
@@ -392,34 +370,23 @@ pub fn with_sync_backup<T>(
     }
 }
 
-fn pending_snapshot_key(root: &Path, commit_oid: &str) -> String {
+fn pending_snapshot_key(root: &Path, commit_oid: &str) -> anyhow::Result<String> {
     use sha2::{Digest, Sha256};
-    crate::git::show_rev_blob(root, commit_oid, "commit.mls")
-        .map(|b| crate::aead::hex_encode(&Sha256::digest(&b)))
-        .unwrap_or_else(|_| commit_oid.to_string())
+    let commit = git::show_rev_blob(root, commit_oid, "commit.mls")?;
+    Ok(crate::aead::hex_encode(&Sha256::digest(commit)))
 }
 
-/// Stash a post-commit DB snapshot (`mls.sqlite.pending.<epoch>.<sha256(commit.mls)>`) when a push
-/// fails while the remote still shows our parent epoch — defeats hostile-server `OwnPrivateMessage`
-/// bricking if the server secretly retained our packfile and publishes it later!
+/// Persist the sender DB before transport, even if the server publishes only after rollback.
 pub fn save_pending_own_commit_db(
     paths: &MlsGitPaths,
     epoch: u64,
     commit_oid: &str,
-    new_public_key: Option<&[u8]>,
 ) -> anyhow::Result<()> {
-    let key = pending_snapshot_key(&paths.root, commit_oid);
+    let key = pending_snapshot_key(&paths.root, commit_oid)?;
     let pending_db = paths
         .state_dir()
         .join(format!("mls.sqlite.pending.{}.{}", epoch, key));
-    atomic_copy_0600(&paths.mls_sqlite(), &pending_db)?;
-    if let Some(pk) = new_public_key {
-        let pending_pk = paths
-            .state_dir()
-            .join(format!("pubkey.pending.{}.{}", epoch, key));
-        crate::paths::write_file_0600(&pending_pk, B64.encode(pk).as_bytes())?;
-    }
-    Ok(())
+    atomic_copy_0600(&paths.mls_sqlite(), &pending_db)
 }
 
 /// If the verified `refs/mlsgit/epoch` chain contains a stashed `mls.sqlite.pending.<epoch>.<key>`
@@ -430,33 +397,36 @@ pub fn try_restore_pending_own_commit_db(
     storage_key: &StorageKey,
     group_id: &[u8],
     genesis: Option<&str>,
-) {
-    let Some(tip) = latest_epoch_ref(&paths.root) else { return };
-    let Ok(chain) = verify_epoch_chain(&paths.root, &tip, group_id, genesis) else { return };
-    let cur_epoch = match SqliteProvider::open(&paths.mls_sqlite(), storage_key)
-        .and_then(|p| mls::load_group(&p, group_id))
-    {
-        Ok(g) => g.epoch().as_u64(),
-        Err(_) => return,
-    };
-    let next_ep = cur_epoch + 1;
-    let next_oid = chain.get(next_ep as usize).map(|(oid, _)| oid.as_str());
-    if let Some(oid) = next_oid {
-        let key = pending_snapshot_key(&paths.root, oid);
-        let pending_db = paths
-            .state_dir()
-            .join(format!("mls.sqlite.pending.{}.{}", next_ep, key));
-        if pending_db.exists() && atomic_copy_0600(&pending_db, &paths.mls_sqlite()).is_ok() {
-            let pending_pk = paths
-                .state_dir()
-                .join(format!("pubkey.pending.{}.{}", next_ep, key));
-            if finalize_from_db(paths, storage_key, group_id).is_err() {
-                return;
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !paths.state_dir().join("mls.sqlite.bak").try_exists()?,
+        "unresolved mls.sqlite.bak; sync the owning checkout first"
+    );
+    anyhow::ensure!(!paths.state_dir().join("mls.sqlite.sync.bak").try_exists()?, "unresolved sync backup");
+    let Some(tip) = latest_epoch_ref(&paths.root) else { return Ok(()) };
+    let chain = verify_epoch_chain(&paths.root, &tip, group_id, genesis)?;
+    let provider = SqliteProvider::open_readonly_memory(&paths.mls_sqlite(), storage_key)?;
+    let cur = mls::load_group(&provider, group_id)?.epoch().as_u64();
+    // A crash after installing the sender DB leaves finalization outstanding at cur.
+    for ep in [cur, cur + 1] {
+        let Some((oid, meta)) = chain.get(ep as usize) else { break };
+        if ep == 0 { continue; }
+        let key = pending_snapshot_key(&paths.root, oid)?;
+        let pending = paths.state_dir().join(format!("mls.sqlite.pending.{ep}.{key}"));
+        if pending.try_exists()? {
+            let source = if ep > cur { pending.clone() } else { paths.mls_sqlite() };
+            let candidate = SqliteProvider::open_readonly_memory(&source, storage_key)?;
+            let group = mls::load_group(&candidate, group_id)?;
+            let secret = mls::export_epoch_secret(&candidate, &group)?;
+            crate::epoch_log::check_live(&group, meta, &secret, group_id)?;
+            if ep > cur {
+                atomic_copy_0600(&pending, &paths.mls_sqlite())?;
             }
-            let _ = std::fs::remove_file(&pending_pk);
-            let _ = std::fs::remove_file(&pending_db);
+            finalize_from_db(paths, storage_key, group_id)?;
+            crate::paths::remove_durable(&pending)?;
         }
     }
+    Ok(())
 }
 
 /// Remove obsolete `mls.sqlite.pending.<ep>.<oid>` snapshots ONLY once local MLS epoch >= `<ep>`
@@ -466,10 +436,7 @@ fn cleanup_pending_own_commit_dbs(paths: &MlsGitPaths, local_epoch: u64) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let s = name.to_string_lossy();
-        let rest = s
-            .strip_prefix("mls.sqlite.pending.")
-            .or_else(|| s.strip_prefix("pubkey.pending."));
-        let Some(rest) = rest else { continue };
+        let Some(rest) = s.strip_prefix("mls.sqlite.pending.") else { continue };
         let Some((ep_str, _)) = rest.split_once('.') else { continue };
         let Ok(ep) = ep_str.parse::<u64>() else { continue };
         if ep > local_epoch {
@@ -491,24 +458,23 @@ pub fn sync_locked(
     let lock_file = OpenOptions::new().create(true).read(true).write(true).open(paths.sync_lock())?;
     lock_file.lock()?;
     recover_crashed_epoch_backup(paths, storage_key, group_id, genesis);
-    try_restore_pending_own_commit_db(paths, storage_key, group_id, genesis);
+    // Read-only verification must not advance shared state while a writer is unresolved.
+    if allow_evicted_fallback && (paths.state_dir().join("mls.sqlite.bak").try_exists()?
+        || LocalIdentity::read(&paths.identity_toml())?.evicted_at_epoch.is_some())
+    {
+        let provider = SqliteProvider::open_readonly_memory(&paths.mls_sqlite(), storage_key)?;
+        let group = mls::load_group(&provider, group_id)?;
+        let identity = LocalIdentity::read(&paths.identity_toml())?;
+        let archive = local_archive(paths, storage_key, &provider, &group, group_id, genesis)?;
+        return Ok((provider, group, identity, archive));
+    }
+    try_restore_pending_own_commit_db(paths, storage_key, group_id, genesis)?;
 
     let mut identity = LocalIdentity::read(&paths.identity_toml())?;
     let sync_bak = paths.state_dir().join("mls.sqlite.sync.bak");
-    anyhow::ensure!(
-        !sync_bak.try_exists()?,
-        "cannot replace unresolved sync backup"
-    );
     atomic_copy_0600(&paths.mls_sqlite(), &sync_bak)?;
     let provider = SqliteProvider::open(&paths.mls_sqlite(), storage_key)?;
     let mut group = mls::load_group(&provider, group_id)?;
-
-    if identity.evicted_at_epoch.is_some() && allow_evicted_fallback {
-        let _ = crate::paths::remove_durable(&sync_bak);
-        let archive = evicted_archive(paths, storage_key, &provider, &group, group_id, genesis)?;
-        let _ = lock_file.unlock();
-        return Ok((provider, group, identity, archive));
-    }
 
     match sync_and_resolve_archive(&paths.root, paths, storage_key, &provider, &mut group, group_id, genesis) {
         Ok((archive, _)) => {
@@ -519,12 +485,14 @@ pub fn sync_locked(
         }
         Err(err) => {
             if let Some(ev) = err.downcast_ref::<mls::EvictedError>() {
-                let _ = crate::paths::remove_durable(&sync_bak);
+                // Keep the last authorized epoch even if catch-up ended in eviction.
+                provider.flush()?;
+                crate::paths::remove_durable(&sync_bak)?;
                 identity.evicted_at_epoch = Some(ev.0);
-                let _ = identity.write(&paths.identity_toml());
+                identity.write(&paths.identity_toml())?;
                 if allow_evicted_fallback {
                     group = mls::load_group(&provider, group_id)?;
-                    let archive = evicted_archive(paths, storage_key, &provider, &group, group_id, genesis)?;
+                    let archive = local_archive(paths, storage_key, &provider, &group, group_id, genesis)?;
                     let _ = lock_file.unlock();
                     return Ok((provider, group, identity, archive));
                 }

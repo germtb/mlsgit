@@ -42,7 +42,6 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
             &sess.group_id,
             genesis,
         );
-        git::git_run(root, &["fetch", "--prune", "origin"])?;
     }
     let (provider, group, _, _) =
         epoch_log::sync_locked(&sess.paths, &sess.storage_key, &sess.group_id, genesis, false)?;
@@ -51,6 +50,10 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
     drop(group);
     drop(provider);
 
+    // The fetch helper verifies content using the shared DB; finish recovery first.
+    if has_remote {
+        git::git_run(root, &["fetch", "--prune", "origin"])?;
+    }
     let tracking = format!("refs/remotes/origin/{current_branch}");
     if has_remote
         && current_branch != "HEAD"

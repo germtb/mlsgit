@@ -1040,6 +1040,17 @@ fn attack_poisoned_prev_key_preserves_live_and_existing_member_history() {
     // 1. Honest Alice (still at epoch 1!) fetches Bob's honest epoch 2 + poisoned epoch 3 and runs
     //    `mlsgit remove <bob>` (epoch 4): multi-epoch catch-up across poisoned `prev_key.enc` at
     //    epoch 3 MUST NOT brick eviction AND MUST preserve `ep0.txt`, `ep1.txt`, AND intermediate `ep2.txt`!
+    #[cfg(all(feature = "fs-faults", debug_assertions, unix))]
+    {
+        let crash = Command::new(MLSGIT_BIN)
+            .arg("sync")
+            .current_dir(&alice)
+            .env("MLSGIT_HOME", user_home(&alice))
+            .env("MLSGIT_MOCK_KEYCHAIN_DIR", tmp.path().join(".mock-keychain"))
+            .env("MLSGIT_FS_TEST", "sync:crash:dir-sync:epoch_secrets.enc")
+            .output().unwrap();
+        assert_eq!(crash.status.code(), Some(86), "{}", String::from_utf8_lossy(&crash.stderr));
+    }
     git(&alice, &["fetch", "origin"]);
     mlsgit(&alice, &["remove", &bob_id]);
     let st: serde_json::Value = serde_json::from_str(&mlsgit(&alice, &["status", "--json"])).unwrap();
