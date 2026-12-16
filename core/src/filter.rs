@@ -211,17 +211,30 @@ pub fn merge_driver(
     paths: &MlsGitPaths,
 ) -> anyhow::Result<bool> {
     let ctx = load_context(paths)?;
-    let base_pt = decrypt_or_empty(&ctx, repo_file_path, &std::fs::read(base_path)?)?;
-    let ours_pt = decrypt_or_empty(&ctx, repo_file_path, &std::fs::read(ours_path)?)?;
-    let theirs_pt = decrypt_or_empty(&ctx, repo_file_path, &std::fs::read(theirs_path)?)?;
+    let (base_pt, base_name) = read_merge_input(&ctx, base_path)?;
+    let (ours_pt, ours_name) = read_merge_input(&ctx, ours_path)?;
+    let (theirs_pt, _) = read_merge_input(&ctx, theirs_path)?;
 
-    if std::str::from_utf8(&base_pt).is_err()
-        || std::str::from_utf8(&ours_pt).is_err()
-        || std::str::from_utf8(&theirs_pt).is_err()
-    {
-        let ct = delta::encrypt_full(&ours_pt, &ctx.epoch_secret, &ctx.group_id, repo_file_path, ctx.epoch)?;
-        std::fs::write(ours_path, ct.as_bytes())?;
-        return Ok(false);
+    // Re-encrypting unchanged ours makes Git see a spurious edit, even on conflict.
+    let finish = |result: &[u8], clean| -> anyhow::Result<bool> {
+        if result != ours_pt || ours_name.as_deref() != Some(repo_file_path) {
+            let ct = delta::encrypt_full(result, &ctx.epoch_secret, &ctx.group_id, repo_file_path, ctx.epoch)?;
+            std::fs::write(ours_path, ct.as_bytes())?;
+        }
+        Ok(clean)
+    };
+    // Git's trivial three-way cases must compare authenticated plaintext, not random nonces.
+    if ours_pt == theirs_pt || (base_name.is_some() && theirs_pt == base_pt) {
+        return finish(&ours_pt, true);
+    }
+    if base_name.is_some() && ours_pt == base_pt {
+        return finish(&theirs_pt, true);
+    }
+    // NUL is valid UTF-8 but makes git merge-file abort instead of recording a conflict.
+    if [&base_pt, &ours_pt, &theirs_pt].iter().any(|p| {
+        p[..p.len().min(8000)].contains(&0) || std::str::from_utf8(p).is_err()
+    }) {
+        return finish(&ours_pt, false);
     }
 
     let tmp_dir = paths.tmp_dir();
@@ -254,9 +267,7 @@ pub fn merge_driver(
     if !matches!(output.status.code(), Some(0..=127)) {
         anyhow::bail!("git merge-file failed: {}", String::from_utf8_lossy(&output.stderr));
     }
-    let ct = delta::encrypt_full(&output.stdout, &ctx.epoch_secret, &ctx.group_id, repo_file_path, ctx.epoch)?;
-    std::fs::write(ours_path, ct.as_bytes())?;
-    Ok(output.status.success())
+    finish(&output.stdout, output.status.success())
 }
 
 /// Git long-running filter process protocol v2 (`filter.mlsgit.process`).
@@ -411,17 +422,14 @@ pub(crate) fn decrypt_with_ctx(
     )
 }
 
-fn decrypt_or_empty(
-    ctx: &FilterContext,
-    file_path: &str,
-    bytes: &[u8],
-) -> anyhow::Result<Vec<u8>> {
-    if bytes.is_empty() {
-        return Ok(Vec::new());
+fn read_merge_input(ctx: &FilterContext, path: &Path) -> anyhow::Result<(Vec<u8>, Option<String>)> {
+    let raw = std::fs::read(path)?;
+    // Git supplies zero bytes for a missing ancestor. An encrypted empty file has a path.
+    if raw.is_empty() {
+        return Ok((Vec::new(), None));
     }
-    // Use embedded block path when present so 3-way rename+modify merges decrypt cleanly.
-    let effective_path = delta::peek_path(bytes).unwrap_or_else(|| file_path.to_string());
-    decrypt_with_ctx(ctx, &effective_path, bytes)
+    let name = delta::peek_path(&raw).ok_or_else(|| anyhow::anyhow!("invalid encrypted merge input"))?;
+    Ok((decrypt_with_ctx(ctx, &name, &raw)?, Some(name)))
 }
 
 // Exercise actual SGitChar bytes and Git index reads, not an abstract nonce model.

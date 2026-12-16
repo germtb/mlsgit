@@ -5,7 +5,7 @@ use mlsgit_core::{
 };
 use std::process::Output;
 
-fn injected(dir: &Path, command: &str, fault: &str) -> Output {
+pub(super) fn injected(dir: &Path, command: &str, fault: &str) -> Output {
     invoke(dir, &[command], fault).output().unwrap()
 }
 
@@ -92,7 +92,7 @@ fn state_dir(alice: &Path) -> PathBuf {
         .join(mlsgit_core::crypto::hex_encode(&gid))
 }
 
-fn check_member(bare: &Path, alice: &Path) {
+pub(super) fn check_member(bare: &Path, alice: &Path) {
     let epoch = git(bare, &["rev-parse", "refs/mlsgit/epoch"]);
     let state = state_dir(alice);
     assert_eq!(git(alice, &["rev-parse", "refs/mlsgit/epoch"]), epoch);

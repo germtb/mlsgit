@@ -1022,3 +1022,8 @@ fn filter_preserves_trailing_newlines_in_git_paths() {
         assert_eq!(std::fs::read(alice.join(path)).unwrap(), path.as_bytes());
     }
 }
+
+#[path = "common/rng.rs"]
+mod rng;
+#[path = "e2e/differential.rs"]
+mod differential;

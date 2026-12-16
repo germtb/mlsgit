@@ -29,7 +29,7 @@ recovery-test:
 	bash recovery/tests/restore.sh
 
 faults:
-	cargo test -p mlsgit --features fs-faults --test e2e fs_faults:: -- --nocapture
+	cargo test -p mlsgit --features fs-faults --test e2e -- fs_faults:: differential::stash_and_conflict_recovery --nocapture
 	cargo test -p mlsgit --features fs-faults --test adversarial attack_poisoned_prev_key
 
 faults-full: faults
