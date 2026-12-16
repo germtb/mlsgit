@@ -268,3 +268,7 @@ Explicitly accepted v1 boundaries (not hidden bugs):
 - **Git host custom-ref requirement:** Hosts and mirrors must allow pushing/fetching `refs/mlsgit/epoch` (`pre-push` fails closed if genesis `refs/mlsgit/epoch` is rejected by the host).
 - **Offline write lockout on unresolved `.bak` & large-repo `join` cost:** If an epoch push fails indeterminately (`mls.sqlite.bak` remains), `clean`/`sign_commit`/`box` fail closed until the next online `mlsgit sync` (prevents encrypting under an unconfirmed epoch); `join` performs full-history `O(commits × files)` AEAD verification on `origin/<main>`.
 - **Archival:** OpenMLS 0.9, draft suite `0x004D` and internal JSON storage have no v1 migration path. Preserve compatible binaries and test restores before upgrades.
+
+## Publication research
+
+[Checkpoint replacement model](publication.md) — proposed all-branch ordering, not current protocol behavior.
