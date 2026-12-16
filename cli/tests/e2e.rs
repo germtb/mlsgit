@@ -1027,3 +1027,21 @@ fn filter_preserves_trailing_newlines_in_git_paths() {
 mod rng;
 #[path = "e2e/differential.rs"]
 mod differential;
+
+#[test]
+fn first_publication_survives_many_rotations() {
+    let tmp = TempDir::new().unwrap();
+    let (bare, alice) = setup_bare_and_alice(tmp.path());
+    git(&alice, &["checkout", "-b", "private"]);
+    git(&alice, &["commit", "--allow-empty", "-m", "not published"]);
+    git(&alice, &["checkout", "main"]);
+    for _ in 0..6 {
+        mlsgit(&alice, &["update"]);
+    }
+    // Both commits used the same retired key. Only main was previously published.
+    let err = git_try(&alice, &["push", "origin", "private"]).unwrap_err();
+    assert!(err.contains("retired key"), "{err}");
+    git(&alice, &["commit", "--allow-empty", "-m", "current"]);
+    git(&alice, &["push", "origin", "main"]);
+    mlsgit(&bare, &["audit", "--history", "main"]);
+}

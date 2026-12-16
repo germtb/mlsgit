@@ -221,8 +221,8 @@ fn is_allowed_mlsgit_path(path: &str) -> bool {
 /// `C_1 -> C_bridge (stripped config) -> C_2` attacks — Break 2b!).
 fn ever_had_mlsgit_config(root: &Path, rev: &str) -> bool {
     git::show_rev_blob(root, rev, ".mlsgit/config.toml").is_ok()
-        || git::git_run(root, &["log", "-1", "--format=%H", rev, "--", ".mlsgit/config.toml"])
-            .is_ok_and(|s| !s.trim().is_empty())
+        || !git::git_run(root, &["log", "--full-history", "-1", "--format=%H", rev, "--", ".mlsgit/config.toml"])
+            .is_ok_and(|s| s.trim().is_empty())
 }
 
 /// Shared parent-epoch monotonicity & anti-`C_bridge` check (used by BOTH `verify_revision` and `audit`).
@@ -716,8 +716,14 @@ pub(super) fn verify_import(
         git::show_rev_blob(root, tip, ".mlsgit/config.toml").is_ok(),
         "missing .mlsgit/config.toml on publication tip"
     );
-    let shas = git::git_run(root, &["rev-list", "--reverse", tip, "--not", parent])?;
-    for sha in shas.lines() {
+    // Publication commits are dated zero. Git's date-limited negative walk can return
+    // old code after several MLS advances. Stop at verified code, not a log timestamp.
+    let mut pending = vec![tip.to_owned()];
+    while let Some(id) = pending.pop() {
+        if published.contains(&id) {
+            continue;
+        }
+        let sha = id.as_str();
         if parent == chain[0].0 && sha != tip && !ever_had_mlsgit_config(root, sha) {
             continue;
         }
@@ -838,7 +844,8 @@ pub(super) fn verify_import(
                 }
             }
         }
-        published.insert(sha.to_string());
+        pending.extend(parsed.parents);
+        published.insert(id);
     }
     anyhow::ensure!(
         published.contains(tip),
