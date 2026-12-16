@@ -29,7 +29,7 @@ fn entries(repo: &Path, tree: &str) -> BTreeMap<(String, String, String), String
         .split_terminator('\0')
         .filter_map(|line| {
             let (header, path) = line.split_once('\t').unwrap();
-            if !FILES.contains(&path) {
+            if matches!(path, ".gitignore" | ".gitattributes") || path.starts_with(".mlsgit/") {
                 return None;
             }
             let mut fields = header.split_whitespace();
@@ -112,16 +112,31 @@ impl Pair {
         let status = |dir: &Path| String::from_utf8(bytes(dir, &args)).unwrap();
         let expected = status(a);
         assert_eq!(expected, status(b), "status");
-        for path in FILES {
-            let mut plain = fs::read(a.join(path)).unwrap();
-            if expected
-                .split_terminator('\0')
-                .any(|s| s == format!("UU {path}"))
-            {
-                normalize_conflict_labels(&mut plain);
+        // Generated files are flat. Enumerate the disk too: deletions, destinations and untracked edits matter.
+        let worktree = |dir: &Path| {
+            let mut files = BTreeMap::new();
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.file_name().into_string().unwrap();
+                if !matches!(
+                    path.as_str(),
+                    ".git" | ".mlsgit" | ".gitignore" | ".gitattributes"
+                ) {
+                    files.insert(path, fs::read(entry.path()).unwrap());
+                }
             }
-            assert_eq!(plain, fs::read(b.join(path)).unwrap(), "worktree {path}");
+            files
+        };
+        let mut plain = worktree(a);
+        for line in expected.split_terminator('\0') {
+            if let Some(path) = line
+                .strip_prefix("UU ")
+                .or_else(|| line.strip_prefix("AA "))
+            {
+                normalize_conflict_labels(plain.get_mut(path).unwrap());
+            }
         }
+        assert_eq!(plain, worktree(b), "worktree");
         let stashes = git(a, &["stash", "list", "--format=%gd"]);
         assert_eq!(
             stashes,
@@ -141,18 +156,33 @@ impl Pair {
             for (entry, oid) in expected {
                 let path = entry.0.as_str();
                 let encrypted = &actual[&entry];
-                if !self
-                    .checked
-                    .insert((path.into(), oid.clone(), encrypted.clone()))
-                {
+                let key = (path.into(), oid.clone(), encrypted.clone());
+                if self.checked.contains(&key) {
                     continue;
                 }
                 let raw = bytes(b, &["cat-file", "blob", encrypted]);
-                assert_eq!(
-                    mlsgit_core::delta::peek_path(&raw).as_deref(),
-                    Some(path),
-                    "{tree}: {path}"
-                );
+                let embedded = mlsgit_core::delta::peek_path(&raw).expect("unencrypted blob");
+                if embedded == path {
+                    self.checked.insert(key);
+                } else {
+                    // `git mv` keeps the old blob until the pre-commit hook rebinds it.
+                    if tree == "index" {
+                        assert_eq!(entry.2, "0");
+                    } else {
+                        assert!(
+                            tree.starts_with("refs/stash"),
+                            "{tree}: {path} bound to {embedded}"
+                        );
+                        assert_eq!(
+                            git(b, &["rev-parse", &format!("refs/stash^2:{path}")]),
+                            *encrypted
+                        );
+                    }
+                    assert_eq!(
+                        git(b, &["rev-parse", &format!("HEAD:{embedded}")]),
+                        *encrypted
+                    );
+                }
                 let filters = [
                     "cat-file",
                     "--filters",
@@ -198,9 +228,13 @@ impl Pair {
     }
 }
 
+fn seed() -> u64 {
+    std::env::var("MLSGIT_DIFF_SEED").map_or(3, |s| s.parse().unwrap())
+}
+
 #[test]
 fn random_worktree() {
-    let seed = std::env::var("MLSGIT_DIFF_SEED").map_or(3, |s| s.parse().unwrap());
+    let seed = seed();
     let steps: usize = std::env::var("MLSGIT_DIFF_STEPS").map_or(20, |s| s.parse().unwrap());
     eprintln!("MLSGIT_DIFF_SEED={seed} MLSGIT_DIFF_STEPS={steps}");
     let mut rng = rng::Rng::new(seed);
@@ -332,4 +366,168 @@ fn reverted_binary_and_nul_conflict() {
     pair.git(&["commit", "-am", "restore binary"]);
     assert!(!pair.try_git(&["merge", "--no-edit", "side"]));
     pair.git(&["merge", "--abort"]);
+}
+
+fn shuffled_paths(rng: &mut rng::Rng) -> [&'static str; 3] {
+    let mut names = FILES;
+    names.swap(0, rng.gen_range(3));
+    names.swap(1, 1 + rng.gen_range(2));
+    names
+}
+
+#[test]
+fn history_edits() {
+    let tmp = TempDir::new().unwrap();
+    let mut pair = Pair::new(tmp.path());
+    let mut rng = rng::Rng::new(seed());
+    let rounds: usize = std::env::var("MLSGIT_DIFF_ROUNDS").map_or(1, |s| s.parse().unwrap());
+    eprintln!("MLSGIT_DIFF_SEED={} MLSGIT_DIFF_ROUNDS={rounds}", seed());
+    for i in 0..rounds {
+        let [src, deleted, other] = shuffled_paths(&mut rng);
+        let dest = format!("renamed {i}");
+        pair.git(&["checkout", "-B", "side"]);
+        pair.git(&["mv", src, &dest]);
+        let original = git(&pair.encrypted, &["rev-parse", &format!("HEAD:{src}")]);
+        assert!(git_try(
+            &pair.encrypted,
+            &["cat-file", "--filters", "--path=unrelated", &original]
+        )
+        .is_err());
+        pair.git(&["stash", "push"]);
+        if rng.gen_range(2) == 0 {
+            pair.git(&["stash", "pop", "--index"]);
+        } else {
+            pair.git(&["stash", "pop"]);
+            pair.git(&["add", "-u"]);
+        }
+        pair.write(&dest, b"edited after git mv\n");
+        if rng.gen_range(2) == 1 {
+            pair.git(&["add", &dest]);
+        }
+        pair.git(&["commit", "-m", "rename"]);
+        pair.git(&["restore", &dest]);
+        if rng.gen_range(2) == 0 {
+            pair.git(&["rm", deleted]);
+        } else {
+            for dir in [&pair.plain, &pair.encrypted] {
+                fs::remove_file(dir.join(deleted)).unwrap();
+            }
+            pair.check();
+            pair.git(&["add", "-u"]);
+        }
+        pair.git(&["commit", "-m", "delete"]);
+        pair.git(&["checkout", "main"]);
+        pair.write(other, format!("main {i}\n").as_bytes());
+        pair.git(&["commit", "-am", "diverge"]);
+        pair.git(&["cherry-pick", "side^"]);
+        pair.git(&["cherry-pick", "side"]);
+        pair.git(&["revert", "--no-edit", "HEAD"]);
+        pair.git(&["revert", "--no-edit", "HEAD~2"]);
+    }
+}
+
+#[test]
+fn diverged_clones() {
+    let tmp = TempDir::new().unwrap();
+    let mut alice = Pair::new(tmp.path());
+    let remote = tmp.path().join("plain.git");
+    git(
+        tmp.path(),
+        &["init", "--bare", "-b", "main", remote.to_str().unwrap()],
+    );
+    git(
+        &alice.plain,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    alice.git(&["push", "-u", "origin", "main"]);
+    let (encrypted, _) = onboard_member(
+        &tmp.path().join("bare.git"),
+        tmp.path(),
+        &alice.encrypted,
+        "bob",
+        "bob",
+    );
+    // Configure line endings before Git materializes the plain clone on Windows.
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "commit.gpgsign=false",
+            "plain.git",
+            "plain-bob",
+        ],
+    );
+    let plain = tmp.path().join("plain-bob");
+    git(&plain, &["config", "user.name", "bob"]);
+    git(&plain, &["config", "user.email", "bob@test.local"]);
+    let mut bob = Pair {
+        plain,
+        encrypted,
+        checked: HashSet::new(),
+    };
+    bob.check();
+    let mut rng = rng::Rng::new(seed());
+    let [src, deleted, _] = shuffled_paths(&mut rng);
+    alice.git(&["mv", src, "new name"]);
+    alice.git(&["commit", "-m", "rename"]);
+    bob.git(&["rm", deleted]);
+    bob.git(&["commit", "-m", "delete"]);
+    alice.git(&["push", "origin", "main"]);
+    assert!(!bob.try_git(&["push", "origin", "main"]));
+    assert!(!bob.try_git(&["pull", "--ff-only"]));
+    for dir in [&bob.plain, &bob.encrypted] {
+        assert_eq!(
+            git(
+                dir,
+                &["rev-list", "--left-right", "--count", "HEAD...origin/main"]
+            ),
+            "1\t1"
+        );
+    }
+    if rng.gen_range(2) == 0 {
+        bob.git(&["rebase", "origin/main"]);
+    } else {
+        bob.git(&["merge", "--no-edit", "origin/main"]);
+    }
+    bob.git(&["push", "origin", "main"]);
+    alice.git(&["pull", "--ff-only"]);
+    for (writer, reader) in [
+        (&bob.plain, &alice.plain),
+        (&bob.encrypted, &alice.encrypted),
+    ] {
+        assert_eq!(
+            git(writer, &["rev-parse", "HEAD"]),
+            git(reader, &["rev-parse", "HEAD"])
+        );
+    }
+    mlsgit(&alice.encrypted, &["verify"]);
+    mlsgit(&bob.encrypted, &["verify"]);
+    mlsgit(
+        &tmp.path().join("bare.git"),
+        &["audit", "--history", "main"],
+    );
+}
+
+#[test]
+fn delete_modify_abort_and_revert() {
+    let tmp = TempDir::new().unwrap();
+    let mut pair = Pair::new(tmp.path());
+    pair.git(&["checkout", "-b", "side"]);
+    pair.git(&["rm", "notes"]);
+    pair.git(&["commit", "-m", "delete"]);
+    pair.git(&["checkout", "main"]);
+    pair.write("notes", b"local edit\n");
+    pair.git(&["commit", "-am", "modify"]);
+    assert!(!pair.try_git(&["cherry-pick", "side"]));
+    pair.git(&["cherry-pick", "--abort"]);
+    pair.git(&["rm", "notes"]);
+    pair.git(&["commit", "-m", "delete locally"]);
+    pair.write("notes", b"recreated\n");
+    pair.git(&["add", "notes"]);
+    pair.git(&["commit", "-m", "recreate"]);
+    assert!(!pair.try_git(&["revert", "--no-edit", "HEAD^"]));
+    pair.git(&["revert", "--abort"]);
 }

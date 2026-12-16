@@ -89,7 +89,7 @@ fn clean_with_ctx(
     // Stateless index-first clean: check Git's own immutable index blob so racy-git stat ties
     // and branch switches return the exact existing ciphertext verbatim (zero on-disk cache state!).
     if let Ok(index_ct) = git::show_index_blob(&paths.root, file_path) {
-        if let Ok(index_plain) = decrypt_with_ctx(ctx, file_path, &index_ct) {
+        if let Ok((index_plain, renamed)) = decrypt_checkout(ctx, file_path, &index_ct, paths) {
             use crate::policy::{worktree_action, WorktreeAction::*};
             match worktree_action(
                 paths.attaching().try_exists()?,
@@ -101,6 +101,10 @@ fn clean_with_ctx(
                 Hydrate => anyhow::bail!("{file_path} contains index ciphertext; refusing to encrypt twice"),
                 Conflict => anyhow::bail!("attachment incomplete; save your edits and run `mlsgit sync`"),
                 Encrypt => {}
+            }
+            // Never append a new-path delta to an old-path base.
+            if renamed {
+                return Ok(delta::encrypt_full(plaintext, &ctx.epoch_secret, &ctx.group_id, file_path, ctx.epoch)?.into_bytes());
             }
             // `reset --refresh` (including `stash pop --index`) compares against HEAD
             // before it writes the new index. Reuse only authenticated, identical bytes.
@@ -122,6 +126,14 @@ fn clean_with_ctx(
                 return Ok(encrypt_next(ctx, file_path, &index_plain, old_ct_str, plaintext)?.into_bytes());
             }
         }
+    } else if let Ok(head) = git::show_rev_blob(&paths.root, "HEAD", file_path) {
+        // During `stash pop --index`, reset compares the old path after staging its move.
+        paths.require_attached()?;
+        if moved(&paths.root, file_path, None, false)
+            && decrypt_with_ctx(ctx, file_path, &head).is_ok_and(|p| p == plaintext)
+        {
+            return Ok(head);
+        }
     }
     paths.require_attached()?;
     Ok(delta::encrypt_full(plaintext, &ctx.epoch_secret, &ctx.group_id, file_path, ctx.epoch)?.into_bytes())
@@ -131,7 +143,7 @@ pub fn smudge(file_path: &str, ciphertext: &[u8], paths: &MlsGitPaths) -> anyhow
     if is_unjoined_clone(paths)? {
         return Ok(ciphertext.to_vec());
     }
-    smudge_with_ctx(&load_context(paths)?, file_path, ciphertext, paths)
+    Ok(decrypt_checkout(&load_context(paths)?, file_path, ciphertext, paths)?.0)
 }
 
 fn is_unjoined_clone(paths: &MlsGitPaths) -> anyhow::Result<bool> {
@@ -141,45 +153,45 @@ fn is_unjoined_clone(paths: &MlsGitPaths) -> anyhow::Result<bool> {
     Ok(LocalIdentity::read(&paths.identity_toml())?.group_id.is_empty())
 }
 
-fn smudge_with_ctx(
+/// Return plaintext and whether it belongs to a staged rename awaiting pre-commit rebinding.
+fn decrypt_checkout(
     ctx: &FilterContext,
     file_path: &str,
     ciphertext: &[u8],
     paths: &MlsGitPaths,
-) -> anyhow::Result<Vec<u8>> {
-    let plaintext = match decrypt_with_ctx(ctx, file_path, ciphertext) {
-        Ok(pt) => pt,
-        Err(err) if err.to_string().contains("ciphertext path mismatch") => {
-            // Allow `git mv old new` followed by `git diff`/`git stash` before commit ONLY if
-            // the local staged index explicitly records a pending rename `old -> file_path`.
-            if let Some(old_path) = delta::peek_path(ciphertext) {
-                if has_staged_rename(&paths.root, &old_path, file_path) {
-                    return decrypt_with_ctx(ctx, &old_path, ciphertext);
+) -> anyhow::Result<(Vec<u8>, bool)> {
+    match decrypt_with_ctx(ctx, file_path, ciphertext) {
+        Ok(pt) => Ok((pt, false)),
+        Err(err) => {
+            if let Some(old) = delta::peek_path(ciphertext) {
+                let root = &paths.root;
+                if old != file_path
+                    && git::show_rev_blob(root, "HEAD", &old).is_ok_and(|b| b == ciphertext)
+                    && (moved(root, &old, Some(file_path), false)
+                        || moved(root, &old, Some(file_path), true))
+                {
+                    return Ok((decrypt_with_ctx(ctx, &old, ciphertext)?, true));
                 }
             }
-            return Err(err);
+            Err(err)
         }
-        Err(err) => return Err(err),
-    };
-    Ok(plaintext)
+    }
 }
 
-/// True iff the local staged index currently contains a pending rename `old_path -> new_path`.
-fn has_staged_rename(root: &Path, old_path: &str, new_path: &str) -> bool {
-    let Ok(out) = git::git_run(
-        root,
-        &["diff", "--cached", "--diff-filter=R", "--name-status", "-z"],
-    ) else {
-        return false;
-    };
-    let mut parts = out.split('\0').filter(|s| !s.is_empty());
-    while let Some(status) = parts.next() {
-        if status.starts_with('R') {
-            if let (Some(src), Some(dst)) = (parts.next(), parts.next()) {
-                if src == old_path && dst == new_path {
-                    return true;
-                }
-            }
+/// A plain stash pop installs the worktree first, then stages the destination as a copy.
+fn moved(root: &Path, old: &str, new: Option<&str>, stash: bool) -> bool {
+    let mut args = vec!["diff", "--name-status", "-z"];
+    if stash {
+        args.extend(["--find-renames=100%", "--diff-filter=R", "HEAD", "refs/stash^2"]);
+    } else {
+        args.extend(["--cached", "--find-copies=100%", "--find-copies-harder", "--diff-filter=RC"]);
+    }
+    args.push("--");
+    let Ok(out) = git::git_run(root, &args) else { return false };
+    let mut parts = out.split_terminator('\0');
+    while let (Some(kind), Some(src), Some(dst)) = (parts.next(), parts.next(), parts.next()) {
+        if src == old && new.is_none_or(|name| name == dst) && matches!(kind, "R100" | "C100") {
+            return true;
         }
     }
     false
@@ -336,7 +348,7 @@ pub fn run_process(
             let ctx = cached_ctx.as_ref().unwrap();
             match command.as_str() {
                 "clean" => clean_with_ctx(ctx, &pathname, &content, paths),
-                "smudge" => smudge_with_ctx(ctx, &pathname, &content, paths),
+                "smudge" => Ok(decrypt_checkout(ctx, &pathname, &content, paths)?.0),
                 other => anyhow::bail!("unsupported filter command '{}'", other),
             }
         })();
