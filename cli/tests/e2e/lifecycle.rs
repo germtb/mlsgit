@@ -467,3 +467,56 @@ fn lifecycle_sweep() {
         }
     });
 }
+
+#[test]
+fn stash_and_conflict_recovery_across_rotation() {
+    let (_tmp, bare, alice) = fixture();
+    let file = alice.join("notes");
+    let commit = |text: &str| {
+        std::fs::write(&file, text).unwrap();
+        git(&alice, &["add", "notes"]);
+        git(&alice, &["commit", "-m", text]);
+    };
+    commit("base");
+    git(&alice, &["push", "origin", "main"]);
+    std::fs::write(&file, "staged").unwrap();
+    git(&alice, &["add", "notes"]);
+    let staged = git(&alice, &["rev-parse", ":notes"]);
+    std::fs::write(&file, "unstaged").unwrap();
+    git(&alice, &["stash", "push"]);
+    run(&alice, &["update"], "crash:accepted:publication");
+    mlsgit(&alice, &["sync"]);
+    git(&alice, &["stash", "pop", "--index"]);
+    assert_eq!(git(&alice, &["rev-parse", ":notes"]), staged);
+    assert_eq!(git(&alice, &["show", "--textconv", ":notes"]), "staged");
+    assert_eq!(std::fs::read(&file).unwrap(), b"unstaged");
+    git(&alice, &["reset", "--mixed", "HEAD"]);
+    assert_eq!(std::fs::read(&file).unwrap(), b"unstaged");
+    git(&alice, &["checkout", "-b", "side"]);
+    commit("side");
+    git(&alice, &["checkout", "main"]);
+    commit("main");
+    let draft = alice.join("data.bin");
+    std::fs::write(&draft, b"\x00\xffdraft").unwrap();
+    assert!(git_try(&alice, &["merge", "--no-edit", "side"]).is_err());
+    let conflict = std::fs::read_to_string(&file).unwrap();
+    assert!(conflict.contains("<<<<<<< ours") && conflict.contains(">>>>>>> theirs"));
+    assert!(conflict.contains("main") && conflict.contains("side"));
+    // Recovery must not clobber an in-progress resolution or an unrelated unstaged edit.
+    std::fs::write(&file, "resolution").unwrap();
+    let index = git(&alice, &["ls-files", "--stage"]);
+    run(&alice, &["update"], "crash:send:publication");
+    assert!(mlsgit_try(&alice, &["sync"]).is_err());
+    assert_eq!(git(&alice, &["ls-files", "--stage"]), index);
+    assert_eq!(std::fs::read(&file).unwrap(), b"resolution");
+    assert_eq!(std::fs::read(&draft).unwrap(), b"\x00\xffdraft");
+    git(&alice, &["merge", "--abort"]);
+    assert_eq!(std::fs::read(&file).unwrap(), b"main");
+    assert_eq!(std::fs::read(&draft).unwrap(), b"\x00\xffdraft");
+    git(&alice, &["restore", "data.bin"]);
+    git(&alice, &["checkout", "side"]);
+    assert!(git_try(&alice, &["rebase", "main"]).is_err());
+    git(&alice, &["rebase", "--abort"]);
+    assert_eq!(std::fs::read(&file).unwrap(), b"side");
+    check_member(&bare, &alice);
+}

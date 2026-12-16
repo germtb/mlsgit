@@ -102,14 +102,20 @@ fn clean_with_ctx(
                 Conflict => anyhow::bail!("attachment incomplete; save your edits and run `mlsgit sync`"),
                 Encrypt => {}
             }
+            // `reset --refresh` (including `stash pop --index`) compares against HEAD
+            // before it writes the new index. Reuse only authenticated, identical bytes.
+            if let Ok(head) = git::show_rev_blob(&paths.root, "HEAD", file_path) {
+                if head != index_ct && decrypt_with_ctx(ctx, file_path, &head).is_ok_and(|p| p == plaintext) {
+                    return Ok(head);
+                }
+            }
             // Break-1 defense: if the index blob contains any pre-current-epoch block from an
             // unpushed local commit (not yet on origin/*), compact to a fresh `ctx.epoch` base block
             // instead of appending an epoch-E delta onto an unpushed epoch-(E-1) base!
             let has_stale_block = delta::block_epochs(&index_ct)
                 .is_ok_and(|eps| eps.iter().any(|&e| e < ctx.epoch));
-            let head_on_origin = git::git_run(&paths.root, &["branch", "-r", "--contains", "HEAD"])
-                .is_ok_and(|out| out.lines().any(|l| l.trim().starts_with("origin/")));
-            if has_stale_block && !head_on_origin {
+            if has_stale_block && !git::git_run(&paths.root, &["branch", "-r", "--contains", "HEAD"])
+                .is_ok_and(|out| out.lines().any(|l| l.trim().starts_with("origin/"))) {
                 return Ok(delta::encrypt_full(plaintext, &ctx.epoch_secret, &ctx.group_id, file_path, ctx.epoch)?.into_bytes());
             }
             if let Ok(old_ct_str) = std::str::from_utf8(&index_ct) {
@@ -238,30 +244,25 @@ pub fn merge_driver(
     }
 
     let output = Command::new("git")
-        .args(["merge-file", "-p"])
+        .args(["merge-file", "-p", "-L", "ours", "-L", "base", "-L", "theirs"])
         .arg(&tmp_ours)
         .arg(&tmp_base)
         .arg(&tmp_theirs)
         .output()?;
     drop(tmp_guard);
 
-    if output.status.success() {
-        let ct = delta::encrypt_full(&output.stdout, &ctx.epoch_secret, &ctx.group_id, repo_file_path, ctx.epoch)?;
-        std::fs::write(ours_path, ct.as_bytes())?;
-        Ok(true)
-    } else if output.status.code().is_some_and(|c| c > 0 && c < 128) {
-        let ct = delta::encrypt_full(&output.stdout, &ctx.epoch_secret, &ctx.group_id, repo_file_path, ctx.epoch)?;
-        std::fs::write(ours_path, ct.as_bytes())?;
-        Ok(false)
-    } else {
+    if !matches!(output.status.code(), Some(0..=127)) {
         anyhow::bail!("git merge-file failed: {}", String::from_utf8_lossy(&output.stderr));
     }
+    let ct = delta::encrypt_full(&output.stdout, &ctx.epoch_secret, &ctx.group_id, repo_file_path, ctx.epoch)?;
+    std::fs::write(ours_path, ct.as_bytes())?;
+    Ok(output.status.success())
 }
 
 /// Git long-running filter process protocol v2 (`filter.mlsgit.process`).
 pub fn run_process(
     paths: &MlsGitPaths,
-    reader: &mut impl std::io::Read,
+    reader: &mut impl std::io::BufRead,
     writer: &mut impl std::io::Write,
 ) -> anyhow::Result<()> {
     let (mut saw_client, mut saw_v2) = (false, false);
@@ -293,10 +294,12 @@ pub fn run_process(
     writer.flush()?;
 
     let mut cached_ctx: Option<FilterContext> = None;
-    while let Some(headers) = read_header_lines(reader)? {
+    while !reader.fill_buf()?.is_empty() {
         let (mut command, mut pathname) = (String::new(), String::new());
-        for line in headers {
-            let trimmed = line.trim_end_matches('\n');
+        while let Some(pkt) = read_pkt_line(reader)? {
+            let line = std::str::from_utf8(&pkt)?;
+            // Only the framing LF belongs to Git. Other trailing LFs belong to the path.
+            let trimmed = line.strip_suffix('\n').unwrap_or(line);
             if let Some(val) = trimmed.strip_prefix("command=") {
                 command = val.to_string();
             } else if let Some(val) = trimmed.strip_prefix("pathname=") {
@@ -380,30 +383,6 @@ fn read_pkt_line(reader: &mut impl std::io::Read) -> anyhow::Result<Option<Vec<u
     Ok(Some(data))
 }
 
-fn read_header_lines(reader: &mut impl std::io::Read) -> anyhow::Result<Option<Vec<String>>> {
-    let mut len_buf = [0u8; 4];
-    match reader.read_exact(&mut len_buf) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e.into()),
-    }
-    let len = usize::from_str_radix(std::str::from_utf8(&len_buf)?, 16)?;
-    let mut lines = Vec::new();
-    if len == 0 {
-        return Ok(Some(lines));
-    }
-    if len < 4 {
-        anyhow::bail!("invalid pkt-line length: {}", len);
-    }
-    let mut first = vec![0u8; len - 4];
-    reader.read_exact(&mut first)?;
-    lines.push(String::from_utf8(first)?);
-    while let Some(pkt) = read_pkt_line(reader)? {
-        lines.push(String::from_utf8(pkt)?);
-    }
-    Ok(Some(lines))
-}
-
 fn write_pkt_line(writer: &mut impl std::io::Write, payload: &[u8]) -> anyhow::Result<()> {
     writer.write_all(&encode_pkt_line(payload).map_err(|e| anyhow::anyhow!(e))?)?;
     Ok(())
@@ -443,4 +422,47 @@ fn decrypt_or_empty(
     // Use embedded block path when present so 3-way rename+modify merges decrypt cleanly.
     let effective_path = delta::peek_path(bytes).unwrap_or_else(|| file_path.to_string());
     decrypt_with_ctx(ctx, &effective_path, bytes)
+}
+
+// Exercise actual SGitChar bytes and Git index reads, not an abstract nonce model.
+#[test]
+fn clean_across_head_index_and_worktree_states() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    git::git_run(root, &["init", "-b", "main"])?;
+    let paths = MlsGitPaths::new(root);
+    let ctx = FilterContext {
+        group_id: vec![1; 16],
+        epoch: 0,
+        epoch_secret: Zeroizing::new(vec![2; 32]),
+        archive: EpochKeyArchive::with_secret(0, vec![2; 32]),
+        compaction_threshold: 50,
+        evicted_at: None,
+    };
+    let encrypt = |text: &str| delta::encrypt_full(text.as_bytes(), &ctx.epoch_secret, &ctx.group_id, "f", 0);
+    let stage = |ct: &str| {
+        let oid = git::hash_object_write(root, ct.as_bytes())?;
+        git::git_run(root, &["update-index", "--add", "--cacheinfo", "100644", &oid, "f"])
+    };
+    for head in ["a", "b"] {
+        let committed = encrypt(head)?;
+        stage(&committed)?;
+        git::git_run(root, &["-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "--no-gpg-sign", "-m", head])?;
+        for staged in ["a", "b"] {
+            let index = encrypt(staged)?;
+            stage(&index)?;
+            for disk in ["a", "b", "c"] {
+                let raw = clean_with_ctx(&ctx, "f", disk.as_bytes(), &paths)?;
+                assert_eq!(decrypt_with_ctx(&ctx, "f", &raw)?, disk.as_bytes());
+                if disk == staged {
+                    assert_eq!(raw, index.as_bytes());
+                } else if disk == head {
+                    assert_eq!(raw, committed.as_bytes());
+                } else {
+                    assert!(raw.starts_with(index.as_bytes()));
+                }
+            }
+        }
+    }
+    Ok(())
 }

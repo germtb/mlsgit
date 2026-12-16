@@ -1,11 +1,10 @@
 //! Exhaustive state-machine model checking via Stateright (TLA+-equivalent in Rust).
 //!
 //! Scope:
-//!   - Models 1–3 are abstract state-machine models (not direct calls into `core/`):
+//!   - Models 1–2 are abstract state-machine models (not direct calls into `core/`):
 //!       1. Git-as-DS CAS epoch linearizability, rollback safety, and post-removal lockout.
 //!       2. Git `filter.mlsgit.process` pkt-line v2 handshake & request/response deadlock-freedom.
-//!       3. Stateless index-first `clean` idempotency under branch switches & racy-git.
-//!   - Model 4 (`CrashPartitionRecoveryModel`) directly executes production
+//!   - Model 3 (`CrashPartitionRecoveryModel`) directly executes production
 //!     `mlsgit_core::policy::decide_recovery_action` and `mlsgit_core::protocol::merge_decryptable_epochs`
 //!     across `SIGKILL`, lost ACKs, hostile-server push aborts + delayed publish, forged remote refs,
 //!     and poisoned `prev_key.enc` Decryption Monotonicity.
@@ -394,167 +393,7 @@ fn model_check_filter_process_deadlock_free() {
 }
 
 // =========================================================================
-// Model 3: Stateless Clean-Filter Idempotency Under Branch Switch & Racy-Git
-// =========================================================================
-// Exhaustively verifies the stateless index-first `clean_with_ctx` algorithm in
-// `core/src/filter.rs`: across ALL interleavings of branch edits, commits, checkouts,
-// and racy-git re-cleans, `git status` can NEVER report a phantom `M` when working-tree
-// plaintext equals `decrypt(index_blob)`, and real edits always anchor deltas to the
-// active branch's index blob.
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct CipherBlob {
-    plain: u8,
-    nonce: u8,
-    base_nonce: u8,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Branch {
-    Main,
-    Feat,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct CleanFilterState {
-    branch: Branch,
-    main_head: CipherBlob,
-    feat_head: CipherBlob,
-    index: CipherBlob,
-    worktree_plain: u8,
-    next_nonce: u8,
-    phantom_modified: bool,
-    stale_delta_anchor: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum CleanAction {
-    Edit(u8),
-    Commit,
-    Checkout(Branch),
-    RacyGitCleanCheck,
-}
-
-struct CleanIdempotencyModel;
-
-/// Mirrors stateless `core/src/filter.rs::clean_with_ctx` (index-first check + fresh nonces).
-fn run_clean(s: &CleanFilterState) -> (CipherBlob, bool) {
-    let pt = s.worktree_plain;
-    // 1. Stateless check against Git's current index blob: if plaintext matches, reuse exact blob.
-    if s.index.plain == pt {
-        return (s.index, false);
-    }
-    // 2. Plaintext differs from index: anchor delta to current index blob with fresh random nonce.
-    let new_ct = CipherBlob {
-        plain: pt,
-        nonce: s.next_nonce,
-        base_nonce: s.index.nonce,
-    };
-    let stale_anchor = new_ct.base_nonce != s.index.nonce;
-    (new_ct, stale_anchor)
-}
-
-impl Model for CleanIdempotencyModel {
-    type State = CleanFilterState;
-    type Action = CleanAction;
-
-    fn init_states(&self) -> Vec<Self::State> {
-        let init_blob = CipherBlob {
-            plain: 0,
-            nonce: 0,
-            base_nonce: 0,
-        };
-        vec![CleanFilterState {
-            branch: Branch::Main,
-            main_head: init_blob,
-            feat_head: init_blob,
-            index: init_blob,
-            worktree_plain: 0,
-            next_nonce: 1,
-            phantom_modified: false,
-            stale_delta_anchor: false,
-        }]
-    }
-
-    fn actions(&self, s: &Self::State, actions: &mut Vec<Self::Action>) {
-        actions.push(CleanAction::RacyGitCleanCheck);
-        for v in 0..=2 {
-            if v != s.worktree_plain {
-                actions.push(CleanAction::Edit(v));
-            }
-        }
-        if s.next_nonce < 5 {
-            actions.push(CleanAction::Commit);
-        }
-        if s.worktree_plain == s.index.plain {
-            let other = match s.branch {
-                Branch::Main => Branch::Feat,
-                Branch::Feat => Branch::Main,
-            };
-            actions.push(CleanAction::Checkout(other));
-        }
-    }
-
-    fn next_state(&self, s: &Self::State, action: Self::Action) -> Option<Self::State> {
-        let mut n = s.clone();
-        match action {
-            CleanAction::Edit(v) => {
-                n.worktree_plain = v;
-            }
-            CleanAction::Checkout(target) => {
-                let target_head = match target {
-                    Branch::Main => s.main_head,
-                    Branch::Feat => s.feat_head,
-                };
-                n.branch = target;
-                n.index = target_head;
-                n.worktree_plain = target_head.plain;
-            }
-            CleanAction::Commit => {
-                let (ct, stale) = run_clean(s);
-                n.stale_delta_anchor |= stale;
-                n.index = ct;
-                if ct.nonce == s.next_nonce {
-                    n.next_nonce = s.next_nonce.saturating_add(1);
-                }
-                match n.branch {
-                    Branch::Main => n.main_head = ct,
-                    Branch::Feat => n.feat_head = ct,
-                }
-            }
-            CleanAction::RacyGitCleanCheck => {
-                let (ct, _) = run_clean(s);
-                if s.worktree_plain == s.index.plain && ct != s.index {
-                    n.phantom_modified = true;
-                }
-            }
-        }
-        Some(n)
-    }
-
-    fn properties(&self) -> Vec<Property<Self>> {
-        vec![
-            Property::always("no_phantom_modified_on_racy_git", |_, s: &CleanFilterState| {
-                !s.phantom_modified
-            }),
-            Property::always("deltas_always_anchored_to_current_branch_index", |_, s: &CleanFilterState| {
-                !s.stale_delta_anchor
-            }),
-            Property::sometimes("divergent_branches_switched_cleanly", |_, s: &CleanFilterState| {
-                s.main_head != s.feat_head && s.branch == Branch::Feat && s.worktree_plain == s.index.plain
-            }),
-        ]
-    }
-}
-
-#[test]
-fn model_check_clean_idempotency_under_branch_switch_and_racy_git() {
-    let checker = CleanIdempotencyModel.checker().spawn_bfs().join();
-    checker.assert_properties();
-}
-
-// =========================================================================
-// 4. Exhaustive Crash, Network-Partition, & Forged-Ref Recovery Model
+// 3. Exhaustive Crash, Network-Partition, & Forged-Ref Recovery Model
 //    Mirrors `core/src/ops/mod.rs::advance_epoch` + `core/src/epoch_log.rs::recover_crashed_epoch_backup_inner`
 // =========================================================================
 

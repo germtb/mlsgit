@@ -109,7 +109,7 @@ echo "LGTM" | mlsgit box --context pr-comment-v1 | mlsgit unbox --context pr-com
 ## Verification
 
 ```bash
-make test     # Rust unit, proptest, 6 Stateright BFS models (recovery and publication models exercise production TCB decisions; Models 1-3 are abstract state machines), real-binary chaos fuzzer, E2E & adversarial tests
+make test     # Rust unit, proptest, 5 Stateright BFS models, real Git clean-filter state matrix, real-binary chaos fuzzer, E2E & adversarial tests
 make recovery-test # restore without the original device, server or MLS state
 make faults   # Unix debug binaries: filesystem failures, restarts and crash-prefix model
 make faults-full # slow: fresh rotation and lifecycle fixtures per trace point and fault
