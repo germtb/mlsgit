@@ -248,6 +248,10 @@ Three orthogonal layers enforced in `.github/workflows/verify.yml` (Ubuntu, macO
 
 ---
 
+### External trace checks
+
+[Trace runner](../tests/trace/README.md): test-only plans describe operations, never synthetic publication records. Compare the signed history with independently observed calls and refs. Compare pre-commit plaintext hashes with plain Git, both devices and offline restores. The log proves neither user intent nor filesystem durability. No production trace or protocol change.
+
 ### Filesystem fault injection and crash model
 
 `make faults` runs on Linux CI and locally on Unix. Only debug builds with `fs-faults` compile the injector. It intercepts the shared atomic writer, durable unlink and the send/accept boundaries. Faults are scoped to a child command and selected by operation plus filename, or by event number. No key bytes or file contents are recorded.

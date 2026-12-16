@@ -268,6 +268,10 @@ pub fn push_code(
         }
     }
     let ctx = crate::filter::load_context(&sess.paths)?;
+    // The read-only eviction fallback intentionally stays behind the published epoch.
+    if let Some(epoch) = ctx.evicted_at {
+        anyhow::bail!("cannot push: removed from this mlsgit group at epoch {epoch}");
+    }
     let lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -290,7 +294,6 @@ pub fn push_code(
         group.epoch().as_u64() == ctx.epoch,
         "MLS state advanced; retry"
     );
-    anyhow::ensure!(ctx.evicted_at.is_none(), "not active");
     let keys = mls::load_signing_keys(
         &provider,
         group

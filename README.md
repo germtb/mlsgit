@@ -112,6 +112,9 @@ echo "LGTM" | mlsgit box --context pr-comment-v1 | mlsgit unbox --context pr-com
 make test     # Rust unit, proptest, 5 Stateright BFS models, real Git clean-filter state matrix, real-binary chaos fuzzer, E2E & adversarial tests
 MLSGIT_DIFF_SEED=4 MLSGIT_DIFF_STEPS=90 cargo test -p mlsgit --test e2e differential::random_worktree -- --nocapture
 MLSGIT_DIFF_SEED=42 MLSGIT_DIFF_ROUNDS=3 cargo test -p mlsgit --test e2e -- differential::history_edits differential::diverged_clones --nocapture
+make trace    # signed-history replay, plaintext/restore oracle, compaction and cost checks
+make trace-disk # macOS: isolated 32 MiB disk image, real ENOSPC and SIGKILL
+make trace-mutations # slow: build broken variants in a disposable workspace
 make recovery-test # restore without the original device, server or MLS state
 make faults   # Unix debug binaries: filesystem failures, restarts and crash-prefix model
 make faults-full # slow: fresh rotation and lifecycle fixtures per trace point and fault

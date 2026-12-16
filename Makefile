@@ -1,4 +1,4 @@
-.PHONY: recovery-test faults faults-full publication-proof mls-proof build install test clean tamarin lean verify-all
+.PHONY: trace trace-disk trace-mutations recovery-test faults faults-full publication-proof mls-proof build install test clean tamarin lean verify-all
 
 APPLE_TEAM_ID ?= 95A98B2E76
 SIGN_CERT ?= mlsgit-dev
@@ -23,6 +23,19 @@ install:
 
 test:
 	cargo test --all-targets
+
+trace:
+	cargo build --locked --bins
+	python3 -B -m unittest discover -s tests/trace
+	python3 -B tests/trace/run.py --compare
+	python3 -B tests/trace/scale.py
+
+trace-disk:
+	cargo build --locked --bins
+	python3 -B tests/trace/disk.py
+
+trace-mutations:
+	python3 -B tests/trace/mutations.py
 
 recovery-test:
 	cargo build --locked --bins

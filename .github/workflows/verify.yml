@@ -27,6 +27,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: make faults
       - run: make recovery-test
+      - run: make trace
 
   tamarin:
     name: Tamarin Prover (Symbolic Protocol Proofs)
