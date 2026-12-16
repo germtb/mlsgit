@@ -74,17 +74,55 @@ pub fn ls_tree_entries_with_oid(root: &Path, rev: &str) -> anyhow::Result<Vec<(S
     Ok(entries)
 }
 
-/// List `(mode, path)` entries in a commit or tree using strict UTF-8.
-pub fn ls_tree_entries(root: &Path, rev: &str) -> anyhow::Result<Vec<(String, String)>> {
-    Ok(ls_tree_entries_with_oid(root, rev)?
-        .into_iter()
-        .map(|(m, _, p)| (m, p))
-        .collect())
+/// One Git process per tree or epoch chain. Read a single object at a time, with no persistent cache.
+pub(crate) struct ObjectReader {
+    child: std::process::Child,
+    output: std::io::BufReader<std::process::ChildStdout>,
 }
 
-/// Read raw blob bytes directly by Git object OID (`git cat-file blob <oid>` — immune to path aliasing!).
-pub fn cat_file_blob(root: &Path, oid: &str) -> anyhow::Result<Vec<u8>> {
-    git_run_bytes(root, &["cat-file", "blob", oid])
+impl ObjectReader {
+    pub fn open(root: &Path) -> anyhow::Result<Self> {
+        use std::process::Stdio;
+        let mut child = Command::new("git")
+            .args(["cat-file", "--batch"])
+            .current_dir(root)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let output = std::io::BufReader::new(child.stdout.take().unwrap());
+        Ok(Self { child, output })
+    }
+
+    pub fn read(&mut self, kind: &str, oid: &str) -> anyhow::Result<Vec<u8>> {
+        use std::io::{BufRead, Read, Write};
+        anyhow::ensure!(crate::seal::is_valid_git_oid_bytes(oid.as_bytes()), "invalid object OID");
+        writeln!(self.child.stdin.as_mut().unwrap(), "{oid}")?;
+        let mut header = String::new();
+        self.output.read_line(&mut header)?;
+        let size = header.strip_prefix(&format!("{oid} {kind} "))
+            .ok_or_else(|| anyhow::anyhow!("missing or invalid {kind} {oid}"))?
+            .trim_end().parse::<u64>()?;
+        let mut blob = Vec::new();
+        let n = (&mut self.output).take(size).read_to_end(&mut blob)?;
+        let mut lf = [0];
+        self.output.read_exact(&mut lf)?;
+        anyhow::ensure!(n as u64 == size && lf == [b'\n'], "invalid batch framing for {oid}");
+        Ok(blob)
+    }
+
+    pub fn finish(mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.child.wait()?.success(), "git cat-file --batch failed");
+        Ok(())
+    }
+}
+
+impl Drop for ObjectReader {
+    fn drop(&mut self) {
+        // A failed validation can leave Git waiting for input or blocked on output.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 /// True for regular Git file modes (`100644` non-executable, `100755` executable).

@@ -33,6 +33,7 @@ fn inspect_tree(
     // Bug #1 fix: strict UTF-8 tree enumeration + read every blob directly by its exact Git OID
     // (eliminates lossy-UTF-8 filename aliasing attacks!).
     let entries = git::ls_tree_entries_with_oid(root, tree_oid)?;
+    let mut blobs = git::ObjectReader::open(root)?;
     let mut leaves = Vec::new();
     let mut content_count = 0usize;
 
@@ -54,7 +55,7 @@ fn inspect_tree(
             );
         }
         if git::is_content_file(path) {
-            let blob = git::cat_file_blob(root, blob_oid)?;
+            let blob = blobs.read("blob", blob_oid)?;
             match mode {
                 TreeValidation::Full(ctx) => {
                     filter::validate_ciphertext(ctx, path, &blob).map_err(|e| {
@@ -98,11 +99,12 @@ fn inspect_tree(
             leaves.push(compute_leaf_with_mode(LeafKind::File, file_mode, path, &blob));
             content_count += 1;
         } else if git::is_merkle_meta_file(path) {
-            let blob = git::cat_file_blob(root, blob_oid)?;
+            let blob = blobs.read("blob", blob_oid)?;
             leaves.push(compute_leaf_with_mode(LeafKind::Meta, file_mode, path, &blob));
         }
     }
 
+    blobs.finish()?;
     let root_hash = compute_merkle_root(leaves);
     if root_hash.is_empty() {
         anyhow::bail!("empty tree: nothing to seal or verify");

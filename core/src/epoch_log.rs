@@ -186,9 +186,18 @@ pub fn verify_epoch_chain(
     let mut chain: Vec<(String, EpochMeta)> = Vec::with_capacity(oids.len());
     let mut steps: Vec<crate::protocol::EpochStepData> = Vec::with_capacity(oids.len());
 
+    let mut objects = git::ObjectReader::open(root)?;
     for (idx, oid) in oids.iter().enumerate() {
-        let tree_entries = git::ls_tree_entries(root, oid)?;
-        let meta_raw = git::show_rev_blob(root, oid, "epoch_meta.json")?;
+        let raw_commit = objects.read("commit", oid)?;
+        let parsed = crate::seal::parse_git_commit(&raw_commit)?;
+        anyhow::ensure!(parsed.tree.len() == oid.len(), "wrong epoch tree OID length");
+        let tree_entries = git::ls_tree_entries_with_oid(root, &parsed.tree)?;
+        let mut blob = |name: &str| {
+            let (_, id, _) = tree_entries.iter().find(|(_, _, p)| p == name)
+                .ok_or_else(|| anyhow::anyhow!("missing {name} on {oid}"))?;
+            objects.read("blob", id)
+        };
+        let meta_raw = blob("epoch_meta.json")?;
         let meta: EpochMeta = serde_json::from_slice(&meta_raw)?;
         if meta.v != PROTOCOL_VERSION || meta.group_id != expected_gid_b64 {
             anyhow::bail!("epoch_meta.json version or group_id mismatch on {}", &oid[..8]);
@@ -209,7 +218,7 @@ pub fn verify_epoch_chain(
         let expect_welcome = meta.welcomed_member_id.is_some();
         let tagged_entries: Vec<(bool, u8)> = tree_entries
             .iter()
-            .map(|(mode, path)| {
+            .map(|(mode, _, path)| {
                 let tag = match path.as_str() {
                     "epoch_meta.json" => 0,
                     "commit.mls" => 1,
@@ -231,12 +240,9 @@ pub fn verify_epoch_chain(
                 &oid[..8.min(oid.len())]
             );
         }
-        if expect_welcome
-            && git::show_rev_blob(root, oid, "welcome.mls")
-                .map(|b| b.is_empty())
-                .unwrap_or(true)
-        {
-            anyhow::bail!("empty welcome.mls on refs/mlsgit/epoch commit {}", &oid[..8.min(oid.len())]);
+        let welcome_mls = if expect_welcome { blob("welcome.mls")? } else { Vec::new() };
+        if expect_welcome && welcome_mls.is_empty() {
+            anyhow::bail!("empty welcome.mls on refs/mlsgit/epoch commit {}", &oid[..8]);
         }
         if meta.secret_commitment.len() != 32 {
             anyhow::bail!("epoch {} on refs/mlsgit/epoch is missing 32-byte secret_commitment", meta.epoch);
@@ -256,12 +262,8 @@ pub fn verify_epoch_chain(
         // Enforce exact byte-for-byte canonical commit object on `refs/mlsgit/epoch`:
         // blocks both plaintext message smuggling AND hostile-host timestamp/header re-commit
         // malleability (which could otherwise fork `refs/mlsgit/epoch` or forge `genesis_oid`!).
-        let raw_commit = git::cat_file_commit(root, oid)?;
-        let tree_oid = git::git_run(root, &["rev-parse", &format!("{}^{{tree}}", oid)])?
-            .trim()
-            .to_string();
         let expected_parent = if idx == 0 { None } else { Some(oids[idx - 1].as_str()) };
-        let expected_raw = canonical_epoch_commit_bytes(&tree_oid, expected_parent, meta.epoch);
+        let expected_raw = canonical_epoch_commit_bytes(&parsed.tree, expected_parent, meta.epoch);
         if raw_commit != expected_raw {
             anyhow::bail!(
                 "non-canonical or malleable commit object on refs/mlsgit/epoch commit {} (possible host re-commit tampering)",
@@ -272,14 +274,12 @@ pub fn verify_epoch_chain(
         let commit_mls = if idx == 0 {
             Vec::new()
         } else {
-            let cm = git::show_rev_blob(root, oid, "commit.mls")?;
+            let cm = blob("commit.mls")?;
             mls::validate_commit_wire(&cm, expected_group_id, (idx - 1) as u64)?;
             cm
         };
-        let prev_key_enc = if idx == 0 { Vec::new() } else { git::show_rev_blob(root, oid, "prev_key.enc")? };
-        let welcome_mls = git::show_rev_blob(root, oid, "welcome.mls").unwrap_or_default();
-
-        let parents = if idx == 0 { Vec::new() } else { git::commit_parents(root, oid)? };
+        let prev_key_enc = if idx == 0 { Vec::new() } else { blob("prev_key.enc")? };
+        let parents = parsed.parents;
         let (has_single_parent, parent_oid_hash) = if parents.len() == 1 {
             (true, sha256_32(parents[0].as_bytes()))
         } else {
@@ -320,6 +320,7 @@ pub fn verify_epoch_chain(
         });
         chain.push((oid.clone(), meta));
     }
+    objects.finish()?;
 
     if let Err(code) = crate::protocol::verify_epoch_chain_decision(&steps, pinned_gen.is_some(), &pinned_genesis_hash) {
         let msg = match code {
@@ -661,7 +662,7 @@ pub fn load_epoch_secrets_journal(
     sk: &StorageKey,
 ) -> anyhow::Result<std::collections::BTreeMap<u64, Vec<u8>>> {
     let p = secrets_journal_path(paths);
-    if !p.exists() {
+    if !p.try_exists()? {
         return Ok(std::collections::BTreeMap::new());
     }
     let raw = std::fs::read(&p)?;
@@ -694,7 +695,7 @@ pub fn persist_epoch_secrets_journal(
     for (&ep, sec) in additions {
         merged.entry(ep).or_insert_with(|| sec.clone());
     }
-    if merged.len() == before_len && secrets_journal_path(paths).exists() {
+    if merged.len() == before_len {
         return Ok(());
     }
     let encoded: std::collections::BTreeMap<u64, String> =
@@ -723,24 +724,15 @@ fn merge_archive_with_journal(
     let len = (local_epoch as usize) + 1;
     let mut known_before = vec![false; len];
     let mut newly_unwrapped = vec![false; len];
-    let mut verified_cached: std::collections::BTreeMap<u64, Vec<u8>> =
-        std::collections::BTreeMap::new();
 
     for e in 0..len {
         let ep = e as u64;
-        if archive.get(ep).is_some() {
-            newly_unwrapped[e] = true;
-        }
-        if let Some(sec) = journal.get(&ep) {
-            let commit_ok = chain.get(e).is_some_and(|(_, m)| {
-                m.secret_commitment.is_empty()
-                    || compute_secret_commitment(sec, group_id, ep) == m.secret_commitment
-            });
-            if commit_ok {
-                known_before[e] = true;
-                verified_cached.insert(ep, sec.clone());
-            }
-        }
+        newly_unwrapped[e] = archive.get(ep).is_some();
+        known_before[e] = journal.get(&ep).is_some_and(|sec| {
+            chain.get(e).is_some_and(|(_, m)| {
+                compute_secret_commitment(sec, group_id, ep) == m.secret_commitment
+            })
+        });
     }
 
     let merged_mask = crate::protocol::merge_decryptable_epochs(&known_before, &newly_unwrapped);
@@ -750,11 +742,12 @@ fn merge_archive_with_journal(
             continue;
         }
         let ep = e as u64;
-        if let Some(s) = archive.get(ep) {
-            to_persist.insert(ep, s.to_vec());
-        } else if let Some(s) = verified_cached.get(&ep) {
-            archive.insert(ep, s.clone());
-            to_persist.insert(ep, s.clone());
+        if let Some(secret) = archive.get(ep) {
+            if persist && !known_before[e] {
+                to_persist.insert(ep, secret.to_vec());
+            }
+        } else if known_before[e] {
+            archive.insert(ep, journal[&ep].clone());
         }
     }
     if persist { persist_epoch_secrets_journal(paths, sk, &to_persist)?; }

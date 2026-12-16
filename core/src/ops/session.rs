@@ -304,6 +304,7 @@ pub(super) fn materialize(paths: &MlsGitPaths, branch: &str, oid: &str) -> anyho
     // Never leave a partial plaintext temp file in Git's set of stageable paths.
     let staging = paths.local_dir();
     let mut files = Vec::new();
+    let mut blobs = git::ObjectReader::open(root)?;
     for (mode, blob, file) in git::ls_tree_entries_with_oid(root, oid)? {
         if !git::is_content_file(&file) {
             continue;
@@ -323,7 +324,7 @@ pub(super) fn materialize(paths: &MlsGitPaths, branch: &str, oid: &str) -> anyho
             );
         }
         anyhow::ensure!(path.is_file(), "not a regular file: {file}");
-        let raw = git::cat_file_blob(root, &blob)?;
+        let raw = blobs.read("blob", &blob)?;
         let plain = crate::filter::decrypt_with_ctx(&ctx, &file, &raw)?;
         let disk = std::fs::read(&path)?;
         use crate::policy::{worktree_action, WorktreeAction::*};
@@ -333,6 +334,7 @@ pub(super) fn materialize(paths: &MlsGitPaths, branch: &str, oid: &str) -> anyho
             _ => anyhow::bail!("{file} changed during attachment; save your edits before retrying"),
         }
     }
+    blobs.finish()?;
     anyhow::ensure!(
         git::head_commit(root) == oid,
         "HEAD changed during attachment"

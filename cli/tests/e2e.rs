@@ -849,6 +849,17 @@ fn publication_binds_active_branch_and_retains_deleted_work() {
     git(&bare, &["update-ref", log, &current]);
     git(&alice, &["checkout", "main"]);
     git(&alice, &["push", "origin", "--delete", "wip"]);
+    // Missing content in a retained, deleted branch must still block full replay.
+    let blob = git(&alice, &["rev-parse", &format!("{draft}:draft")]);
+    let object = alice.join(".git/objects").join(&blob[..2]).join(&blob[2..]);
+    let saved = tmp.path().join("saved-blob");
+    std::fs::rename(&object, &saved).unwrap();
+    for command in ["verify", "audit"] {
+        let err = mlsgit_try(&alice, &[command, "HEAD"]).unwrap_err();
+        assert!(err.contains(&blob), "{err}");
+    }
+    std::fs::rename(saved, object).unwrap();
+    mlsgit(&alice, &["verify", "HEAD"]);
     mlsgit(&alice, &["update"]);
     git(&bare, &["gc", "--prune=now"]);
     mlsgit(&bare, &["audit", &draft]);
@@ -993,3 +1004,21 @@ fn interrupted_attachment_never_publishes_nested_ciphertext() {
 #[cfg(all(feature = "fs-faults", debug_assertions, unix))]
 #[path = "e2e/fs_faults.rs"]
 mod fs_faults;
+
+#[cfg(unix)]
+#[test]
+fn filter_preserves_trailing_newlines_in_git_paths() {
+    let tmp = TempDir::new().unwrap();
+    let (_, alice) = setup_bare_and_alice(tmp.path());
+    for path in ["notes", "notes\n", "notes\n\n"] {
+        std::fs::write(alice.join(path), path).unwrap();
+    }
+    git(&alice, &["add", "."]);
+    for path in ["notes", "notes\n", "notes\n\n"] {
+        let raw = run_cmd(&alice, "git", &["show", &format!(":{path}")]);
+        assert_eq!(mlsgit_core::delta::peek_path(&raw.stdout).as_deref(), Some(path));
+        std::fs::remove_file(alice.join(path)).unwrap();
+        git(&alice, &["checkout", "--", path]);
+        assert_eq!(std::fs::read(alice.join(path)).unwrap(), path.as_bytes());
+    }
+}
