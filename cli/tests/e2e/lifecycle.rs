@@ -467,3 +467,22 @@ fn lifecycle_sweep() {
         }
     });
 }
+
+#[test]
+fn rejected_push_does_not_confirm_failed_rollback() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_tmp, bare, alice) = fixture();
+    let hook = bare.join("hooks/pre-receive");
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = injected(&alice, "update", "full:rename:identity.toml");
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && log.contains("fs-fault "), "{log}");
+    assert!(
+        log.contains("local rollback failed") && !log.contains("Rolled back"),
+        "{log}"
+    );
+    assert!(state_dir(&alice).join("mls.sqlite.bak").exists());
+    mlsgit(&alice, &["sync"]);
+    check_member(&bare, &alice);
+}

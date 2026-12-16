@@ -312,35 +312,30 @@ impl EpochTx {
         self.committed = true;
     }
 
-    fn restore(&mut self) {
+    fn restore(&mut self) -> anyhow::Result<()> {
+        // Never retry from Drop after an explicit failure; leave the marker for sync.
         self.committed = true;
-        // Never delete `.bak` files unless restoring `mls.sqlite` & `identity.toml` succeeded!
-        if atomic_copy_0600(&self.bak_path, &self.db_path).is_err() {
-            return;
-        }
-        if self.id_bak_path.exists() && atomic_copy_0600(&self.id_bak_path, &self.id_path).is_err() {
-            return;
-        }
-        if git::git_run(&self.root, &["update-ref", EPOCH_REF, &self.old_epoch_oid]).is_err() {
-            return;
-        }
-        if crate::paths::remove_durable(&self.bak_path).is_err() {
-            return;
-        }
+        atomic_copy_0600(&self.bak_path, &self.db_path)?;
+        atomic_copy_0600(&self.id_bak_path, &self.id_path)?;
+        git::git_run(&self.root, &["update-ref", EPOCH_REF, &self.old_epoch_oid])?;
+        crate::paths::remove_durable(&self.bak_path)?;
         let _ = std::fs::remove_file(&self.id_bak_path);
         let _ = std::fs::remove_file(&self.oid_bak_path);
         let _ = std::fs::remove_file(&self.owner_bak_path);
+        Ok(())
     }
 
-    pub fn rollback(mut self) {
-        self.restore();
+    pub fn rollback(mut self) -> anyhow::Result<()> {
+        self.restore()
     }
 }
 
 impl Drop for EpochTx {
     fn drop(&mut self) {
         if !self.committed {
-            self.restore();
+            if let Err(err) = self.restore() {
+                eprintln!("mlsgit: local rollback failed: {err}; run `mlsgit sync` before retrying");
+            }
         }
     }
 }

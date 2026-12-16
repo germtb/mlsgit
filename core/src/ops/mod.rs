@@ -291,7 +291,9 @@ where
             };
             let accepted_on_remote = observed.spine.contains(&proposal);
             if !accepted_on_remote {
-                guard.rollback();
+                guard.rollback().map_err(|err| anyhow::anyhow!(
+                    "push rejected; local rollback failed: {err}; run `mlsgit sync` before retrying"
+                ))?;
                 let _ = lock_file.unlock();
                 anyhow::bail!(
                     "push to origin {} rejected (concurrent update?): {}\nRolled back local state; run `mlsgit sync` and retry.",
