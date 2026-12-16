@@ -285,9 +285,11 @@ fn init_on_existing_repo_with_preexisting_files() {
     git_as(&repo, &home, &kc, &["add", ".mlsgit", ".gitattributes", ".gitignore"]);
     git_as(&repo, &home, &kc, &["commit", "-m", "enable mlsgit"]);
     mlsgit_as(&repo, &home, &kc, &["verify"]);
+    git_as(&repo, &home, &kc, &["push", "origin", "main"]);
     mlsgit_as(&repo, &home, &kc, &["audit", "HEAD"]);
     // `--history` MUST catch the pre-mlsgit plaintext commit in ancestry!
-    assert!(mlsgit_try_as(&repo, &home, &kc, &["audit", "--history", "HEAD"]).is_err());
+    let err = mlsgit_try_as(&repo, &home, &kc, &["audit", "--history", "HEAD"]).unwrap_err();
+    assert!(err.contains("missing .mlsgit/config.toml"), "{err}");
 
     // Verify HEAD blobs in git are now encrypted.
     let raw = git_as(&repo, &home, &kc, &["show", "HEAD:legacy.py"]);
@@ -305,6 +307,8 @@ fn git_mv_silent_rename_and_no_verify_guidance() {
     git_as(&repo, &home, &kc, &["init", "-b", "main"]);
     git_as(&repo, &home, &kc, &["config", "user.name", "Alice"]);
     git_as(&repo, &home, &kc, &["config", "user.email", "alice@test"]);
+    let bare = init_bare(tmp.path());
+    git_as(&repo, &home, &kc, &["remote", "add", "origin", &bare.to_string_lossy()]);
     mlsgit_as(&repo, &home, &kc, &["init", "--name", "alice"]);
     git_as(&repo, &home, &kc, &["add", "."]);
     git_as(&repo, &home, &kc, &["commit", "-m", "init"]);
@@ -324,6 +328,7 @@ fn git_mv_silent_rename_and_no_verify_guidance() {
     git_as(&repo, &home, &kc, &["add", "-A"]);
     git_as(&repo, &home, &kc, &["commit", "-m", "rename file"]);
     mlsgit_as(&repo, &home, &kc, &["verify"]);
+    git_as(&repo, &home, &kc, &["push", "origin", "main"]);
     mlsgit_as(&repo, &home, &kc, &["audit", "HEAD"]);
 
     // Re-checkout confirms renamed file decrypts cleanly under new path.
@@ -352,6 +357,8 @@ fn everyday_git_edge_cases_stash_spaces_unicode_empty_exec_revert_delimiter() {
     git_as(&repo, &home, &kc, &["init", "-b", "main"]);
     git_as(&repo, &home, &kc, &["config", "user.name", "Alice"]);
     git_as(&repo, &home, &kc, &["config", "user.email", "alice@test"]);
+    let bare = init_bare(tmp.path());
+    git_as(&repo, &home, &kc, &["remote", "add", "origin", &bare.to_string_lossy()]);
     mlsgit_as(&repo, &home, &kc, &["init", "--name", "alice"]);
     git_as(&repo, &home, &kc, &["add", "."]);
     git_as(&repo, &home, &kc, &["commit", "-m", "init"]);
@@ -376,6 +383,7 @@ fn everyday_git_edge_cases_stash_spaces_unicode_empty_exec_revert_delimiter() {
     git_as(&repo, &home, &kc, &["add", "."]);
     git_as(&repo, &home, &kc, &["commit", "-m", "edge case files"]);
     mlsgit_as(&repo, &home, &kc, &["verify"]);
+    git_as(&repo, &home, &kc, &["push", "origin", "main"]);
     mlsgit_as(&repo, &home, &kc, &["audit", "HEAD"]);
 
     // Verify nested .gitignore kept ignored.tmp untracked and re-checkout preserves exact contents & +x mode.
@@ -410,6 +418,7 @@ fn everyday_git_edge_cases_stash_spaces_unicode_empty_exec_revert_delimiter() {
     git_as(&repo, &home, &kc, &["revert", "HEAD", "--no-edit"]);
     assert_eq!(std::fs::read_to_string(repo.join(fancy_rel)).unwrap(), tricky_text);
     mlsgit_as(&repo, &home, &kc, &["verify"]);
+    git_as(&repo, &home, &kc, &["push", "origin", "main"]);
     mlsgit_as(&repo, &home, &kc, &["audit", "HEAD"]);
 }
 

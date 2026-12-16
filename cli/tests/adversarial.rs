@@ -829,9 +829,12 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
     );
     let rw_err = mlsgit_try(&alice, &["verify", "HEAD"]).unwrap_err();
     assert!(
-        rw_err.contains("history rewrite detected") || rw_err.contains("genesis mismatch"),
+        rw_err.contains("history rewrite detected")
+            || rw_err.contains("genesis mismatch")
+            || rw_err.contains("non-canonical or malleable commit object on refs/mlsgit/epoch"),
         "expected Regression 2 history-rewrite rejection, got: {rw_err}"
     );
+    assert_eq!(git(&alice, &["rev-parse", "refs/mlsgit/epoch"]), orig_ep);
     git(
         &alice,
         &["update-ref", "refs/mlsgit/observed-epoch", &orig_ep],

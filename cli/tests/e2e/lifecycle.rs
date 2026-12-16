@@ -410,17 +410,21 @@ fn lifecycle_traces() {
 #[test]
 #[ignore = "fresh lifecycle fixture per event and fault; run make faults-full"]
 fn lifecycle_sweep() {
-    for &(name, scenario) in PATHS {
-        let trace = scenario("trace");
-        for (i, point) in trace.iter().enumerate() {
-            for mode in ["crash", "error", "full"] {
-                if point.ends_with(":publication") && mode != "crash" {
-                    continue;
+    std::thread::scope(|scope| {
+        for &(name, scenario) in PATHS {
+            scope.spawn(move || {
+                let trace = scenario("trace");
+                for (i, point) in trace.iter().enumerate() {
+                    for mode in ["crash", "error", "full"] {
+                        if point.ends_with(":publication") && mode != "crash" {
+                            continue;
+                        }
+                        eprintln!("{name} {mode}:{i} {point}");
+                        let prefix = scenario(&format!("{mode}:{i}"));
+                        assert_eq!(prefix.len(), i);
+                    }
                 }
-                eprintln!("{name} {mode}:{i} {point}");
-                let prefix = scenario(&format!("{mode}:{i}"));
-                assert_eq!(prefix.len(), i);
-            }
+            });
         }
-    }
+    });
 }
