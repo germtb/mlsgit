@@ -1766,6 +1766,58 @@ def protocol.validate_key_never_resurrected
     protocol.validate_key_never_resurrected_loop present_in_epoch 0#u8 0#usize
   ok (state != 3#u8)
 
+/-- [mlsgit_tcb::protocol::walk_import]: loop body 0:
+    Source: 'tcb/src/protocol.rs', lines 475:4-487:1
+    Visibility: public -/
+@[rust_loop_body]
+def protocol.walk_import_loop.body
+  {Id : Type _} {Error : Type _} {G : Type _} (ImportGraphInst :
+  protocol.ImportGraph G Id Error) (pending : alloc.vec.Vec Id) (graph : G) :
+  RustM (ControlFlow ((alloc.vec.Vec Id) × G) ((core.result.Result Unit Error)
+    × G))
+  := do
+  let (o, pending1) ← alloc.vec.Vec.pop pending
+  match o with
+  | core.option.Option.None => ok (done (core.result.Result.Ok (), graph))
+  | core.option.Option.Some id =>
+    let b ← ImportGraphInst.known graph id
+    if b
+    then ok (cont (pending1, graph))
+    else
+      let r ← ImportGraphInst.verify graph id
+      match r with
+      | core.result.Result.Ok parents =>
+        let (pending2, _) ← alloc.vec.Vec.append pending1 parents
+        let graph1 ← ImportGraphInst.mark graph id
+        ok (cont (pending2, graph1))
+      | core.result.Result.Err e => ok (done (core.result.Result.Err e, graph))
+
+/-- [mlsgit_tcb::protocol::walk_import]: loop 0:
+    Source: 'tcb/src/protocol.rs', lines 475:4-487:1
+    Visibility: public -/
+@[rust_loop]
+def protocol.walk_import_loop
+  {Id : Type _} {Error : Type _} {G : Type _} (ImportGraphInst :
+  protocol.ImportGraph G Id Error) (pending : alloc.vec.Vec Id) (graph : G) :
+  RustM ((core.result.Result Unit Error) × G)
+  := do
+  loop
+    (fun (pending1, graph1) => protocol.walk_import_loop.body ImportGraphInst
+      pending1 graph1)
+    (pending, graph)
+
+/-- [mlsgit_tcb::protocol::walk_import]:
+    Source: 'tcb/src/protocol.rs', lines 469:0-487:1
+    Visibility: public -/
+def protocol.walk_import
+  {Id : Type _} {Error : Type _} {G : Type _} (ImportGraphInst :
+  protocol.ImportGraph G Id Error) (graph : G) (tip : Id) :
+  RustM ((core.result.Result Unit Error) × G)
+  := do
+  let pending ← alloc.vec.Vec.new Id
+  let pending1 ← alloc.vec.Vec.push pending tip
+  protocol.walk_import_loop ImportGraphInst pending1 graph
+
 /-- [mlsgit_tcb::seal::{mlsgit_tcb::seal::LeafKind}::tag]:
     Source: 'tcb/src/seal.rs', lines 29:4-34:5 -/
 def seal.LeafKind.tag (self : seal.LeafKind) : RustM Std.U8 := do

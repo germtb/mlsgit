@@ -457,3 +457,31 @@ pub fn validate_key_never_resurrected(present_in_epoch: &[bool]) -> bool {
     }
     state != 3
 }
+
+/// Verification returns all code parents; the adapter owns Git, the epoch and the replay set.
+pub trait ImportGraph<Id, Error> {
+    fn known(&self, id: &Id) -> bool;
+    fn verify(&self, id: &Id) -> Result<Vec<Id>, Error>;
+    fn mark(&mut self, id: Id);
+}
+
+/// On error the caller must discard the entire tentative replay.
+pub fn walk_import<Id, Error, G: ImportGraph<Id, Error>>(
+    graph: &mut G,
+    tip: Id,
+) -> Result<(), Error> {
+    let mut pending = Vec::new();
+    pending.push(tip);
+    while let Some(id) = pending.pop() {
+        if !graph.known(&id) {
+            match graph.verify(&id) {
+                Ok(mut parents) => {
+                    pending.append(&mut parents);
+                    graph.mark(id);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(())
+}

@@ -120,5 +120,5 @@ make recovery-test # restore without the original device, server or MLS state
 make faults   # Unix debug binaries: filesystem failures, restarts and crash-prefix model
 make faults-full # slow: fresh rotation and lifecycle fixtures per trace point and fault
 make tamarin  # MLS/ladder/box theory and publication theory (separate models)
-make lean     # hax -> Lean 4 extraction + zero-sorry proofs on 28 extracted pure Rust functions in mlsgit-tcb (does not cover core/ Git I/O glue)
+make lean     # hax -> Lean 4 extraction + zero-sorry proofs on 29 extracted Rust entry points in mlsgit-tcb (does not cover core/ Git I/O glue)
 ```

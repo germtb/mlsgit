@@ -33,12 +33,24 @@ This serializes unrelated pushes too. A log advance is not an MLS rotation. Atom
 - **Tamarin** (`make publication-proof`): two keys, one reader, one accepted publication per key and one authenticated retirement. The host chooses signing inputs and learns the retired key. Checks exact tuple authorization, no acceptance by the retired key after retirement, and a reachable publication on each side of retirement. This is not an MLS implementation proof.
 - **Git:** the bare-repository test rejects a stale lease even on a fast-forward, checks no partial ref movement, then retries. It publishes an unrelated code root as a second parent, deletes the branch and checks reachability and first-parent ordering after `git gc --prune=now`.
 
+## Code ancestry proof
+
+[`Import.lean`](../tcb/proofs/lean/MlsgitTcb/Verification/Import.lean) checks the production `protocol::walk_import` loop extracted by hax. `Covered(p)` is full parent reachability from **all** code tips in publication prefix `p`, including superseded or deleted tips.
+
+- `ImportWalk.walk_spec`: a stack walk from `t` succeeds iff every commit in `ancestors(t) − Covered(p)` passes validation. Success adds exactly that ancestry. The proof accounts for duplicate worklist entries and every merge parent. Each pop decreases pending work plus the number of edges out of unseen vertices.
+- `Publication.incremental_iff_full`: from an exact prefix set, repeating the walk agrees with recomputing coverage at every log position. Membership changes and deletions introduce no code. No timestamp ordering, branch fast-forward or fixed history depth is assumed.
+- `Publication.first_publication_authorization`: from an empty set, the extracted commit and outgoing freshness guards require a live signature, roster membership, the publication epoch on the seal, and no stale message or newly introduced block at first appearance. Historical signatures alone cannot admit unseen code.
+
+The sequence driver is Lean, not an extraction of the Git transport. This is **code import**, not a proof of log admission. It assumes stable OID identity and code parents, correct bootstrap boundaries, exact set operations, correct evidence and other verifier checks at each prefix, and disposal of failed replay state. One plus the reachable parent-edge count must fit `usize`; allocation and OS failures are outside the model. No persistent verification cache is introduced.
+
+`core/tests/import.rs` cross-checks the Rust walk against transitive closure over every five-vertex DAG in topological order, every prior root subset, tip and authorization mask. A real Git test compares published OIDs with full positive `rev-list` walks through a skew-dated merge, force rewrite, rotation, deletion, GC and re-publication.
+
 ## Production boundary
 
 - `welcome/*` contains requests only. `git-remote-mlsgit` publishes one code branch or lightweight tag per atomic push. Batches are rejected, never split. `welcome`, `remove` and `update` use the same log lease and do not change any code branch.
 - The local log ref is the pin; `refs/mlsgit/observed-epoch` is updated with it in one local Git ref transaction. A fresh checkout needs independent trust pins to resist a replacement repository. Comparing publication heads out of band is necessary to detect isolated valid views.
 - Interrupted sends retain signed proposals under `refs/mlsgit/pending/`. Never infer rejection from an unchanged parent. The CLI retains the sender database for delayed publication; it does not automatically resubmit an ambiguous membership intent. Inspect the remote state before retrying. Competing epochs can require re-encryption of unpublished work.
-- Git reachability, JSON, key resolution, object import, storage durability and network behavior are not verified by Lean. `PublicationBridge.lean` connects the extracted CAS to both abstract transition types conditional on correct cryptographic and roster inputs and equality reflection for the compared OIDs. The bounded model is not an arbitrary DAG or unbounded liveness proof.
+- Reading Git objects and parent edges, JSON, key resolution, storage durability and network behavior are not verified by Lean. `PublicationBridge.lean` connects the extracted CAS to both abstract transition types conditional on correct cryptographic and roster inputs and equality reflection for the compared OIDs. The bounded model is not an arbitrary DAG or unbounded liveness proof.
 - Full replay can be expensive. No pruning or incremental cache yet. A compromised active publisher can still vandalize state. A server can withhold the log; receipt of a stale view is not proof of freshness.
 
 ## Stateless CI

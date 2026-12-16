@@ -1045,3 +1045,62 @@ fn first_publication_survives_many_rotations() {
     git(&alice, &["push", "origin", "main"]);
     mlsgit(&bare, &["audit", "--history", "main"]);
 }
+
+#[test]
+fn replay_matches_full_ancestry_after_merges_rewrites_and_retirement() {
+    use mlsgit_core::{config::RepoConfig, epoch_log, ops::publication};
+    let tmp = TempDir::new().unwrap();
+    let (bare, alice) = setup_bare_and_alice(tmp.path());
+    let cfg = RepoConfig::read(&alice.join(".mlsgit/config.toml")).unwrap();
+    let root = git(&alice, &["rev-parse", "HEAD"]);
+    let compare = |tips: &[&str]| {
+        let chain = epoch_log::verify_epoch_chain(
+            &bare,
+            epoch_log::EPOCH_REF,
+            &cfg.group_id_bytes().unwrap(),
+            Some(&cfg.genesis_oid),
+        )
+        .unwrap();
+        let replay = publication::local(&bare, &chain).unwrap();
+        let mut args = vec!["rev-list"];
+        args.extend_from_slice(tips);
+        let full = git(&bare, &args);
+        assert_eq!(replay.published, full.lines().map(String::from).collect());
+    };
+    // The merge is the first publication of both parents. The second parent predates its own base.
+    git(&alice, &["checkout", "-b", "topic"]);
+    git(
+        &alice,
+        &[
+            "-c",
+            "alias.dated=!GIT_COMMITTER_DATE='@1 +0000' git commit --allow-empty -m topic",
+            "dated",
+        ],
+    );
+    let topic = git(&alice, &["rev-parse", "HEAD"]);
+    git(&alice, &["checkout", "main"]);
+    git(&alice, &["commit", "--allow-empty", "-m", "other parent"]);
+    compare(&[&root]);
+    git(&alice, &["merge", "--no-ff", "--no-edit", "topic"]);
+    let merge = git(&alice, &["rev-parse", "HEAD"]);
+    git(&alice, &["push", "origin", "main"]);
+    compare(&[&root, &merge]);
+    git(
+        &alice,
+        &["push", "origin", &format!("+{root}:refs/heads/main")],
+    );
+    mlsgit(&alice, &["update"]);
+    compare(&[&root, &merge]);
+    git(
+        &alice,
+        &["push", "origin", &format!("{topic}:refs/heads/release")],
+    );
+    git(&alice, &["push", "origin", "--delete", "release"]);
+    git(&bare, &["gc", "--prune=now"]);
+    compare(&[&root, &merge, &topic]);
+    git(
+        &alice,
+        &["push", "origin", &format!("{merge}:refs/heads/release")],
+    );
+    mlsgit(&bare, &["audit", "--history", "release"]);
+}

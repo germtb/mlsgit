@@ -86,6 +86,15 @@ inductive protocol.RecoveryDecision where
 | CommitAndClear : protocol.RecoveryDecision
 | KeepIndeterminate : protocol.RecoveryDecision
 
+/-- Trait declaration: [mlsgit_tcb::protocol::ImportGraph]
+    Source: 'tcb/src/protocol.rs', lines 462:0-466:1
+    Visibility: public -/
+structure protocol.ImportGraph (Self : Type _) (Id : Type _) (Error : Type _)
+  where
+  known : Self → Id → RustM Bool
+  verify : Self → Id → RustM (core.result.Result (alloc.vec.Vec Id) Error)
+  mark : Self → Id → RustM Self
+
 /-- [mlsgit_tcb::seal::LeafKind]
     Source: 'tcb/src/seal.rs', lines 23:0-26:1
     Visibility: public -/

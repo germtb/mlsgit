@@ -710,24 +710,43 @@ pub(super) fn verify_import(
     epoch: usize,
     published: &mut std::collections::HashSet<String>,
 ) -> anyhow::Result<()> {
-    let meta = &chain[epoch].1;
-    let gid = B64.decode(&meta.group_id)?;
-    anyhow::ensure!(
-        git::show_rev_blob(root, tip, ".mlsgit/config.toml").is_ok(),
-        "missing .mlsgit/config.toml on publication tip"
-    );
-    // Publication commits are dated zero. Git's date-limited negative walk can return
-    // old code after several MLS advances. Stop at verified code, not a log timestamp.
-    let mut pending = vec![tip.to_owned()];
-    while let Some(id) = pending.pop() {
-        if published.contains(&id) {
-            continue;
-        }
+    let mut graph = CodeImport {
+        root,
+        bootstrap: parent == chain[0].0,
+        chain,
+        epoch,
+        gid: B64.decode(&chain[epoch].1.group_id)?,
+        published,
+    };
+    crate::protocol::walk_import(&mut graph, tip.to_owned())
+}
+
+struct CodeImport<'a> {
+    root: &'a Path,
+    bootstrap: bool,
+    chain: &'a mlsgit_publication::Chain,
+    epoch: usize,
+    gid: Vec<u8>,
+    published: &'a mut std::collections::HashSet<String>,
+}
+
+impl crate::protocol::ImportGraph<String, anyhow::Error> for CodeImport<'_> {
+    fn known(&self, id: &String) -> bool {
+        self.published.contains(id)
+    }
+
+    fn mark(&mut self, id: String) {
+        self.published.insert(id);
+    }
+
+    fn verify(&self, id: &String) -> anyhow::Result<Vec<String>> {
+        let root = self.root;
+        let chain = self.chain;
+        let meta = &chain[self.epoch].1;
         let sha = id.as_str();
-        if parent == chain[0].0 && sha != tip && !ever_had_mlsgit_config(root, sha) {
-            continue;
-        }
-        let cfg = RepoConfig::parse_bytes(&git::show_rev_blob(root, sha, ".mlsgit/config.toml")?)?;
+        let raw = git::show_rev_blob(root, sha, ".mlsgit/config.toml")
+            .map_err(|_| anyhow::anyhow!("missing .mlsgit/config.toml on publication commit {sha}"))?;
+        let cfg = RepoConfig::parse_bytes(&raw)?;
         anyhow::ensure!(
             cfg.group_id == meta.group_id && cfg.genesis_oid == chain[0].0,
             "publication config mismatch"
@@ -737,7 +756,7 @@ pub(super) fn verify_import(
             root,
             sha,
             &meta.group_id,
-            &gid,
+            &self.gid,
             &parsed,
             &seal,
             chain,
@@ -844,14 +863,13 @@ pub(super) fn verify_import(
                 }
             }
         }
-        pending.extend(parsed.parents);
-        published.insert(id);
+        let mut parents = parsed.parents;
+        // Only the bootstrap publication may end at verified pre-init history.
+        if self.bootstrap {
+            parents.retain(|p| ever_had_mlsgit_config(root, p));
+        }
+        Ok(parents)
     }
-    anyhow::ensure!(
-        published.contains(tip),
-        "destination is not a published code commit"
-    );
-    Ok(())
 }
 
 pub(super) fn verify_import_content(

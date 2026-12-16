@@ -104,6 +104,7 @@ class History:
         self.retired = set()
         self.previous = None
         self.number = -1
+        self.published = set()
 
     def epoch(self, git, oid, author):
         files = git("ls-tree", "--name-only", oid).decode().splitlines()
@@ -164,6 +165,35 @@ class History:
         self.refs[EPOCH] = oid
         return kind
 
+    def import_code(self, git, tip):
+        # Full positive ancestry only. Never prune by publication time or stop at a known parent.
+        ancestry = set(git("rev-list", tip).decode().splitlines())
+        for oid in ancestry - self.published:
+            raw = git("cat-file", "commit", oid)
+            headers, body = raw.split(b"\n\n", 1)
+            field = b"\ngpgsig-sha256 " if len(oid) == 64 else b"\ngpgsig "
+            unsigned, armor = headers.split(field, 1)
+            seal = json.loads(base64.b64decode(b"".join(armor.splitlines()[1:-1])))
+            parents = [line[7:] for line in unsigned.splitlines() if line.startswith(b"parent ")]
+            require([p.decode() for p in parents] == seal["parents"], "code parents")
+            require(seal["group_id"] == self.group and seal["epoch"] == self.number, "first import epoch")
+            author = seal["author_id"]
+            require(author in self.keys, "inactive code author")
+            payload = (
+                b"mlsgit-seal-v2"
+                + seal["v"].to_bytes(4, "big")
+                + framed(decode(self.group))
+                + self.number.to_bytes(8, "big")
+                + framed(author.encode())
+                + len(parents).to_bytes(8, "big")
+                + b"".join(map(framed, parents))
+                + seal["file_count"].to_bytes(8, "big")
+                + framed(seal["root_hash"].encode())
+                + digest(unsigned + b"\n\n" + body)
+            )
+            verify(self.scratch, self.keys[author], digest(payload), base64.b64decode(seal["sig"]))
+        self.published.update(ancestry)
+
     def observe(self, git, calls):
         actual = {}
         for row in (
@@ -211,6 +241,7 @@ class History:
             else:
                 accepted.append([author, name, new])
                 if new:
+                    self.import_code(git, new)
                     self.refs[name] = new
                 else:
                     del self.refs[name]

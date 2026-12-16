@@ -125,7 +125,7 @@ theorem resume_from_pin {a b : List Entry} {u : State}
   exact unique_replay prefixRun pinned ▸ rest
 
 -- Retention roots are the additional Git parents required for each successful write.
-def roots (xs : List Entry) : List Oid :=
+@[expose] def roots (xs : List Entry) : List Oid :=
   xs.filterMap fun e => match e.op with
     | .write _ _ dst => dst
     | .membership _ _ => none
