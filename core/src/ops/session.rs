@@ -14,7 +14,7 @@ use crate::paths::MlsGitPaths;
 // --- Sync ---
 
 /// Fetch remote (`refs/mlsgit/epoch` + branches), process new MLS commits in strict order,
-/// verify `origin/<main>`, fast-forward merge if on main, verify, and decrypt.
+/// verify and fast-forward the checked-out code branch.
 pub fn sync(root: &Path) -> anyhow::Result<()> {
     let sess = super::RepoSession::open(root)?;
     if let Some(ep) = sess.identity.evicted_at_epoch {
@@ -25,25 +25,20 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
         mls::load_group(&p, &sess.group_id)?.epoch().as_u64()
     };
 
-    let main_branch = git::get_main_branch(root)?;
     let current_branch = git::get_current_branch(root)?;
     let has_remote = super::has_origin(root);
     let genesis = sess.genesis();
     if has_remote {
-        if let Ok(bin) = git::resolve_binary() {
-            git::ensure_origin_transport(root, &bin);
-        }
+        git::ensure_origin_transport(root)?;
         // Fetch `refs/mlsgit/epoch` and reconcile any unresolved `.bak` BEFORE full branch fetch
         // so an interrupted offline epoch push can NEVER livelock `mlsgit sync`!
-        let epoch_fetched = epoch_log::fetch_epoch_ref(root);
-        if epoch_fetched {
-            epoch_log::recover_crashed_epoch_backup_online(
-                &sess.paths,
-                &sess.storage_key,
-                &sess.group_id,
-                genesis,
-            );
-        }
+        super::publication::refresh(root, &super::publication::origin(root)?, false)?;
+        epoch_log::recover_crashed_epoch_backup_online(
+            &sess.paths,
+            &sess.storage_key,
+            &sess.group_id,
+            genesis,
+        );
         git::git_run(root, &["fetch", "--prune", "origin"])?;
     }
     let (provider, group, _, _) =
@@ -53,25 +48,19 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
     drop(group);
     drop(provider);
 
-    let remote_main = format!("origin/{}", main_branch);
+    let tracking = format!("refs/remotes/origin/{current_branch}");
     if has_remote
-        && current_branch == main_branch
-        && git::git_run(root, &["rev-parse", "--verify", &remote_main]).is_ok()
+        && current_branch != "HEAD"
+        && !current_branch.starts_with("welcome/")
+        && git::git_run(root, &["rev-parse", "--verify", &tracking]).is_ok()
     {
-        let canonical_main = format!("refs/heads/{}", main_branch);
-        if let Ok(remote_main_oid) = git::git_run(root, &["rev-parse", "--verify", &remote_main]) {
-            super::integrity::verify_branch_against_checkpoints(
-                root,
-                &canonical_main,
-                remote_main_oid.trim(),
-            )?;
-        }
-        // Verify ALL new incoming commits in `HEAD..origin/<main>` via unified `verify_commit_range` (fail closed!).
+        let destination = format!("refs/heads/{current_branch}");
+        // Verify ALL new incoming commits in `HEAD..origin/<branch>` via unified `verify_commit_range` (fail closed!).
         let head = git::head_commit(root);
         let range = if head.is_empty() {
-            remote_main.clone()
+            tracking.clone()
         } else {
-            format!("{}..{}", head, remote_main)
+            format!("{}..{}", head, tracking)
         };
         let incoming: Vec<String> = git::git_run(root, &["rev-list", "--reverse", &range])?
             .lines()
@@ -79,13 +68,8 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .collect();
-        if incoming.is_empty() {
-            super::integrity::verify_revision_for_ref(root, &remote_main, Some(&canonical_main), false, false)?;
-        } else {
-            super::integrity::verify_commit_range(root, &incoming, None, Some(&canonical_main), None, "sync")?;
-            super::integrity::verify_revision_for_ref(root, &remote_main, Some(&canonical_main), false, false)?;
-        }
-        git::git_run(root, &["merge", "--ff-only", &remote_main])?;
+        super::integrity::verify_commit_range(root, &incoming, &tracking, &destination)?;
+        git::git_run(root, &["merge", "--ff-only", &tracking])?;
     }
     if !git::head_commit(root).is_empty() {
         super::integrity::verify(root)?;
@@ -220,8 +204,7 @@ pub fn attach(root: &Path) -> anyhow::Result<()> {
 
     // Fail closed if the working tree has ANY uncommitted tracked edits (even on a brand-new
     // unattached clone!) so `recheckout_content_files` can NEVER silently destroy unstaged work.
-    if !git::git_run(root, &["status", "--porcelain", "--untracked-files=no"])
-        .unwrap_or_default()
+    if !git::git_run(root, &["status", "--porcelain", "--untracked-files=no"])?
         .trim()
         .is_empty()
     {
@@ -234,12 +217,21 @@ pub fn attach(root: &Path) -> anyhow::Result<()> {
     let binary = git::resolve_binary()?;
     git::install_git_config(root, &binary)?;
     git::install_hooks(root, &binary)?;
-    epoch_log::fetch_epoch_ref(root);
+    if super::has_origin(root) {
+        super::publication::refresh(root, &super::publication::origin(root)?, false)?;
+    }
 
     let _ctx = crate::filter::load_context(&paths)?;
     // Bug #5 fix: verify HEAD cryptographically BEFORE smudging plaintext files to disk!
     if !git::head_commit(root).is_empty() {
-        super::integrity::verify(root)?;
+        let branch = git::get_current_branch(root)?;
+        super::integrity::verify_revision_for_ref(
+            root,
+            "HEAD",
+            Some(&format!("refs/heads/{branch}")),
+            false,
+            false,
+        )?;
     }
     git::recheckout_content_files(root)?;
     println!("Attached checkout to existing MLS identity '{}' ({})", identity.name, identity.member_id);
@@ -314,7 +306,7 @@ pub fn unbox_message(
 }
 
 /// Decrypt an `mlsgit:box:` commit message (called by Layer-5 `mlsgit log` / `rebase_todo`, which
-/// verify the commit's Ed25519 `CommitSeal` + branch checkpoints).
+/// verify the commit's Ed25519 `CommitSeal` + publication history).
 pub fn unbox_commit_message(root: &Path, envelope_bytes: &[u8]) -> anyhow::Result<UnboxedMessage> {
     unbox_message(root, Some(super::hooks::COMMIT_MSG_CONTEXT), true, envelope_bytes)
 }
@@ -325,6 +317,7 @@ pub struct CommitLogSession {
     st: super::GroupState,
     chain: Vec<(String, crate::archive::EpochMeta)>,
     live_roster: Vec<crate::archive::ArchivedMember>,
+    history: super::publication::History,
 }
 
 impl CommitLogSession {
@@ -336,7 +329,14 @@ impl CommitLogSession {
             .and_then(|tip| epoch_log::verify_epoch_chain(root, &tip, &ctx.group_id, genesis).ok())
             .unwrap_or_default();
         let live_roster = super::snapshot_roster(&st.group)?;
-        Ok(Self { ctx, st, chain, live_roster })
+        let history = super::publication::local(root, &chain)?;
+        Ok(Self {
+            ctx,
+            st,
+            chain,
+            live_roster,
+            history,
+        })
     }
 
     pub fn unbox_commit_msg(&self, _root: &Path, env_bytes: &[u8]) -> anyhow::Result<UnboxedMessage> {
@@ -367,8 +367,7 @@ impl CommitLogSession {
                     &self.chain,
                     self.ctx.epoch,
                     &self.live_roster,
-                    None,
-                    None,
+                    self.history.published.contains(sha),
                 )
                 .ok()
             })

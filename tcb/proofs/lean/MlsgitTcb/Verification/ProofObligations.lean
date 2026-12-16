@@ -1207,23 +1207,23 @@ theorem bytes_eq_32_spec (a b : Array Std.U8 32#usize) :
 
 /-- PROTOCOL DECISION THEOREM 1 (Extracted `protocol::verify_commit_decision` authorization soundness,
     called by `verify`, `audit`, and `log`):
-    Given caller-verified signature, roster-membership, and checkpoint-ancestry booleans, any key not
+    Given caller-verified signature, roster-membership, and publication booleans, any key not
     currently active at `live_epoch` (removed member OR rotated Ed25519 key after `mlsgit update`)
-    is rejected unless `seal_epoch < live_epoch ∧ hist_sig_ok = true ∧ is_ancestor_of_checkpoint = true`. -/
+    is rejected unless `seal_epoch < live_epoch ∧ hist_sig_ok = true ∧ previously_published = true`. -/
 theorem verify_commit_decision_post_removal_and_pcs_unforgeability
     (seal_epoch live_epoch : Std.U64)
-    (author_in_seal_epoch_roster live_sig_ok hist_sig_ok is_ancestor_of_checkpoint : Bool) :
+    (author_in_seal_epoch_roster live_sig_ok hist_sig_ok previously_published : Bool) :
     protocol.verify_commit_decision
-      seal_epoch live_epoch author_in_seal_epoch_roster live_sig_ok hist_sig_ok is_ancestor_of_checkpoint ⦃ r =>
+      seal_epoch live_epoch author_in_seal_epoch_roster live_sig_ok hist_sig_ok previously_published ⦃ r =>
       (∀ auth, r = core.result.Result.Ok auth →
         seal_epoch.val ≤ live_epoch.val ∧
         author_in_seal_epoch_roster = true ∧
         ((auth = protocol.CommitAuth.ActiveLiveKey ∧ live_sig_ok = true) ∨
-         (auth = protocol.CommitAuth.CheckpointedHistoricalKey ∧
+         (auth = protocol.CommitAuth.PublishedHistoricalKey ∧
           seal_epoch.val < live_epoch.val ∧
           hist_sig_ok = true ∧
-          is_ancestor_of_checkpoint = true))) ∧
-      (live_sig_ok = false → is_ancestor_of_checkpoint = false →
+          previously_published = true))) ∧
+      (live_sig_ok = false → previously_published = false →
         ∀ auth, r ≠ core.result.Result.Ok auth) ⦄ := by
   unfold protocol.verify_commit_decision
   by_cases hgt : seal_epoch > live_epoch
@@ -1241,7 +1241,7 @@ theorem verify_commit_decision_post_removal_and_pcs_unforgeability
           cases hist_sig_ok
           · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; simp
           · simp only [↓reduceIte]
-            cases is_ancestor_of_checkpoint
+            cases previously_published
             · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; simp
             · simp only [↓reduceIte]; apply (WP.spec_ok _).mpr; simp [hle, hltv]
         · simp only [hlt, ↓reduceIte]; apply (WP.spec_ok _).mpr; simp
@@ -2346,73 +2346,19 @@ theorem unpad_pad_roundtrip
   exact ⟨out, hr_eq, by rw [hout_val, hend_eq]; exact hslice_recover⟩
 
 
-private theorem verify_all_checkpoints_loop_spec
-    (checks : Slice protocol.CheckpointCheck) (i : Std.Usize)
-    (hi : i.val ≤ checks.length)
-    (hprev : ∀ (k : Nat), k < i.val → ∀ (hk : k < checks.length),
-      let c := checks.val[k]'(by simpa [Slice.length] using hk)
-      c.has_checkpoint = true → c.is_ancestor = true) :
-    protocol.verify_all_checkpoints_decision_loop checks i ⦃ res =>
-      res = core.result.Result.Ok () ↔
-        ∀ (k : Nat) (hk : k < checks.length),
-          let c := checks.val[k]'(by simpa [Slice.length] using hk)
-          c.has_checkpoint = true → c.is_ancestor = true ⦄ := by
-  unfold protocol.verify_all_checkpoints_decision_loop
-  apply loop.spec_decr_nat
-    (measure := fun cur => checks.length - cur.val)
-    (inv := fun cur =>
-      cur.val ≤ checks.length ∧
-      ∀ (k : Nat), k < cur.val → ∀ (hk : k < checks.length),
-        let c := checks.val[k]'(by simpa [Slice.length] using hk)
-        c.has_checkpoint = true → c.is_ancestor = true)
-  · intro cur ⟨hcur_le, hcur_prev⟩
-    unfold protocol.verify_all_checkpoints_decision_loop.body
-    step as ⟨n, hn⟩
-    by_cases hlt : cur < n
-    · simp only [hlt, ↓reduceIte]
-      have hcur_lt : cur.val < checks.length := by scalar_tac
-      step as ⟨c, _, hc_eq⟩
-      cases hhas : c.has_checkpoint
-      · simp only [Bool.false_eq_true, ↓reduceIte]
-        step as ⟨cur1, hcur1⟩
-        refine ⟨by omega, ?_, by omega⟩
-        intro k hk hk_len hck
-        by_cases hkeq : k = cur.val
-        · subst hkeq; rw [← hc_eq, hhas] at hck; cases hck
-        · exact hcur_prev k (by omega) hk_len hck
-      · simp only [↓reduceIte]
-        cases hanc : c.is_ancestor
-        · simp only [Bool.false_eq_true, ↓reduceIte]
-          apply (WP.spec_ok _).mpr
-          refine ⟨(fun h => by cases h), fun hall => ?_⟩
-          have ha := hall cur.val hcur_lt (by rw [← hc_eq]; exact hhas)
-          rw [← hc_eq, hanc] at ha; cases ha
-        · simp only [↓reduceIte]
-          step as ⟨cur1, hcur1⟩
-          refine ⟨by omega, ?_, by omega⟩
-          intro k hk hk_len hck
-          by_cases hkeq : k = cur.val
-          · subst hkeq; rw [← hc_eq]; exact hanc
-          · exact hcur_prev k (by omega) hk_len hck
-    · simp only [hlt, ↓reduceIte]
-      have hcur_eq : cur.val = checks.length := by scalar_tac
-      apply (WP.spec_ok _).mpr
-      refine ⟨fun _ k hk => hcur_prev k (by omega) hk, fun _ => rfl⟩
-  · exact ⟨hi, hprev⟩
-
-/-- HARD PROTOCOL THEOREM E (All-Historical-Checkpoints Monotonicity on ACTUAL extracted
-    `protocol::verify_all_checkpoints_decision`, called by `epoch_log::verify_ref_against_signed_checkpoints`):
-    Succeeds with `Ok ()` if and only if EVERY historical checkpoint in `checks` is an ancestor
-    of the candidate tip — makes the "only check the latest checkpoint" downgrade bug impossible! -/
-theorem verify_all_checkpoints_decision_soundness (checks : Slice protocol.CheckpointCheck) :
-    protocol.verify_all_checkpoints_decision checks ⦃ res =>
-      res = core.result.Result.Ok () ↔
-        ∀ (k : Nat) (hk : k < checks.length),
-          let c := checks.val[k]'(by simpa [Slice.length] using hk)
-          c.has_checkpoint = true → c.is_ancestor = true ⦄ := by
-  unfold protocol.verify_all_checkpoints_decision
-  exact verify_all_checkpoints_loop_spec checks 0#usize (by scalar_tac)
-    (fun _ hk _ _ => by have : (0#usize : Std.Usize).val = 0 := rfl; omega)
+/-- Exact success conditions for the extracted publication compare-and-swap. -/
+theorem publication_step_spec (p parent e epoch old current next : Array Std.U8 32#usize)
+    (authorized : Bool) :
+    protocol.publication_step p parent e epoch old current next authorized ⦃ accepted =>
+      accepted = true ↔ authorized = true ∧ p.val = parent.val ∧ e.val = epoch.val ∧
+        old.val = current.val ∧ old.val ≠ next.val ⦄ := by
+  unfold protocol.publication_step
+  step as ⟨a, ha⟩
+  step as ⟨b, hb⟩
+  step as ⟨c, hc⟩
+  step as ⟨d, hd⟩
+  simp only [← ha, ← hb, ← hc, Ne, ← hd]
+  cases authorized <;> cases a <;> cases b <;> cases c <;> cases d <;> simp [WP.spec_ok]
 
 private theorem verify_outgoing_epochs_loop0_spec
     (required_epoch : Std.U64) (blobs : Slice Std.U64) (i : Std.Usize)

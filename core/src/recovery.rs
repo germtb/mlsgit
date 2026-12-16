@@ -22,7 +22,7 @@ use mlsgit_tcb::archive::EpochKeyArchive;
 
 /// Crash- and network-partition-atomic recovery (caller MUST hold `sync.lock`):
 /// If `mls.sqlite.bak` remains from an interrupted or indeterminate `advance_epoch` push,
-/// reconcile against `refs/remotes/origin/mlsgit/epoch` (if remote diverged without our local commit,
+/// reconcile against `refs/mlsgit/observed-epoch` (if remote diverged without our local commit,
 /// or if local SQLite is ahead of `refs/mlsgit/epoch`, cleanly restore the pre-advance backup + parent ref;
 /// if remote already contains our local commit, simply clean up the `.bak` files!).
 pub fn recover_crashed_epoch_backup(

@@ -352,7 +352,7 @@ fn run_chaos_seed(seed: u64, steps: usize) {
             let stolen_pack = bare.join(format!("stolen_{step}.pack"));
             let hook_path = bare.join("hooks/pre-receive");
             let script = format!(
-                "#!/bin/sh\nwhile read oldrev newrev refname; do\n  if [ \"$refname\" = \"refs/mlsgit/epoch\" ]; then\n    echo \"$newrev\" > \"{}\"\n    git rev-list --objects \"$oldrev..$newrev\" | git pack-objects --stdout > \"{}\"\n    exit 1\n  fi\ndone\nexit 0\n",
+                "#!/bin/sh\nwhile read oldrev newrev refname; do\n  if [ \"$refname\" = \"refs/mlsgit/publications\" ]; then\n    echo \"$newrev\" > \"{}\"\n    git rev-list --objects \"$oldrev..$newrev\" | git pack-objects --stdout > \"{}\"\n    exit 1\n  fi\ndone\nexit 0\n",
                 stolen_oid_file.display(),
                 stolen_pack.display()
             );
@@ -376,7 +376,18 @@ fn run_chaos_seed(seed: u64, steps: usize) {
                 .output()
                 .unwrap();
             assert!(unpack.status.success());
-            env.git(&bare, &["update-ref", "refs/mlsgit/epoch", &stolen_oid]);
+            env.git(
+                &bare,
+                &["update-ref", "refs/mlsgit/publications", &stolen_oid],
+            );
+            env.git(
+                &bare,
+                &[
+                    "update-ref",
+                    "refs/mlsgit/epoch",
+                    &format!("{stolen_oid}^2"),
+                ],
+            );
             // Actor MUST recover cleanly without `OwnPrivateMessage` lockout!
             env.mlsgit(&dirs[actor], &["sync"]);
         } else {

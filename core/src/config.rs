@@ -7,6 +7,8 @@ pub use mlsgit_tcb::{
     DEFAULT_COMPACTION_THRESHOLD, DELTA_SEPARATOR, MLS_CIPHERSUITE_ID, PROTOCOL_VERSION,
 };
 
+const REPO_VERSION: u32 = 2;
+
 /// Tracked repository configuration (.mlsgit/config.toml).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoConfig {
@@ -22,7 +24,7 @@ pub struct RepoConfig {
 impl RepoConfig {
     pub fn new(group_id_bytes: &[u8]) -> Self {
         Self {
-            version: PROTOCOL_VERSION,
+            version: REPO_VERSION,
             group_id: B64.encode(group_id_bytes),
             cipher_suite: MLS_CIPHERSUITE_ID,
             compaction_threshold: DEFAULT_COMPACTION_THRESHOLD,
@@ -35,11 +37,11 @@ impl RepoConfig {
     }
 
     fn validate(self) -> anyhow::Result<Self> {
-        if self.version != PROTOCOL_VERSION {
+        if self.version != REPO_VERSION {
             anyhow::bail!(
                 "unsupported mlsgit protocol version {} in .mlsgit/config.toml (expected {})",
                 self.version,
-                PROTOCOL_VERSION
+                REPO_VERSION
             );
         }
         if self.cipher_suite != MLS_CIPHERSUITE_ID {
@@ -82,11 +84,6 @@ pub struct LocalIdentity {
     pub keychain_account: String,
     #[serde(default)]
     pub evicted_at_epoch: Option<u64>,
-    #[serde(default)]
-    pub max_verified_epoch: u64,
-    /// Last verified `main` HEAD commit OID (blocks within-epoch rollback on `main`).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub last_verified_main_oid: String,
 }
 
 impl LocalIdentity {

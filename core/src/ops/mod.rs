@@ -2,6 +2,7 @@ pub mod group;
 pub mod hooks;
 pub mod integrity;
 pub mod session;
+pub mod publication;
 
 use std::path::Path;
 
@@ -9,7 +10,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use openmls::prelude::MlsGroup;
 use openmls_basic_credential::SignatureKeyPair;
 
-use crate::archive::{wrap_prev_epoch_secrets, ArchivedMember, EpochKeyArchive};
+use crate::archive::{wrap_prev_epoch_secrets, EpochKeyArchive};
 use crate::config::{LocalIdentity, RepoConfig};
 use crate::epoch_log::{self, EpochTx, EPOCH_REF};
 use crate::git;
@@ -78,19 +79,7 @@ pub(crate) fn open_group_state(root: &Path) -> anyhow::Result<GroupState> {
     })
 }
 
-/// Snapshot the authenticated OpenMLS roster into canonical sorted `ArchivedMember` form.
-pub(crate) fn snapshot_roster(group: &MlsGroup) -> anyhow::Result<Vec<ArchivedMember>> {
-    let mut members: Vec<ArchivedMember> = mls::roster(group)?
-        .into_iter()
-        .map(|m| ArchivedMember {
-            member_id: m.member_id,
-            name: m.name,
-            signature_key: m.signature_key,
-        })
-        .collect();
-    members.sort();
-    Ok(members)
-}
+use crate::epoch_log::snapshot_roster;
 
 /// Resolve `(name, signature_key, is_currently_active)` for `member_id` at `target_epoch`.
 pub(crate) fn lookup_member_at_epoch(
@@ -125,7 +114,7 @@ pub(crate) struct EpochMutation<T> {
     pub extra: T,
 }
 
-/// Shared atomic CAS epoch-advancement engine operating strictly on `refs/mlsgit/epoch` via Git plumbing.
+/// Publish each epoch and its signed publication in a single remote transaction.
 /// NEVER touches the working tree, index, or `HEAD`. Rolls back atomically on CAS race.
 pub(crate) fn advance_epoch<T, F>(
     root: &Path,
@@ -147,35 +136,14 @@ where
     let genesis_owned = sess.identity.genesis_oid.clone();
     let genesis = (!genesis_owned.is_empty()).then_some(genesis_owned.as_str());
 
-    let mut before = std::collections::BTreeMap::new();
-    if has_origin(root) {
-        // A force-fetch can overwrite the last published tip even if its replacement fails verification.
-        for branch in ["main", "master"] {
-            if let Some(oid) = epoch_log::resolve_ref(root, &format!("refs/remotes/origin/{branch}")) {
-                before.insert(format!("refs/heads/{branch}"), oid);
-            }
-        }
-        if let Ok(main_branch) = git::get_main_branch(root) {
-            let main_spec = format!("+refs/heads/{}:refs/remotes/origin/{}", main_branch, main_branch);
-            if let Ok(ls_out) = git::git_run(root, &["ls-remote", "--heads", "origin", &main_branch]) {
-                if !ls_out.trim().is_empty() {
-                    if let Err(e) = git::git_run(
-                        root,
-                        &["fetch", "--no-write-fetch-head", "--quiet", "origin", &main_spec],
-                    ) {
-                        eprintln!(
-                            "mlsgit warning: could not refresh origin/{} ({}); keeping last verified checkpoint so revocation/PCS is never blocked",
-                            main_branch, e
-                        );
-                    }
-                }
-            }
-        }
-        // Best-effort refresh of non-protected feature branches for their checkpoints.
-        let _ = git::git_run(
-            root,
-            &["fetch", "--no-write-fetch-head", "--quiet", "origin", "+refs/heads/*:refs/remotes/origin/*"],
-        );
+    let remote = if has_origin(root) {
+        Some(publication::origin(root)?)
+    } else {
+        None
+    };
+    if let Some(url) = &remote {
+        publication::refresh(root, url, false)?;
+        epoch_log::recover_crashed_epoch_backup_online(&paths, &storage_key, &group_id, genesis);
     }
 
     let lock_file = std::fs::OpenOptions::new()
@@ -220,9 +188,16 @@ where
 
     // Declare `guard` BEFORE opening `provider` so Rust's drop order ALWAYS closes SQLite
     // BEFORE `EpochTx::drop` restores `mls.sqlite.bak` on any early `?` error!
+    let log_parent = epoch_log::resolve_ref(root, publication::LOG)
+        .ok_or_else(|| anyhow::anyhow!("missing publication pin"))?;
+    let chain = epoch_log::verify_epoch_chain(root, &parent_oid, &group_id, genesis)?;
+    anyhow::ensure!(
+        publication::local(root, &chain)?.view.tip == log_parent,
+        "publication advanced; retry"
+    );
     let guard = EpochTx::begin(root, &paths, &parent_oid)?;
     let mut identity = LocalIdentity::read(&paths.identity_toml())?;
-    let (new_oid, new_epoch, new_secret, own_pk, new_public_key, extra) = {
+    let (new_oid, proposal, new_epoch, new_secret, own_pk, new_public_key, extra) = {
         let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
         let mut group = mls::load_group(&provider, &group_id)?;
         let keys = mls::load_signing_keys(&provider, &identity.public_key_bytes()?)?;
@@ -263,7 +238,6 @@ where
             .welcomed_member_id
             .as_deref()
             .zip(mut_out.welcome_mls.as_deref());
-        let checkpoints = integrity::snapshot_after_refresh(root, Some(&parent_oid), &group_id, &before)?;
         let new_oid = epoch_log::build_and_write_epoch_commit(
             root,
             Some(&parent_oid),
@@ -275,7 +249,6 @@ where
             &identity.member_id,
             &keys,
             new_roster,
-            checkpoints,
             Some(&mut_out.commit_mls),
             welcome_pair,
             Some(&prev_key_enc),
@@ -283,37 +256,36 @@ where
         // Explicitly flush & check errors on the encrypted MLSE3 store BEFORE pushing the new epoch
         // (never rely on `Drop`, which cannot propagate disk-full / rename errors!).
         provider.flush()?;
-        (new_oid, new_epoch, new_secret, keys.to_public_vec(), mut_out.new_public_key, mut_out.extra)
+        let proposal = publication::prepare_epoch(
+            root,
+            &sess.config.group_id,
+            &identity.member_id,
+            &keys,
+            &parent_oid,
+            &new_oid,
+            &log_parent,
+        )?;
+        (
+            new_oid,
+            proposal,
+            new_epoch,
+            new_secret,
+            keys.to_public_vec(),
+            mut_out.new_public_key,
+            mut_out.extra,
+        )
     }; // `provider` & `group` cleanly closed here BEFORE push or rollback!
 
-    if has_origin(root) {
-        if let Err(e) = git::git_run(
-            root,
-            &["push", "origin", &format!("{}:{}", EPOCH_REF, EPOCH_REF)],
-        ) {
-            // Pass-5 Bug #1 fix: fetch remote `refs/mlsgit/epoch` to distinguish true CAS rejection
-            // from lost ACK (even if another member already pushed a child commit on top of `new_oid`!).
-            // Use the raw underlying URL (stripped of `mlsgit::`) because we ALREADY hold `sync.lock`
-            // here — invoking `git-remote-mlsgit` while holding `sync.lock` would self-deadlock!
-            let remote_check_ref = "refs/mlsgit/tmp-push-check";
-            let raw_origin = git::git_run(root, &["config", "--get", "remote.origin.url"])
-                .ok()
-                .map(|u| u.trim().strip_prefix("mlsgit::").unwrap_or(u.trim()).to_string())
-                .filter(|u| !u.is_empty())
-                .unwrap_or_else(|| "origin".to_string());
-            let fetch_ok = git::git_run(
-                root,
-                &[
-                    "fetch",
-                    "--no-write-fetch-head",
-                    "--no-tags",
-                    "--quiet",
-                    &raw_origin,
-                    &format!("+{}:{}", EPOCH_REF, remote_check_ref),
-                ],
-            )
-            .is_ok();
-            if !fetch_ok {
+    if let Some(url) = remote {
+        // Keep a recoverable sender state even if the owner checkout disappears during transport.
+        epoch_log::save_pending_own_commit_db(
+            &paths,
+            new_epoch,
+            &new_oid,
+            new_public_key.as_deref(),
+        )?;
+        if let Err(e) = publication::send(root, &url, &proposal, false) {
+            let Ok(observed) = publication::refresh(root, &url, false) else {
                 // Network error: outcome on remote is unknown — keep local state AND keep `.bak` files
                 // (`epoch.parent.bak` + `mls.sqlite.bak`) so the next online `sync` / `advance_epoch`
                 // cleanly commits if our push landed OR rolls back if a peer's sibling commit won!
@@ -324,33 +296,9 @@ where
                     EPOCH_REF,
                     e
                 );
-            }
-            let accepted_on_remote = git::git_run(
-                root,
-                &["merge-base", "--is-ancestor", &new_oid, remote_check_ref],
-            )
-            .is_ok();
-            let _ = git::git_run(root, &["update-ref", "-d", remote_check_ref]);
+            };
+            let accepted_on_remote = observed.spine.contains(&proposal);
             if !accepted_on_remote {
-                // OwnPrivateMessage anti-bricking defense: UNCONDITIONALLY stash our post-commit DB
-                // as `mls.sqlite.pending.<ep>.<new_oid>` BEFORE rolling back (even if a hostile server
-                // served a forged divergent ref on `tmp-push-check`!). If stashing fails, keep backups
-                // rather than destroying the only copy of our post-commit HPKE leaf private key!
-                if let Err(stash_err) = epoch_log::save_pending_own_commit_db(
-                    &paths,
-                    new_epoch,
-                    &new_oid,
-                    new_public_key.as_deref(),
-                ) {
-                    guard.disarm_keep_backups();
-                    let _ = lock_file.unlock();
-                    anyhow::bail!(
-                        "push to origin {} failed ({}) and pending DB snapshot could not be saved ({}); kept rollback backup — run `mlsgit sync`",
-                        EPOCH_REF,
-                        e,
-                        stash_err
-                    );
-                }
                 guard.rollback();
                 let _ = lock_file.unlock();
                 anyhow::bail!(
@@ -359,10 +307,17 @@ where
                     e
                 );
             }
+        } else if epoch_log::resolve_ref(root, publication::LOG).as_deref() == Some(&log_parent) {
+            if let Err(e) = publication::pin(root, Some(&log_parent), &proposal, &new_oid) {
+                guard.disarm_keep_backups();
+                return Err(e);
+            }
         }
-        if let Some(cur_oid) = epoch_log::resolve_ref(root, EPOCH_REF) {
-            let _ = git::git_run(root, &["update-ref", epoch_log::REMOTE_EPOCH_REF, &cur_oid]);
-        }
+    } else {
+        git::git_run(
+            root,
+            &["update-ref", publication::LOG, &proposal, &log_parent],
+        )?;
     }
 
     // Remote accepted `new_oid` — commit the rollback guard FIRST so a local `identity.toml` write
@@ -371,12 +326,13 @@ where
     guard.commit();
     let mut additions = std::collections::BTreeMap::new();
     additions.insert(new_epoch, new_secret.clone());
-    let _ = epoch_log::persist_epoch_secrets_journal(&paths, &storage_key, &additions);
+    let persisted = epoch_log::persist_epoch_secrets_journal(&paths, &storage_key, &additions);
     if let Some(new_pk) = new_public_key {
         identity.public_key = B64.encode(&new_pk);
         identity.write(&paths.identity_toml())?;
     }
     let _ = lock_file.unlock();
 
+    persisted.map_err(|e| anyhow::anyhow!("epoch {new_epoch} committed, but journal persistence failed; sync before retrying: {e}"))?;
     Ok((new_epoch, new_secret, own_pk, extra))
 }

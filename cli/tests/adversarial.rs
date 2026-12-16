@@ -19,7 +19,12 @@ fn user_home(dir: &Path) -> PathBuf {
 
 fn run_cmd(dir: &Path, bin: &str, args: &[&str]) -> std::process::Output {
     let mock_kc = dir.parent().unwrap_or(dir).join(".mock-keychain");
+    let mut path = vec![Path::new(MLSGIT_BIN).parent().unwrap().to_owned()];
+    path.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
     Command::new(bin)
+        .env("PATH", std::env::join_paths(path).unwrap())
         .args(args)
         .current_dir(dir)
         .env("MLSGIT_BIN", MLSGIT_BIN)
@@ -313,8 +318,14 @@ fn attack_gitattributes_tampering_and_epoch_archive_downgrade() {
     let _ = std::fs::remove_file(alice.join("pad_b.txt"));
 
     // 3. Malicious server downgrades `refs/mlsgit/epoch` from epoch 1 back to epoch 0!
-    git(&alice, &["update-ref", "refs/mlsgit/epoch", &epoch0_ref_oid]);
-    git(&alice, &["update-ref", "refs/remotes/origin/mlsgit/epoch", &epoch0_ref_oid]);
+    git(
+        &alice,
+        &["update-ref", "refs/mlsgit/epoch", &epoch0_ref_oid],
+    );
+    git(
+        &alice,
+        &["update-ref", "refs/mlsgit/observed-epoch", &epoch0_ref_oid],
+    );
     assert!(mlsgit_try(&alice, &["verify"]).is_err());
 }
 
@@ -471,8 +482,8 @@ fn attack_removed_member_forged_commit_rejected_by_roster() {
     git(&alice, &["fetch", &bare.to_string_lossy(), "rogue-bob"]);
     let err = mlsgit_try(&alice, &["verify", "FETCH_HEAD"]).unwrap_err();
     assert!(
-        err.contains("main_checkpoint") || err.contains("not an active member in the MLS roster"),
-        "expected roster/checkpoint rejection for evicted Bob, got: {}",
+        err.contains("publication") || err.contains("not an active member in the MLS roster"),
+        "expected roster/publication rejection for evicted Bob, got: {}",
         err
     );
 }
@@ -595,7 +606,6 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
                 signature_key: m.signature_key,
             })
             .collect();
-        let empty_cp = std::collections::BTreeMap::new();
         let sc0 = mlsgit_core::archive::compute_secret_commitment(&sec0, &gid, 0);
         let mut m0 = mlsgit_core::archive::EpochMeta {
             v: 1,
@@ -608,7 +618,6 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
             author_id: mal_id.clone(),
             roster: r0,
             welcomed_member_id: None,
-            checkpoints: empty_cp.clone(),
             sig: vec![],
         };
         m0.sig = mlsgit_core::mls::sign_bytes(&mal_keys, &m0.signing_payload_for_blobs(&gid, &[], &[], &[])).unwrap();
@@ -642,7 +651,6 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
             author_id: mal_id.clone(),
             roster: r1,
             welcomed_member_id: None,
-            checkpoints: empty_cp.clone(),
             sig: vec![],
         };
         m1.sig = mlsgit_core::mls::sign_bytes(&mal_keys, &m1.signing_payload_for_blobs(&gid, &cm1, &[], &pk1)).unwrap();
@@ -676,7 +684,6 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
             author_id: mal_id,
             roster: r2,
             welcomed_member_id: Some(carol_id.clone()),
-            checkpoints: empty_cp,
             sig: vec![],
         };
         m2.sig = mlsgit_core::mls::sign_bytes(&mal_keys, &m2.signing_payload_for_blobs(&gid, &cm2, &rogue_welcome, &pk2)).unwrap();
@@ -701,8 +708,8 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
 
     // --- Break 1.1 (Regression 1): Removed Bob cannot forge a fast-forward child on `main` right after `remove` ---
     // Note: Alice makes ZERO epoch-2 commits on `main` after `mlsgit remove bob`! `main` stays on C1 (epoch 1).
-    // Signed `main_checkpoint = Some(C1)` on `refs/mlsgit/epoch` C_2 MUST still reject Bob's fast-forward `C_evil`!
-    mlsgit(&alice, &["remove", &bob_id]); // epoch 2 on refs/mlsgit/epoch with main_checkpoint = C1
+    // Signed `main publication = Some(C1)` on `refs/mlsgit/epoch` C_2 MUST still reject Bob's fast-forward `C_evil`!
+    mlsgit(&alice, &["remove", &bob_id]); // epoch 2 on refs/mlsgit/epoch with main publication = C1
     let c2_sha = git(&alice, &["rev-parse", "HEAD"]);
     let c2_tree_spec = git(&alice, &["ls-tree", "HEAD"]);
 
@@ -783,30 +790,52 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
     // MUST ALL reject removed Bob's fast-forward `C_evil` (even with ZERO epoch-2 commits on `main`!).
     let err = mlsgit_try(&alice, &["verify", "origin/main"]).unwrap_err();
     assert!(
-        err.contains("main_checkpoint"),
-        "expected Regression 1 main_checkpoint rejection, got: {err}"
+        err.contains("publication"),
+        "expected Regression 1 main publication rejection, got: {err}"
     );
     git(&alice, &["update-ref", "refs/heads/main", &c_evil]);
     let head_err = mlsgit_try(&alice, &["verify", "HEAD"]).unwrap_err();
-    assert!(head_err.contains("main_checkpoint"), "HEAD verify must reject C_evil, got: {head_err}");
+    assert!(
+        head_err.contains("publication"),
+        "HEAD verify must reject C_evil, got: {head_err}"
+    );
     let audit_err = mlsgit_try(&alice, &["audit", "HEAD"]).unwrap_err();
-    assert!(audit_err.contains("main_checkpoint"), "stateless audit must reject C_evil, got: {audit_err}");
-    // Restore Alice's main back to honest checkpointed C1: both `verify HEAD` and `audit HEAD` pass!
+    assert!(
+        audit_err.contains("publication"),
+        "stateless audit must reject C_evil, got: {audit_err}"
+    );
+    // Restore Alice's main back to published C1: both `verify HEAD` and `audit HEAD` pass!
     git(&alice, &["update-ref", "refs/heads/main", &c2_sha]);
     mlsgit(&alice, &["verify", "HEAD"]);
     mlsgit(&alice, &["audit", "HEAD"]);
 
-    // Regression 2: non-fast-forward rewritten `refs/remotes/origin/mlsgit/epoch` MUST be rejected!
+    // Regression 2: non-fast-forward rewritten `refs/mlsgit/observed-epoch` MUST be rejected!
     let orig_ep = git(&alice, &["rev-parse", "refs/mlsgit/epoch"]);
     let orig_tree = git(&alice, &["rev-parse", "refs/mlsgit/epoch^{tree}"]);
-    let forked_ep = git(&alice, &["-c", "commit.gpgsign=false", "commit-tree", &orig_tree, "-m", "forged rewrite"]);
-    git(&alice, &["update-ref", "refs/remotes/origin/mlsgit/epoch", &forked_ep]);
+    let forked_ep = git(
+        &alice,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit-tree",
+            &orig_tree,
+            "-m",
+            "forged rewrite",
+        ],
+    );
+    git(
+        &alice,
+        &["update-ref", "refs/mlsgit/observed-epoch", &forked_ep],
+    );
     let rw_err = mlsgit_try(&alice, &["verify", "HEAD"]).unwrap_err();
     assert!(
         rw_err.contains("history rewrite detected") || rw_err.contains("genesis mismatch"),
         "expected Regression 2 history-rewrite rejection, got: {rw_err}"
     );
-    git(&alice, &["update-ref", "refs/remotes/origin/mlsgit/epoch", &orig_ep]);
+    git(
+        &alice,
+        &["update-ref", "refs/mlsgit/observed-epoch", &orig_ep],
+    );
 
     // --- Section 2.4 airlock bypasses ---
     // 1. Plaintext smuggling inside `.mlsgit/secrets.txt` MUST be blocked by strict whitelist!
@@ -918,7 +947,6 @@ fn attack_poisoned_prev_key_preserves_live_and_existing_member_history() {
         &gid, new_ep2, &prev_auth, &new_sec2, &[0xDE; 32],
     )
     .unwrap();
-    let bob_cp = mlsgit_core::ops::integrity::snapshot_verified_checkpoints(&bob, Some(&parent_oid), &gid);
     mlsgit_core::epoch_log::build_and_write_epoch_commit(
         &bob,
         Some(&parent_oid),
@@ -930,14 +958,35 @@ fn attack_poisoned_prev_key_preserves_live_and_existing_member_history() {
         &bob_id,
         &bob_keys,
         roster2,
-        bob_cp,
         Some(&cm2),
         None,
         Some(&poisoned_pk2),
     )
     .unwrap();
     let _ = bob_keys2;
-    git(&bob, &["push", "origin", "refs/mlsgit/epoch:refs/mlsgit/epoch"]);
+    let log_parent = git(&bob, &["rev-parse", "refs/mlsgit/publications"]);
+    let bad_epoch = git(&bob, &["rev-parse", "refs/mlsgit/epoch"]);
+    let log = mlsgit_core::ops::publication::prepare_epoch(
+        &bob,
+        &cfg.group_id,
+        &bob_id,
+        &bob_keys,
+        &parent_oid,
+        &bad_epoch,
+        &log_parent,
+    )
+    .unwrap();
+    git(
+        &bob,
+        &[
+            "push",
+            "--atomic",
+            "--no-verify",
+            &bare.to_string_lossy(),
+            "refs/mlsgit/epoch:refs/mlsgit/epoch",
+            &format!("{log}:refs/mlsgit/publications"),
+        ],
+    );
 
     // 0. Hostile-host malleability check: re-serializing tip `epoch_meta.json` with a trailing space
     //    (same valid Ed25519 signature, distinct commit OID) MUST be rejected by `verify_epoch_chain`!
@@ -1264,7 +1313,10 @@ fn attack_post_removal_rebase_merge_preinit_config_and_bak_guards() {
     // Simulate unresolved push where local ref is ahead of remote tracking ref (so offline recovery preserves `.bak`).
     let cur_ep_oid = git(&bob, &["rev-parse", "refs/mlsgit/epoch"]);
     let prev_ep_oid = git(&bob, &["rev-parse", "refs/mlsgit/epoch~1"]);
-    git(&bob, &["update-ref", "refs/remotes/origin/mlsgit/epoch", &prev_ep_oid]);
+    git(
+        &bob,
+        &["update-ref", "refs/mlsgit/observed-epoch", &prev_ep_oid],
+    );
 
     let box_blocked = Command::new(MLSGIT_BIN)
         .args(["box", "--context", "test"])
@@ -1291,16 +1343,19 @@ fn attack_post_removal_rebase_merge_preinit_config_and_bak_guards() {
     mlsgit(&bob, &["verify", "HEAD"]);
     mlsgit(&bob, &["log", "--oneline", "-n", "1"]);
     // Restore ref & clear `.bak` -> writes resume cleanly.
-    git(&bob, &["update-ref", "refs/remotes/origin/mlsgit/epoch", &cur_ep_oid]);
+    git(
+        &bob,
+        &["update-ref", "refs/mlsgit/observed-epoch", &cur_ep_oid],
+    );
     let _ = std::fs::remove_file(&bak_path);
 }
 
 /// Broad E2E adversarial regression suite for the 4 severe `core/` breaks (2A, 2B, 2D, 2E):
 ///   - 2A (`git-remote-mlsgit` Break-3): hostile server fast-forwards `origin/main` to removed Bob's
-///     rejected PR branch `origin/feature-x` (checkpointed at removal); `git pull` over `mlsgit::<url>`
+///     rejected PR branch `origin/feature-x` (published only on feature-x); `git pull` over `mlsgit::<url>`
 ///     MUST block BEFORE updating `origin/main` or smudging Bob's backdoor to disk!
-///   - 2B (origin-only checkpoints): Alice's unpushed local commit on `refs/heads/main` MUST NEVER be
-///     signed into `EpochMeta.checkpoints["refs/heads/main"]` during `mlsgit update` (no team lockout!).
+///   - 2B (explicit publication): Alice's unpushed local commit on `refs/heads/main` MUST NEVER be
+///     signed into the publication history during `mlsgit update` (no team lockout!).
 ///   - 2D (multi-clone `.bak` isolation): a second local clone `alice2` sharing `~/.mlsgit/groups/<gid>/`
 ///     MUST NOT roll back or delete `alice`'s in-flight `mls.sqlite.bak` owned by `alice`'s `.git`!
 ///   - 2E (`git mv` staged index): `pre-commit` MUST decrypt & re-encrypt the STAGED blob, never committing
@@ -1345,26 +1400,22 @@ fn attack_remote_helper_rejected_pr_unpushed_main_multiclone_bak_and_git_mv() {
     let m1_oid = git(&alice, &["rev-parse", "origin/main"]);
 
     // 2B: Alice commits an UNPUSHED local commit `L1` on `refs/heads/main`, then runs `mlsgit update`.
-    //     `EpochMeta.checkpoints["refs/heads/main"]` MUST remain `m1_oid`, NEVER `L1`!
+    //     the publication history MUST remain `m1_oid`, NEVER `L1`!
     std::fs::write(alice.join("local_wip.txt"), "unpushed local main commit\n").unwrap();
     git(&alice, &["add", "local_wip.txt"]);
     git(&alice, &["commit", "-m", "unpushed local L1"]);
     let l1_oid = git(&alice, &["rev-parse", "HEAD"]);
     assert_ne!(l1_oid, m1_oid);
     mlsgit(&alice, &["update"]);
-    let ep_meta_raw = git(&alice, &["show", "refs/mlsgit/epoch:epoch_meta.json"]);
-    let ep_meta: serde_json::Value = serde_json::from_str(&ep_meta_raw).unwrap();
-    assert_eq!(
-        ep_meta["checkpoints"]["refs/heads/main"].as_str(),
-        Some(m1_oid.as_str()),
-        "unpushed local main commit L1 must NEVER be checkpointed into refs/mlsgit/epoch!"
-    );
+    let log = "refs/mlsgit/publications";
+    assert!(git_try(&alice, &["merge-base", "--is-ancestor", &l1_oid, log]).is_err());
+    git(&alice, &["merge-base", "--is-ancestor", &m1_oid, log]);
     // Reset Alice's local main back to M1 (like discarding a local draft) — Bob must NOT be locked out!
     git(&alice, &["reset", "--hard", &m1_oid]);
     mlsgit(&bob, &["sync"]);
 
     // 2A (`git-remote-mlsgit` Break-3): Bob pushes unreviewed backdoor branch `origin/feature-x` (B1)
-    //     branching off M1; Alice removes Bob (checkpointing both main=M1 and feature-x=B1);
+    //     branching off M1; Alice removes Bob (retaining main=M1 and feature-x=B1);
     //     hostile bare server fast-forwards `refs/heads/main` from M1 to B1!
     git(&bob, &["checkout", "-b", "feature-x"]);
     std::fs::write(bob.join("backdoor.txt"), "BOB_REJECTED_PR_BACKDOOR\n").unwrap();
@@ -1378,7 +1429,7 @@ fn attack_remote_helper_rejected_pr_unpushed_main_multiclone_bak_and_git_mv() {
         git(&alice, &["update-ref", name, &b1_oid]);
         for cmd in ["verify", "audit"] {
             let err = mlsgit_try(&alice, &[cmd, name]).unwrap_err();
-            assert!(err.contains("retired key"), "{cmd} {name}: {err}");
+            assert!(err.contains("publication"), "{cmd} {name}: {err}");
         }
     }
     // Hostile server promotes Bob's rejected PR `B1` directly onto `refs/heads/main`!
@@ -1437,7 +1488,10 @@ fn attack_remote_helper_rejected_pr_unpushed_main_multiclone_bak_and_git_mv() {
     // Make `alice2`'s local epoch ref lag behind `mls.sqlite` (so without owner check, `db_ahead` would roll back!).
     let old_ep = git(&alice2, &["rev-parse", "refs/mlsgit/epoch~1"]);
     git(&alice2, &["update-ref", "refs/mlsgit/epoch", &old_ep]);
-    git(&alice2, &["update-ref", "refs/remotes/origin/mlsgit/epoch", &old_ep]);
+    git(
+        &alice2,
+        &["update-ref", "refs/mlsgit/observed-epoch", &old_ep],
+    );
 
     let _ = run_alice2(&["verify", "HEAD"]);
     assert!(
@@ -1518,13 +1572,13 @@ fn attack_pr_merge_multicommit_stale_list_and_own_private_message_bricking() {
     git(&carol, &["fetch", "origin"]);
     assert_eq!(git(&carol, &["rev-parse", "origin/feature-rej"]), b_rej);
 
-    // Alice removes Bob at epoch 3 (checkpoints snapshot `main=M0`, `feature-good=B_good`, `feature-rej=B_rej`).
+    // Alice removes Bob at epoch 3 (publication tips `main=M0`, `feature-good=B_good`, `feature-rej=B_rej`).
     mlsgit(&alice, &["remove", &bob_id]);
     let saved_main = git(&bare, &["rev-parse", "refs/heads/main"]);
 
     // --- BUG 3A: `handle_list` MUST refresh `refs/mlsgit/epoch` BEFORE verifying already-local `B_rej`! ---
     // Hostile server promotes already-local `B_rej` onto `refs/heads/main` while Carol's local
-    // `refs/remotes/origin/mlsgit/epoch` is STILL at epoch 2 (before Bob was removed!).
+    // `refs/mlsgit/observed-epoch` is STILL at epoch 2 (before Bob was removed!).
     git(&bare, &["update-ref", "refs/heads/main", &b_rej]);
     let bin_dir = std::path::PathBuf::from(env!("CARGO_BIN_EXE_mlsgit"))
         .parent()
@@ -1609,7 +1663,7 @@ fn attack_pr_merge_multicommit_stale_list_and_own_private_message_bricking() {
     let stolen_pack = bare.join("stolen.pack");
     let hook_path = bare.join("hooks/pre-receive");
     let hook_script = format!(
-        "#!/bin/sh\nwhile read oldrev newrev refname; do\n  if [ \"$refname\" = \"refs/mlsgit/epoch\" ]; then\n    echo \"$newrev\" > \"{}\"\n    git rev-list --objects \"$oldrev..$newrev\" | git pack-objects --stdout > \"{}\"\n    exit 1\n  fi\ndone\nexit 0\n",
+        "#!/bin/sh\nwhile read oldrev newrev refname; do\n  if [ \"$refname\" = \"refs/mlsgit/publications\" ]; then\n    echo \"$newrev\" > \"{}\"\n    git rev-list --objects \"$oldrev..$newrev\" | git pack-objects --stdout > \"{}\"\n    exit 1\n  fi\ndone\nexit 0\n",
         stolen_oid_file.display(),
         stolen_pack.display()
     );
@@ -1640,8 +1694,22 @@ fn attack_pr_merge_multicommit_stale_list_and_own_private_message_bricking() {
         .output()
         .unwrap();
     assert!(unpack.status.success(), "unpack stolen packfile");
-    git(&bare, &["update-ref", "refs/mlsgit/epoch", &stolen_oid]);
-    assert_eq!(git(&bare, &["rev-parse", "refs/mlsgit/epoch"]), stolen_oid);
+    git(
+        &bare,
+        &["update-ref", "refs/mlsgit/publications", &stolen_oid],
+    );
+    git(
+        &bare,
+        &[
+            "update-ref",
+            "refs/mlsgit/epoch",
+            &format!("{stolen_oid}^2"),
+        ],
+    );
+    assert_eq!(
+        git(&bare, &["rev-parse", "refs/mlsgit/publications"]),
+        stolen_oid
+    );
 
     // Carol advances to `OursE4` cleanly, AND Alice MUST NOT brick with `OwnPrivateMessage`!
     assert!(run_with_helper(&carol, MLSGIT_BIN, &["sync"]).status.success());
@@ -1879,12 +1947,27 @@ fn hostile_host_malleability_all_six_wire_formats_rejected() {
     git(&sha256_repo, &["init", "--object-format=sha256", "-b", "main"]);
     git(&sha256_repo, &["config", "user.name", "Sha256"]);
     git(&sha256_repo, &["config", "user.email", "s256@test"]);
+    let sha_remote = tmp.path().join("sha256.git");
+    git(
+        tmp.path(),
+        &[
+            "init",
+            "--bare",
+            "--object-format=sha256",
+            &sha_remote.to_string_lossy(),
+        ],
+    );
+    git(
+        &sha256_repo,
+        &["remote", "add", "origin", &sha_remote.to_string_lossy()],
+    );
     mlsgit(&sha256_repo, &["init", "--name", "s256"]);
     git(&sha256_repo, &["add", "."]);
     git(&sha256_repo, &["commit", "-m", "init sha256"]);
     std::fs::write(sha256_repo.join("doc.txt"), "sha256 object format secret\n").unwrap();
     git(&sha256_repo, &["add", "doc.txt"]);
     git(&sha256_repo, &["commit", "-m", "second sha256 commit"]);
+    git(&sha256_repo, &["push", "origin", "main"]);
     let sha256_head = git(&sha256_repo, &["rev-parse", "HEAD"]);
     assert_eq!(sha256_head.len(), 64, "expected 64-char SHA-256 commit OID");
     mlsgit(&sha256_repo, &["verify", "HEAD"]);
@@ -1909,7 +1992,7 @@ fn hostile_host_malleability_all_six_wire_formats_rejected() {
         path_entries.extend(std::env::split_paths(&existing));
     }
     let helper_path = std::env::join_paths(path_entries).unwrap();
-    let orig_url = git(&alice, &["remote", "get-url", "origin"]);
+    let orig_url = bare.to_string_lossy().to_string();
     git(&alice, &["remote", "set-url", "origin", &format!("mlsgit::{orig_url}")]);
     // Put an unsigned rogue commit directly onto bare `refs/heads/main`!
     let rogue_tree = git(&bare, &["mktree"]);
@@ -1977,7 +2060,6 @@ fn hostile_host_malleability_all_six_wire_formats_rejected() {
         &alice_id_rec.member_id,
         &alice_keys,
         good_ep_meta.roster.clone(),
-        std::collections::BTreeMap::new(),
         Some(&bad_cm),
         None,
         Some(&fake_pk),
@@ -1985,10 +2067,35 @@ fn hostile_host_malleability_all_six_wire_formats_rejected() {
     .unwrap();
     // Publish poisoned epoch onto bare remote and reset Alice's local `refs/mlsgit/epoch` back to `good_ep_oid`.
     git(&alice, &["update-ref", "refs/mlsgit/epoch", &good_ep_oid]);
-    git(&alice, &["push", "--no-verify", &orig_url, &format!("{poisoned_ep_oid}:refs/mlsgit/epoch")]);
+    let parent = git(&alice, &["rev-parse", "refs/mlsgit/publications"]);
+    let bad_log = mlsgit_core::ops::publication::prepare_epoch(
+        &alice,
+        &cfg.group_id,
+        &alice_id_rec.member_id,
+        &alice_keys,
+        &good_ep_oid,
+        &poisoned_ep_oid,
+        &parent,
+    )
+    .unwrap();
+    git(
+        &alice,
+        &[
+            "push",
+            "--atomic",
+            "--no-verify",
+            &orig_url,
+            &format!("{poisoned_ep_oid}:refs/mlsgit/epoch"),
+            &format!("{bad_log}:refs/mlsgit/publications"),
+        ],
+    );
     // Alice runs `git fetch` over `mlsgit::<bare>`: OpenMLS dry-run MUST reject BEFORE updating `REMOTE_EPOCH_REF`!
     let fetch_poisoned = Command::new("git")
-        .args(["fetch", "origin", "refs/mlsgit/epoch:refs/remotes/origin/mlsgit/epoch"])
+        .args([
+            "fetch",
+            "origin",
+            "refs/mlsgit/epoch:refs/mlsgit/observed-epoch",
+        ])
         .current_dir(&alice)
         .env("PATH", &helper_path)
         .env("MLSGIT_HOME", user_home(&alice))
@@ -1997,40 +2104,13 @@ fn hostile_host_malleability_all_six_wire_formats_rejected() {
         .unwrap();
     assert!(!fetch_poisoned.status.success(), "git-remote-mlsgit must reject corrupt commit.mls");
     assert_eq!(
-        git(&alice, &["rev-parse", "refs/remotes/origin/mlsgit/epoch"]),
+        git(&alice, &["rev-parse", "refs/mlsgit/observed-epoch"]),
         good_ep_oid,
         "REMOTE_EPOCH_REF MUST NOT advance to poisoned commit.mls!"
     );
     // Alice's local checkout stays 100% unwedged (`verify` on pushed commit & `status` still work cleanly)!
     mlsgit(&alice, &["verify", &main_oid]);
     mlsgit(&alice, &["status"]);
-    // Also verify invalid checkpoint OID syntax is rejected by `verify_epoch_chain`!
-    let mut bad_cp = std::collections::BTreeMap::new();
-    bad_cp.insert("refs/heads/main".to_string(), "not-a-valid-git-oid".to_string());
-    let bad_cp_oid = mlsgit_core::epoch_log::build_and_write_epoch_commit(
-        &alice,
-        Some(&good_ep_oid),
-        &alice_gid,
-        good_ep_meta.epoch + 1,
-        &good_ep_meta.epoch_authenticator,
-        &good_ep_meta.epoch_authenticator,
-        &[0x33; 32],
-        &alice_id_rec.member_id,
-        &alice_keys,
-        good_ep_meta.roster.clone(),
-        bad_cp,
-        Some(&bad_cm),
-        None,
-        Some(&fake_pk),
-    )
-    .unwrap();
-    git(&alice, &["update-ref", "refs/mlsgit/epoch", &good_ep_oid]);
-    assert!(
-        mlsgit_core::epoch_log::verify_epoch_chain(&alice, &bad_cp_oid, &alice_gid, Some(&cfg.genesis_oid))
-            .is_err(),
-        "invalid checkpoint OID syntax MUST be rejected by verify_epoch_chain!"
-    );
-
     git(&alice, &["remote", "set-url", "origin", &orig_url]);
 
     // (5) `BoxEnvelope` JSON malleability (pretty-printed / trailing space with identical valid sig) MUST fail!
@@ -2085,8 +2165,15 @@ fn protected_floor_survives_refresh_and_fresh_checkout() {
     git(&alice, &["remote", "set-url", "origin", &bare.to_string_lossy()]);
     git(&bare, &["update-ref", "refs/heads/main", &old]);
     mlsgit(&alice, &["update"]);
-    let meta = mlsgit_core::epoch_log::read_epoch_meta(&alice, "refs/mlsgit/epoch").unwrap();
-    assert_eq!(meta.checkpoints["refs/heads/main"], published);
+    git(
+        &alice,
+        &[
+            "merge-base",
+            "--is-ancestor",
+            &published,
+            "refs/mlsgit/publications",
+        ],
+    );
     mlsgit(&alice, &["verify", &old]);
 
     // Reuse the device identity, not its checkout-local pin.
@@ -2096,5 +2183,5 @@ fn protected_floor_survives_refresh_and_fresh_checkout() {
         let err = mlsgit_try(&alice, args).unwrap_err();
         assert!(err.contains("rollback blocked"), "{args:?}: {err}");
     }
-    assert!(!alice.join(".git/mlsgit/verified_main").exists());
+    assert_eq!(git(&alice, &["rev-parse", "HEAD"]), old);
 }

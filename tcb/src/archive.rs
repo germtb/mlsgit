@@ -50,10 +50,6 @@ pub struct EpochMeta {
     pub roster: Vec<ArchivedMember>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub welcomed_member_id: Option<String>,
-    /// Unified signed snapshot of canonical Git ref tips (`refs/heads/*`)
-    /// at this epoch boundary (bounds historical commits & collab envelopes for removed/rotated keys).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub checkpoints: BTreeMap<String, String>,
     #[serde(with = "b64url")]
     pub sig: Vec<u8>,
 }
@@ -84,7 +80,7 @@ impl EpochMeta {
         prev_key_enc: &[u8],
     ) -> [u8; 32] {
         let mut h = Sha256::new();
-        h.update(b"mlsgit-epoch-meta-v10");
+        h.update(b"mlsgit-epoch-meta-v11");
         hash_len_prefixed(&mut h, group_id);
         h.update(self.epoch.to_be_bytes());
         hash_len_prefixed(&mut h, &self.prev_meta_hash);
@@ -101,11 +97,6 @@ impl EpochMeta {
             hash_len_prefixed(&mut h, &m.signature_key);
         }
         hash_len_prefixed(&mut h, self.welcomed_member_id.as_deref().unwrap_or("").as_bytes());
-        h.update((self.checkpoints.len() as u32).to_be_bytes());
-        for (ref_name, oid) in &self.checkpoints {
-            hash_len_prefixed(&mut h, ref_name.as_bytes());
-            hash_len_prefixed(&mut h, oid.as_bytes());
-        }
         h.update(Sha256::digest(commit_mls));
         h.update(Sha256::digest(welcome_mls));
         h.update(Sha256::digest(prev_key_enc));

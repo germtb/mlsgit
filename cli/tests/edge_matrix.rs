@@ -22,6 +22,15 @@ fn run(dir: &Path, bin: &str, args: &[&str], stdin_bytes: Option<&[u8]>) -> std:
     let mut cmd = Command::new(bin);
     cmd.args(args)
         .current_dir(dir)
+        .env(
+            "PATH",
+            std::env::join_paths(
+                std::iter::once(PathBuf::from(MLSGIT_BIN).parent().unwrap().to_owned()).chain(
+                    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+                ),
+            )
+            .unwrap(),
+        )
         .env("MLSGIT_BIN", MLSGIT_BIN)
         .env("MLSGIT_HOME", user_home(dir))
         .env("MLSGIT_MOCK_KEYCHAIN_DIR", &mock_kc)

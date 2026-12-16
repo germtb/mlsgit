@@ -12,7 +12,12 @@ fn user_home(dir: &Path) -> PathBuf {
 
 fn run_cmd(dir: &Path, bin: &str, args: &[&str]) -> std::process::Output {
     let mock_kc = dir.parent().unwrap_or(dir).join(".mock-keychain");
+    let mut path = vec![Path::new(MLSGIT_BIN).parent().unwrap().to_owned()];
+    path.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
     Command::new(bin)
+        .env("PATH", std::env::join_paths(path).unwrap())
         .args(args)
         .current_dir(dir)
         .env("MLSGIT_BIN", MLSGIT_BIN)
@@ -367,7 +372,7 @@ fn agent_plaintext_leak_airlocks() {
     git(&alice, &["reset", "--hard", &epoch0_sha]);
     let rollback_err = mlsgit_try(&alice, &["verify"]).unwrap_err();
     assert!(
-        rollback_err.contains("epoch rollback detected"),
+        rollback_err.contains("rollback blocked"),
         "expected rollback detection, got: {}",
         rollback_err
     );
@@ -489,23 +494,54 @@ fn remove_forward_secrecy_duplicate_names_and_pcs_update() {
     assert!(!mlsgit(&alice, &["ls"]).contains(&bob_id));
 }
 
+#[cfg(unix)]
 #[test]
 fn concurrent_epoch_cas_rollback() {
+    use std::os::unix::fs::PermissionsExt;
     let tmp = TempDir::new().unwrap();
     let (bare, alice) = setup_bare_and_alice(tmp.path());
-    let (bob, _bob_id) = onboard_member(&bare, tmp.path(), &alice, "bob", "bob");
-
-    // Both Alice and Bob are at epoch 1. Bob advances remote main to epoch 2.
-    mlsgit(&bob, &["update"]);
-
-    // Alice tries to advance from stale epoch 1 -> push rejected, SQLite & HEAD roll back.
-    assert!(mlsgit_try(&alice, &["update"]).is_err());
-
-    // Alice runs plain `git pull` -> auto-syncs to epoch 2 -> retry `update` succeeds to epoch 3.
-    git(&alice, &["pull", "--ff-only"]);
-    mlsgit(&alice, &["update"]);
-    git(&bob, &["pull", "--ff-only"]);
-    mlsgit(&bob, &["verify"]);
+    let (bob, id) = onboard_member(&bare, tmp.path(), &alice, "bob", "bob");
+    git(&bob, &["checkout", "-b", "release"]);
+    std::fs::write(bob.join("release.txt"), "concurrent work").unwrap();
+    git(&bob, &["add", "release.txt"]);
+    git(&bob, &["commit", "-m", "release"]);
+    let tip = git(&bob, &["rev-parse", "HEAD"]);
+    let epoch = git(&bare, &["rev-parse", "refs/mlsgit/epoch"]);
+    // Pause removal after preparation, before the atomic ref transaction.
+    let hook = bare.join("hooks/pre-receive");
+    std::fs::write(
+        &hook,
+        r#"#!/bin/sh
+if grep -q ' refs/mlsgit/epoch$'; then
+    touch waiting
+    for i in $(seq 1 120); do test -f resume && exit 0; sleep 1; done
+    exit 1
+fi
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::thread::scope(|scope| {
+        let removal = scope.spawn(|| mlsgit_try(&alice, &["remove", &id]));
+        for _ in 0..600 {
+            if bare.join("waiting").exists() || removal.is_finished() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(bare.join("waiting").exists());
+        let push = git_try(&bob, &["push", "origin", "release"]);
+        std::fs::write(bare.join("resume"), "").unwrap();
+        push.unwrap();
+        assert!(removal.join().unwrap().is_err());
+    });
+    std::fs::remove_file(hook).unwrap();
+    assert_eq!(git(&bare, &["rev-parse", "refs/mlsgit/epoch"]), epoch);
+    mlsgit(&alice, &["remove", &id]);
+    git(&alice, &["fetch", "origin"]);
+    assert_eq!(git(&alice, &["rev-parse", "origin/release"]), tip);
+    mlsgit(&alice, &["audit", "origin/release"]);
+    mlsgit(&alice, &["verify", "origin/release"]);
 }
 
 #[test]
@@ -781,4 +817,127 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
     );
     let fu: serde_json::Value = serde_json::from_slice(&feat_unbox.stdout).unwrap();
     assert_eq!(fu["plaintext"], "Bob's PR #2");
+}
+
+#[test]
+fn publication_binds_active_branch_and_retains_deleted_work() {
+    let tmp = TempDir::new().unwrap();
+    let (bare, alice) = setup_bare_and_alice(tmp.path());
+    let original = git(&alice, &["rev-parse", "HEAD"]);
+    let log = "refs/mlsgit/publications";
+    let old_log = git(&bare, &["rev-parse", log]);
+    git(&alice, &["checkout", "-b", "wip"]);
+    std::fs::write(alice.join("draft"), "not reviewed").unwrap();
+    git(&alice, &["add", "draft"]);
+    git(&alice, &["commit", "-m", "draft"]);
+    git(&alice, &["push", "origin", "wip"]);
+    let draft = git(&alice, &["rev-parse", "HEAD"]);
+    let current = git(&bare, &["rev-parse", log]);
+    git(&bare, &["update-ref", "refs/heads/main", &draft]);
+    assert!(git_try(&alice, &["fetch", "origin"])
+        .unwrap_err()
+        .contains("publication"));
+    assert_eq!(git(&alice, &["rev-parse", "origin/main"]), original);
+    assert!(mlsgit_try(&bare, &["audit", "main"])
+        .unwrap_err()
+        .contains("publication"));
+    git(&bare, &["update-ref", "refs/heads/main", &original]);
+    git(&bare, &["update-ref", log, &old_log]);
+    assert!(git_try(&alice, &["fetch", "origin"])
+        .unwrap_err()
+        .contains("rollback"));
+    git(&bare, &["update-ref", log, &current]);
+    git(&alice, &["checkout", "main"]);
+    git(&alice, &["push", "origin", "--delete", "wip"]);
+    mlsgit(&alice, &["update"]);
+    git(&bare, &["gc", "--prune=now"]);
+    mlsgit(&bare, &["audit", &draft]);
+    assert!(mlsgit_try(&bare, &["audit", "wip"]).is_err());
+    git(
+        &alice,
+        &["push", "origin", &format!("{draft}:refs/heads/release")],
+    );
+    mlsgit(&bare, &["audit", "release"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupted_after_accept_recovers_rotated_leaf_and_publication() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let (bare, alice) = setup_bare_and_alice(tmp.path());
+    let hook = bare.join("hooks/post-receive");
+    std::fs::write(&hook, "#!/bin/sh\ncat >/dev/null\ntouch accepted\nfor i in $(seq 1 60); do test -f release && exit 0; sleep 1; done\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut child = Command::new(MLSGIT_BIN)
+        .arg("update")
+        .current_dir(&alice)
+        .env("MLSGIT_BIN", MLSGIT_BIN)
+        .env("MLSGIT_HOME", user_home(&alice))
+        .env(
+            "MLSGIT_MOCK_KEYCHAIN_DIR",
+            tmp.path().join(".mock-keychain"),
+        )
+        .spawn()
+        .unwrap();
+    for _ in 0..600 {
+        if bare.join("accepted").exists() || child.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let accepted = bare.join("accepted").exists();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    std::fs::write(bare.join("release"), "").unwrap();
+    assert!(accepted);
+    std::fs::remove_file(hook).unwrap();
+    mlsgit(&alice, &["sync"]);
+    let log = "refs/mlsgit/publications";
+    assert_eq!(
+        git(&alice, &["rev-parse", log]),
+        git(&bare, &["rev-parse", log])
+    );
+    git(&alice, &["commit", "--allow-empty", "-m", "after crash"]);
+    git(&alice, &["push", "origin", "main"]);
+    mlsgit(&bare, &["audit", "--history", "main"]);
+}
+
+#[test]
+fn publication_rejects_batches_and_unsigned_destination_changes() {
+    let tmp = TempDir::new().unwrap();
+    let (bare, alice) = setup_bare_and_alice(tmp.path());
+    let log = "refs/mlsgit/publications";
+    let pinned = git(&alice, &["rev-parse", log]);
+    let err = git_try(
+        &alice,
+        &["push", "origin", "HEAD:refs/heads/a", "HEAD:refs/heads/b"],
+    )
+    .unwrap_err();
+    assert!(err.contains("one ref"), "{err}");
+    assert_eq!(git(&bare, &["rev-parse", log]), pinned);
+    for branch in ["a", "b"] {
+        assert!(git_try(
+            &bare,
+            &["rev-parse", "--verify", &format!("refs/heads/{branch}")]
+        )
+        .is_err());
+    }
+    let raw = mlsgit_core::git::cat_file_commit(&bare, &pinned).unwrap();
+    let swapped = String::from_utf8(raw)
+        .unwrap()
+        .replace("refs/heads/main", "refs/heads/other");
+    let forged = mlsgit_core::git::git_run_stdin(
+        &bare,
+        &["hash-object", "-t", "commit", "-w", "--stdin"],
+        swapped.as_bytes(),
+    )
+    .unwrap();
+    git(&bare, &["update-ref", log, forged.trim()]);
+    // Stateless replay has no Alice pin to reject the sibling before checking its signature.
+    assert!(mlsgit_try(&bare, &["audit", "main"])
+        .unwrap_err()
+        .contains("unauthorized"));
+    assert!(git_try(&alice, &["fetch", "origin"]).is_err());
+    assert_eq!(git(&alice, &["rev-parse", log]), pinned);
 }

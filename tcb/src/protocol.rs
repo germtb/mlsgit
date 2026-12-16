@@ -16,14 +16,14 @@ pub fn bytes_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     true
 }
 
-/// Result of authorizing a `CommitSeal` signature against the live roster and signed checkpoints.
+/// Result of authorizing a `CommitSeal` signature against the live roster and authenticated publications.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommitAuth {
     /// Signed by an active member's current live Ed25519 signing key at `live_epoch`.
     ActiveLiveKey,
     /// Signed by a retired (rotated) or removed Ed25519 key at `seal_epoch < live_epoch`,
-    /// verified as an ancestor of a signed branch checkpoint recorded at retirement/removal.
-    CheckpointedHistoricalKey,
+    /// verified when first published.
+    PublishedHistoricalKey,
 }
 
 /// Pure CommitSeal authorization decision (single source of truth for `verify`, `audit`, and `log`).
@@ -34,7 +34,7 @@ pub fn verify_commit_decision(
     author_in_seal_epoch_roster: bool,
     live_sig_ok: bool,
     hist_sig_ok: bool,
-    is_ancestor_of_checkpoint: bool,
+    previously_published: bool,
 ) -> Result<CommitAuth, u8> {
     if seal_epoch > live_epoch {
         return Err(1);
@@ -45,8 +45,8 @@ pub fn verify_commit_decision(
     if live_sig_ok {
         return Ok(CommitAuth::ActiveLiveKey);
     }
-    if seal_epoch < live_epoch && hist_sig_ok && is_ancestor_of_checkpoint {
-        return Ok(CommitAuth::CheckpointedHistoricalKey);
+    if seal_epoch < live_epoch && hist_sig_ok && previously_published {
+        return Ok(CommitAuth::PublishedHistoricalKey);
     }
     Err(2)
 }
@@ -232,27 +232,18 @@ pub fn validate_roster_unique(member_id_hashes: &[[u8; 32]]) -> bool {
     true
 }
 
-/// Per-epoch checkpoint ancestry record for a protected ref (`main`/`master`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CheckpointCheck {
-    pub epoch: u64,
-    pub has_checkpoint: bool,
-    pub is_ancestor: bool,
-}
-
-/// Pure, Lean-verified checkpoint monotonicity guard: succeeds iff EVERY historical checkpoint
-/// in `checks` (not just the latest!) is an ancestor of the candidate tip — eliminates lagging-member
-/// checkpoint downgrade bugs completely!
-pub fn verify_all_checkpoints_decision(checks: &[CheckpointCheck]) -> Result<(), u64> {
-    let mut i: usize = 0;
-    while i < checks.len() {
-        let c = &checks[i];
-        if c.has_checkpoint && !c.is_ancestor {
-            return Err(c.epoch);
-        }
-        i += 1;
-    }
-    Ok(())
+/// Compare the authenticated transition against the exact replay cursor and destination value.
+pub fn publication_step(
+    parent: &[u8; 32], expected_parent: &[u8; 32],
+    epoch: &[u8; 32], expected_epoch: &[u8; 32],
+    old: &[u8; 32], current: &[u8; 32], new: &[u8; 32],
+    authorized: bool,
+) -> bool {
+    let parent_ok = bytes_eq_32(parent, expected_parent);
+    let epoch_ok = bytes_eq_32(epoch, expected_epoch);
+    let old_ok = bytes_eq_32(old, current);
+    let unchanged = bytes_eq_32(old, new);
+    authorized && parent_ok && epoch_ok && old_ok && !unchanged
 }
 
 /// Pure, Lean-verified push-freshness decision: succeeds iff the commit's `CommitSeal`, optional

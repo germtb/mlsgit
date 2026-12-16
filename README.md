@@ -3,7 +3,7 @@
 End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://eprint.iacr.org/2025/1208)) with **post-quantum hybrid RFC 9420 MLS** (`openmls` + `libcrux-ml-kem`, X-Wing `ML-KEM-768 + X25519`).
 
 - **Layer 1 — Hybrid MLS (`refs/mlsgit/epoch`):** Standard unmodified OpenMLS (`0x004D`: X-Wing `ML-KEM-768 + X25519` for post-quantum confidentiality + classical Ed25519 for authenticity, ChaCha20-Poly1305, SHA-256) using Git itself as the Delivery Service (zero external servers). Local state stays in whole-file AES-256-GCM-SIV encrypted SQLite (`MLSE3`) + append-only `epoch_secrets.enc` keyed by OS Keychain or `~/.mlsgit/agent.sock`.
-- **Layer 2 — Backward key ladder (`prev_key.enc`):** Wraps `epoch_secret[E-1]` under `epoch_secret[E]` with signed `secret_commitment` and branch `checkpoints`, plus dual-key PCS (`mlsgit update` rotates both HPKE and Ed25519).
+- **Layer 2 — Backward key ladder (`prev_key.enc`):** Wraps `epoch_secret[E-1]` under `epoch_secret[E]` with signed `secret_commitment`, plus dual-key PCS (`mlsgit update` rotates both HPKE and Ed25519).
 - **Layer 3 — Padded `SGitChar` data plane (`mlsgit-tcb`, Lean 4 verified):** Every tracked content file is encrypted as `>= 256B` power-of-two bucket-padded, SHA-256 hash-chained **AES-256-GCM-SIV** (nonce-misuse resistant) deltas, sealed by a domain-separated SHA-256 `MerkleDAG` (including file modes) and Ed25519 `CommitSeal` v2.
 - **Layer 4 — Stateless payload crypto (`mlsgit box` / `unbox`):** One stateless encrypt/decrypt primitive (`>= 256B` bucket-padded, sender-separated AEAD + Ed25519) using Layer 2's keys. Zero custom collab refs, zero logs, zero DB.
 - **Layer 5 — CLI & client UX:** `commit-msg` hook automatically encrypts commit messages via Layer 4 `box` (`mlsgit log` / `mlsgit rebase -i` decrypt transparently). `$GIT_DIR/info/attributes`, `gpg.program`, `pre-push`, `git-remote-mlsgit` (`mlsgit::<url>`), and stateless Ed25519 `mlsgit audit` enforce plaintext airlocks.
@@ -18,7 +18,9 @@ These are **explicit requirements of the protocol**, not flaws or oversights:
 4. **Git-compatible structural metadata & hook boundaries (intentionally native Git):** File paths, directory tree, pushed branch names, commit DAG (`parents`/`tree`), and Git `author`/`committer`/`timestamp` headers stay plaintext so standard Git hosting and plumbing work unmodified. Only regular files are permitted (symlinks, submodules, and annotated tags are intentionally rejected). Because `mlsgit` wraps native Git rather than building a custom VCS, file encryption is enforced in the clean filter + `gpg.program` + `pre-push`/`git-remote-mlsgit`, and commit-message encryption is enforced in `gpg.program` + `pre-push` (blocking `git commit --no-verify` plaintext leaks; passing both `--no-verify --no-gpg-sign` still requires `pre-push` / `git-remote-mlsgit` or `mlsgit audit` to block).
 5. **Pre-init history on migrated repos:** Running `mlsgit init` on an existing repo encrypts the current tree and all subsequent commits; pre-init commits remain plaintext (use `mlsgit audit --history` to verify clean history or start fresh).
 
-**Trust boundary:** A signed commit does not prove branch approval. Only `main` and `master` have signed rollback floors. Enroll a second device: stale backups cannot replay your own MLS advances.
+**Repository format 2 is incompatible with format 1.** Start a new group; keep old binaries, device state and repositories for old history. Do not change the version field by hand.
+
+**[Publication](docs/publication.md):** One signed log orders every code branch, lightweight tag and MLS change. Push one destination at a time with `git-remote-mlsgit` on PATH. The host must support atomic pushes and both `refs/mlsgit/{epoch,publications}`. A signed publication proves member authorization, not review or global freshness. Enroll a second device: stale backups cannot replay your own MLS advances.
 
 See [docs/design.md](docs/design.md) for the specification, threat model, and formal proofs.
 
@@ -41,8 +43,8 @@ For encrypted Pull Request reviews, inline diffs, Touch ID / biometric RAM key c
 
 ```bash
 # Initialize an encrypted repo (add `origin` first so `mlsgit::<url>` and epoch auto-fetch wire up automatically;
-# if you add `origin` later, run `mlsgit sync` once to configure it)
-git init myproject && cd myproject
+# if adding an empty origin later, use git remote add origin mlsgit::<url>)
+git init -b main myproject && cd myproject
 git remote add origin https://github.com/you/myproject.git
 mlsgit init --name alice
 git add . && git commit -m "init mlsgit"
@@ -91,20 +93,20 @@ echo "LGTM" | mlsgit box --context pr-comment-v1 | mlsgit unbox --context pr-com
 | `mlsgit box [--context <domain>] [--prev <hash>]` | Pad (`>=256B`), encrypt, and Ed25519-sign stdin bytes into an authenticated envelope |
 | `mlsgit unbox [--context <domain>] [--allow-removed] [--json]` | Verify sender against MLS roster and decrypt a stateless Layer-4 `box` envelope |
 | `mlsgit welcome <member-id> [--expect-fp <fp>]` | Approve pending KeyPackage and publish Commit + atomic Welcome on `refs/mlsgit/epoch` |
-| `mlsgit remove <member-id>` | Remove member, sign branch `checkpoints`, and advance epoch |
+| `mlsgit remove <member-id>` | Remove member, atomically publish the removal and epoch |
 | `mlsgit update` | Rotate own MLS HPKE leaf key and Ed25519 signing keypair (full PCS) |
 | `mlsgit ls [--json]` | List active MLS members and pending join requests with fingerprints |
-| `mlsgit sync` | Fetch, verify fast-forward `refs/mlsgit/epoch` chain + `origin/<main>`, pull, verify, decrypt |
+| `mlsgit sync` | Fetch, verify fast-forward `refs/mlsgit/epoch` chain + the checked-out branch, pull, verify, decrypt |
 | `mlsgit log [git-log-args...]` | Display commit history with encrypted commit messages decrypted & seal-checked |
 | `mlsgit rebase [git-rebase-args...]` | Rebase wrapper with decrypted commit subjects during interactive rebase |
-| `mlsgit verify [rev] [--json]` | Verify commit `gpgsig` Merkle seal, ciphertext, checkpoints, and Ed25519 signature |
-| `mlsgit audit [--history] [--expect-group-id <b64>] [--expect-genesis <oid>] [range]` | Stateless CI/server audit (no keys needed; verifies `refs/mlsgit/epoch`, Ed25519 `CommitSeal`s, signed `main` checkpoints & Merkle roots) |
+| `mlsgit verify [rev] [--json]` | Verify commit `gpgsig` Merkle seal, ciphertext, publication history, and Ed25519 signature |
+| `mlsgit audit [--history] [--expect-group-id <b64>] [--expect-genesis <oid>] [range]` | Stateless CI/server audit (no keys needed; verifies `refs/mlsgit/epoch`, Ed25519 `CommitSeal`s, signed publication history & Merkle roots) |
 | `git-remote-mlsgit` | Git remote helper for `mlsgit::<url>` remotes (verify-before-decrypt fetch/pull & unconditional push airlock) |
 
 ## Verification
 
 ```bash
-make test     # Rust unit, proptest, 5 Stateright BFS models (Models 4 & 5 run real policy.rs + tcb::protocol; Models 1-3 are abstract state machines), real-binary chaos fuzzer, E2E & adversarial tests
-make tamarin  # 10/10 untrusted-host 3-epoch symbolic control-plane & Break-3 theorems (formal/mlsgit.spthy, zero warnings)
+make test     # Rust unit, proptest, 5 Stateright BFS models (recovery and publication models exercise production TCB decisions; Models 1-3 are abstract state machines), real-binary chaos fuzzer, E2E & adversarial tests
+make tamarin  # MLS/ladder/box theory and publication theory (separate models)
 make lean     # hax -> Lean 4 extraction + zero-sorry proofs on 28 extracted pure Rust functions in mlsgit-tcb (does not cover core/ Git I/O glue)
 ```

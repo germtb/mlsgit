@@ -45,7 +45,6 @@ impl MlsGitPaths {
     pub fn git_dir(&self) -> &Path { &self.git_dir }
     pub fn local_dir(&self) -> PathBuf { self.git_dir.join("mlsgit") }
     pub fn local_group_id_pin(&self) -> PathBuf { self.local_dir().join("group_id") }
-    pub fn local_verified_main(&self) -> PathBuf { self.local_dir().join("verified_main") }
     pub fn tmp_dir(&self) -> PathBuf { self.local_dir().join("tmp") }
 
     /// Pin this checkout's immutable `group_id` inside `.git/mlsgit/group_id` (outside working tree)
@@ -54,23 +53,6 @@ impl MlsGitPaths {
         write_file_0600(&self.local_group_id_pin(), group_id_b64.as_bytes())
     }
 
-    /// Read repo-local `(max_verified_epoch, last_verified_main_oid)` from `<git_dir>/mlsgit/verified_main`
-    /// (isolated per checkout/worktree so multiple local clones on one machine never conflict!).
-    pub fn read_verified_main(&self) -> (u64, String) {
-        let Ok(raw) = std::fs::read_to_string(self.local_verified_main()) else {
-            return (0, String::new());
-        };
-        let mut lines = raw.lines();
-        let ep = lines.next().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0);
-        let oid = lines.next().map(|s| s.trim().to_string()).unwrap_or_default();
-        (ep, oid)
-    }
-
-    /// Atomically persist repo-local `(max_verified_epoch, last_verified_main_oid)`.
-    pub fn write_verified_main(&self, max_epoch: u64, main_oid: &str) -> anyhow::Result<()> {
-        let content = format!("{}\n{}\n", max_epoch, main_oid);
-        write_file_0600(&self.local_verified_main(), content.as_bytes())
-    }
     pub fn gpg_wrapper(&self) -> PathBuf {
         #[cfg(windows)]
         { self.local_dir().join("gpg-sign.cmd") }

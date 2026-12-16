@@ -278,10 +278,14 @@ fn main() -> anyhow::Result<()> {
                 FilterCommands::PostCheckout { _args } => {
                     mlsgit_core::ops::hooks::post_checkout(&root, &_args)
                 }
-                FilterCommands::PrePush { .. } => {
+                FilterCommands::PrePush { _args } => {
                     let mut stdin = String::new();
                     std::io::stdin().read_to_string(&mut stdin)?;
-                    mlsgit_core::ops::hooks::pre_push(&root, &stdin)
+                    mlsgit_core::ops::hooks::pre_push(
+                        &root,
+                        &stdin,
+                        _args.get(1).map(String::as_str).unwrap_or_default(),
+                    )
                 }
             }
         }

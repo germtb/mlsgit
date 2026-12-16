@@ -4,135 +4,8 @@
 //! from Git and delegates every security-critical decision here. Both `proptest` and Stateright
 //! model checks execute these EXACT production functions directly (no hand-written mirrors!).
 
-use crate::archive::EpochMeta;
-
-/// True iff `canonical_ref` is a protected append-only branch (`refs/heads/main` or `refs/heads/master`).
-pub fn is_protected_branch_ref(canonical_ref: &str) -> bool {
-    canonical_ref == "refs/heads/main" || canonical_ref == "refs/heads/master"
-}
-
 /// Re-export Lean-verified crash/partition recovery decision from `mlsgit-tcb`.
 pub use crate::protocol::{decide_recovery_action, RecoveryDecision};
-
-/// Verify `candidate_oid` descends from EVERY historical signed checkpoint for `canonical_ref`
-/// in `chain`, delegating directly to Lean-verified `protocol::verify_all_checkpoints_decision`.
-pub fn verify_ref_checkpoints_monotonic(
-    chain: &[(String, EpochMeta)],
-    canonical_ref: &str,
-    candidate_oid: &str,
-    mut is_ancestor: impl FnMut(&str, &str) -> bool,
-) -> Result<(), (u64, String)> {
-    let checks: Vec<crate::protocol::CheckpointCheck> = chain
-        .iter()
-        .map(|(_, meta)| match meta.checkpoints.get(canonical_ref).map(String::as_str) {
-            Some(chk_oid) => crate::protocol::CheckpointCheck {
-                epoch: meta.epoch,
-                has_checkpoint: true,
-                is_ancestor: chk_oid == candidate_oid || is_ancestor(chk_oid, candidate_oid),
-            },
-            None => crate::protocol::CheckpointCheck {
-                epoch: meta.epoch,
-                has_checkpoint: false,
-                is_ancestor: true,
-            },
-        })
-        .collect();
-    if let Err(failed_ep) = crate::protocol::verify_all_checkpoints_decision(&checks) {
-        let chk_oid = chain
-            .iter()
-            .find(|(_, m)| m.epoch == failed_ep)
-            .and_then(|(_, m)| m.checkpoints.get(canonical_ref))
-            .cloned()
-            .unwrap_or_else(|| "?".to_string());
-        return Err((failed_ep, chk_oid));
-    }
-    Ok(())
-}
-
-/// Break-4 defense: before signing a checkpoint for a protected ref (`refs/heads/main` / `master`)
-/// into a new `EpochMeta`, verify `candidate_oid` descends from EVERY prior signed checkpoint for
-/// that ref without inferring branch intent from ancestry.
-pub fn is_monotonic_checkpoint_candidate(
-    chain: &[(String, EpochMeta)],
-    canonical_ref: &str,
-    candidate_oid: &str,
-    is_ancestor: impl FnMut(&str, &str) -> bool,
-) -> bool {
-    if !is_protected_branch_ref(canonical_ref) {
-        return true;
-    }
-    verify_ref_checkpoints_monotonic(chain, canonical_ref, candidate_oid, is_ancestor).is_ok()
-}
-
-/// Keep the strongest verified floor when a refresh fails, disappears or diverges.
-pub fn protected_checkpoint<'a>(
-    chain: &'a [(String, EpochMeta)],
-    name: &str,
-    pin: Option<&'a str>,
-    before: Option<&'a str>,
-    fresh: Option<&'a str>,
-    mut verify: impl FnMut(&str) -> bool,
-    mut ancestor: impl FnMut(&str, &str) -> bool,
-) -> Option<&'a str> {
-    let mut best = chain.iter().rev().find_map(|(_, m)| m.checkpoints.get(name).map(String::as_str));
-    for oid in [pin, before, fresh].into_iter().flatten() {
-        if best == Some(oid) || pin.is_some_and(|p| p != oid && !ancestor(p, oid)) {
-            continue;
-        }
-        if best.is_some_and(|b| !ancestor(b, oid)) {
-            continue;
-        }
-        if is_monotonic_checkpoint_candidate(chain, name, oid, &mut ancestor) && verify(oid) {
-            best = Some(oid);
-        }
-    }
-    best
-}
-
-/// Named tips require their own checkpoint; historical objects have no destination ref.
-pub fn select_retired_key_checkpoints(
-    chain: &[(String, EpochMeta)],
-    target_epoch: u64,
-    author_id: &str,
-    retired_sig_key: Option<&[u8]>,
-    target_ref: Option<&str>,
-) -> Vec<String> {
-    let mut retired = false;
-    let mut out = Vec::new();
-    for (_, meta) in chain {
-        if meta.epoch <= target_epoch {
-            continue;
-        }
-        if !retired {
-            let key_still_live = meta.roster.iter().any(|m| {
-                m.member_id == author_id
-                    && match retired_sig_key {
-                        Some(k) => m.signature_key.as_slice() == k,
-                        None => true,
-                    }
-            });
-            if !key_still_live {
-                retired = true;
-            }
-        }
-        if retired {
-            if let Some(tref) = target_ref {
-                if let Some(cp) = meta.checkpoints.get(tref) {
-                    if !out.contains(cp) {
-                        out.push(cp.clone());
-                    }
-                }
-            } else {
-                for (k, v) in &meta.checkpoints {
-                    if k.starts_with("refs/heads/") && !out.contains(v) {
-                        out.push(v.clone());
-                    }
-                }
-            }
-        }
-    }
-    out
-}
 
 /// Error returned by `validate_outgoing_commit_freshness`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,41 +87,7 @@ pub fn validate_outgoing_commit_freshness(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::archive::ArchivedMember;
     use proptest::prelude::*;
-    use std::collections::BTreeMap;
-
-    fn mk_meta(epoch: u64, members: &[(&str, u8)], checkpoints: &[(&str, &str)]) -> (String, EpochMeta) {
-        let roster = members
-            .iter()
-            .map(|(id, kb)| ArchivedMember {
-                member_id: (*id).to_string(),
-                name: (*id).to_string(),
-                signature_key: vec![*kb; 32],
-            })
-            .collect();
-        let mut cp = BTreeMap::new();
-        for (k, v) in checkpoints {
-            cp.insert((*k).to_string(), (*v).to_string());
-        }
-        (
-            format!("oid-{epoch}"),
-            EpochMeta {
-                v: 9,
-                group_id: "gid".to_string(),
-                epoch,
-                prev_meta_hash: Vec::new(),
-                prev_epoch_authenticator: Vec::new(),
-                epoch_authenticator: Vec::new(),
-                secret_commitment: vec![0u8; 32],
-                author_id: "alice".to_string(),
-                welcomed_member_id: None,
-                roster,
-                checkpoints: cp,
-                sig: Vec::new(),
-            },
-        )
-    }
 
     #[test]
     fn break1_unpushed_base_plus_fresh_delta_is_rejected() {
@@ -285,63 +124,6 @@ mod tests {
         assert_eq!(unpushed_eps, vec![1, 2]);
     }
 
-    #[test]
-    fn break3_rejected_pr_checkpoint_cannot_authorize_main() {
-        let chain = vec![
-            mk_meta(0, &[("alice", 1), ("bob", 2)], &[("refs/heads/main", "M1")]),
-            mk_meta(
-                1,
-                &[("alice", 1)], // Bob removed; both main=M1 and bob's rejected PR feature-x=B1 checkpointed
-                &[("refs/heads/main", "M1"), ("refs/heads/feature-x", "B1")],
-            ),
-        ];
-        // Verifying `refs/heads/main` MUST return ONLY ["M1"], NEVER "B1"!
-        let main_cps = select_retired_key_checkpoints(
-            &chain,
-            0,
-            "bob",
-            Some(&[2u8; 32]),
-            Some("refs/heads/main"),
-        );
-        assert_eq!(main_cps, vec!["M1".to_string()]);
-        // A feature checkpoint only authorizes that feature tip.
-        let feat_cps = select_retired_key_checkpoints(
-            &chain,
-            0,
-            "bob",
-            Some(&[2u8; 32]),
-            Some("refs/heads/feature-x"),
-        );
-        assert_eq!(feat_cps, ["B1"]);
-        for name in ["refs/heads/release", "refs/tags/v1"] {
-            assert!(select_retired_key_checkpoints(&chain, 0, "bob", Some(&[2; 32]), Some(name)).is_empty());
-        }
-    }
-
-    #[test]
-    fn break4_divergent_main_checkpoint_candidate_rejected() {
-        let chain = vec![
-            mk_meta(0, &[("alice", 1)], &[("refs/heads/main", "M0")]),
-            mk_meta(1, &[("alice", 1)], &[("refs/heads/main", "M_prev")]),
-        ];
-        // M_alt descends from M0, NOT from M_prev -> MUST NOT be signed as a new main checkpoint!
-        let ok_alt = is_monotonic_checkpoint_candidate(
-            &chain,
-            "refs/heads/main",
-            "M_alt",
-            |anc, desc| matches!((anc, desc), ("M0", "M_alt") | ("M0", "M_prev")),
-        );
-        assert!(!ok_alt, "divergent M_alt must never be signed into refs/heads/main checkpoints");
-        // M_next descends from both M0 and M_prev -> accepted!
-        let ok_next = is_monotonic_checkpoint_candidate(
-            &chain,
-            "refs/heads/main",
-            "M_next",
-            |anc, desc| matches!((anc, desc), ("M0", "M_next") | ("M_prev", "M_next")),
-        );
-        assert!(ok_next);
-    }
-
     proptest! {
         #[test]
         fn prop_outgoing_freshness_iff_all_blocks_and_headers_fresh(
@@ -362,24 +144,5 @@ mod tests {
             prop_assert_eq!(res.is_ok(), expected_ok);
         }
 
-        #[test]
-        fn prop_named_retired_checkpoints_never_leak_other_branches(
-            other_branches in proptest::collection::vec(("[a-z]{3,8}", "[a-f0-9]{8}"), 1..6),
-        ) {
-            let mut cps: Vec<(String, String)> = other_branches
-                .into_iter()
-                .map(|(b, oid)| (format!("refs/heads/{b}"), oid))
-                .collect();
-            cps.push(("refs/heads/main".to_string(), "MAIN_OID".to_string()));
-            let refs: Vec<(&str, &str)> = cps.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-            let chain = vec![
-                mk_meta(0, &[("alice", 1), ("bob", 2)], &[("refs/heads/main", "MAIN_OID")]),
-                mk_meta(1, &[("alice", 1)], &refs),
-            ];
-            for (name, oid) in &chain[1].1.checkpoints {
-                let got = select_retired_key_checkpoints(&chain, 0, "bob", Some(&[2; 32]), Some(name));
-                prop_assert_eq!(got, vec![oid.clone()]);
-            }
-        }
     }
 }

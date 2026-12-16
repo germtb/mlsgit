@@ -1,7 +1,7 @@
 /*
  * mlsgit Unified Untrusted-Host Formal Security Model (Tamarin Prover)
  *
- * Models the `mlsgit` v10 4-layer control-plane & `box` invariants over a fixed
+ * Models the `mlsgit` control-plane & `box` invariants over a fixed
  * 3-epoch (E0 -> E1 -> E2) Dolev-Yao untrusted Git host (ZERO trusted-host axioms:
  * NO `!PinnedGenesis`, NO `!IsAncestor`, NO `!HonestCommitment`, NO `!RealEpochSecret`):
  *   - Layer 1: RFC 9420 MLS (`openmls`, X-Wing `0x004D` abstracted symbolically) over Git
@@ -12,7 +12,7 @@
  *         explicitly compromisable — removing either exception falsifies `thm_6a`/`thm_6b`!),
  *       * Transitive onboarding (`--expect-member-fp` OOB pin).
  *   - Layer 2: Backward key ladder (`prev_key.enc` verified strictly against signed `meta0..meta2`
- *              from `In(...)`) & signed branch `checkpoints` (real Git parent hashes, depth 0-1).
+ *              from `In(...)`); branch authorization is modeled in publication.spthy.
  *   - Layer 3+4: Authenticated commits & sender-separated `prev`-chained `box` envelopes.
  *
  * Explicit scope: fixed 3-epoch linear trace, 1 honest author `$A`, depth 0-1 Git ancestry;
@@ -54,8 +54,7 @@ rule Compromise_HpkeKey:
  * 2. Epochs 0 & 1:
  *    - Founder $A creates C_0 with $B, commits `c0_main` under `~skA_old`.
  *    - At E1, $A performs Dual-Key PCS Update (`mlsgit update`): rotates HPKE
- *      (`~s0 -> ~s1`) AND Ed25519 (`~skA_old -> ~skA_new`), pins `c0_main` in
- *      E1 `checkpoints`, and commits `c1_pcs` + chained `box` under `~skA_new`.
+ *      (`~s0 -> ~s1`) AND Ed25519 (`~skA_old -> ~skA_new`), and commits `c1_pcs` + chained `box` under `~skA_new`.
  *    - Adversary is GIVEN removed `$B`'s signing key `~skB`, `$A`'s RETIRED key
  *      `~skA_old`, and pre-removal secrets `~s0` & `~s1`!
  * ========================================================================= */
@@ -67,10 +66,8 @@ rule Honest_Genesis_And_DualKey_PCS_E1:
         pkB      = pk(~skB)
 
         // Real Git parent-hash commit chain on main: root -> c0_main ($A old) -> c1_main ($B)
-        // Plus rejected PR branch `feature-bob`: c0_main -> b_rej ($B) (NOT merged into main!)
         c0_main  = h(<'git_commit', 'root', ~t0, $A>)
         c1_main  = h(<'git_commit', c0_main, ~t1, $B>)
-        b_rej    = h(<'git_commit', c0_main, ~t_rej, $B>)
 
         // Epoch 0 & Epoch 1 metadata + secret commitments
         sc0      = scommit(~s0, ~gid, ~e0)
@@ -78,7 +75,7 @@ rule Honest_Genesis_And_DualKey_PCS_E1:
         meta0    = <'m0', ~gid, ~e0, ~auth0, sc0, pkA_old, pkB>
         h_meta0  = h(meta0)
         pk1      = senc(<'prev_key', ~gid, ~e1, ~auth0, ~s0>, h(<'kdf_prev', ~s1, ~gid, ~e1>))
-        meta1    = <'m1', ~gid, ~e1, h_meta0, ~auth1, sc1, pkA_new, pkB, c0_main>
+        meta1    = <'m1', ~gid, ~e1, h_meta0, ~auth1, sc1, pkA_new, pkB>
         h_meta1  = h(meta1)
 
         // Post-PCS E1 commit & `prev`-chained `box` envelopes signed by NEW key `~skA_new`!
@@ -94,32 +91,28 @@ rule Honest_Genesis_And_DualKey_PCS_E1:
     in
     [ !Ltk($A, ~skA_old), !Ltk($A, ~skA_new), !Ltk($B, ~skB)
     , Fr(~gid), Fr(~e0), Fr(~e1), Fr(~s0), Fr(~s1)
-    , Fr(~auth0), Fr(~auth1), Fr(~t0), Fr(~t1), Fr(~t_rej), Fr(~t1_pcs)
+    , Fr(~auth0), Fr(~auth1), Fr(~t0), Fr(~t1), Fr(~t1_pcs)
     , Fr(~ct_b1), Fr(~ct_b2) ]
   --[ Neq(~skA_old, ~skA_new)
     , HonestGenesis(~gid, h_meta0)
     , HonestSecret(~gid, ~e0, ~s0)
     , HonestSecret(~gid, ~e1, ~s1)
     , DualKeyPCSUpdate(~gid, ~e1, $A, pkA_old, pkA_new)
-    , PreRemovalCommit(~gid, c0_main)
-    , PreRemovalCommit(~gid, c1_main)
-    , RejectedPRCommit(~gid, b_rej)
     , HonestCommit(~gid, ~e1, $A, pkA_new, c1_pcs)
     , HonestBox(~gid, ~e1, $ctx, $A, pkA_new, 'none', b1_id, ~ct_b1)
     , HonestBox(~gid, ~e1, $ctx, $A, pkA_new, b1_id, b2_id, ~ct_b2)
     , Compromised($B, pkB)
     , Compromised($A, pkA_old) ]->
-    [ !ReadyForE2(~gid, ~e0, ~e1, ~s0, ~s1, ~auth0, ~auth1, h_meta1, $A, ~skA_new, pkA_old, $B, c1_main, b_rej)
-    , !GroupMembers(~gid, ~e1, $B, pkB)
+    [ !ReadyForE2(~gid, ~e0, ~e1, ~s0, ~s1, ~auth0, ~auth1, h_meta1, $A, ~skA_new, pkA_old, $B, c1_main)
     // Adversary gets removed $B's key, $A's RETIRED key, old secrets s0/s1, and all public Git objects!
     , Out(<~skB, ~skA_old, ~s0, ~s1, ~gid, ~e0, ~e1, ~auth0, ~auth1>)
-    , Out(<~t0, ~t1, ~t_rej, c0_main, c1_main, b_rej, meta0, meta1, pk1>)
+    , Out(<~t0, ~t1, c0_main, c1_main, meta0, meta1, pk1>)
     , Out(<c1_pcs, c1_sig, ~ct_b1, sig_b1, b1_id, ~ct_b2, sig_b2, b2_id>) ]
 
 /* =========================================================================
  * 3. Epoch 2: Honest $A Removes $B, Welcomes $J (encrypting `~s2` on the wire
  *    in `welcome_ct` to `$J` AND in locked-disk `MLSE3` `db_ct` under `~k_kc`),
- *    Publishes `prev_key.enc`, Multi-Branch Checkpoints (`c1_main`, `b_rej`),
+ *    Publishes `prev_key.enc`,
  *    AND Post-Removal Encrypted Data!
  * ========================================================================= */
 
@@ -132,14 +125,14 @@ rule Honest_E2_Remove_And_Welcome:
         // NON-TAUTOLOGICAL Welcome & MLSE3 locked-disk SQLite putting `~s2` on the wire!
         welcome_ct = senc(<'mls_welcome', gid, ~e2, ~s2>, ~k_j_hpke)
         db_ct      = senc(<'mlse3_db', gid, ~s2>, ~k_kc)
-        meta2      = <'m2', gid, e1, ~e2, h_meta1, ~auth2, sc2, pkA_new, $A, c1_main, b_rej>
+        meta2      = <'m2', gid, e1, ~e2, h_meta1, ~auth2, sc2, pkA_new, $A>
         sig2       = sign(meta2, ~skA_new)
         welcome_gi = <'gi', gid, ~e2, ~auth2, pkA_new, $A, $J>
         gi_sig     = sign(welcome_gi, ~skA_new)
         c2_oid     = h(<'git_commit', c1_main, ct_e2, $A>)
         c2_sig     = sign(<'commit_seal', gid, ~e2, $A, c2_oid>, ~skA_new)
     in
-    [ !ReadyForE2(gid, e0, e1, s0, s1, auth0, auth1, h_meta1, $A, ~skA_new, pkA_old, $B, c1_main, b_rej)
+    [ !ReadyForE2(gid, e0, e1, s0, s1, auth0, auth1, h_meta1, $A, ~skA_new, pkA_old, $B, c1_main)
     , !Pk($J, pkJ), !HpkeKey($J, ~k_j_hpke)
     , Fr(~e2), Fr(~s2), Fr(~auth2), Fr(~secret_e2), Fr(~k_kc) ]
   --[ PostRemovalSecret(gid, ~e2, ~s2, $J)
@@ -164,8 +157,8 @@ rule Compromise_Keychain:
 rule Joiner_Verify_And_Pin_Genesis:
     let
         meta0      = <'m0', gid, e0, auth0, sc0, pk0, pkB0>
-        meta1      = <'m1', gid, e1, h_m0, auth1, sc1, pk1_s, pkB1, cp1>
-        meta2      = <'m2', gid, e1, e2, h_m1, auth2, sc2, pk_inv, $sender, cp2_main, cp2_feat>
+        meta1      = <'m1', gid, e1, h_m0, auth1, sc1, pk1_s, pkB1>
+        meta2      = <'m2', gid, e1, e2, h_m1, auth2, sc2, pk_inv, $sender>
         welcome_gi = <'gi', gid, e2, auth2, pk_inv, $sender, $J>
     in
     [ !Pk($Inv, pk_inv)
@@ -179,39 +172,11 @@ rule Joiner_Verify_And_Pin_Genesis:
     , JoinerPinnedGenesis($J, $Inv, pk_inv, gid, config_genesis) ]->
     [ ]
 
-// 4b. Historical Commit Verification for `refs/heads/main` via REAL Git Parent-Hash Ancestry
-//     (Break-3 scoping: checks STRICTLY `cp2_main`, NEVER `cp2_feat`!)
-rule Verify_Commit_Equal_To_Checkpoint:
-    let
-        meta2 = <'m2', gid, e1, e2, h_m1, auth2, sc2, pk_inv, $A, cp2_main, cp2_feat>
-    in
-    [ !Pk($A, pk_inv)
-    , !GroupMembers(gid, e1, $B, pkB)
-    , In(<meta2, sig2, c_oid, c_sig>) ]
-  --[ Eq(verify(sig2, meta2, pk_inv), true)
-    , Eq(c_oid, cp2_main)
-    , Eq(verify(c_sig, <'commit_seal', gid, e1, $B, c_oid>, pkB), true)
-    , AcceptedHistoricalCommit(gid, e1, $A, pk_inv, $B, c_oid) ]->
-    [ ]
-
-rule Verify_Commit_Direct_Parent_Of_Checkpoint:
-    let
-        meta2 = <'m2', gid, e1, e2, h_m1, auth2, sc2, pk_inv, $A, cp2_main, cp2_feat>
-    in
-    [ !Pk($A, pk_inv)
-    , !GroupMembers(gid, e1, $B, pkB)
-    , In(<meta2, sig2, c_oid, t_cp, author_cp, c_sig>) ]
-  --[ Eq(verify(sig2, meta2, pk_inv), true)
-    , Eq(cp2_main, h(<'git_commit', c_oid, t_cp, author_cp>))
-    , Eq(verify(c_sig, <'commit_seal', gid, e1, $B, c_oid>, pkB), true)
-    , AcceptedHistoricalCommit(gid, e1, $A, pk_inv, $B, c_oid) ]->
-    [ ]
-
 // 4c. Verifiable `prev_key.enc` Unwrap Against Signed `refs/mlsgit/epoch` Chain (ZERO commitment oracle!)
 rule Sync_Verify_And_Unwrap_Prev_Key:
     let
-        meta1       = <'m1', gid, e1, h_m0, auth1, sc1, pk1_s, pkB1, cp1>
-        meta2       = <'m2', gid, e1, e2, h_m1, auth2, sc2, pkA, $A, cp2_main, cp2_feat>
+        meta1       = <'m1', gid, e1, h_m0, auth1, sc1, pk1_s, pkB1>
+        meta2       = <'m2', gid, e1, e2, h_m1, auth2, sc2, pkA, $A>
         k_wrap      = h(<'kdf_prev', s2, gid, e2>)
         prev_key_ct = senc(<'prev_key', gid, e2, auth1, s_unwrapped>, k_wrap)
     in
@@ -227,7 +192,7 @@ rule Sync_Verify_And_Unwrap_Prev_Key:
 //     (ZERO trusted `!ActiveE1Signer` or `!LiveSecret` shortcuts!)
 rule Verify_PostPCS_Commit_E1:
     let
-        meta2 = <'m2', gid, e1, e2, h_m1, auth2, sc2, pkA_new, $A, cp2_main, cp2_feat>
+        meta2 = <'m2', gid, e1, e2, h_m1, auth2, sc2, pkA_new, $A>
     in
     [ !Pk($A, pkA_new)
     , In(<meta2, sig2, c_oid, c_sig>) ]
@@ -238,7 +203,7 @@ rule Verify_PostPCS_Commit_E1:
 
 rule Verify_PostRemoval_Commit_E2:
     let
-        meta2 = <'m2', gid, e1, e2, h_m1, auth2, sc2, pkA_new, $A, cp2_main, cp2_feat>
+        meta2 = <'m2', gid, e1, e2, h_m1, auth2, sc2, pkA_new, $A>
     in
     [ !Pk($A, pkA_new)
     , In(<meta2, sig2, c_oid, c_sig>) ]
@@ -250,7 +215,7 @@ rule Verify_PostRemoval_Commit_E2:
 // 4g. Verify Post-PCS E1 `prev`-Chained `box` Envelope strictly from signed `refs/mlsgit/epoch` in `In(...)`
 rule Verify_Box_Envelope_E1:
     let
-        meta2 = <'m2', gid, e1, e2, h_m1, auth2, sc2, pkA_new, $A, cp2_main, cp2_feat>
+        meta2 = <'m2', gid, e1, e2, h_m1, auth2, sc2, pkA_new, $A>
         aad   = <'box_aad', gid, e1, $ctx, $A, 'pad', prev_id>
         b_id  = h(<'box_id', aad, ct_b, sig_b>)
     in
@@ -311,13 +276,6 @@ lemma thm_2_dual_key_pcs_commit_authenticity:
       ==> (Ex #h. HonestCommit(gid, E, A, pkA_new, c_oid) @ #h & #h < #i)
         | (Ex #c. Compromised(A, pkA_new) @ #c)"
 
-// THEOREM 3 (Real Git Parent-Hash Checkpoints Block Post-Removal / Retired-Key Backdating):
-lemma thm_3_checkpoint_blocks_post_removal_backdating:
-    "All gid e1 A pkA B c_oid #i.
-        AcceptedHistoricalCommit(gid, e1, A, pkA, B, c_oid) @ #i
-      ==> (Ex #p. PreRemovalCommit(gid, c_oid) @ #p)
-        | (Ex #c. Compromised(A, pkA) @ #c)"
-
 // THEOREM 4 (Backward Key-Ladder `prev_key.enc` Commitment Soundness — ZERO oracle):
 lemma thm_5_backward_ladder_soundness:
     "All gid E A pkA s_rec #i.
@@ -349,14 +307,5 @@ lemma thm_7_box_authenticity_and_prev_chain_integrity:
         VerifiedBox(gid, e1, ctx, A, pkA_new, prev_id, b_id, ct) @ #i
       ==> (Ex #h. HonestBox(gid, e1, ctx, A, pkA_new, prev_id, b_id, ct) @ #h & #h < #i)
         | (Ex #c. Compromised(A, pkA_new) @ #c)"
-
-// THEOREM 8 (Break-3 Multi-Branch Checkpoint Isolation — Rejected PR Cannot Authorize `main`):
-// Even though `meta2` signs BOTH `cp2_main = c1_main` and `cp2_feat = b_rej`, a hostile host
-// CANNOT use Bob's `feature-bob` checkpoint `b_rej` to get `b_rej` accepted on `refs/heads/main`!
-lemma thm_8_rejected_pr_cannot_authorize_main:
-    "All gid e1 A pkA B b_rej #i #r.
-        AcceptedHistoricalCommit(gid, e1, A, pkA, B, b_rej) @ #i
-      & RejectedPRCommit(gid, b_rej) @ #r
-      ==> (Ex #c. Compromised(A, pkA) @ #c)"
 
 end

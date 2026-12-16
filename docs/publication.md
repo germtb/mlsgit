@@ -1,6 +1,8 @@
-# Authenticated publication — candidate, not shipped
+# Authenticated publication — repository format 2
 
-The proposed publication layer **replaces** `EpochMeta.checkpoints`, not supplements it. Today's implementation still uses checkpoints. No dual authorization path or migration mode is planned.
+`refs/mlsgit/publications` replaces `EpochMeta.checkpoints`. There is no fallback to format 1. The log starts at the pinned MLS genesis commit. The first code push atomically creates the publication, epoch and destination refs.
+
+The log is a first-parent chain of canonical Git commits with an empty tree and fixed metadata. Each body is compact `Signed` JSON (`publication/src/lib.rs`). Ed25519 signs `mlsgit-publication-v1` followed by a NUL byte and canonical transition JSON. The first parent is the previous publication. A non-deletion has a second parent equal to the retained code or epoch commit. Never use all-parent reachability to test log extension.
 
 ## One rule for every code branch
 
@@ -10,7 +12,7 @@ The proposed publication layer **replaces** `EpochMeta.checkpoints`, not supplem
 - Sign a canonical, domain-separated transition binding group, exact previous publication OID, current epoch OID, signer and operation. Branch operations bind the full ref name and old/new OIDs (including absence). Epoch operations bind the exact successor epoch OID. Authorize against the **preceding** roster.
 - Replay into a branch map and epoch tip. Accept advertised tips only for their exact destinations in that state. A server moving a signed topic commit to another branch lacks the required publication. An authorized publisher can deliberately promote it; this is not a review quorum.
 - First publication of new content must validate its seals, ancestry and outgoing freshness. Previously accepted history remains authenticated by its original publication, even after key retirement. Republishing existing content requires a new authorized destination change. No blanket endorsement of unseen retired-key ancestors.
-- The log must retain Git reachability of historical objects even after branch deletion. OIDs in JSON alone do **not** keep objects alive through Git GC. One candidate is a first-parent publication spine with additional commit parents retaining published tips. Defer pruning, not reachability.
+- The log must retain Git reachability of historical objects even after branch deletion. OIDs in JSON alone do **not** keep objects alive through Git GC. Use the second parent for retention. Defer pruning, not reachability.
 
 ## Transaction
 
@@ -30,10 +32,19 @@ This serializes unrelated pushes too. A log advance is not an MLS rotation. Atom
 - **Tamarin** (`make publication-proof`): two keys, one reader, one accepted publication per key and one authenticated retirement. The host chooses signing inputs and learns the retired key. Checks exact tuple authorization, no acceptance by the retired key after retirement, and a reachable publication on each side of retirement. This is not an MLS implementation proof.
 - **Git:** the bare-repository test rejects a stale lease even on a fast-forward, checks no partial ref movement, then retries. It publishes an unrelated code root as a second parent, deletes the branch and checks reachability and first-parent ordering after `git gc --prune=now`.
 
-## Cutover criteria
+## Production boundary
 
-- Every code branch follows the same rule. A pre-membership KeyPackage request cannot authorize code: keep it in a separately validated request namespace outside the code map. Reject mixed request/code pushes. A welcome is an authenticated membership transition, not a code push.
-- One publication per transaction. Before supporting multi-ref pushes, define a canonical batch of distinct destinations and prove all-or-nothing replay. Otherwise reject the whole batch, never silently split it.
-- An unchanged remote parent is **not** proof of rejection. Keep the durable proposal and retry identical bytes. A confirmed competing successor permits rebuilding only on a consistent history; preserve pending own-commit state for delayed delivery.
-- Still needed: extract the Rust replay transition and connect it to the Lean specification; verify imported DAG ancestry, blob freshness and roster derivation; exercise helper bootstrapping and recovery with concurrent real clones, lost ACKs and interrupted durable writes. Test first-parent traversal separately from normal Git merge ancestry.
-- Keep Git transactions above core and retry UX in the client. Replace checkpoint creation, retired-tip selection and legacy branch exceptions together. Do not ship two sources of authority.
+- `welcome/*` contains requests only. `git-remote-mlsgit` publishes one code branch or lightweight tag per atomic push. Batches are rejected, never split. `welcome`, `remove` and `update` use the same log lease and do not change any code branch.
+- The local log ref is the pin; `refs/mlsgit/observed-epoch` is updated with it in one local Git ref transaction. A fresh checkout needs independent trust pins to resist a replacement repository. Comparing publication heads out of band is necessary to detect isolated valid views.
+- Interrupted sends retain signed proposals under `refs/mlsgit/pending/`. Never infer rejection from an unchanged parent. The CLI retains the sender database for delayed publication; it does not automatically resubmit an ambiguous membership intent. Inspect the remote state before retrying. Competing epochs can require re-encryption of unpublished work.
+- Git reachability, JSON, key resolution, object import, storage durability and network behavior are not verified by Lean. `PublicationBridge.lean` connects the extracted CAS to both abstract transition types conditional on correct cryptographic and roster inputs and equality reflection for the compared OIDs. The bounded model is not an arbitrary DAG or unbounded liveness proof.
+- Full replay can be expensive. No pruning or incremental cache yet. A compromised active publisher can still vandalize state. A server can withhold the log; receipt of a stale view is not proof of freshness.
+
+## Stateless CI
+
+Use a full clone. Fetch both refs into a disposable CI checkout before auditing a named destination. Check the group ID and epoch genesis against values from outside that checkout. An ephemeral job has no prior publication pin.
+
+```sh
+git fetch origin refs/mlsgit/epoch:refs/mlsgit/epoch refs/mlsgit/publications:refs/mlsgit/publications
+mlsgit audit --expect-group-id "$GROUP_ID" --expect-genesis "$GENESIS" "origin/$BRANCH"
+```

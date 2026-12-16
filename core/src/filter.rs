@@ -43,7 +43,7 @@ pub fn load_context(paths: &MlsGitPaths) -> anyhow::Result<FilterContext> {
     })
 }
 
-/// Highest MLS epoch visible on `refs/mlsgit/epoch` / `refs/remotes/origin/mlsgit/epoch`.
+/// Highest MLS epoch visible on `refs/mlsgit/epoch` / `refs/mlsgit/observed-epoch`.
 pub(crate) fn latest_repo_epoch(paths: &MlsGitPaths) -> u64 {
     epoch_log::latest_epoch_number(&paths.root)
 }

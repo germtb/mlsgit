@@ -40,7 +40,7 @@ inductive delta.EditOp where
 @[discriminant isize]
 inductive protocol.CommitAuth where
 | ActiveLiveKey : protocol.CommitAuth
-| CheckpointedHistoricalKey : protocol.CommitAuth
+| PublishedHistoricalKey : protocol.CommitAuth
 
 /-- [mlsgit_tcb::protocol::EpochStepData]
     Source: 'tcb/src/protocol.rs', lines 58:0-72:1
@@ -77,16 +77,8 @@ structure protocol.LadderRungData where
   computed_commitment : Array Std.U8 32#usize
   expected_commitment : Array Std.U8 32#usize
 
-/-- [mlsgit_tcb::protocol::CheckpointCheck]
-    Source: 'tcb/src/protocol.rs', lines 237:0-241:1
-    Visibility: public -/
-structure protocol.CheckpointCheck where
-  epoch : Std.U64
-  has_checkpoint : Bool
-  is_ancestor : Bool
-
 /-- [mlsgit_tcb::protocol::RecoveryDecision]
-    Source: 'tcb/src/protocol.rs', lines 285:0-292:1
+    Source: 'tcb/src/protocol.rs', lines 276:0-283:1
     Visibility: public -/
 @[discriminant isize]
 inductive protocol.RecoveryDecision where

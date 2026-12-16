@@ -1,8 +1,6 @@
 use std::path::Path;
 
-use crate::config::RepoConfig;
 use crate::delta;
-use crate::epoch_log::{self, EPOCH_REF, REMOTE_EPOCH_REF};
 use crate::filter;
 use crate::git;
 use crate::paths::MlsGitPaths;
@@ -30,17 +28,6 @@ pub fn post_checkout(root: &Path, args: &[String]) -> anyhow::Result<()> {
         anyhow::bail!("mlsgit security alert: .mlsgit/config.toml was deleted on checked-out commit HEAD!");
     }
     if let Ok(branch) = git::get_current_branch(root) {
-        // A new local branch may start at a historical commit before it has a remote tip.
-        let head = git::head_commit(root);
-        if !branch.starts_with("welcome/")
-            && !crate::policy::is_protected_branch_ref(&format!("refs/heads/{branch}"))
-            && epoch_log::resolve_ref(root, &format!("refs/remotes/origin/{branch}")).is_none()
-            && ["refs/heads/main", "refs/heads/master"].iter().any(|r| {
-                epoch_log::resolve_ref(root, r).as_deref() == Some(head.as_str())
-            })
-        {
-            return super::integrity::verify_revision(root, &head, false, false);
-        }
         if branch.starts_with("welcome/") {
             // Bug #1 fix: on `welcome/*`, HEAD must be EITHER a fully verified CommitSeal commit
             // OR a valid `.mlsgit/pending/*.kp`-only join commit atop a verified parent!
@@ -176,179 +163,20 @@ pub fn pre_commit(root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Pre-push airlock hook: blocks pushing unencrypted content, private files, or unsealed commits,
-/// auto-publishes genesis `refs/mlsgit/epoch` on first push, and validates `refs/mlsgit/*` refs.
-pub fn pre_push(root: &Path, stdin_lines: &str) -> anyhow::Result<()> {
-    pre_push_inner(root, stdin_lines, true)
-}
-
-/// Push airlock check without auto-publishing genesis epoch (for `git-remote-mlsgit` transport proxy).
-pub fn pre_push_check(root: &Path, stdin_lines: &str) -> anyhow::Result<()> {
-    pre_push_inner(root, stdin_lines, false)
-}
-
-pub(crate) fn pre_push_inner(
-    root: &Path,
-    stdin_lines: &str,
-    auto_publish_epoch: bool,
-) -> anyhow::Result<()> {
-    let mut pushed_epoch_ref = false;
-    for line in stdin_lines.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 4 || is_zero_oid(parts[1]) {
-            continue;
-        }
-        let (local_sha, remote_ref, remote_sha) = (parts[1], parts[2], parts[3]);
-
-        // Bug #2 fix: ONLY allow pushing `commit` objects — reject annotated tags, raw blobs, and raw trees!
-        let obj_type = git::git_run(root, &["cat-file", "-t", local_sha])
-            .map(|t| t.trim().to_string())
-            .unwrap_or_default();
-        if obj_type != "commit" {
-            anyhow::bail!(
-                "pre-push blocked non-commit object '{}' of type '{}' on '{}' (annotated tags, raw blobs, and raw trees cannot bypass the commit airlock)",
-                &local_sha[..8.min(local_sha.len())],
-                obj_type,
-                remote_ref
-            );
-        }
-
-        if remote_ref == EPOCH_REF {
-            pushed_epoch_ref = true;
-            let config = RepoConfig::read(&MlsGitPaths::new(root).config_toml())?;
-            let gid = config.group_id_bytes()?;
-            let genesis = Some(config.genesis_oid.as_str()).filter(|s| !s.is_empty());
-            epoch_log::verify_epoch_chain(root, local_sha, &gid, genesis)?;
-            continue;
-        }
-
-        if remote_ref.starts_with("refs/heads/welcome/") {
-            let range = if is_zero_oid(remote_sha) {
-                let main_ref = git::get_main_branch(root).ok().and_then(|m| {
-                    let origin_m = format!("origin/{}", m);
-                    if git::git_run(root, &["rev-parse", "--verify", &origin_m]).is_ok() {
-                        Some(origin_m)
-                    } else if git::git_run(root, &["rev-parse", "--verify", &m]).is_ok() {
-                        Some(m)
-                    } else {
-                        None
-                    }
-                });
-                match main_ref {
-                    Some(m) => format!("{}..{}", m, local_sha),
-                    None => local_sha.to_string(),
-                }
-            } else {
-                format!("{}..{}", remote_sha, local_sha)
-            };
-            let mut wshas: Vec<String> = git::git_run(root, &["rev-list", &range])?
-                .lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .collect();
-            // Pass-8 Bug #1 fix: ALWAYS verify `local_sha` itself so an empty `main..local_sha`
-            // range can NEVER bypass `verify_welcome_commit`!
-            if !wshas.iter().any(|s| s == local_sha) {
-                wshas.push(local_sha.to_string());
+/// A hook cannot add a second ref atomically. The transport performs the actual validation.
+pub fn pre_push(root: &Path, lines: &str, url: &str) -> anyhow::Result<()> {
+    for line in lines.lines() {
+        let cols: Vec<_> = line.split_whitespace().collect();
+        anyhow::ensure!(cols.len() == 4, "invalid push request");
+        if cols[2].starts_with(super::publication::REQUESTS) {
+            if !is_zero_oid(cols[1]) {
+                verify_welcome_commit(root, cols[1])?;
             }
-            for sha in &wshas {
-                verify_welcome_commit(root, sha).map_err(|e| {
-                    anyhow::anyhow!("pre-push blocked welcome branch commit: {}", e)
-                })?;
-            }
-            continue;
-        }
-
-        // Reject unrecognized refs under `refs/mlsgit/` (only `refs/mlsgit/epoch` is part of the protocol).
-        if remote_ref.starts_with("refs/mlsgit/") {
-            anyhow::bail!(
-                "pre-push blocked unrecognized ref '{}' under refs/mlsgit/ (only {} is permitted)",
-                remote_ref,
-                EPOCH_REF
-            );
-        }
-
-        // For new branches (`remote_sha == ZERO_SHA`), scan only commits not yet on origin (O(new), not O(history))
-        // and skip pre-mlsgit commits in migrated repositories.
-        // Honest-server stale-epoch guard (applies UNCONDITIONALLY on both plain HTTPS and `git-remote-mlsgit`!):
-        // Refresh `refs/mlsgit/epoch` when called from plain HTTPS — FAIL CLOSED if remote previously had
-        // `refs/mlsgit/epoch` and the refresh fails (blocks pushing under a stale pre-removal epoch!).
-        let mut required_push_epoch: Option<u64> = None;
-        let paths = MlsGitPaths::new(root);
-        if paths.mls_sqlite().exists() && paths.identity_toml().exists() {
-            if auto_publish_epoch && super::has_origin(root) {
-                let remote_had_epoch = epoch_log::resolve_ref(root, REMOTE_EPOCH_REF).is_some();
-                let fetched = epoch_log::fetch_epoch_ref(root);
-                if remote_had_epoch && !fetched {
-                    anyhow::bail!(
-                        "pre-push blocked: failed to refresh {} from origin (refusing to push without checking for newer member removals)",
-                        EPOCH_REF
-                    );
-                }
-            }
-            let latest_ep = epoch_log::latest_epoch_number(root);
-            if let Ok(ctx) = filter::load_context(&paths) {
-                required_push_epoch = Some(ctx.epoch.max(latest_ep));
-            }
-        }
-
-        let is_new_remote_branch = remote_sha.is_empty() || remote_sha.bytes().all(|b| b == b'0');
-        let mut shas: Vec<String> = if is_new_remote_branch {
-            git::git_run(root, &["rev-list", local_sha, "--not", "--remotes=origin"])?
-                .lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .collect()
         } else {
-            git::git_run(root, &["rev-list", &format!("{}..{}", remote_sha, local_sha)])?
-                .lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .collect()
-        };
-        // Pass-7 Bug #3 fix: ALWAYS verify `local_sha` itself on new-branch pushes even if already
-        // reachable from an unverified `origin/*` tracking ref (blocks cross-remote plaintext forwarding!).
-        if is_new_remote_branch && !shas.iter().any(|s| s == local_sha) {
-            shas.push(local_sha.to_string());
-        }
-        // Block accidental `git push --force origin main` that would break signed protected-ref checkpoints!
-        super::integrity::verify_branch_against_checkpoints(root, remote_ref, local_sha)
-            .map_err(|e| anyhow::anyhow!("pre-push blocked force-push/rollback on '{}': {}", remote_ref, e))?;
-        super::integrity::verify_commit_range(
-            root,
-            &shas,
-            Some(local_sha),
-            Some(remote_ref),
-            required_push_epoch,
-            "pre-push",
-        )?;
-    }
-
-    // Auto-publish genesis `refs/mlsgit/epoch` on first `git push -u origin main` after `mlsgit init`.
-    // Fail CLOSED if the Git host rejects `refs/mlsgit/epoch` (prevents pushing encrypted code
-    // without a control plane, which would make the remote unjoinable if local `.git` is lost!).
-    if auto_publish_epoch
-        && !pushed_epoch_ref
-        && epoch_log::resolve_ref(root, EPOCH_REF).is_some()
-        && epoch_log::resolve_ref(root, REMOTE_EPOCH_REF).is_none()
-        && super::has_origin(root)
-    {
-        git::git_run(
-            root,
-            &["push", "--no-verify", "origin", &format!("{}:{}", EPOCH_REF, EPOCH_REF)],
-        )
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "pre-push blocked: failed to publish genesis {} to origin (refusing to push encrypted commits without a control plane — verify your Git host permits refs/mlsgit/*): {}",
-                EPOCH_REF,
-                e
-            )
-        })?;
-        if let Some(oid) = epoch_log::resolve_ref(root, EPOCH_REF) {
-            let _ = git::git_run(root, &["update-ref", REMOTE_EPOCH_REF, &oid]);
+            anyhow::ensure!(
+                url.starts_with("mlsgit::"),
+                "code pushes require git-remote-mlsgit; configure origin with mlsgit::<url>"
+            );
         }
     }
     Ok(())

@@ -189,20 +189,16 @@ pub fn get_current_branch(root: &Path) -> anyhow::Result<String> {
 }
 
 pub fn get_main_branch(root: &Path) -> anyhow::Result<String> {
-    for name in ["main", "master"] {
-        if git_run(root, &["rev-parse", "--verify", &format!("refs/heads/{}", name)]).is_ok()
-            || git_run(
-                root,
-                &["rev-parse", "--verify", &format!("refs/remotes/origin/{}", name)],
-            )
-            .is_ok()
-        {
-            return Ok(name.to_string());
-        }
-    }
-    Ok(git_run(root, &["symbolic-ref", "--short", "HEAD"])?
+    let target = git_run(root, &["symbolic-ref", "refs/remotes/origin/HEAD"])?;
+    let branch = target
         .trim()
-        .to_string())
+        .strip_prefix("refs/remotes/origin/")
+        .ok_or_else(|| anyhow::anyhow!("missing origin default branch"))?;
+    anyhow::ensure!(
+        !branch.starts_with("welcome/"),
+        "default branch is a join request"
+    );
+    Ok(branch.to_owned())
 }
 
 /// Install clean/smudge filters, textconv diff, encrypted merge driver, and commit signing in `.git/config`.
@@ -269,52 +265,22 @@ pub fn install_git_config(root: &Path, binary: &str) -> anyhow::Result<()> {
     }
     std::fs::write(&info_attr, attr_out)?;
 
-    // Configure `remote.origin.fetch` to fast-forward fetch `refs/mlsgit/epoch` (NO `+` force-fetch!),
-    ensure_origin_transport(root, binary);
+    ensure_origin_transport(root)?;
     Ok(())
 }
 
-/// Ensure `remote.origin.fetch` includes `refs/mlsgit/epoch` and upgrade `origin` to `mlsgit::<url>`
-/// when the matching `git-remote-mlsgit` binary is on `PATH` (idempotent; safe to call on `sync`).
-pub fn ensure_origin_transport(root: &Path, binary: &str) {
-    if let Ok(raw_url) = git_run(root, &["remote", "get-url", "origin"]) {
-        let url = raw_url.trim();
-        let existing = git_run(root, &["config", "--get-all", "remote.origin.fetch"]).unwrap_or_default();
-        let spec = format!("{}:{}", crate::epoch_log::EPOCH_REF, crate::epoch_log::REMOTE_EPOCH_REF);
-        if !existing.lines().any(|l| l.trim() == spec) {
-            let _ = git_run(root, &["config", "--add", "remote.origin.fetch", &spec]);
-        }
-        if !url.is_empty() && !url.starts_with("mlsgit::") && matching_remote_helper_on_path(binary) {
-            let _ = git_run(root, &["remote", "set-url", "origin", &format!("mlsgit::{}", url)]);
+/// Only the publication adapter may advance the log and observed epoch pins.
+pub fn ensure_origin_transport(root: &Path) -> anyhow::Result<()> {
+    if let Ok(raw) = git_run(root, &["remote", "get-url", "origin"]) {
+        let url = raw.trim();
+        if !url.starts_with("mlsgit::") {
+            git_run(
+                root,
+                &["remote", "set-url", "origin", &format!("mlsgit::{url}")],
+            )?;
         }
     }
-}
-
-/// True iff the first `git-remote-mlsgit` executable on `PATH` resolves (following symlinks!) to
-/// the same directory as `binary` (supports Homebrew/usr-local symlinks while still preventing
-/// `cargo test` debug binaries from accidentally invoking a stale `~/.cargo/bin/git-remote-mlsgit`!).
-fn matching_remote_helper_on_path(binary: &str) -> bool {
-    let bin_name = if cfg!(windows) {
-        "git-remote-mlsgit.exe"
-    } else {
-        "git-remote-mlsgit"
-    };
-    let expected_dir = std::fs::canonicalize(binary)
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf));
-    let Some(paths) = std::env::var_os("PATH") else {
-        return false;
-    };
-    for dir in std::env::split_paths(&paths) {
-        let candidate = dir.join(bin_name);
-        if candidate.is_file() {
-            let found_dir = std::fs::canonicalize(&candidate)
-                .ok()
-                .and_then(|p| p.parent().map(Path::to_path_buf));
-            return expected_dir.is_some() && found_dir == expected_dir;
-        }
-    }
-    false
+    Ok(())
 }
 
 /// Install pre-commit, commit-msg, pre-push, post-merge, post-checkout, and post-rewrite hooks

@@ -2,12 +2,11 @@
 //!
 //! Each commit `C_E` (parent = `C_{E-1}`) carries:
 //!   - `epoch_meta.json`: signed metadata (`prev_meta_hash`, `prev_epoch_authenticator`, `epoch_authenticator`,
-//!                        `secret_commitment`, `author_id`, `roster`, `checkpoints`)
+//!                        `secret_commitment`, `author_id`, `roster`)
 //!   - `commit.mls`     : OpenMLS Commit bytes transitioning `E-1 -> E` (`E > 0`)
 //!   - `prev_key.enc`   : `epoch_secret[E-1]` wrapped under `epoch_secret[E]` (`E > 0`)
 //!   - `welcome.mls`    : HPKE-encrypted OpenMLS Welcome (on `welcome` / recovery epochs)
 
-use std::collections::BTreeMap;
 use std::path::Path;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -26,7 +25,7 @@ use crate::mls::{self, SqliteProvider};
 use crate::paths::MlsGitPaths;
 
 pub const EPOCH_REF: &str = "refs/mlsgit/epoch";
-pub const REMOTE_EPOCH_REF: &str = "refs/remotes/origin/mlsgit/epoch";
+pub const REMOTE_EPOCH_REF: &str = "refs/mlsgit/observed-epoch";
 
 fn sha256_32(data: &[u8]) -> [u8; 32] {
     hash_meta_bytes(data).try_into().unwrap_or([0u8; 32])
@@ -37,34 +36,6 @@ fn to_arr_32(bytes: &[u8]) -> [u8; 32] {
         bytes.try_into().unwrap_or([0u8; 32])
     } else {
         sha256_32(bytes)
-    }
-}
-
-/// Fetch `refs/mlsgit/epoch` from `origin` (strictly fast-forward — NO `+` force-fetch).
-/// Returns `true` ONLY when `git fetch` genuinely succeeded (callers MUST NOT treat a failed
-/// fetch as fresh remote state during crash-backup recovery!).
-pub fn fetch_epoch_ref(root: &Path) -> bool {
-    if !crate::ops::has_origin(root) {
-        return false;
-    }
-    match git::git_run(
-        root,
-        &[
-            "fetch",
-            "--no-write-fetch-head",
-            "--prune",
-            "origin",
-            &format!("{}:{}", EPOCH_REF, REMOTE_EPOCH_REF),
-        ],
-    ) {
-        Ok(_) => true,
-        Err(e) => {
-            let msg = e.to_string();
-            if !msg.contains("couldn't find remote ref") {
-                eprintln!("mlsgit warning: failed to fetch {} from origin: {}", EPOCH_REF, msg);
-            }
-            false
-        }
     }
 }
 
@@ -161,7 +132,6 @@ pub fn build_and_write_epoch_commit(
     author_id: &str,
     keys: &SignatureKeyPair,
     mut roster: Vec<ArchivedMember>,
-    checkpoints: BTreeMap<String, String>,
     commit_mls: Option<&[u8]>,
     welcome_mls: Option<(&str, &[u8])>,
     prev_key_enc: Option<&[u8]>,
@@ -183,7 +153,6 @@ pub fn build_and_write_epoch_commit(
         author_id: author_id.to_string(),
         roster,
         welcomed_member_id: welcome_mls.map(|(m, _)| m.to_string()),
-        checkpoints,
         sig: Vec::new(),
     };
     let payload = meta.signing_payload_for_blobs(
@@ -271,17 +240,6 @@ pub fn verify_epoch_chain(
         }
         if meta.secret_commitment.len() != 32 {
             anyhow::bail!("epoch {} on refs/mlsgit/epoch is missing 32-byte secret_commitment", meta.epoch);
-        }
-        // Reject malformed / empty checkpoint OIDs inside `EpochMeta` up front!
-        for (ref_name, cp_oid) in &meta.checkpoints {
-            if !mlsgit_tcb::seal::is_valid_git_oid_bytes(cp_oid.as_bytes()) {
-                anyhow::bail!(
-                    "epoch {} on refs/mlsgit/epoch has invalid checkpoint OID '{}' for '{}'",
-                    meta.epoch,
-                    cp_oid,
-                    ref_name
-                );
-            }
         }
         // Reject duplicate `member_id` via Lean-verified `validate_roster_unique` (prevents key shadowing!).
         let id_hashes: Vec<[u8; 32]> = meta
@@ -380,7 +338,7 @@ pub fn verify_epoch_chain(
     }
     // Anti-resurrection invariant (Lean-verified `validate_key_never_resurrected`): once any
     // `(member_id, signature_key)` pair disappears (removed or rotated), it MUST NEVER reappear
-    // in a later epoch (blocks re-welcome backdating bypass of retired-key checkpoints!).
+    // in a later epoch (blocks re-welcome backdating bypass of retired-key publication rules!).
     let mut unique_pairs: Vec<(&str, &[u8])> = Vec::new();
     for (_, meta) in &chain {
         for m in &meta.roster {
@@ -422,20 +380,28 @@ pub fn verify_epoch_chain_with_openmls(
     expected_genesis_oid: Option<&str>,
 ) -> anyhow::Result<Vec<(String, EpochMeta)>> {
     let chain = verify_epoch_chain(root, candidate_tip, group_id, expected_genesis_oid)?;
-    if !paths.mls_sqlite().exists() {
-        return Ok(chain);
-    }
-    let Ok(mut provider) = SqliteProvider::open_readonly_memory(&paths.mls_sqlite(), sk) else {
-        return Ok(chain);
-    };
-    let Ok(mut group) = mls::load_group(&provider, group_id) else {
-        return Ok(chain);
-    };
+    let mut provider = SqliteProvider::open_readonly_memory(&paths.mls_sqlite(), sk)?;
+    let mut group = mls::load_group(&provider, group_id)?;
     let mut cur = group.epoch().as_u64();
-    let tip_epoch = chain.last().map(|(_, m)| m.epoch).unwrap_or(0);
-    if tip_epoch <= cur {
-        return Ok(chain);
+    // A competing membership change may have the same epoch number as our tentative DB.
+    if !chain
+        .get(cur as usize)
+        .is_some_and(|(_, m)| m.epoch_authenticator == mls::tree_hash(&group))
+    {
+        provider =
+            SqliteProvider::open_readonly_memory(&paths.state_dir().join("mls.sqlite.bak"), sk)?;
+        group = mls::load_group(&provider, group_id)?;
+        cur = group.epoch().as_u64();
     }
+    let current = chain
+        .get(cur as usize)
+        .ok_or_else(|| anyhow::anyhow!("remote epoch rollback"))?;
+    check_live(
+        &group,
+        &current.1,
+        &mls::export_epoch_secret(&provider, &group)?,
+        group_id,
+    )?;
     // If a delayed own commit snapshot (`mls.sqlite.pending.<cur+1>.<sha256(commit.mls)>`) exists,
     // start the read-only dry-run from that stashed post-commit DB (avoids false OwnPrivateMessage!).
     if let Some((next_oid, _)) = chain.get((cur + 1) as usize) {
@@ -445,6 +411,13 @@ pub fn verify_epoch_chain_with_openmls(
             if pending_db.exists() {
                 if let Ok(p2) = SqliteProvider::open_readonly_memory(&pending_db, sk) {
                     if let Ok(g2) = mls::load_group(&p2, group_id) {
+                        anyhow::ensure!(g2.epoch().as_u64() == cur + 1, "pending epoch mismatch");
+                        check_live(
+                            &g2,
+                            &chain[(cur + 1) as usize].1,
+                            &mls::export_epoch_secret(&p2, &g2)?,
+                            group_id,
+                        )?;
                         provider = p2;
                         group = g2;
                         cur = group.epoch().as_u64();
@@ -471,27 +444,36 @@ pub fn verify_epoch_chain_with_openmls(
             }
         }
         let stepped_sec = mls::export_epoch_secret(&provider, &group)?;
-        let expected_roster = super_sorted_roster(&group)?;
-        if group.epoch().as_u64() != meta.epoch
-            || mls::tree_hash(&group) != meta.epoch_authenticator
-            || expected_roster != meta.roster
-        {
-            anyhow::bail!(
-                "OpenMLS state at epoch {} diverged from signed epoch_meta.json (refusing to advance REMOTE_EPOCH_REF)",
-                meta.epoch
-            );
-        }
-        if compute_secret_commitment(&stepped_sec, group_id, meta.epoch) != meta.secret_commitment {
-            anyhow::bail!(
-                "OpenMLS epoch {} secret_commitment mismatch (refusing to advance REMOTE_EPOCH_REF)",
-                meta.epoch
-            );
-        }
+        check_live(&group, meta, &stepped_sec, group_id)?;
     }
     Ok(chain)
 }
 
-fn super_sorted_roster(group: &MlsGroup) -> anyhow::Result<Vec<ArchivedMember>> {
+fn check_live(
+    group: &MlsGroup,
+    meta: &EpochMeta,
+    secret: &[u8],
+    group_id: &[u8],
+) -> anyhow::Result<()> {
+    if group.epoch().as_u64() != meta.epoch
+        || mls::tree_hash(group) != meta.epoch_authenticator
+        || snapshot_roster(group)? != meta.roster
+    {
+        anyhow::bail!(
+            "OpenMLS state at epoch {} diverged from signed epoch_meta.json",
+            meta.epoch
+        );
+    }
+    if compute_secret_commitment(secret, group_id, meta.epoch) != meta.secret_commitment {
+        anyhow::bail!(
+            "OpenMLS epoch {} secret_commitment mismatch in epoch_meta.json",
+            meta.epoch
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn snapshot_roster(group: &MlsGroup) -> anyhow::Result<Vec<ArchivedMember>> {
     let mut members: Vec<ArchivedMember> = mls::roster(group)?
         .into_iter()
         .map(|m| ArchivedMember {
@@ -800,20 +782,6 @@ pub fn sync_and_resolve_archive(
         anyhow::bail!("epoch rollback detected: remote epoch {}, local epoch {}", tip_epoch, cur);
     }
 
-    let check_live = |group: &MlsGroup, meta: &EpochMeta, sec: &[u8]| -> anyhow::Result<()> {
-        let mut live_roster = crate::ops::snapshot_roster(group)?;
-        live_roster.sort();
-        let mut meta_roster = meta.roster.clone();
-        meta_roster.sort();
-        if meta.epoch_authenticator != mls::tree_hash(group) || meta_roster != live_roster {
-            anyhow::bail!("OpenMLS state at epoch {} diverged from signed epoch_meta.json", meta.epoch);
-        }
-        if compute_secret_commitment(sec, group_id, meta.epoch) != meta.secret_commitment {
-            anyhow::bail!("OpenMLS epoch {} secret_commitment mismatch in epoch_meta.json", meta.epoch);
-        }
-        Ok(())
-    };
-
     // Decryption Monotonicity guard: BEFORE OpenMLS advances past `cur` (destroying `epoch_secret[cur]`),
     // unwrap and persist `0..=cur` into our append-only `epoch_secrets.enc` journal (failing closed on
     // disk/write error so OpenMLS NEVER destroys a secret that wasn't safely persisted first!).
@@ -829,7 +797,7 @@ pub fn sync_and_resolve_archive(
         let commit_bytes = git::show_rev_blob(root, oid, "commit.mls")?;
         mls::process_commit(provider, group, &commit_bytes)?;
         let stepped_sec = mls::export_epoch_secret(provider, group)?;
-        check_live(group, meta, &stepped_sec)?;
+        check_live(group, meta, &stepped_sec, group_id)?;
         // Persist EVERY intermediate epoch secret into `epoch_secrets.enc` BEFORE OpenMLS steps
         // to `meta.epoch + 1` and erases it (defends multi-epoch catch-up against poisoned `prev_key.enc`!).
         let mut step_archive = EpochKeyArchive::default();
@@ -845,7 +813,7 @@ pub fn sync_and_resolve_archive(
         .get(local_epoch as usize)
         .ok_or_else(|| anyhow::anyhow!("local MLS epoch {} not found on refs/mlsgit/epoch", local_epoch))?;
     let live_secret = mls::export_epoch_secret(provider, group)?;
-    check_live(group, local_meta, &live_secret)?;
+    check_live(group, local_meta, &live_secret, group_id)?;
     let _ = git::git_run(root, &["update-ref", EPOCH_REF, local_oid]);
     let (mut archive, _) = unwrap_key_ladder_counted(root, &chain, local_epoch, live_secret, group_id)?;
     merge_archive_with_journal(paths, sk, &chain, group_id, local_epoch, &mut archive)?;
@@ -875,72 +843,6 @@ pub use crate::recovery::{
     save_pending_own_commit_db, sync_locked, try_restore_pending_own_commit_db, with_sync_backup,
     EpochTx,
 };
-
-// --- Signed Branch Checkpoints (`EpochMeta.checkpoints`) ---
-
-/// Enforce that `candidate_oid` on `canonical_ref` (e.g. `"refs/heads/main"`) descends from
-/// EVERY historical signed `EpochMeta.checkpoints[canonical_ref]` in the authenticated `refs/mlsgit/epoch`
-/// chain — prevents a lagging member's epoch advance from ever downgrading an earlier checkpoint!
-pub fn verify_ref_against_signed_checkpoints(
-    root: &Path,
-    chain: &[(String, EpochMeta)],
-    canonical_ref: &str,
-    candidate_oid: &str,
-) -> anyhow::Result<()> {
-    crate::policy::verify_ref_checkpoints_monotonic(chain, canonical_ref, candidate_oid, |anc, desc| {
-        git::git_run(root, &["merge-base", "--is-ancestor", anc, desc]).is_ok()
-    })
-    .map_err(|(failed_ep, chk_oid)| {
-        anyhow::anyhow!(
-            "rollback blocked on '{}': candidate {} is NOT a descendant of signed epoch-{} checkpoint {}",
-            canonical_ref,
-            &candidate_oid[..8.min(candidate_oid.len())],
-            failed_ep,
-            &chk_oid[..8.min(chk_oid.len())]
-        )
-    })
-}
-
-/// Unified branch checkpoint snapshotter parameterized by a Layer-3 `verify_commit_candidate`
-/// predicate so Layer 2 (`epoch_log`) NEVER imports Layer 3 (`ops::integrity`).
-/// When `origin` exists, snapshots ONLY verified `refs/remotes/origin/*` tips (never unpushed local
-/// `refs/heads/*`). Falls back to `refs/heads/*` only in local-only repos without `origin`.
-pub fn snapshot_checkpoints_with(
-    root: &Path,
-    chain: &[(String, EpochMeta)],
-    before: &BTreeMap<String, String>,
-    verify: impl Fn(&str, &str) -> bool,
-) -> BTreeMap<String, String> {
-    let prefix = if crate::ops::has_origin(root) { "refs/remotes/origin/" } else { "refs/heads/" };
-    let mut tips = BTreeMap::new();
-    let refs = git::git_run(root, &["for-each-ref", "--format=%(refname) %(objectname)", prefix])
-        .unwrap_or_default();
-    for line in refs.lines() {
-        let Some((branch, oid)) = line.strip_prefix(prefix).and_then(|s| s.split_once(' ')) else { continue };
-        if branch == "HEAD" || branch.starts_with("welcome/") || branch.starts_with("mlsgit/") {
-            continue;
-        }
-        let name = format!("refs/heads/{branch}");
-        if crate::policy::is_protected_branch_ref(&name) || verify(&name, oid) {
-            tips.insert(name, oid.to_owned());
-        }
-    }
-    let main = git::get_main_branch(root).ok();
-    let (_, pin) = MlsGitPaths::new(root).read_verified_main();
-    for branch in ["main", "master"] {
-        let name = format!("refs/heads/{branch}");
-        let fresh = tips.remove(&name);
-        let pinned = (main.as_deref() == Some(branch) && !pin.is_empty()).then_some(pin.as_str());
-        if let Some(oid) = crate::policy::protected_checkpoint(
-            chain, &name, pinned, before.get(&name).map(String::as_str), fresh.as_deref(),
-            |oid| verify(&name, oid),
-            |a, b| git::git_run(root, &["merge-base", "--is-ancestor", a, b]).is_ok(),
-        ) {
-            tips.insert(name, oid.to_owned());
-        }
-    }
-    tips
-}
 
 pub fn find_welcome_for_member(
     root: &Path,

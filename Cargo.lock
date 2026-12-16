@@ -2055,6 +2055,7 @@ dependencies = [
  "base64",
  "hkdf 0.12.4",
  "keyring",
+ "mlsgit-publication",
  "mlsgit-tcb",
  "openmls",
  "openmls_basic_credential",
@@ -2071,6 +2072,17 @@ dependencies = [
  "tls_codec",
  "toml 0.8.23",
  "zeroize",
+]
+
+[[package]]
+name = "mlsgit-publication"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "mlsgit-tcb",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

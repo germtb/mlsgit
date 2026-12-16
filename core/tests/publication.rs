@@ -1,4 +1,4 @@
-//! Candidate replacement for epoch checkpoints. No production code or legacy policy in this model.
+//! Bounded publication model. Writer and reader use independent transitions; replay uses the TCB guard.
 use stateright::{Checker, Model, Property};
 
 const LIMIT: usize = 4;
@@ -121,16 +121,31 @@ impl State {
         let mut alice = Key::Alice;
         let mut bob = true;
         for (i, e) in self.log.iter().enumerate() {
-            if e.parent != i
-                || e.epoch != refs.epoch
-                || !(e.signer == alice || (bob && e.signer == Key::Bob))
-            {
+            // Distinct symbolic IDs represent exact OIDs inside this bounded linear execution.
+            let oid = |v: Option<u8>| [v.unwrap_or(u8::MAX); 32];
+            let (old, current, new) = match e.change.branch() {
+                Some(b) => (
+                    e.old,
+                    refs.tips[b],
+                    match e.change {
+                        Change::Delete(_) => None,
+                        Change::PublishExisting(_, id) => Some(id),
+                        _ => Some(i as u8),
+                    },
+                ),
+                None => (Some(e.epoch), Some(refs.epoch), Some(e.epoch + 1)),
+            };
+            if !mlsgit_core::protocol::publication_step(
+                &oid(Some(e.parent as u8)),
+                &oid(Some(i as u8)),
+                &oid(Some(e.epoch)),
+                &oid(Some(refs.epoch)),
+                &oid(old),
+                &oid(current),
+                &oid(new),
+                e.signer == alice || (bob && e.signer == Key::Bob),
+            ) {
                 return None;
-            }
-            if let Some(b) = e.change.branch() {
-                if refs.tips[b] != e.old {
-                    return None;
-                }
             }
             match e.change {
                 Change::Append(b) => refs.tips[b] = Some(i as u8),

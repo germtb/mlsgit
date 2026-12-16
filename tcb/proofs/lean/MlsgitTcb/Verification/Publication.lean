@@ -26,7 +26,7 @@ structure State where
 -- Signed binds the entire ordered prefix (the abstract parent hash), epoch and operation.
 variable (Signed : List Entry → Oid → Entry → Prop)
 
-def advance (s : State) (op : Op) : Option State :=
+@[expose] def advance (s : State) (op : Op) : Option State :=
   match op with
   | .write b old new =>
       if s.heads b = old ∧ old ≠ new then

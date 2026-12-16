@@ -19,6 +19,15 @@ fn run_as(dir: &Path, home: &Path, keychain: &Path, bin: &str, args: &[&str]) ->
     Command::new(bin)
         .args(args)
         .current_dir(dir)
+        .env(
+            "PATH",
+            std::env::join_paths(
+                std::iter::once(PathBuf::from(MLSGIT_BIN).parent().unwrap().to_owned()).chain(
+                    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+                ),
+            )
+            .unwrap(),
+        )
         .env("MLSGIT_BIN", MLSGIT_BIN)
         .env("MLSGIT_HOME", home)
         .env("MLSGIT_MOCK_KEYCHAIN_DIR", keychain)

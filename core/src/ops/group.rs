@@ -41,7 +41,6 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
 
     let mut config = RepoConfig::new(&group_id);
     // Write genesis control-plane commit C_0 on `refs/mlsgit/epoch` and pin its OID in `.mlsgit/config.toml`!
-    let init_checkpoints = super::integrity::snapshot_verified_checkpoints(root, None, &group_id);
     config.genesis_oid = epoch_log::build_and_write_epoch_commit(
         root,
         None,
@@ -53,11 +52,20 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
         &member_id,
         &keys,
         roster,
-        init_checkpoints,
         None,
         None,
         None,
     )?;
+    git::git_run(
+        root,
+        &[
+            "update-ref",
+            super::publication::LOG,
+            &config.genesis_oid,
+            "",
+        ],
+    )?;
+
     let mut init_journal = std::collections::BTreeMap::new();
     init_journal.insert(epoch, epoch_secret.clone());
     epoch_log::persist_epoch_secrets_journal(&paths, &storage_key, &init_journal)?;
@@ -77,8 +85,6 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
         public_key: B64.encode(&pub_key_bytes),
         keychain_account,
         evicted_at_epoch: None,
-        max_verified_epoch: epoch,
-        last_verified_main_oid: String::new(),
     }
     .write(&paths.identity_toml())?;
     paths.pin_local_group_id(&config.group_id)?;
@@ -242,8 +248,6 @@ fn join_phase1(root: &Path, paths: &MlsGitPaths, name: &str) -> anyhow::Result<(
         public_key: B64.encode(&pub_key_bytes),
         keychain_account,
         evicted_at_epoch: None,
-        max_verified_epoch: 0,
-        last_verified_main_oid: String::new(),
     }
     .write(&paths.identity_toml())?;
 
@@ -283,8 +287,7 @@ fn join_phase2(
     expect_member_fp: Option<&str>,
 ) -> anyhow::Result<()> {
     // Guard against silently discarding uncommitted edits during final `recheckout_content_files`.
-    if !git::git_run(root, &["status", "--porcelain", "--untracked-files=no"])
-        .unwrap_or_default()
+    if !git::git_run(root, &["status", "--porcelain", "--untracked-files=no"])?
         .trim()
         .is_empty()
     {
@@ -299,8 +302,8 @@ fn join_phase2(
     let config_gid = config.group_id_bytes()?;
 
     if super::has_origin(root) {
-        let _ = git::git_run(root, &["fetch", "--prune", "origin"]);
-        epoch_log::fetch_epoch_ref(root);
+        git::git_run(root, &["fetch", "--prune", "origin"])?;
+        super::publication::refresh(root, &super::publication::origin(root)?, true)?;
     }
 
     let genesis = Some(config.genesis_oid.as_str()).filter(|s| !s.is_empty());
@@ -470,7 +473,7 @@ fn join_phase2(
     let epoch = group.epoch().as_u64();
     let member_count = mls::roster(&group)?.len();
     let main_branch = git::get_main_branch(root)?;
-    let remote_main = format!("origin/{}", main_branch);
+    let remote_main = format!("refs/remotes/origin/{main_branch}");
 
     // Keep `db_bak` and previous `identity` intact until `origin/<main>` verification succeeds
     // so any verification error restores the unconsumed KeyPackage cleanly for retry!
@@ -484,33 +487,22 @@ fn join_phase2(
     drop(provider);
 
     let verify_main_res = (|| -> anyhow::Result<()> {
-        if super::has_origin(root)
-            && git::git_run(root, &["rev-parse", "--verify", &remote_main]).is_ok()
-        {
+        if super::has_origin(root) {
             let canonical_main = format!("refs/heads/{}", main_branch);
-            if let Ok(remote_main_oid) = git::git_run(root, &["rev-parse", "--verify", &remote_main]) {
-                super::integrity::verify_branch_against_checkpoints(
-                    root,
-                    &canonical_main,
-                    remote_main_oid.trim(),
-                )?;
-            }
             // Verify full reachable mlsgit ancestry on `origin/<main>` before checking out (not just tip!).
-            let all_main_shas: Vec<String> = git::git_run(root, &["rev-list", "--reverse", &remote_main])?
-                .lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .collect();
+            let all_main_shas: Vec<String> =
+                git::git_run(root, &["rev-list", "--reverse", &remote_main])?
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
             super::integrity::verify_commit_range(
                 root,
                 &all_main_shas,
-                None,
-                Some(&canonical_main),
-                None,
-                "join",
+                &remote_main,
+                &canonical_main,
             )?;
-            super::integrity::verify_revision_for_ref(root, &remote_main, Some(&canonical_main), false, false)?;
         }
         Ok(())
     })();
