@@ -245,6 +245,15 @@ Three orthogonal layers enforced in `.github/workflows/verify.yml` (Ubuntu, macO
 
 ---
 
+### Filesystem fault injection and crash model
+
+`make faults` runs on Linux CI and locally on Unix. Only debug builds with `fs-faults` compile the injector. It intercepts the shared atomic writer, durable unlink and the send/accept boundaries. Faults are scoped to a child command and selected by operation plus filename, or by event number. No key bytes or file contents are recorded.
+
+- **Real processes:** interrupt temporary creation, partial and complete writes, file sync, rename, directory sync and cleanup. Exit without Rust destructors, or return `StorageFull` / I/O errors. Restart with normal commands; compare published and local tips, signer, recovered bytes, index and subsequent push/audit results. Interrupt recovery itself and retry attachment with a mixed worktree.
+- **Stateright:** replay a real successful `update` trace, allowing each rename/unlink to persist early or wait for its directory barrier. Every reachable prefix is a potential crash. Require a rollback copy before replacing the live database, durable sender state before exposure, and durable identity and journal before clearing the accepted transaction marker. Mutants omit barriers or move cleanup ahead of finalization; each must produce a counterexample.
+- **Extended sweep:** `make faults-full` runs a fresh repository per event and fault mode on the observed rotation path. This is intentionally separate from routine CI. A trace is not every possible execution path.
+- **Limits:** the model tracks storage ordering, not the actual contents of sectors. The subprocess tests check bytes but do not turn off the machine. Neither covers all Git/SQLite internals, arbitrary kernel failures, Windows directory durability, hardware write caches or physical power loss. A storage-level crash harness is still needed for those claims.
+
 ### Recovery boundary
 
 - **Checkout correctness belongs in core.** A valid signature authenticates bytes, not whether the author intended to commit them. A checkout-local `attaching` marker records the verified destination before filter installation. `join` and `sync` resume unfinished materialization. Only replace exact ciphertext; skip exact plaintext; stop on changed or missing files. Keep edits separately before retrying. Do not edit or switch branches concurrently with attachment. The worktree and Git directory must support atomic rename between them. File replacement is atomic, not a simultaneous switch of the entire tree.

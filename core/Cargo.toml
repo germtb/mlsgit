@@ -3,6 +3,9 @@ name = "mlsgit-core"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+fs-faults = []
+
 [dependencies]
 mlsgit-publication = { path = "../publication" }
 mlsgit-tcb = { path = "../tcb" }

@@ -989,3 +989,7 @@ fn interrupted_attachment_never_publishes_nested_ciphertext() {
     assert_eq!(std::fs::read(bob.join("a.txt")).unwrap(), text);
     assert_eq!(std::fs::read(bob.join("b.bin")).unwrap(), binary);
 }
+
+#[cfg(all(feature = "fs-faults", debug_assertions, unix))]
+#[path = "e2e/fs_faults.rs"]
+mod fs_faults;

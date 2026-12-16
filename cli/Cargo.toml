@@ -3,6 +3,9 @@ name = "mlsgit"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+fs-faults = ["mlsgit-core/fs-faults"]
+
 [dependencies]
 mlsgit-core = { path = "../core" }
 clap = { version = "4", features = ["derive"] }
@@ -14,3 +17,4 @@ base64 = "0.22"
 tempfile = "3"
 toml = "0.8"
 zeroize = "1"
+stateright = "0.31"

@@ -52,26 +52,26 @@ pub fn recover_crashed_epoch_backup_online(
     }
 }
 
-/// Reconcile `identity.toml`'s `public_key` directly from `mls.sqlite`'s live `own_leaf()` so
-/// lost-ACK / crashed `mlsgit update` recovery NEVER leaves `identity.toml` pointing to a deleted key!
-fn reconcile_identity_pubkey_from_db(
+/// Complete accepted MLS state before retiring any recovery marker, including after restart.
+fn finalize_from_db(
     paths: &MlsGitPaths,
     storage_key: &StorageKey,
     group_id: &[u8],
-) {
-    if let Ok(p) = SqliteProvider::open(&paths.mls_sqlite(), storage_key) {
-        if let Ok(g) = mls::load_group(&p, group_id) {
-            if let Some(leaf) = g.own_leaf() {
-                if let Ok(mut id) = LocalIdentity::read(&paths.identity_toml()) {
-                    let live_b64 = B64.encode(leaf.signature_key().as_slice());
-                    if id.public_key != live_b64 {
-                        id.public_key = live_b64;
-                        let _ = id.write(&paths.identity_toml());
-                    }
-                }
-            }
-        }
+) -> anyhow::Result<()> {
+    let provider = SqliteProvider::open_readonly_memory(&paths.mls_sqlite(), storage_key)?;
+    let group = mls::load_group(&provider, group_id)?;
+    let leaf = group.own_leaf().ok_or_else(|| anyhow::anyhow!("no local MLS leaf"))?;
+    let mut id = LocalIdentity::read(&paths.identity_toml())?;
+    let key = B64.encode(leaf.signature_key().as_slice());
+    if id.public_key != key {
+        id.public_key = key;
+        id.write(&paths.identity_toml())?;
     }
+    let secret = mls::export_epoch_secret(&provider, &group)?;
+    let additions = std::collections::BTreeMap::from([(group.epoch().as_u64(), secret)]);
+    crate::epoch_log::persist_epoch_secrets_journal(paths, storage_key, &additions)?;
+    // A previous crash may have left visible but not yet durable renames.
+    crate::paths::sync_parent(&paths.identity_toml())
 }
 
 /// Atomically copy `src` to `dst` with `0600` permissions via temp-file + `sync_all` + `rename`
@@ -138,7 +138,9 @@ fn recover_crashed_epoch_backup_inner(
                 })
                 .unwrap_or(false);
             if accepted_on_remote {
-                reconcile_identity_pubkey_from_db(paths, storage_key, group_id);
+                if finalize_from_db(paths, storage_key, group_id).is_err() {
+                    return;
+                }
             } else {
                 if atomic_copy_0600(&bak, &paths.mls_sqlite()).is_err() {
                     return;
@@ -255,7 +257,9 @@ fn recover_crashed_epoch_backup_inner(
         crate::policy::RecoveryDecision::CommitAndClear => {
             // Lost-ACK after `mlsgit update`: server accepted the rotated leaf key, so reconcile
             // `identity.toml` from `mls.sqlite`'s live `own_leaf()` before clearing `.bak`!
-            reconcile_identity_pubkey_from_db(paths, storage_key, group_id);
+            if finalize_from_db(paths, storage_key, group_id).is_err() {
+                return;
+            }
         }
     }
     if crate::paths::remove_durable(&bak).is_err() {
@@ -315,8 +319,10 @@ impl EpochTx {
         })
     }
 
-    pub fn commit(mut self) -> anyhow::Result<()> {
+    pub fn commit(mut self, paths: &MlsGitPaths, sk: &StorageKey, gid: &[u8]) -> anyhow::Result<()> {
+        // Disarm rollback on acceptance, but retain the recovery marker until finalization succeeds.
         self.committed = true;
+        finalize_from_db(paths, sk, gid)?;
         crate::paths::remove_durable(&self.bak_path)?;
         let _ = std::fs::remove_file(&self.id_bak_path);
         let _ = std::fs::remove_file(&self.oid_bak_path);
@@ -444,7 +450,9 @@ pub fn try_restore_pending_own_commit_db(
             let pending_pk = paths
                 .state_dir()
                 .join(format!("pubkey.pending.{}.{}", next_ep, key));
-            reconcile_identity_pubkey_from_db(paths, storage_key, group_id);
+            if finalize_from_db(paths, storage_key, group_id).is_err() {
+                return;
+            }
             let _ = std::fs::remove_file(&pending_pk);
             let _ = std::fs::remove_file(&pending_db);
         }

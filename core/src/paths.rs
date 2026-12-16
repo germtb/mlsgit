@@ -133,17 +133,23 @@ pub(crate) fn write_atomic(
     }
     #[cfg(not(unix))]
     let _ = executable;
-    let mut f = opts.open(&tmp_path)?;
+    let mut f = io_step!(path, "create", opts.open(&tmp_path))?;
     let write_res = (move || -> anyhow::Result<()> {
-        f.write_all(data)?;
-        f.sync_all()?;
+        #[cfg(all(feature = "fs-faults", debug_assertions))]
+        let data = {
+            let (first, rest) = data.split_at(data.len() / 2);
+            io_step!(path, "partial", f.write_all(first))?;
+            rest
+        };
+        io_step!(path, "write", f.write_all(data))?;
+        io_step!(path, "file-sync", f.sync_all())?;
         Ok(())
     })();
     if let Err(e) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e);
     }
-    if let Err(e) = std::fs::rename(&tmp_path, path) {
+    if let Err(e) = io_step!(path, "rename", std::fs::rename(&tmp_path, path)) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e.into());
     }
@@ -153,14 +159,15 @@ pub(crate) fn write_atomic(
     sync_parent(path)
 }
 
-fn sync_parent(path: &Path) -> anyhow::Result<()> {
+pub(crate) fn sync_parent(path: &Path) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        std::fs::File::open(parent)?.sync_all()?;
+        let dir = std::fs::File::open(parent)?;
+        io_step!(path, "dir-sync", dir.sync_all())?;
     }
     #[cfg(not(unix))]
     let _ = path;
@@ -168,7 +175,7 @@ fn sync_parent(path: &Path) -> anyhow::Result<()> {
 }
 
 pub(crate) fn remove_durable(path: &Path) -> anyhow::Result<()> {
-    std::fs::remove_file(path)?;
+    io_step!(path, "unlink", std::fs::remove_file(path))?;
     sync_parent(path)
 }
 

@@ -18,6 +18,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --all-targets -- --nocapture
 
+  persistence:
+    name: Filesystem fault injection and crash-prefix model
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: make faults
+
   tamarin:
     name: Tamarin Prover (Symbolic Protocol Proofs)
     runs-on: ubuntu-latest

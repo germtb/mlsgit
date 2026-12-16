@@ -214,12 +214,16 @@ pub(super) fn send(root: &Path, url: &str, next: &str, bootstrap: bool) -> Resul
     // Keep the complete signed object reachable across process death or a lost ACK.
     let staged = format!("refs/mlsgit/pending/{next}");
     git_run(root, &["update-ref", &staged, next])?;
+    #[cfg(all(feature = "fs-faults", debug_assertions))]
+    crate::faults::boundary("send");
     if let Err(err) = git_run(root, &args) {
         let observed = refresh(root, url, false);
         if !observed.is_ok_and(|h| h.spine.iter().any(|id| id == next)) {
             return Err(err);
         }
     }
+    #[cfg(all(feature = "fs-faults", debug_assertions))]
+    crate::faults::boundary("accepted");
     let _ = git_run(root, &["update-ref", "-d", &staged, next]);
     Ok(())
 }

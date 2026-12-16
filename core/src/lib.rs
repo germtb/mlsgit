@@ -1,3 +1,20 @@
+#[cfg(all(feature = "fs-faults", debug_assertions))]
+mod faults;
+
+// The normal build expands to the original operation, without hooks or environment reads.
+macro_rules! io_step {
+    ($path:expr, $label:literal, $op:expr) => {{
+        #[cfg(all(feature = "fs-faults", debug_assertions))]
+        {
+            crate::faults::step($path, $label, || $op)
+        }
+        #[cfg(not(all(feature = "fs-faults", debug_assertions)))]
+        {
+            $op
+        }
+    }};
+}
+
 pub mod config;
 pub mod epoch_log;
 pub mod filter;

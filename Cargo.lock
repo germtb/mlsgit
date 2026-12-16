@@ -2041,6 +2041,7 @@ dependencies = [
  "clap",
  "mlsgit-core",
  "serde_json",
+ "stateright",
  "tempfile",
  "toml 0.8.23",
  "zeroize",

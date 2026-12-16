@@ -197,7 +197,7 @@ where
         "publication advanced; retry"
     );
     let guard = EpochTx::begin(root, &paths, &parent_oid)?;
-    let mut identity = LocalIdentity::read(&paths.identity_toml())?;
+    let identity = LocalIdentity::read(&paths.identity_toml())?;
     let (new_oid, proposal, new_epoch, new_secret, own_pk, new_public_key, extra) = {
         let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
         let mut group = mls::load_group(&provider, &group_id)?;
@@ -321,20 +321,9 @@ where
         )?;
     }
 
-    // Remote accepted `new_oid` — commit the rollback guard FIRST so a local `identity.toml` write
-    // error can NEVER roll back an already-published epoch (open_group_state reconciles `public_key`
-    // from OpenMLS's `own_leaf()` automatically if `identity.toml` write fails!).
-    let cleanup = guard.commit();
-    let mut additions = std::collections::BTreeMap::new();
-    additions.insert(new_epoch, new_secret.clone());
-    let persisted = epoch_log::persist_epoch_secrets_journal(&paths, &storage_key, &additions);
-    if let Some(new_pk) = new_public_key {
-        identity.public_key = B64.encode(&new_pk);
-        identity.write(&paths.identity_toml())?;
-    }
+    guard.commit(&paths, &storage_key, &group_id).map_err(|e| {
+        anyhow::anyhow!("epoch {new_epoch} committed, but local finalization failed; sync before retrying: {e}")
+    })?;
     let _ = lock_file.unlock();
-
-    cleanup.map_err(|e| anyhow::anyhow!("epoch {new_epoch} committed, but backup cleanup failed; sync before retrying: {e}"))?;
-    persisted.map_err(|e| anyhow::anyhow!("epoch {new_epoch} committed, but journal persistence failed; sync before retrying: {e}"))?;
     Ok((new_epoch, new_secret, own_pk, extra))
 }

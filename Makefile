@@ -1,4 +1,4 @@
-.PHONY: publication-proof mls-proof build install test clean tamarin lean verify-all
+.PHONY: faults faults-full publication-proof mls-proof build install test clean tamarin lean verify-all
 
 APPLE_TEAM_ID ?= 95A98B2E76
 SIGN_CERT ?= mlsgit-dev
@@ -23,6 +23,12 @@ install:
 
 test:
 	cargo test --all-targets
+
+faults:
+	cargo test -p mlsgit --features fs-faults --test e2e fs_faults:: -- --nocapture
+
+faults-full: faults
+	cargo test -p mlsgit --features fs-faults --test e2e fs_faults::rotation_sweep -- --ignored --nocapture
 
 publication-proof: formal/publication.spthy
 mls-proof: formal/mlsgit.spthy
