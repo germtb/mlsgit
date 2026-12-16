@@ -108,10 +108,7 @@ theorem offset (len : Std.Usize) (epoch : Std.U64) :
   step as ⟨n, hn⟩
   step as ⟨m, hm⟩
   have mval : m.val = n.val := by
-    rw [hm, UScalar.cast_val_eq, Nat.mod_eq_of_lt]
-    have bits : UScalarTy.Usize.numBits ≤ 64 := by
-      cases System.Platform.numBits_eq <;> simp [UScalarTy.numBits, *]
-    exact Nat.lt_of_lt_of_le n.hBounds (Nat.pow_le_pow_right (by omega) bits)
+    rw [hm]; exact usize_cast_u64_val n
   have aligned : len.val % 32 = 0 := by scalar_tac
   by_cases outside : epoch >= m
   · simp only [outside, ↓reduceIte, WP.spec_ok]; right; scalar_tac

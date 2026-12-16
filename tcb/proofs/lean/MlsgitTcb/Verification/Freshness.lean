@@ -87,47 +87,152 @@ theorem inherited_iff (current : Blob) (parents : List (Comparison current)) (i 
     refine Iff.trans (or_congr (one c) ih) ?_
     simp [Inherited]
 
--- The suffix passed to the production freshness guard covers every non-inherited block.
-theorem post_removal (current : Blob) (parents : List (Comparison current))
-    (epoch : Buffer → Std.U64) (required sealedEpoch msg : Std.U64) (hasMsg : Bool)
-    (epochs : Slice Std.U64) (aligned : ∀ b ∈ current.drop (firstNew parents), epoch b ∈ epochs.val)
-    (accepted : protocol.verify_outgoing_epochs_decision required sealedEpoch hasMsg msg epochs =
+-- The actual Rust accumulator replaces the previous assumption about the flattened suffix.
+private theorem longest (cuts : Slice Std.Usize) :
+    protocol.append_new_epochs_loop0 cuts 0#usize 0#usize ⦃ n =>
+      ∀ j, j < n.val ↔ ∃ k ∈ cuts.val, j < k.val ⦄ := by
+  unfold protocol.append_new_epochs_loop0
+  apply loop.spec_decr_nat (measure := fun (_,i) => cuts.length - i.val)
+    (inv := fun (n,i) => i.val ≤ cuts.length ∧
+      ∀ j, j < n.val ↔ ∃ k ∈ cuts.val.take i.val, j < k.val)
+  · intro ⟨n,i⟩ ⟨bound,prev⟩
+    dsimp only at bound prev ⊢
+    unfold protocol.append_new_epochs_loop0.body
+    step as ⟨len,hl⟩
+    by_cases lt : i < len
+    · simp only [lt, ↓reduceIte]
+      step as ⟨k,_,hk⟩
+      have choice : (if k > n then ok k else ok n) ⦃ m => m.val = max k.val n.val ⦄ := by
+        split <;> apply (WP.spec_ok _).mpr <;> scalar_tac
+      step with choice as ⟨m,hm⟩
+      step as ⟨next,hn⟩
+      refine ⟨by scalar_tac, ?_, by scalar_tac⟩
+      intro j
+      rw [hn,List.take_succ_eq_append_getElem (show i.val < cuts.val.length by scalar_tac), ← hk]
+      simp only [List.mem_append,List.mem_singleton]
+      simp only [or_and_right, exists_or, exists_eq_left]
+      rw [← prev]; omega
+    · simp only [lt, ↓reduceIte, WP.spec_ok]
+      have eq : i.val = cuts.val.length := by scalar_tac
+      simpa [eq] using prev
+  · simp
+
+private theorem collect (out : alloc.vec.Vec Std.U64) (epochs : Slice Std.U64) (start : Std.Usize)
+    (cap : out.val.length + epochs.val.length ≤ Std.Usize.max) :
+    protocol.append_new_epochs_loop1 out epochs start ⦃ result =>
+      result.val = out.val ++ epochs.val.drop start.val ⦄ := by
+  unfold protocol.append_new_epochs_loop1
+  apply loop.spec_decr_nat (measure := fun (_,i) => epochs.length - i.val)
+    (inv := fun (v,i) => v.val ++ epochs.val.drop i.val = out.val ++ epochs.val.drop start.val)
+  · intro ⟨v,i⟩ inv
+    dsimp only at inv ⊢
+    unfold protocol.append_new_epochs_loop1.body
+    step as ⟨len,hl⟩
+    by_cases lt : i < len
+    · simp only [lt, ↓reduceIte]
+      step as ⟨k,_,hk⟩
+      have inside : i.val < epochs.val.length := by scalar_tac
+      rw [List.drop_eq_getElem_cons inside, ← hk] at inv
+      have space : v.length + 1 ≤ Std.Usize.max := by
+        have h := congrArg List.length inv
+        simp only [List.length_append,List.length_cons,List.length_drop] at h
+        simp only [Slice.length]; omega
+      step as ⟨v',_,hv⟩
+      step as ⟨next,hn⟩
+      exact ⟨by simpa [hv,hn] using inv,by scalar_tac⟩
+    · simp only [lt, ↓reduceIte, WP.spec_ok]
+      simpa [List.drop_eq_nil_of_le (show epochs.val.length ≤ i.val by scalar_tac)] using inv
+  · rfl
+
+structure File where
+  current : Blob
+  parents : List (Comparison current)
+  epoch : Buffer → Std.U64
+  epochs : Slice Std.U64
+  cuts : Slice Std.Usize
+  parsed : epochs.val = current.map epoch
+  compared : cuts.val = parents.map (fun c => c.count)
+
+def File.newEpochs (f : File) := (f.current.drop (firstNew f.parents)).map f.epoch
+
+theorem appended (f : File) (out : alloc.vec.Vec Std.U64)
+    (cap : out.val.length + f.epochs.val.length ≤ Std.Usize.max) :
+    protocol.append_new_epochs out f.epochs f.cuts ⦃ r => r.val = out.val ++ f.newEpochs ⦄ := by
+  unfold protocol.append_new_epochs
+  apply WP.spec_bind (longest f.cuts)
+  intro n hn
+  have h (j) : j < firstNew f.parents ↔ ∃ k ∈ f.cuts.val, j < k.val := by
+    rw [f.compared]
+    generalize f.parents = cs
+    induction cs with
+    | nil => simp [firstNew]
+    | cons c cs ih =>
+      change j < max c.count.val (firstNew cs) ↔ _
+      rw [List.map_cons]
+      simp only [List.mem_cons, or_and_right, exists_or, exists_eq_left]
+      rw [← ih]; omega
+  have eq : n.val = firstNew f.parents := by
+    have a := (hn n.val).trans (h n.val).symm
+    have b := (hn (firstNew f.parents)).trans (h (firstNew f.parents)).symm
+    omega
+  apply WP.spec_mono (collect out f.epochs n cap)
+  intro r hr
+  simpa [eq, f.parsed, File.newEpochs, List.map_drop] using hr
+
+-- Each step is a successful extracted append. A file with no new blocks is a no-op.
+inductive Batch : List File → alloc.vec.Vec Std.U64 → Prop where
+  | empty {out : alloc.vec.Vec Std.U64} : out.val = [] → Batch [] out
+  | add {fs out next} (f : File) : Batch fs out →
+      out.val.length + f.epochs.val.length ≤ Std.Usize.max →
+      protocol.append_new_epochs out f.epochs f.cuts = ok next → Batch (fs ++ [f]) next
+
+theorem flattened {fs out} (batch : Batch fs out) : out.val = fs.flatMap File.newEpochs := by
+  induction batch with
+  | empty h => exact h
+  | add f _ cap call ih =>
+    have h := appended f _ cap
+    rw [call, WP.spec_ok] at h
+    simp [h, ih]
+
+-- No assumed membership of an introduced epoch in the flattened guard input.
+theorem post_removal {files out} (batch : Batch files out) (f : File) (member : f ∈ files)
+    (required sealedEpoch msg : Std.U64) (hasMsg : Bool)
+    (accepted : protocol.verify_outgoing_epochs_decision required sealedEpoch hasMsg msg out =
       ok (core.result.Result.Ok ())) (removed : Nat) (adopted : removed ≤ required.val)
-    (i : Nat) (block : Buffer) (atIndex : current[i]? = some block)
-    (introduced : ¬Inherited current parents i) : removed ≤ (epoch block).val := by
-  have valid := verify_outgoing_epochs_decision_soundness required sealedEpoch hasMsg msg epochs
+    (i : Nat) (block : Buffer) (atIndex : f.current[i]? = some block)
+    (introduced : ¬Inherited f.current f.parents i) : removed ≤ (f.epoch block).val := by
+  have valid := verify_outgoing_epochs_decision_soundness required sealedEpoch hasMsg msg out
   rw [accepted, WP.spec_ok] at valid
-  have cut := Nat.le_of_not_lt (mt (inherited_iff current parents i).mp introduced)
-  have mem : epoch block ∈ epochs.val := by
-    apply aligned block
-    refine List.mem_iff_getElem?.mpr ⟨i - firstNew parents, ?_⟩
+  have cut := Nat.le_of_not_lt (mt (inherited_iff f.current f.parents i).mp introduced)
+  have mem : f.epoch block ∈ out.val := by
+    rw [flattened batch]
+    refine List.mem_flatMap.mpr ⟨f, member, List.mem_map.mpr ⟨block, ?_, rfl⟩⟩
+    refine List.mem_iff_getElem?.mpr ⟨i - firstNew f.parents, ?_⟩
     rw [List.getElem?_drop, Nat.add_sub_of_le cut, atIndex]
   obtain ⟨k,hk,eq⟩ := List.mem_iff_getElem.mp mem
   rw [← eq]
   exact Nat.le_trans adopted ((valid.mp rfl).2.2 k hk)
 
--- A challenge site binds an actual block position to the extracted decisions for its file.
--- The caller supplies the flattened epoch list containing the file suffix.
 structure Site (removed : Nat) where
-  current : Blob
-  parents : List (Comparison current)
-  epoch : Buffer → Std.U64
+  file : File
+  files : List File
+  member : file ∈ files
   required : Std.U64
   sealedEpoch : Std.U64
   msg : Std.U64
   hasMsg : Bool
-  epochs : Slice Std.U64
-  aligned : ∀ b ∈ current.drop (firstNew parents), epoch b ∈ epochs.val
+  epochs : alloc.vec.Vec Std.U64
+  batch : Batch files epochs
   accepted : protocol.verify_outgoing_epochs_decision required sealedEpoch hasMsg msg epochs =
       ok (core.result.Result.Ok ())
   adopted : removed ≤ required.val
   i : Nat
   block : Buffer
-  position : current[i]? = some block
+  position : file.current[i]? = some block
   left : Bytes
   right : Bytes
   sameLeakage : left.length = right.length
-  historical : Inherited current parents i → left = right
+  historical : Inherited file.current file.parents i → left = right
 
 -- Difference of acceptance counts on a common finite random-tape space. Divide both
 -- sides by its size for probabilities. The single-change bound is an explicit premise.
@@ -137,20 +242,20 @@ theorem hybrid (removed budget : Nat) (experiment : List (Nat × Bytes) → Nat)
     (single : ∀ before after e (a b : Bytes), removed ≤ e → a.length = b.length →
       Close (experiment (before ++ (e,a) :: after)) (experiment (before ++ (e,b) :: after)) budget)
     (xs : List (Site removed)) (before : List (Nat × Bytes)) :
-    Close (experiment (before ++ xs.map (fun s => ((s.epoch s.block).val,s.left))))
-          (experiment (before ++ xs.map (fun s => ((s.epoch s.block).val,s.right))))
+    Close (experiment (before ++ xs.map (fun s => ((s.file.epoch s.block).val,s.left))))
+          (experiment (before ++ xs.map (fun s => ((s.file.epoch s.block).val,s.right))))
           (xs.length * budget) := by
   induction xs generalizing before with
   | nil => simp [Close]
   | cons s tail ih =>
-    let e := (s.epoch s.block).val
-    let after := tail.map (fun t => ((t.epoch t.block).val,t.left))
+    let e := (s.file.epoch s.block).val
+    let after := tail.map (fun t => ((t.file.epoch t.block).val,t.left))
     have first : Close (experiment (before ++ (e,s.left) :: after))
         (experiment (before ++ (e,s.right) :: after)) budget := by
-      by_cases old : Inherited s.current s.parents s.i
+      by_cases old : Inherited s.file.current s.file.parents s.i
       · simp [s.historical old, Close]
-      exact single before after e _ _ (post_removal s.current s.parents s.epoch s.required
-        s.sealedEpoch s.msg s.hasMsg s.epochs s.aligned s.accepted removed s.adopted s.i
+      exact single before after e _ _ (post_removal s.batch s.file s.member s.required
+        s.sealedEpoch s.msg s.hasMsg s.accepted removed s.adopted s.i
         s.block s.position old) s.sameLeakage
     have rest := ih (before ++ [(e,s.right)])
     simp only [Close, List.map_cons, List.length_cons, Nat.succ_mul, List.append_assoc,

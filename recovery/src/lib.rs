@@ -63,12 +63,15 @@ impl Archive {
 
     pub fn append(&mut self, epoch: u64, secret: &[u8], commitment: &[u8]) -> Result<()> {
         ensure!(
-            epoch == (self.secrets.len() / 32) as u64
-                && secret.len() == 32
-                && compute_secret_commitment(secret, &self.group, epoch) == commitment,
+            mlsgit_tcb::protocol::append_archive_key(
+                &mut self.secrets,
+                epoch,
+                secret,
+                &compute_secret_commitment(secret, &self.group, epoch),
+                commitment,
+            ),
             "invalid epoch secret at {epoch}"
         );
-        self.secrets.extend_from_slice(secret);
         Ok(())
     }
 
@@ -144,13 +147,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reject_gaps_wrong_commitments_and_modified_archives() {
+    fn rejected_appends_preserve_all_prior_slots() {
+        let group = [1; 16];
+        let pin = "a".repeat(40);
+        let mut archive = Archive::new(&group, &pin, &pin).unwrap();
+        let mut expected = Vec::new();
+        for epoch in 0..4 {
+            let secret: [u8; 32] = std::array::from_fn(|i| (epoch * 32) as u8 + i as u8);
+            let commitment = compute_secret_commitment(&secret, &group, epoch);
+            assert!(archive.append(epoch + 1, &secret, &commitment).is_err());
+            assert!(archive.append(epoch, &secret[..31], &commitment).is_err());
+            assert!(archive.append(epoch, &[99; 32], &commitment).is_err());
+            assert!(*archive.secrets == expected);
+            archive.append(epoch, &secret, &commitment).unwrap();
+            expected.extend(secret);
+        }
+        let key = [8; 32];
+        let restored = Archive::open(&archive.seal(&key).unwrap(), &key).unwrap();
+        assert!(*restored.secrets == expected);
+    }
+
+    #[test]
+    fn reject_modified_archives() {
         for width in [40, 64] {
             let pin = "a".repeat(width);
             let mut archive = Archive::new(&[1; 16], &pin, &pin).unwrap();
             let commitment = compute_secret_commitment(&[2; 32], &[1; 16], 0);
-            assert!(archive.append(1, &[2; 32], &commitment).is_err());
-            assert!(archive.append(0, &[3; 32], &commitment).is_err());
             archive.append(0, &[2; 32], &commitment).unwrap();
             let key = [4; 32];
             let mut sealed = archive.seal(&key).unwrap();

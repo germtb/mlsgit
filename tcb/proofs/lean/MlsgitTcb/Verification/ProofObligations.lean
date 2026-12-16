@@ -1247,7 +1247,7 @@ theorem verify_commit_decision_post_removal_and_pcs_unforgeability
         · simp only [hlt, ↓reduceIte]; apply (WP.spec_ok _).mpr; simp
       · simp only [↓reduceIte]; apply (WP.spec_ok _).mpr; simp [hle]
 
-private theorem usize_cast_u64_val (x : Std.Usize) :
+theorem usize_cast_u64_val (x : Std.Usize) :
     (UScalar.cast .U64 x).val = x.val := by
   have hlt : x.val < 2 ^ 64 := by
     have h1 := x.hBounds

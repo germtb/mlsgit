@@ -772,7 +772,7 @@ impl crate::protocol::ImportGraph<String, anyhow::Error> for CodeImport<'_> {
         let seal_ep = seal.epoch;
         let label = "publication";
         let short = &sha[..8];
-        let mut changed_files: Vec<(String, Vec<u64>)> = Vec::new();
+        let mut changes = crate::policy::Outgoing::default();
         let changed = git::git_run(
             root,
             &[
@@ -810,18 +810,9 @@ impl crate::protocol::ImportGraph<String, anyhow::Error> for CodeImport<'_> {
                 .iter()
                 .map(|s| s.split(mlsgit_tcb::DELTA_SEPARATOR).collect())
                 .collect();
-            let new_epochs =
-                crate::policy::uninherited_block_epochs(&cur_raw, &all_epochs, &parent_raw);
-            if !new_epochs.is_empty() {
-                changed_files.push((fpath.to_string(), new_epochs));
-            }
+            changes.add(fpath, &cur_raw, &all_epochs, &parent_raw)?;
         }
-        if let Err(err) = crate::policy::validate_outgoing_commit_freshness(
-            req_ep,
-            seal_ep,
-            msg_ep_opt,
-            &changed_files,
-        ) {
+        if let Err(err) = changes.check(req_ep, seal_ep, msg_ep_opt) {
             match err {
                 crate::policy::OutgoingFreshnessError::StaleSeal {
                     seal_epoch,

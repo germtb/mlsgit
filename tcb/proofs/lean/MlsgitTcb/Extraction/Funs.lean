@@ -1947,6 +1947,147 @@ def protocol.worktree_action
       then ok protocol.WorktreeAction.Conflict
       else ok protocol.WorktreeAction.Encrypt
 
+/-- [mlsgit_tcb::protocol::append_new_epochs]: loop body 0:
+    Source: 'tcb/src/protocol.rs', lines 551:4-556:5
+    Visibility: public -/
+@[rust_loop_body]
+def protocol.append_new_epochs_loop0.body
+  (prefixes : Slice Std.Usize) (start : Std.Usize) (i : Std.Usize) :
+  RustM (ControlFlow (Std.Usize × Std.Usize) Std.Usize)
+  := do
+  let i1 ← core.slice.Slice.len prefixes
+  if i < i1
+  then
+    let i2 ← Slice.index_usize prefixes i
+    let start1 ← if i2 > start
+                   then ok i2
+                   else ok start
+    let i3 ← i + 1#usize
+    ok (cont (start1, i3))
+  else ok (done start)
+
+/-- [mlsgit_tcb::protocol::append_new_epochs]: loop 0:
+    Source: 'tcb/src/protocol.rs', lines 551:4-556:5
+    Visibility: public -/
+@[rust_loop]
+def protocol.append_new_epochs_loop0
+  (prefixes : Slice Std.Usize) (start : Std.Usize) (i : Std.Usize) :
+  RustM Std.Usize
+  := do
+  loop
+    (fun (start1, i1) => protocol.append_new_epochs_loop0.body prefixes start1
+      i1)
+    (start, i)
+
+/-- [mlsgit_tcb::protocol::append_new_epochs]: loop body 1:
+    Source: 'tcb/src/protocol.rs', lines 557:4-560:5
+    Visibility: public -/
+@[rust_loop_body]
+def protocol.append_new_epochs_loop1.body
+  (epochs : Slice Std.U64) (out : alloc.vec.Vec Std.U64) (start : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec Std.U64) × Std.Usize) (alloc.vec.Vec
+    Std.U64))
+  := do
+  let i ← core.slice.Slice.len epochs
+  if start < i
+  then
+    let i1 ← Slice.index_usize epochs start
+    let out1 ← alloc.vec.Vec.push out i1
+    let start1 ← start + 1#usize
+    ok (cont (out1, start1))
+  else ok (done out)
+
+/-- [mlsgit_tcb::protocol::append_new_epochs]: loop 1:
+    Source: 'tcb/src/protocol.rs', lines 557:4-560:5
+    Visibility: public -/
+@[rust_loop]
+def protocol.append_new_epochs_loop1
+  (out : alloc.vec.Vec Std.U64) (epochs : Slice Std.U64) (start : Std.Usize) :
+  RustM (alloc.vec.Vec Std.U64)
+  := do
+  loop
+    (fun (out1, start1) => protocol.append_new_epochs_loop1.body epochs out1
+      start1)
+    (out, start)
+
+/-- [mlsgit_tcb::protocol::append_new_epochs]:
+    Source: 'tcb/src/protocol.rs', lines 548:0-561:1
+    Visibility: public -/
+def protocol.append_new_epochs
+  (out : alloc.vec.Vec Std.U64) (epochs : Slice Std.U64)
+  (prefixes : Slice Std.Usize) :
+  RustM (alloc.vec.Vec Std.U64)
+  := do
+  let start ← protocol.append_new_epochs_loop0 prefixes 0#usize 0#usize
+  protocol.append_new_epochs_loop1 out epochs start
+
+/-- [mlsgit_tcb::protocol::append_archive_key]: loop body 0:
+    Source: 'tcb/src/protocol.rs', lines 579:4-582:5
+    Visibility: public -/
+@[rust_loop_body]
+def protocol.append_archive_key_loop.body
+  (secret : Slice Std.U8) (body : alloc.vec.Vec Std.U8) (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec Std.U8) × Std.Usize) (alloc.vec.Vec
+    Std.U8))
+  := do
+  if i < 32#usize
+  then
+    let i1 ← Slice.index_usize secret i
+    let body1 ← alloc.vec.Vec.push body i1
+    let i2 ← i + 1#usize
+    ok (cont (body1, i2))
+  else ok (done body)
+
+/-- [mlsgit_tcb::protocol::append_archive_key]: loop 0:
+    Source: 'tcb/src/protocol.rs', lines 579:4-582:5
+    Visibility: public -/
+@[rust_loop]
+def protocol.append_archive_key_loop
+  (body : alloc.vec.Vec Std.U8) (secret : Slice Std.U8) (i : Std.Usize) :
+  RustM (alloc.vec.Vec Std.U8)
+  := do
+  loop
+    (fun (body1, i1) => protocol.append_archive_key_loop.body secret body1 i1)
+    (body, i)
+
+/-- [mlsgit_tcb::protocol::append_archive_key]:
+    Source: 'tcb/src/protocol.rs', lines 564:0-584:1
+    Visibility: public -/
+def protocol.append_archive_key
+  (body : alloc.vec.Vec Std.U8) (epoch : Std.U64) (secret : Slice Std.U8)
+  (computed : Slice Std.U8) (expected : Slice Std.U8) :
+  RustM (Bool × (alloc.vec.Vec Std.U8))
+  := do
+  let len ← alloc.vec.Vec.len body
+  let i ← len % 32#usize
+  if i != 0#usize
+  then ok (false, body)
+  else
+    let i1 ← len / 32#usize
+    let i2 ← lift (UScalar.cast .U64 i1)
+    if i2 != epoch
+    then ok (false, body)
+    else
+      let i3 ← core.num.Usize.MAX - 32#usize
+      if len > i3
+      then ok (false, body)
+      else
+        let i4 ← core.slice.Slice.len secret
+        if i4 != 32#usize
+        then ok (false, body)
+        else
+          let i5 ← core.slice.Slice.len expected
+          if i5 != 32#usize
+          then ok (false, body)
+          else
+            let b ← protocol.same_bytes computed expected
+            if b
+            then
+              let body1 ←
+                protocol.append_archive_key_loop body secret 0#usize
+              ok (true, body1)
+            else ok (false, body)
+
 /-- [mlsgit_tcb::seal::{mlsgit_tcb::seal::LeafKind}::tag]:
     Source: 'tcb/src/seal.rs', lines 29:4-34:5 -/
 def seal.LeafKind.tag (self : seal.LeafKind) : RustM Std.U8 := do

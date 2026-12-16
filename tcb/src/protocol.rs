@@ -543,3 +543,42 @@ pub fn worktree_action(pending: bool, disk: &[u8], raw: &[u8], plain: &[u8]) -> 
         _ => WorktreeAction::Encrypt,
     }
 }
+
+/// Append exactly the epochs beyond the longest single-parent match to the commit's checks.
+pub fn append_new_epochs(out: &mut Vec<u64>, epochs: &[u64], prefixes: &[usize]) {
+    let mut start = 0;
+    let mut i = 0;
+    while i < prefixes.len() {
+        if prefixes[i] > start {
+            start = prefixes[i];
+        }
+        i += 1;
+    }
+    while start < epochs.len() {
+        out.push(epochs[start]);
+        start += 1;
+    }
+}
+
+/// Append one contiguous MLSR1 slot only when its public commitment matches the verified chain.
+pub fn append_archive_key(
+    body: &mut Vec<u8>,
+    epoch: u64,
+    secret: &[u8],
+    computed: &[u8],
+    expected: &[u8],
+) -> bool {
+    let len = body.len();
+    if len % 32 != 0 || (len / 32) as u64 != epoch || len > usize::MAX - 32 {
+        return false;
+    }
+    if secret.len() != 32 || expected.len() != 32 || !same_bytes(computed, expected) {
+        return false;
+    }
+    let mut i = 0;
+    while i < 32 {
+        body.push(secret[i]);
+        i += 1;
+    }
+    true
+}

@@ -79,13 +79,12 @@ fn wire_roundtrip_across_diff_modes_compaction_and_epoch_changes() -> anyhow::Re
 
 #[test]
 fn a_merge_cannot_stitch_inheritance_from_different_parents() {
-    use mlsgit_core::policy::{uninherited_block_epochs, validate_outgoing_commit_freshness};
+    let mut changes = mlsgit_core::policy::Outgoing::default();
     let blocks = ["base", "edit", "old", "fresh"];
     let parents = [
         vec!["base", "edit", "different"],
         vec!["base", "other", "old"],
     ];
-    let new = uninherited_block_epochs(&blocks, &[0, 1, 1, 2], &parents);
-    assert_eq!(new, [1, 2]);
-    assert!(validate_outgoing_commit_freshness(2, 2, Some(2), &[("x".into(), new)]).is_err());
+    changes.add("x", &blocks, &[0, 1, 1, 2], &parents).unwrap();
+    assert!(changes.check(2, 2, Some(2)).is_err());
 }

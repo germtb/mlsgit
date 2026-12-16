@@ -1,4 +1,5 @@
 module
+public import MlsgitTcb.Verification.Export
 public import MlsgitTcb.Verification.Freshness
 public import MlsgitTcb.Verification.Integrity
 public import MlsgitTcb.Verification.PublicationBridge
@@ -175,7 +176,7 @@ open Publication
 theorem retained_recovery {Wire : Type} (pack : Std.U64 → Payload → Wire)
     (unpack : Bytes → Std.U64 → Wire → Option Payload) (secret : Std.U64 → Bytes)
     (codec : ∀ e payload, unpack (secret e) e (pack e payload) = some payload)
-    {chain : List (Std.U64 × Wire)} {limit : Nat} {data body : Buffer}
+    {chain : List (Std.U64 × Wire)} {limit : Nat} {data : Buffer} {body : Body}
     (written : Written pack limit chain data)
     {signed : List Entry → Oid → Entry → Prop} {p a b : List Entry} {s t : State}
     {branch : Ref} {id : Oid} (initial : s.heads branch = none)
@@ -183,13 +184,17 @@ theorem retained_recovery {Wire : Type} (pack : Std.U64 → Payload → Wire)
     {start last : List Bool} {steps : List (List Bool)} (journal : Journal start steps last)
     (supplied : ∀ e w, (e,w) ∈ chain → start.getD e.val false = true ∨
         ∃ m ∈ steps, m.getD e.val false = true)
-    (keys : List Preservation.Key) (payload : body.val = serialize keys)
-    (exported : ∀ e : Std.U64, last.getD e.val false = true →
-        ∃ k : Preservation.Key, keys[e.val]? = some k ∧ k.val = secret e) :
+    {commit : Nat → Bytes → Bytes} {expected : Nat → Bytes}
+    (writes : Export commit expected body)
+    (coverage : ∀ e : Std.U64, last.getD e.val false = true → e.val * 32 + 32 ≤ body.length)
+    (binding : ∀ e : Std.U64, ∀ k : Preservation.Key,
+      commit e.val k.val = expected e.val → k.val = secret e) :
     id ∈ roots (a ++ b) ∧
       read unpack (lookupSlot body) chain ⦃ r => ∃ out, r = some out ∧ out.val = data.val ⦄ := by
   refine ⟨(retains_historical_tip published tip).resolve_left (by simp [initial]), ?_⟩
-  apply offline_recovery pack unpack secret keys payload codec _ written
-  exact fun e w mem => exported e (multi_step_sync_decryption_monotonicity journal _ (supplied e w mem))
+  refine (preservation pack unpack secret codec (lookupSlot body) ?_ written).2.2
+  intro e w mem
+  exact exported_slot writes e (coverage e
+    (multi_step_sync_decryption_monotonicity journal _ (supplied e w mem))) _ (binding e)
 
 end Preservation
