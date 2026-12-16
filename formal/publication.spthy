@@ -1,0 +1,55 @@
+theory Publication
+begin
+builtins: signing, hashing
+
+// One reader, two writers. Alice can retire Bob. The host chooses every input.
+rule Genesis:
+  [ Fr(~g), Fr(~a), Fr(~b) ]
+  --[ Started(~g,pk(~a),pk(~b)) ]->
+  [ Reader(~g,'genesis','e0',pk(~a),pk(~b)), SlotA(~g), SlotB(~g),
+    !Writer(~g,~a), !Writer(~g,~b), Out(<~g,pk(~a),pk(~b)>) ]
+
+// Chosen-message signing oracle; authorization means exactly the signed tuple.
+rule SignPublication:
+  let msg = <'publish',g,parent,epoch,branch,old,new>
+  in
+  [ !Writer(g,k), In(<parent,epoch,branch,old,new>) ]
+  --[ Authorized(g,pk(k),parent,epoch,branch,old,new) ]->
+  [ Out(<msg,sign(msg,k)>) ]
+
+rule AcceptAlice:
+  let msg = <'publish',g,p,e,b,x,y>
+  in
+  [ SlotA(g), Reader(g,p,e,a,k), In(<msg,s>) ]
+  --[ Eq(verify(s,msg,a),true), Accepted(g,a,p,e,b,x,y) ]->
+  [ Reader(g,h(<msg,s>),e,a,k), Out(h(<msg,s>)) ]
+
+rule AcceptBob:
+  let msg = <'publish',g,p,'e0',b,x,y>
+  in
+  [ SlotB(g), Reader(g,p,'e0',a,k), In(<msg,s>) ]
+  --[ Eq(verify(s,msg,k),true), Accepted(g,k,p,'e0',b,x,y) ]->
+  [ Reader(g,h(<msg,s>),'e0',a,k), Out(h(<msg,s>)) ]
+
+// Abstract authenticated MLS transition. Give the retired signing key to the host.
+rule Retire:
+  [ Reader(g,p,'e0',a,pk(k)), !Writer(g,k), Fr(~e) ]
+  --[ Retired(g,pk(k)) ]->
+  [ Reader(g,h(<p,~e>),~e,a,pk(k)), Out(<k,~e,h(<p,~e>)>) ]
+
+restriction Equality:
+  "All x y #i. Eq(x,y) @i ==> x = y"
+
+lemma no_retired_publication [reuse]:
+  "All g k p e b x y #i #j. Retired(g,k) @i & Accepted(g,k,p,e,b,x,y) @j ==> j < i"
+
+lemma publication_authorization:
+  "All g k p e b x y #i. Accepted(g,k,p,e,b,x,y) @i ==>
+     (Ex #j. Authorized(g,k,p,e,b,x,y) @j & j < i)"
+
+lemma publication_progress:
+  exists-trace
+  "Ex g a k p e b x y q c u v #i #j #l.
+     Accepted(g,k,p,'e0',b,x,y) @i & Retired(g,k) @j & Accepted(g,a,q,e,c,u,v) @l
+     & i < j & j < l"
+end

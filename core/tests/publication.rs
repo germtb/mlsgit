@@ -1,7 +1,7 @@
 //! Candidate replacement for epoch checkpoints. No production code or legacy policy in this model.
 use stateright::{Checker, Model, Property};
 
-const LIMIT: usize = 3;
+const LIMIT: usize = 4;
 const BRANCHES: [usize; 2] = [0, 1];
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -15,6 +15,8 @@ enum Key {
 enum Change {
     // A fresh commit has the publishing key as author and the current branch tip as parent.
     Append(usize),
+    Merge(usize, u8),
+    Rewrite(usize),
     // Explicitly publish an already authenticated commit on another branch.
     PublishExisting(usize, u8),
     Delete(usize),
@@ -29,6 +31,7 @@ struct Entry {
     epoch: u8,
     signer: Key,
     change: Change,
+    old: Option<u8>,
 }
 
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
@@ -41,12 +44,28 @@ struct Refs {
 struct State {
     log: Vec<Entry>,
     refs: Refs,
-    // One durable proposal can race arbitrary immediate transactions by the other writer.
-    pending: Option<Entry>,
-    crashed: bool,
-    confirmed: bool,
+    pending: [Option<Entry>; 2],
+    crashed: [bool; 2],
+    confirmed: [bool; 2],
     // Independent receipts for successful writes, including those whose ACK was lost.
     receipts: Vec<Entry>,
+}
+
+impl Change {
+    fn branch(self) -> Option<usize> {
+        match self {
+            Self::Append(b)
+            | Self::Merge(b, _)
+            | Self::Rewrite(b)
+            | Self::Delete(b)
+            | Self::PublishExisting(b, _) => Some(b),
+            _ => None,
+        }
+    }
+
+    fn creates_commit(self) -> bool {
+        matches!(self, Self::Append(_) | Self::Merge(_, _) | Self::Rewrite(_))
+    }
 }
 
 impl State {
@@ -65,6 +84,12 @@ impl State {
             changes.push(Change::Append(b));
             if self.refs.tips[b].is_some() {
                 changes.push(Change::Delete(b));
+                changes.push(Change::Rewrite(b));
+                if let Some(other) = self.refs.tips[1 - b] {
+                    if Some(other) != self.refs.tips[b] {
+                        changes.push(Change::Merge(b, other));
+                    }
+                }
             }
             if let Some(id) = self.refs.tips[1 - b] {
                 if self.refs.tips[b].is_none() {
@@ -84,6 +109,7 @@ impl State {
                 parent: self.log.len(),
                 epoch: self.refs.epoch,
                 signer: key,
+                old: change.branch().and_then(|b| self.refs.tips[b]),
                 change,
             })
             .collect()
@@ -101,11 +127,27 @@ impl State {
             {
                 return None;
             }
+            if let Some(b) = e.change.branch() {
+                if refs.tips[b] != e.old {
+                    return None;
+                }
+            }
             match e.change {
                 Change::Append(b) => refs.tips[b] = Some(i as u8),
+                Change::Rewrite(b) => {
+                    e.old?;
+                    refs.tips[b] = Some(i as u8);
+                }
+                Change::Merge(b, other) => {
+                    e.old?;
+                    if Some(other) != refs.tips[1 - b] {
+                        return None;
+                    }
+                    refs.tips[b] = Some(i as u8);
+                }
                 Change::PublishExisting(b, id) => {
                     if refs.tips[b].is_some()
-                        || !matches!(self.log.get(id as usize)?.change, Change::Append(_))
+                        || !self.log.get(id as usize)?.change.creates_commit()
                         || id as usize >= i
                     {
                         return None;
@@ -134,9 +176,9 @@ impl State {
 enum Action {
     Prepare(Entry),
     Publish(Entry),
-    SendPending,
-    Crash,
-    Reconcile,
+    SendPending(usize),
+    Crash(usize),
+    Reconcile(usize),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -146,6 +188,36 @@ enum Protocol {
     SplitWrite,
     UnboundRef,
     TipOnlyRecovery,
+    HeightOnlyPin,
+    DiscardUncertain,
+}
+
+impl Protocol {
+    fn accepts(self, pin: &[Entry], offered: &State, available: &[bool]) -> bool {
+        let extends = if self == Self::HeightOnlyPin {
+            offered.log.len() >= pin.len()
+        } else {
+            offered.log.starts_with(pin)
+        };
+        extends
+            && offered
+                .log
+                .iter()
+                .enumerate()
+                .all(|(i, e)| !e.change.creates_commit() || available.get(i) == Some(&true))
+            && offered.replay().is_some_and(|expected| {
+                if self == Self::UnboundRef {
+                    offered.refs.epoch == expected.epoch
+                        && offered
+                            .refs
+                            .tips
+                            .iter()
+                            .all(|tip| expected.tips.contains(tip))
+                } else {
+                    offered.refs == expected
+                }
+            })
+    }
 }
 
 impl Model for Protocol {
@@ -157,28 +229,27 @@ impl Model for Protocol {
     }
 
     fn actions(&self, s: &State, actions: &mut Vec<Action>) {
-        if s.pending.is_some() {
-            actions.push(Action::Reconcile);
-            if !s.crashed {
-                actions.push(Action::Crash);
-                if s.log.len() < LIMIT {
-                    actions.push(Action::SendPending);
+        for writer in 0..2 {
+            if s.pending[writer].is_some() {
+                actions.push(Action::Reconcile(writer));
+                if !s.crashed[writer] {
+                    actions.push(Action::Crash(writer));
+                    if s.log.len() < LIMIT {
+                        actions.push(Action::SendPending(writer));
+                    }
                 }
             }
         }
-        if s.log.len() == LIMIT {
+        if s.log.len() >= LIMIT {
             return;
         }
         for key in [Key::Alice, Key::RotatedAlice, Key::Bob] {
-            if !s.active(key)
-                || s.pending
-                    .is_some_and(|p| (p.signer == Key::Bob) == (key == Key::Bob))
-            {
+            if !s.active(key) || s.pending[usize::from(key == Key::Bob)].is_some() {
                 continue;
             }
             for entry in s.proposals(key) {
                 actions.push(Action::Publish(entry));
-                if s.pending.is_none() {
+                if s.log.len() + 1 < LIMIT {
                     actions.push(Action::Prepare(entry));
                 }
             }
@@ -189,26 +260,32 @@ impl Model for Protocol {
         let mut n = s.clone();
         let entry = match action {
             Action::Prepare(e) => {
-                n.pending = Some(e);
-                n.confirmed = false;
+                let w = usize::from(e.signer == Key::Bob);
+                n.pending[w] = Some(e);
+                n.confirmed[w] = false;
                 return Some(n);
             }
-            Action::Crash => {
-                n.crashed = true;
+            Action::Crash(w) => {
+                n.crashed[w] = true;
                 return Some(n);
             }
-            Action::Reconcile => {
-                let p = n.pending.take()?;
+            Action::Reconcile(w) => {
+                let p = n.pending[w]?;
+                n.crashed[w] = false;
+                // An unchanged head is not a rejection receipt. Retry exactly the staged bytes.
+                if s.log.len() == p.parent && *self != Protocol::DiscardUncertain {
+                    return Some(n);
+                }
+                n.pending[w] = None;
                 // A confirmed ancestor is committed even if the remote advanced after losing our ACK.
-                n.confirmed = if *self == Protocol::TipOnlyRecovery {
+                n.confirmed[w] = if *self == Protocol::TipOnlyRecovery {
                     s.log.last() == Some(&p)
                 } else {
                     s.log.get(p.parent) == Some(&p)
                 };
-                n.crashed = false;
                 return Some(n);
             }
-            Action::SendPending => s.pending?,
+            Action::SendPending(w) => s.pending[w]?,
             Action::Publish(e) => e,
         };
         if entry.parent != s.log.len() {
@@ -219,7 +296,9 @@ impl Model for Protocol {
         }
         let id = n.log.len() as u8;
         match entry.change {
-            Change::Append(b) => n.refs.tips[b] = Some(id),
+            Change::Append(b) | Change::Rewrite(b) | Change::Merge(b, _) => {
+                n.refs.tips[b] = Some(id)
+            }
             Change::PublishExisting(b, id) => n.refs.tips[b] = Some(id),
             Change::Delete(b) => n.refs.tips[b] = None,
             Change::RemoveBob | Change::RotateAlice => n.refs.epoch += 1,
@@ -228,8 +307,8 @@ impl Model for Protocol {
             n.log.push(entry);
         }
         n.receipts.push(entry);
-        if matches!(action, Action::SendPending) {
-            n.crashed = true;
+        if let Action::SendPending(w) = action {
+            n.crashed[w] = true;
         }
         Some(n)
     }
@@ -242,68 +321,107 @@ impl Model for Protocol {
             Property::always("refs match authorized replay", |_, s: &State| {
                 s.replay().as_ref() == Some(&s.refs)
             }),
-            Property::always("branch substitution rejected", |m, s: &State| {
-                let Some(expected) = s.replay() else {
+            Property::always("reject stale or divergent views", |m, s: &State| {
+                let Some((last, parent)) = s.log.split_last() else {
+                    return true;
+                };
+                let available = [true; LIMIT];
+                let mut fork = State {
+                    log: parent.to_vec(),
+                    ..State::default()
+                };
+                let Some(refs) = fork.replay() else {
                     return false;
                 };
+                fork.refs = refs;
+                if m.accepts(&s.log, &fork, &available) {
+                    return false;
+                }
+                // A separately authorized sibling may be accepted from the common ancestor only.
+                let other = fork
+                    .proposals(last.signer)
+                    .into_iter()
+                    .find(|e| e != last)
+                    .unwrap();
+                let sibling = m.next_state(&fork, Action::Publish(other)).unwrap();
+                m.accepts(parent, &sibling, &available) && !m.accepts(&s.log, &sibling, &available)
+            }),
+            Property::always("missing historical objects block replay", |m, s: &State| {
+                s.log.iter().enumerate().all(|(i, e)| {
+                    let mut available = [true; LIMIT];
+                    available[i] = false;
+                    !e.change.creates_commit() || !m.accepts(&[], s, &available)
+                })
+            }),
+            Property::always("branch substitution rejected", |m, s: &State| {
                 for b in BRANCHES {
-                    let mut offered = s.refs.clone();
-                    offered.tips[b] = s.refs.tips[1 - b];
-                    if offered == s.refs || offered.tips[b].is_none() {
-                        continue;
-                    }
-                    let accepted = if *m == Protocol::UnboundRef {
-                        expected.tips.contains(&offered.tips[b])
-                    } else {
-                        offered == expected
-                    };
-                    if accepted {
+                    let mut offered = s.clone();
+                    offered.refs.tips[b] = s.refs.tips[1 - b];
+                    if offered.refs != s.refs && m.accepts(&[], &offered, &[true; LIMIT]) {
                         return false;
                     }
                 }
                 true
             }),
             Property::always("retry resolves from exact parent", |m, s: &State| {
-                let Some(p) = s.pending else { return true };
-                let Some(after) = m.next_state(s, Action::Reconcile) else {
-                    return false;
-                };
-                after.pending.is_none()
-                    && after.refs == s.refs
-                    && after.log == s.log
-                    && after.confirmed == s.receipts.contains(&p)
+                (0..2).all(|w| {
+                    let Some(p) = s.pending[w] else { return true };
+                    let Some(after) = m.next_state(s, Action::Reconcile(w)) else {
+                        return false;
+                    };
+                    if p.parent == s.log.len() {
+                        return after.pending[w] == Some(p) && !after.crashed[w];
+                    }
+                    after.pending[w].is_none()
+                        && after.pending[1 - w] == s.pending[1 - w]
+                        && after.refs == s.refs
+                        && after.log == s.log
+                        && after.confirmed[w] == s.receipts.contains(&p)
+                })
             }),
             Property::always("surviving writer can refresh and retry", |m, s: &State| {
-                let Some(p) = s.pending else { return true };
-                if !s.active(p.signer) || s.log.len() >= LIMIT {
-                    return true;
-                }
-                let Some(clear) = m.next_state(s, Action::Reconcile) else {
-                    return false;
-                };
-                if clear.confirmed {
-                    return true;
-                }
-                // No competing writes after refresh; a new append must be enabled on either branch.
-                BRANCHES.into_iter().all(|b| {
+                (0..2).all(|w| {
+                    let Some(p) = s.pending[w] else { return true };
+                    if !s.active(p.signer) || s.log.len() >= LIMIT {
+                        return true;
+                    }
+                    let Some(clear) = m.next_state(s, Action::Reconcile(w)) else {
+                        return false;
+                    };
+                    if p.parent == s.log.len() {
+                        return m
+                            .next_state(&clear, Action::SendPending(w))
+                            .is_some_and(|next| next.log.last() == Some(&p));
+                    }
+                    if clear.confirmed[w] {
+                        return true;
+                    }
                     let mut actions = Vec::new();
                     m.actions(&clear, &mut actions);
-                    actions.into_iter().any(|a| {
-                        matches!(a, Action::Publish(e)
+                    BRANCHES.into_iter().all(|b| {
+                        actions.iter().any(|&a| {
+                            matches!(a, Action::Publish(e)
                         if e.signer == p.signer && e.change == Change::Append(b)
                         && m.next_state(&clear, a).is_some_and(|next| next.log.last() == Some(&e)))
+                        })
                     })
                 })
             }),
             Property::sometimes("stale Bob races removal", |_, s: &State| {
-                s.pending.is_some_and(|p| {
-                    p.signer == Key::Bob && !s.active(Key::Bob) && !s.log.contains(&p)
-                })
+                s.pending[1].is_some_and(|p| !s.active(p.signer) && !s.log.contains(&p))
+            }),
+            Property::sometimes("both writers pending during retirement", |_, s: &State| {
+                s.pending.iter().all(Option::is_some) && !s.active(Key::Bob)
             }),
             Property::sometimes("lost ACK followed by retirement", |_, s: &State| {
-                s.crashed
-                    && s.pending
-                        .is_some_and(|p| s.log.contains(&p) && !s.active(p.signer))
+                s.crashed[1]
+                    && s.pending[1].is_some_and(|p| s.log.contains(&p) && !s.active(p.signer))
+            }),
+            Property::sometimes("merge after rewrite", |_, s: &State| {
+                s.log.iter().any(|e| matches!(e.change, Change::Rewrite(_)))
+                    && s.log
+                        .iter()
+                        .any(|e| matches!(e.change, Change::Merge(_, _)))
             }),
             Property::sometimes("delete then recreate", |_, s: &State| {
                 matches!(s.log.as_slice(), [a, b, c] if a.change == Change::Append(1)
@@ -323,6 +441,11 @@ fn publication_history() {
 #[test]
 fn invariants_detect_broken_protocols() {
     for (model, name) in [
+        (Protocol::HeightOnlyPin, "reject stale or divergent views"),
+        (
+            Protocol::DiscardUncertain,
+            "retry resolves from exact parent",
+        ),
         (Protocol::NoParentCas, "accepted writes remain ordered"),
         (Protocol::SplitWrite, "refs match authorized replay"),
         (Protocol::UnboundRef, "branch substitution rejected"),
@@ -410,4 +533,49 @@ fn atomic_push_rejects_stale_publication_without_partial_updates() {
     assert!(push(&winner, &loser, branch).status.success());
     assert_eq!(read(branch), loser);
     assert_eq!(read(log), loser);
+
+    // An extra publication parent, not a textual OID, retains the deleted branch's objects.
+    let tree = git(&["rev-parse", "HEAD^{tree}"]);
+    let node = |parents: &[&str], msg: &str| {
+        let mut args = vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit-tree",
+            &tree,
+            "-m",
+            msg,
+        ];
+        for parent in parents {
+            args.extend(["-p", parent]);
+        }
+        git(&args)
+    };
+    let topic = node(&[], "independent code root");
+    let publish = node(&[&loser, &topic], "publish topic");
+    let delete = node(&[&publish], "delete topic");
+    git(&[
+        "push",
+        "--atomic",
+        "remote.git",
+        &format!("{publish}:{log}"),
+        &format!("+{topic}:{branch}"),
+    ]);
+    git(&[
+        "push",
+        "--atomic",
+        "remote.git",
+        &format!("{delete}:{log}"),
+        &format!(":{branch}"),
+    ]);
+    git(&["--git-dir=remote.git", "gc", "--prune=now"]);
+    git(&[
+        "--git-dir=remote.git",
+        "merge-base",
+        "--is-ancestor",
+        &topic,
+        log,
+    ]);
+    assert_eq!(read(&format!("{log}~2")), loser);
 }
