@@ -11,6 +11,25 @@ fn is_zero_oid(s: &str) -> bool {
 pub const COMMIT_MSG_PREFIX: &str = "mlsgit:box:";
 pub const COMMIT_MSG_CONTEXT: &str = "mlsgit-commit-msg-v1";
 
+/// Only an exact authenticated destination can reuse prior publication verification.
+pub fn post_merge(root: &Path) -> anyhow::Result<()> {
+    let sess = super::RepoSession::open(root)?;
+    sess.paths.require_attached()?;
+    if let Some((h, _)) = super::index::current(&sess)? {
+        let name = format!("refs/heads/{}", git::get_current_branch(root)?);
+        let head = git::head_commit(root);
+        if crate::epoch_log::resolve_ref(root, super::publication::LOG).as_ref()
+            == Some(&h.view.tip)
+            && h.view.heads.get(&name) == Some(&head)
+        {
+            let mut objects = git::ObjectReader::open(root)?;
+            objects.read("commit", &head)?;
+            return objects.finish();
+        }
+    }
+    super::integrity::verify(root)
+}
+
 /// `post-checkout` / `post-rewrite` hook: enforces `mlsgit verify HEAD` on branch/commit checkouts.
 pub fn post_checkout(root: &Path, args: &[String]) -> anyhow::Result<()> {
     if args.get(2).map(String::as_str) == Some("0") {

@@ -1066,7 +1066,7 @@ fn attack_poisoned_prev_key_preserves_live_and_existing_member_history() {
 
     // 1b. Self-healing backward key ladder E2E proof:
     //     Alice's epoch-4 removal commit AUTOMATICALLY packed commitment-verified repair entries
-    //     for Bob's poisoned epoch-3 rung from her local `epoch_secrets.enc` journal!
+    //     for Bob's poisoned epoch-3 rung from her local `epoch_secrets.d` journal!
     //     Commit an epoch-4 file, onboard brand-new member Dave at epoch 5, and verify Dave
     //     joins cleanly (`verify_join_decision` passes!) and decrypts ALL epochs 0, 1, 2, AND 4!
     std::fs::write(alice.join("ep4.txt"), "epoch 4 post-heal history\n").unwrap();
@@ -1088,7 +1088,7 @@ fn attack_poisoned_prev_key_preserves_live_and_existing_member_history() {
     assert_eq!(std::fs::read_to_string(dave.join("ep2.txt")).unwrap(), "epoch 2 intermediate history\n");
     assert_eq!(std::fs::read_to_string(dave.join("ep4.txt")).unwrap(), "epoch 4 post-heal history\n");
 
-    // Verify stateless clean/smudge leaves zero filter cache on disk, while append-only `epoch_secrets.enc` exists.
+    // Verify stateless clean/smudge leaves zero filter cache on disk, while append-only `epoch_secrets.d` exists.
     assert!(!alice.join(".git/mlsgit/cache").exists(), "no on-disk filter cache should exist");
     let group_dir = std::fs::read_dir(user_home(&alice).join("groups"))
         .unwrap()
@@ -1096,7 +1096,10 @@ fn attack_poisoned_prev_key_preserves_live_and_existing_member_history() {
         .unwrap()
         .unwrap()
         .path();
-    assert!(group_dir.join("epoch_secrets.enc").exists(), "append-only epoch_secrets.enc must exist");
+    assert!(
+        group_dir.join("epoch_secrets.d/0").is_file(),
+        "append-only epoch_secrets.d must exist"
+    );
 
     // Verify `mlsgit audit --expect-group-id --expect-genesis` enforces external CI trust pins!
     let carol = alice.clone();

@@ -17,6 +17,11 @@ pub struct FilterContext {
     pub epoch: u64,
     pub epoch_secret: Zeroizing<Vec<u8>>,
     pub archive: EpochKeyArchive,
+    indexed: Option<(
+        crate::ops::index::Index,
+        MlsGitPaths,
+        crate::keychain::StorageKey,
+    )>,
     pub compaction_threshold: usize,
     pub evicted_at: Option<u64>,
 }
@@ -32,6 +37,26 @@ pub fn load_context(paths: &MlsGitPaths) -> anyhow::Result<FilterContext> {
 
 pub(crate) fn load_session(sess: &crate::ops::RepoSession) -> anyhow::Result<FilterContext> {
     let paths = &sess.paths;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(paths.sync_lock())?;
+    lock.lock_shared()?;
+    if let Some((h, epoch_secret)) = crate::ops::index::current(sess)? {
+        let epoch = h.epoch_meta.epoch;
+        return Ok(FilterContext {
+            group_id: sess.group_id.clone(),
+            epoch,
+            epoch_secret,
+            archive: Default::default(),
+            indexed: Some((h.index, paths.clone(), sess.storage_key.clone())),
+            compaction_threshold: sess.config.compaction_threshold,
+            evicted_at: None,
+        });
+    }
+    drop(lock);
     let (provider, group, identity, archive) =
         epoch_log::sync_locked(paths, &sess.storage_key, &sess.group_id, sess.genesis(), true)?;
     let epoch = group.epoch().as_u64();
@@ -42,9 +67,69 @@ pub(crate) fn load_session(sess: &crate::ops::RepoSession) -> anyhow::Result<Fil
         epoch,
         epoch_secret,
         archive,
+        indexed: None,
         compaction_threshold: sess.config.compaction_threshold,
         evicted_at: identity.evicted_at_epoch,
     })
+}
+
+/// Ordinary peer catch-up. Recovery, eviction and missing coverage use the full locked path.
+pub(crate) fn incoming(
+    sess: &crate::ops::RepoSession,
+    h: &crate::ops::publication::History,
+) -> anyhow::Result<FilterContext> {
+    if h.covered
+        && h.epochs.len() > 1
+        && h.epoch_meta
+            .roster
+            .iter()
+            .any(|m| m.member_id == sess.identity.member_id)
+    {
+        let p = &sess.paths;
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(p.sync_lock())?;
+        lock.lock()?;
+        let (oid, base) = &h.epochs[0];
+        if !p.state_dir().join("mls.sqlite.bak").try_exists()?
+            && !p.state_dir().join("mls.sqlite.sync.bak").try_exists()?
+            && !crate::recovery::has_pending(p)?
+            && epoch_log::resolve_ref(&p.root, epoch_log::EPOCH_REF).as_ref() == Some(oid)
+            && epoch_log::resolve_ref(&p.root, epoch_log::REMOTE_EPOCH_REF).as_ref()
+                == Some(&h.epoch_oid)
+            && epoch_log::resolve_ref(&p.root, crate::ops::publication::LOG).as_ref()
+                == Some(&h.view.tip)
+        {
+            let sk = &sess.storage_key;
+            let gid = &sess.group_id;
+            if let Some(previous) = epoch_log::journal_secret(p, sk, base.epoch)? {
+                let epoch_secret = epoch_log::with_sync_backup(p, || {
+                    let provider = mls::SqliteProvider::open(&p.mls_sqlite(), sk)?;
+                    let mut group = mls::load_group(&provider, gid)?;
+                    let secret = Zeroizing::new(mls::export_epoch_secret(&provider, &group)?);
+                    epoch_log::check_live(&group, base, &secret, gid)?;
+                    anyhow::ensure!(previous == *secret, "journal disagrees with live epoch");
+                    epoch_log::apply_steps(p, sk, &provider, &mut group, gid, &h.epochs)?;
+                    Ok(Zeroizing::new(mls::export_epoch_secret(&provider, &group)?))
+                })?;
+                git::git_run(
+                    &p.root,
+                    &["update-ref", epoch_log::EPOCH_REF, &h.epoch_oid, oid],
+                )?;
+                return Ok(FilterContext {
+                    group_id: gid.clone(),
+                    epoch: h.epoch_meta.epoch,
+                    epoch_secret,
+                    archive: Default::default(),
+                    indexed: Some((h.index.clone(), p.clone(), sk.clone())),
+                    compaction_threshold: sess.config.compaction_threshold,
+                    evicted_at: None,
+                });
+            }
+        }
+    }
+    load_session(sess)
 }
 
 /// Highest MLS epoch visible on `refs/mlsgit/epoch` / `refs/mlsgit/observed-epoch`.
@@ -516,17 +601,7 @@ fn decrypt_with_blocks<'a>(
 ) -> anyhow::Result<(Vec<u8>, delta::CheckedBlocks<'a>)> {
     delta::decrypt_with_blocks(
         ciphertext,
-        &|epoch| {
-            if let Some(secret) = ctx.archive.get(epoch) {
-                return Ok(secret.to_vec());
-            }
-            if let Some(ev_ep) = ctx.evicted_at {
-                if epoch >= ev_ep {
-                    return Err(mls::EvictedError(ev_ep).into());
-                }
-            }
-            anyhow::bail!("missing epoch {} secret in epoch_keys.enc", epoch)
-        },
+        &|epoch| ctx.secret(epoch),
         &ctx.group_id,
         file_path,
     )
@@ -553,6 +628,7 @@ fn clean_across_head_index_and_worktree_states() -> anyhow::Result<()> {
         group_id: vec![1; 16],
         epoch: 0,
         epoch_secret: Zeroizing::new(vec![2; 32]),
+        indexed: None,
         archive: EpochKeyArchive::with_secret(0, vec![2; 32]),
         compaction_threshold: 50,
         evicted_at: None,
@@ -588,4 +664,67 @@ fn clean_across_head_index_and_worktree_states() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+impl FilterContext {
+    pub(crate) fn secret(&self, epoch: u64) -> anyhow::Result<Vec<u8>> {
+        if self.evicted_at.is_some_and(|ev| epoch >= ev) {
+            return Err(mls::EvictedError(self.evicted_at.unwrap()).into());
+        }
+        if epoch == self.epoch {
+            return Ok(self.epoch_secret.to_vec());
+        }
+        if let Some(secret) = self.archive.get(epoch) {
+            return Ok(secret.to_vec());
+        }
+        if let Some((index, paths, sk)) = &self.indexed {
+            anyhow::ensure!(epoch < self.epoch, "future epoch");
+            let meta = index.meta(epoch)?;
+            if let Some(secret) = epoch_log::journal_secret(paths, sk, epoch)? {
+                anyhow::ensure!(
+                    crate::archive::compute_secret_commitment(&secret, &self.group_id, epoch)
+                        == meta.secret_commitment,
+                    "journal commitment mismatch"
+                );
+                return Ok(secret);
+            }
+            // A missing slot is recoverable only from the verified ladder.
+            // Push validation can already hold sync.lock. Recovery here must be read-only.
+            let tip = epoch_log::resolve_ref(&paths.root, epoch_log::EPOCH_REF)
+                .ok_or_else(|| anyhow::anyhow!("missing MLS epoch"))?;
+            let chain = epoch_log::verify_epoch_chain(
+                &paths.root,
+                &tip,
+                &self.group_id,
+                Some(&index.genesis),
+            )?;
+            let (archive, _) = epoch_log::unwrap_key_ladder_counted(
+                &paths.root,
+                &chain,
+                self.epoch,
+                self.epoch_secret.to_vec(),
+                &self.group_id,
+            )?;
+            if let Some(secret) = archive.get(epoch) {
+                anyhow::ensure!(
+                    crate::archive::compute_secret_commitment(secret, &self.group_id, epoch)
+                        == meta.secret_commitment,
+                    "recovered secret mismatch"
+                );
+                return Ok(secret.to_vec());
+            }
+        }
+        anyhow::bail!("missing epoch {} secret in epoch_keys.enc", epoch)
+    }
+
+    pub(crate) fn historical_roster(
+        &self,
+        epoch: u64,
+    ) -> anyhow::Result<Option<crate::archive::EpochMeta>> {
+        self.indexed
+            .as_ref()
+            .filter(|_| epoch < self.epoch)
+            .map(|(index, _, _)| index.meta(epoch))
+            .transpose()
+    }
 }

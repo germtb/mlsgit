@@ -16,7 +16,9 @@ pub fn step<T>(path: &Path, op: &str, run: impl FnOnce() -> io::Result<T>) -> io
     }
     let index = INDEX.fetch_add(1, Ordering::Relaxed);
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let name = if name.starts_with("mls.sqlite.pending.") {
+    let name = if path.parent().and_then(Path::file_name) == Some("epoch_secrets.d".as_ref()) {
+        "epoch_secrets.enc"
+    } else if name.starts_with("mls.sqlite.pending.") {
         "sender"
     } else {
         &name

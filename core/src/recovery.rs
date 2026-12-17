@@ -405,6 +405,19 @@ pub fn save_pending_own_commit_db(
     atomic_copy_0600(&paths.mls_sqlite(), &pending_db)
 }
 
+pub(crate) fn has_pending(paths: &MlsGitPaths) -> anyhow::Result<bool> {
+    for entry in std::fs::read_dir(paths.state_dir())? {
+        if entry?
+            .file_name()
+            .to_string_lossy()
+            .starts_with("mls.sqlite.pending.")
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// If the verified `refs/mlsgit/epoch` chain contains a stashed `mls.sqlite.pending.<epoch>.<key>`
 /// for our next epoch (`cur + 1`), restore that exact post-commit DB snapshot so our own delayed
 /// commit never triggers OpenMLS `OwnPrivateMessage` bricking.
@@ -418,8 +431,16 @@ pub fn try_restore_pending_own_commit_db(
         !paths.state_dir().join("mls.sqlite.bak").try_exists()?,
         "unresolved mls.sqlite.bak; sync the owning checkout first"
     );
-    anyhow::ensure!(!paths.state_dir().join("mls.sqlite.sync.bak").try_exists()?, "unresolved sync backup");
-    let Some(tip) = latest_epoch_ref(&paths.root) else { return Ok(()) };
+    anyhow::ensure!(
+        !paths.state_dir().join("mls.sqlite.sync.bak").try_exists()?,
+        "unresolved sync backup"
+    );
+    if !has_pending(paths)? {
+        return Ok(());
+    }
+    let Some(tip) = latest_epoch_ref(&paths.root) else {
+        return Ok(());
+    };
     let chain = verify_epoch_chain(&paths.root, &tip, group_id, genesis)?;
     let provider = SqliteProvider::open_readonly_memory(&paths.mls_sqlite(), storage_key)?;
     let cur = mls::load_group(&provider, group_id)?.epoch().as_u64();
@@ -446,7 +467,7 @@ pub fn try_restore_pending_own_commit_db(
 
 /// Remove obsolete `mls.sqlite.pending.<ep>.<oid>` snapshots ONLY once local MLS epoch >= `<ep>`
 /// (never deletes a still-possible future pending commit while remote is stalled at `<ep - 1>`!).
-fn cleanup_pending_own_commit_dbs(paths: &MlsGitPaths, local_epoch: u64) {
+pub(crate) fn cleanup_pending_own_commit_dbs(paths: &MlsGitPaths, local_epoch: u64) {
     let Ok(entries) = std::fs::read_dir(paths.state_dir()) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name();

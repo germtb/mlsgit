@@ -37,24 +37,51 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
         git::ensure_origin_transport(root)?;
         // Fetch `refs/mlsgit/epoch` and reconcile any unresolved `.bak` BEFORE full branch fetch
         // so an interrupted offline epoch push can NEVER livelock `mlsgit sync`!
-        let history = super::publication::refresh(root, &super::publication::origin(root)?, false)?;
-        // Exact authenticated pin and live MLS state. Still fetch all advertised refs;
-        // a concurrent advance must fall through to normal synchronization.
-        let head = git::head_commit(root);
-        if history.spine.is_empty()
-            && history.epoch_meta.epoch == before_epoch
+        let mut history =
+            super::publication::refresh(root, &super::publication::origin(root)?, false)?;
+        if history
+            .epoch_meta
+            .roster
+            .iter()
+            .any(|m| m.member_id == sess.identity.member_id)
             && current_branch != "HEAD"
-            && history.view.heads.get(&destination) == Some(&head)
             && !sess.paths.state_dir().join("mls.sqlite.bak").try_exists()?
             && !sess.paths.state_dir().join("mls.sqlite.sync.bak").try_exists()?
         {
+            history.promote(&sess)?;
             git::git_run(root, &["fetch", "--prune", "origin"])?;
-            if epoch_log::resolve_ref(root, super::publication::LOG).as_ref() == Some(&history.view.tip)
-                && epoch_log::resolve_ref(root, &tracking).as_ref() == Some(&head)
-                && git::head_commit(root) == head
-            {
-                println!("Synced (epoch {before_epoch} -> {before_epoch}, {} active members)", history.epoch_meta.roster.len());
-                return Ok(());
+            if let Some(tip) = history.view.heads.get(&destination) {
+                let head = git::head_commit(root);
+                if epoch_log::resolve_ref(root, super::publication::LOG).as_ref()
+                    == Some(&history.view.tip)
+                    && epoch_log::resolve_ref(root, epoch_log::EPOCH_REF).as_ref()
+                        == Some(&history.epoch_oid)
+                    && epoch_log::resolve_ref(root, &tracking).as_ref() == Some(tip)
+                    && (head == *tip
+                        || history.contains(&head)?
+                            && super::integrity::check_edits(
+                                root,
+                                &head,
+                                tip,
+                                &crate::filter::load_session(&sess)?,
+                            )?)
+                {
+                    if head != *tip {
+                        git::git_run(root, &["merge", "--ff-only", tip])?;
+                    }
+                    if git::head_commit(root) == *tip
+                        && git::get_current_branch(root)? == current_branch
+                        && epoch_log::resolve_ref(root, super::publication::LOG).as_ref()
+                            == Some(&history.view.tip)
+                    {
+                        println!(
+                            "Synced (epoch {before_epoch} -> {}, {} active members)",
+                            history.epoch_meta.epoch,
+                            history.epoch_meta.roster.len()
+                        );
+                        return Ok(());
+                    }
+                }
             }
         }
         epoch_log::recover_crashed_epoch_backup_online(
@@ -442,29 +469,20 @@ pub fn unbox_commit_message(root: &Path, envelope_bytes: &[u8]) -> anyhow::Resul
 pub struct CommitLogSession {
     ctx: crate::filter::FilterContext,
     st: super::GroupState,
-    chain: Vec<(String, crate::archive::EpochMeta)>,
     live_roster: Vec<crate::archive::ArchivedMember>,
     history: super::publication::History,
 }
 
 impl CommitLogSession {
     pub fn open(root: &Path) -> anyhow::Result<Self> {
-        let ctx = crate::filter::load_context(&MlsGitPaths::new(root))?;
+        let sess = super::RepoSession::open(root)?;
+        let ctx = crate::filter::load_session(&sess)?;
+        let history = super::publication::pinned(&sess)?;
         let st = super::open_group_state(root)?;
-        let genesis = st.identity.verify_against_config(&st.config)?;
-        let chain = epoch_log::latest_epoch_ref(root)
-            .and_then(|tip| epoch_log::verify_epoch_chain(root, &tip, &ctx.group_id, genesis).ok())
-            .unwrap_or_default();
-        let live_roster = super::snapshot_roster(&st.group)?;
-        let history = super::publication::verified(
-            root,
-            &chain,
-            &crate::keychain::resolve_storage_key(&st.identity)?,
-        )?;
+        let live_roster = history.index.meta(ctx.epoch)?.roster;
         Ok(Self {
             ctx,
             st,
-            chain,
             live_roster,
             history,
         })
@@ -495,7 +513,7 @@ impl CommitLogSession {
                     &self.ctx.group_id,
                     &s,
                     &p.unsigned_payload,
-                    &self.chain,
+                    &self.history.index,
                     self.ctx.epoch,
                     &self.live_roster,
                     self.history.contains(sha).ok()?,
@@ -519,9 +537,16 @@ fn unbox_with_loaded_state(
             anyhow::bail!("envelope context mismatch: expected '{}', got '{}'", expected, env.context);
         }
     }
+    let mut historical = crate::archive::EpochKeyArchive::default();
+    let archive = if let Some(meta) = ctx.historical_roster(env.epoch)? {
+        historical.insert_roster(env.epoch, meta.roster);
+        &historical
+    } else {
+        &ctx.archive
+    };
     let (sender_name, sender_sig_key, member_still_in_group) =
-        super::lookup_member_at_epoch(&st.group, &ctx.archive, env.epoch, &env.sender_id)?
-            .ok_or_else(|| {
+        super::lookup_member_at_epoch(&st.group, archive, env.epoch, &env.sender_id)?.ok_or_else(
+            || {
                 anyhow::anyhow!(
                     "sender '{}' was not an authenticated member in MLS roster at epoch {}",
                     env.sender_id,
@@ -556,14 +581,8 @@ fn unbox_with_loaded_state(
     })?;
     let sender_active = auth == crate::protocol::UnboxAuth::ActiveLiveKey;
 
-    let epoch_secret = if env.epoch == ctx.epoch {
-        ctx.epoch_secret.as_slice()
-    } else {
-        ctx.archive
-            .get(env.epoch)
-            .ok_or_else(|| anyhow::anyhow!("missing epoch {} secret in backward key ladder", env.epoch))?
-    };
-    let raw = box_env::decrypt_envelope(&env, &ctx.group_id, epoch_secret)?;
+    let secret = zeroize::Zeroizing::new(ctx.secret(env.epoch)?);
+    let raw = box_env::decrypt_envelope(&env, &ctx.group_id, &secret)?;
     let plaintext = std::str::from_utf8(&raw).ok().map(ToString::to_string);
     Ok(UnboxedMessage {
         sender_id: env.sender_id,

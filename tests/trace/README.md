@@ -43,6 +43,10 @@ Optimized `history` binaries, two members, local remote, forced compaction, 1 Ki
 
 Trace2 counts Git starts, reverse walks (`chains`), tree listings, listings of the target code tree (`destination_scans`) and separate `prev_key.enc` reads (`ladder`). These are not byte or CPU counts. Timing is one local sample, not a latency threshold.
 
+The benchmark rejects historical reverse walks, destination tree listings, and more than one epoch-tree listing or ladder read per new epoch. On the indexed build at depths 1, 4, 12 and 24, Git starts were 7 for add, 18–23 for commit, 41 for push, 23 for fetch-edit, 46 for fast-forward, 39 for rotation and 30 for fetching a rotation. Warm fetch/sync used 13/30. Fast-forward also used 46 at 1,024 files (epoch 1). There were no historical walks or destination scans. Each rotation and its receipt read one new epoch tree and one ladder link. Trace2 does not count individual records read inside one process or Git directory width.
+
+Separate local run (`ARGS="1 24"`, no concurrent test runs): add 89/90 ms, commit 253/278 ms, push 420/433 ms, fetch-edit 248/278 ms, fast-forward 994/732 ms, rotation 863/868 ms. The peer caught up from epoch 2 to 24 between samples. Use the work counts, not these individual timings, as the regression check.
+
 Format 3 baseline `a39e6d9`, Git starts with one file:
 
 | Operation | Epoch 1 | 4 | 12 | 24 |

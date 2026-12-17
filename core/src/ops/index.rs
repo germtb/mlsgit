@@ -12,7 +12,7 @@ use std::{
     rc::Rc,
 };
 
-const DOMAIN: &[u8] = b"mlsgit-verified-v3\0";
+const DOMAIN: &[u8] = b"mlsgit-verified-v3-epochs\0";
 
 #[derive(Serialize, Deserialize)]
 struct Header {
@@ -20,6 +20,7 @@ struct Header {
     epoch: usize,
     epoch_oid: String,
     epoch_meta: crate::archive::EpochMeta,
+    covered: bool,
     heads: BTreeMap<String, String>,
     facts: Option<Hash>,
     snapshot: Option<(String, u64, usize, Hash)>,
@@ -96,10 +97,16 @@ fn fact(tag: u8, oid: &str, name: &str) -> Hash {
     h.finalize().into()
 }
 
-#[derive(Default)]
-pub(super) struct Index {
+#[derive(Default, Clone)]
+pub(crate) struct Index {
     facts: Trie,
-    loaded: bool,
+    store: Option<Rc<Store>>,
+    metadata: BTreeMap<Hash, Vec<u8>>,
+    pub(crate) genesis: String,
+}
+
+fn pair(m: &crate::archive::ArchivedMember) -> Hash {
+    fact(4, &m.member_id, &crypto::hex_encode(&m.signature_key))
 }
 
 impl Index {
@@ -112,12 +119,46 @@ impl Index {
     pub fn destination(&self, name: &str, id: &str) -> Result<bool> {
         Ok(self.facts.get(fact(2, id, name))?.is_some())
     }
-    pub fn loaded(&self) -> bool {
-        self.loaded
+    pub(crate) fn seen(&self, member: &crate::archive::ArchivedMember) -> Result<bool> {
+        Ok(self.facts.get(pair(member))?.is_some())
+    }
+
+    pub(crate) fn remember(&mut self, meta: &crate::archive::EpochMeta) -> Result<()> {
+        let raw = serde_json::to_vec(meta)?;
+        let digest = Sha256::digest(&raw).into();
+        self.metadata.insert(digest, raw);
+        self.facts
+            .set(fact(3, &meta.epoch.to_string(), ""), Some(digest))?;
+        for m in &meta.roster {
+            self.facts.set(pair(m), Some([0; 32]))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn meta(&self, epoch: u64) -> Result<crate::archive::EpochMeta> {
+        let hash = self
+            .facts
+            .get(fact(3, &epoch.to_string(), ""))?
+            .context("unknown epoch")?;
+        let raw = match self.metadata.get(&hash) {
+            Some(raw) => raw.clone(),
+            None => self
+                .store
+                .as_ref()
+                .context("missing epoch store")?
+                .read(&hash)?,
+        };
+        ensure!(
+            Hash::from(Sha256::digest(&raw)) == hash,
+            "epoch record mismatch"
+        );
+        let m: crate::archive::EpochMeta = serde_json::from_slice(&raw)?;
+        ensure!(m.epoch == epoch, "misplaced epoch record");
+        Ok(m)
     }
 }
 
-pub(super) fn load(root: &Path, sk: &StorageKey, genesis: &str) -> Result<History> {
+pub(crate) fn load(root: &Path, sk: &StorageKey, genesis: &str) -> Result<History> {
     let conn = Connection::open_with_flags(path(root), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.execute_batch("PRAGMA trusted_schema=OFF;")?;
     let data: Vec<u8> = conn.query_row("SELECT data FROM state WHERE id=1", [], |r| r.get(0))?;
@@ -142,7 +183,9 @@ pub(super) fn load(root: &Path, sk: &StorageKey, genesis: &str) -> Result<Histor
     });
     let index = Index {
         facts: Trie::open(header.facts, db.clone()),
-        loaded: true,
+        store: Some(db.clone()),
+        genesis: genesis.to_owned(),
+        metadata: Default::default(),
     };
     ensure!(index.facts.root().is_some(), "invalid publication index");
     index.facts.check_root()?;
@@ -163,6 +206,8 @@ pub(super) fn load(root: &Path, sk: &StorageKey, genesis: &str) -> Result<Histor
         },
         epoch_oid: header.epoch_oid,
         epoch_meta: header.epoch_meta,
+        epochs: Vec::new(),
+        covered: header.covered,
         index,
         snapshot,
         spine: vec![],
@@ -190,6 +235,45 @@ fn records(h: &History) -> impl Iterator<Item = (&Hash, Vec<u8>)> {
     std::iter::once(&h.index.facts)
         .chain(h.snapshot.iter().map(|s| &s.trie))
         .flat_map(Trie::records)
+        .chain(h.index.metadata.iter().map(|(id, raw)| (id, raw.clone())))
+}
+
+// A verified immediate link extends complete coverage. A repair bundle after a gap
+// must prove coverage from scratch, not merely demonstrate local journal possession.
+fn ladder(root: &Path, sk: &StorageKey, h: &History) -> Result<bool> {
+    use crate::archive::{compute_secret_commitment, unwrap_prev_epoch_secret};
+    use crate::epoch_log::{journal_secret, unwrap_key_ladder_counted, verify_epoch_chain};
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    if h.epochs.len() < 2 {
+        return Ok(h.covered || h.epoch_meta.epoch == 0);
+    }
+    let gid = B64.decode(&h.epoch_meta.group_id)?;
+    let epoch = h.epoch_meta.epoch;
+    let mut secret =
+        journal_secret(&MlsGitPaths::new(root), sk, epoch)?.context("missing epoch slot")?;
+    ensure!(
+        compute_secret_commitment(&secret, &gid, epoch) == h.epoch_meta.secret_commitment,
+        "invalid epoch slot"
+    );
+    if !h.covered && h.epochs[0].1.epoch != 0 {
+        let chain = verify_epoch_chain(root, &h.epoch_oid, &gid, Some(&h.index.genesis))?;
+        return Ok(unwrap_key_ladder_counted(root, &chain, epoch, secret, &gid)?.1 as u64 == epoch);
+    }
+    for pair in h.epochs.windows(2).rev() {
+        let prev = &pair[0].1;
+        let (id, m) = &pair[1];
+        let raw = crate::git::show_rev_blob(root, id, "prev_key.enc")?;
+        let Ok(key) =
+            unwrap_prev_epoch_secret(&raw, &gid, m.epoch, &prev.epoch_authenticator, &secret)
+        else {
+            return Ok(false);
+        };
+        if compute_secret_commitment(&key, &gid, prev.epoch) != prev.secret_commitment {
+            return Ok(false);
+        }
+        secret = key;
+    }
+    Ok(true)
 }
 
 // Never save a structural-only replay. A failed write must not change the pin or fail a push.
@@ -199,7 +283,7 @@ pub(super) fn save(root: &Path, sk: &StorageKey, genesis: &str, h: &mut History)
     }
     let file = path(root);
     // Build a cold replacement separately, even if the old SQLite file is unreadable.
-    let replacement = if h.index.loaded() {
+    let replacement = if h.index.store.is_some() {
         None
     } else {
         Some(tempfile::NamedTempFile::new_in(file.parent().unwrap())?)
@@ -210,6 +294,7 @@ pub(super) fn save(root: &Path, sk: &StorageKey, genesis: &str, h: &mut History)
         epoch: h.view.epoch,
         epoch_oid: h.epoch_oid.clone(),
         epoch_meta: h.epoch_meta.clone(),
+        covered: ladder(root, sk, h)?,
         heads: h.view.heads.clone(),
         facts: h.index.facts.root(),
         snapshot: h
@@ -242,4 +327,33 @@ fn store_nodes(db: &mut Connection, h: &History, header: Option<Vec<u8>>) -> Res
     }
     tx.commit()?;
     Ok(())
+}
+
+/// Neither the index nor a stale checkout may select the live MLS epoch.
+pub(crate) fn current(
+    sess: &super::RepoSession,
+) -> Result<Option<(History, zeroize::Zeroizing<Vec<u8>>)>> {
+    use crate::epoch_log::{resolve_ref, EPOCH_REF, REMOTE_EPOCH_REF};
+    let p = &sess.paths;
+    if sess.identity.evicted_at_epoch.is_some()
+        || crate::recovery::has_pending(p)?
+        || p.state_dir().join("mls.sqlite.bak").try_exists()?
+        || p.state_dir().join("mls.sqlite.sync.bak").try_exists()?
+    {
+        return Ok(None);
+    }
+    let Ok(h) = load(&p.root, &sess.storage_key, &sess.config.genesis_oid) else {
+        return Ok(None);
+    };
+    if resolve_ref(&p.root, EPOCH_REF).as_ref() != Some(&h.epoch_oid)
+        || resolve_ref(&p.root, REMOTE_EPOCH_REF).as_ref() != Some(&h.epoch_oid)
+    {
+        return Ok(None);
+    }
+    let provider =
+        crate::mls::SqliteProvider::open_readonly_memory(&p.mls_sqlite(), &sess.storage_key)?;
+    let group = crate::mls::load_group(&provider, &sess.group_id)?;
+    let secret = zeroize::Zeroizing::new(crate::mls::export_epoch_secret(&provider, &group)?);
+    crate::epoch_log::check_live(&group, &h.epoch_meta, &secret, &sess.group_id)?;
+    Ok(Some((h, secret)))
 }

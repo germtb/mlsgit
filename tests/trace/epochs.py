@@ -35,6 +35,10 @@ def measure(root, depths, files):
             if e["event"] == "start"
         ]
         require(starts, "no trace")
+        chains = sum("rev-list" in a and "--reverse" in a for a in starts)
+        trees = sum("ls-tree" in a for a in starts)
+        destination_scans = sum("ls-tree" in a and tree in a for a in starts)
+        ladder = sum(any(x.endswith(":prev_key.enc") for x in a) for a in starts)
         print(
             json.dumps(
                 dict(
@@ -43,15 +47,21 @@ def measure(root, depths, files):
                     op=op,
                     ms=ms,
                     git=len(starts),
-                    chains=sum("rev-list" in a and "--reverse" in a for a in starts),
-                    trees=sum("ls-tree" in a for a in starts),
-                    destination_scans=sum("ls-tree" in a and tree in a for a in starts),
-                    ladder=sum(
-                        any(x.endswith(":prev_key.enc") for x in a) for a in starts
-                    ),
+                    chains=chains,
+                    trees=trees,
+                    destination_scans=destination_scans,
+                    ladder=ladder,
                 )
             ),
             flush=True,
+        )
+        new_epochs = int(op in {"rotate", "fetch-rotation"})
+        require(
+            not chains
+            and not destination_scans
+            and trees <= new_epochs
+            and ladder <= new_epochs,
+            f"{op} reread history",
         )
 
     for depth in depths:

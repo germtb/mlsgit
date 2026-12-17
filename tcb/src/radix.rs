@@ -65,7 +65,7 @@ fn common(a: &Hash, b: &Hash) -> usize {
 }
 
 /// Only new or replaced nodes are resident. Child hashes authenticate lazy reads.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Trie {
     root: Option<Hash>,
     changed: HashMap<Hash, Node>,

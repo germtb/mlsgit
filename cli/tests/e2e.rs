@@ -1171,4 +1171,20 @@ fn superseded_blobs_are_checked_on_use_and_audit() {
     assert!(std::fs::metadata(&cache).unwrap().len() > 6);
     std::fs::remove_file(cache).unwrap();
     git(&repo, &["fetch", "origin"]);
+
+    // A verified destination is not evidence that the bytes being checked out still match.
+    let tip = object("HEAD:nested/file");
+    git(&repo, &["reset", "--hard", "HEAD~1"]);
+    let before = git(&repo, &["rev-parse", "HEAD"]);
+    let saved = tmp.path().join("tip");
+    std::fs::rename(&tip, &saved).unwrap();
+    std::fs::copy(object("HEAD:nested/file"), &tip).unwrap();
+    let err = mlsgit_try(&repo, &["sync"]).unwrap_err();
+    assert!(err.contains("Git object ID mismatch"), "{err}");
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), before);
+    assert_eq!(std::fs::read(repo.join("nested/file")).unwrap(), b"two");
+    std::fs::remove_file(&tip).unwrap();
+    std::fs::rename(saved, tip).unwrap();
+    mlsgit(&repo, &["sync"]);
+    assert_eq!(std::fs::read(repo.join("nested/file")).unwrap(), b"three");
 }

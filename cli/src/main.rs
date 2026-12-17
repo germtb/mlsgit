@@ -138,6 +138,7 @@ enum FilterCommands {
     PreCommit,
     CommitMsg { msg_file: PathBuf },
     RebaseTodo { todo_file: PathBuf },
+    PostMerge,
     PostCheckout {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         _args: Vec<String>,
@@ -275,6 +276,7 @@ fn main() -> anyhow::Result<()> {
                 FilterCommands::PreCommit => mlsgit_core::ops::hooks::pre_commit(&root),
                 FilterCommands::CommitMsg { msg_file } => ux::commit_msg(&root, &msg_file),
                 FilterCommands::RebaseTodo { todo_file } => ux::rebase_todo(&root, &todo_file),
+                FilterCommands::PostMerge => mlsgit_core::ops::hooks::post_merge(&root),
                 FilterCommands::PostCheckout { _args } => {
                     mlsgit_core::ops::hooks::post_checkout(&root, &_args)
                 }

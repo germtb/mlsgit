@@ -56,11 +56,18 @@ The sequence driver is Lean, not an extraction of the Git transport. This is **c
 
 ## Verified prefix
 
-- `.git/mlsgit/verified.sqlite` is per checkout. An AES-GCM-SIV header keyed via HKDF from the storage key and genesis binds the publication tip, epoch and roster, destinations, membership root and last tree snapshot. SHA-256 authenticates each lazily loaded node. Nodes contain hashes and routing data, not file bytes. Old nodes are not pruned.
+- `.git/mlsgit/verified.sqlite` is per checkout. An AES-GCM-SIV header keyed via HKDF from the storage key and genesis binds the publication tip, epoch and roster, destinations, membership root and last tree snapshot. SHA-256 authenticates each lazily loaded node. Records contain routing hashes and public signed epoch metadata, never private keys or file contents. Old nodes are not pruned.
 - The Git pin remains authoritative. Walk signed first parents back to the indexed tip and require the pin on that path. If reuse fails, replay from genesis. A corrupt page can be reconstructed from the sealed prefix only under its original digest. Losing the database costs replay, not trust.
 - The pin records structural acceptance, not successful decryption. Promote the index only after authenticating imported content. An interrupted promotion leaves a suffix to verify again. Cache writes are best effort.
-- With matching pins, epoch and live OpenMLS state, unchanged fetch skips historical replay. Sync can also skip tree verification when HEAD already equals the published destination. Both still check the advertised refs. Changed heads can still incur epoch-chain and key-journal work; a fast-forward verifies the destination tree. Native Git connectivity, ref enumeration, membership size and storage I/O are separate costs.
+- With matching pins, epoch and live OpenMLS state, unchanged fetch skips historical replay. Sync can also skip tree verification when HEAD already equals the published destination. Both still check the advertised refs. For a fast-forward between verified commits, check changed blobs against their Git IDs and decrypt changed content before merging the exact verified OID. Recheck the branch, HEAD and publication pin afterwards. Other cases retain full verification. Native Git connectivity, ref enumeration, membership size and storage I/O are separate costs.
 - Previously verified but unused objects can disappear unnoticed. Direct verification checks the requested tree and decrypts its contents. Audit ignores the index, replaying all retained publications and checking ciphertext structure and seals, not private-key decryption. Use `git fsck --full` and a restore drill as well. No protection against withholding, isolated views or vandalism by active publishers.
+
+### Epoch extension
+
+- Follow the candidate epoch’s single parents to the sealed epoch OID. Check new absolute epochs, metadata and authenticator links, signatures and TLS messages. The extracted chain loop uses relative positions starting at the overlapping predecessor. The publication transitions must still authorize these exact epochs. OpenMLS processes each new commit; check live state against its roster, authenticator and secret commitment.
+- Store every previously seen `(member_id, signing_key)` in the same authenticated fact trie. If a pair appears after an absence, reject it if seen in either the prefix or the suffix. No historical timeline scan per key.
+- The sealed coverage bit refers to the **public ladder**, not the local journal. A commitment-checked predecessor link extends a fully covered prefix. When coverage is uncertain, recompute before skipping repairs. Cold start, missing evidence, pending sender recovery and damaged ladders can still require full history.
+- The encrypted journal is durable group state, **not** part of this index. See [local storage](design.md#local-only-never-tracked). Every intermediate secret is persisted before OpenMLS advances again. Backup and audit never depend on the disposable index.
 
 ## Stateless CI
 

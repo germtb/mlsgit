@@ -14,6 +14,14 @@ pub const EPOCH: &str = "refs/mlsgit/epoch";
 pub const REQUESTS: &str = "refs/heads/welcome/";
 pub type Chain = [(String, EpochMeta)];
 
+/// A verified suffix includes its authenticated predecessor at position zero.
+pub fn at(chain: &Chain, epoch: u64) -> Option<&(String, EpochMeta)> {
+    let i = epoch.checked_sub(chain.first()?.1.epoch)?;
+    chain
+        .get(usize::try_from(i).ok()?)
+        .filter(|(_, m)| m.epoch == epoch)
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Transition {
@@ -95,8 +103,7 @@ impl View {
         validate_import: impl FnOnce(&str, &str, usize) -> Result<()>,
     ) -> Result<()> {
         let t = entry.transition;
-        let (epoch, meta) = chain
-            .get(self.epoch)
+        let (epoch, meta) = at(chain, self.epoch as u64)
             .ok_or_else(|| anyhow::anyhow!("unknown publication epoch"))?;
         let key = meta
             .roster
@@ -107,8 +114,7 @@ impl View {
         let name = &t.destination;
         let membership = name == EPOCH;
         let (next, author) = if membership {
-            let (oid, successor) = chain
-                .get(self.epoch + 1)
+            let (oid, successor) = at(chain, self.epoch as u64 + 1)
                 .ok_or_else(|| anyhow::anyhow!("missing epoch successor"))?;
             (oid.as_bytes(), successor.author_id.as_bytes())
         } else {

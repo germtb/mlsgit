@@ -36,6 +36,19 @@ def measure(width, steps):
                 not verbs.intersection({"cat-file", "ls-tree", "show"}),
                 "warm sync replay",
             )
+        # Swapping a valid slot does not affect current operations but must fail on use.
+        slots = next((root / "alice-state/groups").glob("*/epoch_secrets.d"))
+        old = slots / "0"
+        saved = old.read_bytes()
+        old.write_bytes((slots / "1").read_bytes())
+        git(repo, "fetch", "origin")
+        bad = command(repo, "mlsgit", "verify", "HEAD~2", check=False)
+        require(
+            bad.returncode and b"decryption failed" in bad.stderr, "slot swap accepted"
+        )
+        old.unlink()
+        command(repo, "mlsgit", "verify", "HEAD~2")  # authenticated ladder fallback
+        old.write_bytes(saved)
         # A cache hit must not walk the log or enumerate Git trees. Force both
         # authenticated-header rejection and lazy node repair on a real database.
         require(

@@ -593,7 +593,7 @@ pub fn install_hooks(root: &Path, binary: &str) -> anyhow::Result<()> {
         ("pre-commit", format!("{quoted} filter pre-commit")),
         ("commit-msg", format!("{quoted} filter commit-msg \"$1\"")),
         ("pre-push", format!("{quoted} filter pre-push \"$@\"")),
-        ("post-merge", format!("{quoted} verify")),
+        ("post-merge", format!("{quoted} filter post-merge")),
         ("post-checkout", format!("{quoted} filter post-checkout \"$@\"")),
         ("post-rewrite", format!("{quoted} filter post-checkout")),
     ] {

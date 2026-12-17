@@ -2,7 +2,7 @@ pub mod group;
 pub mod hooks;
 pub mod integrity;
 mod merkle;
-mod index;
+pub(crate) mod index;
 pub mod session;
 pub mod publication;
 
@@ -130,9 +130,9 @@ where
 {
     let sess = RepoSession::open(root)?;
     sess.paths.require_attached()?;
-    let paths = sess.paths;
-    let group_id = sess.group_id;
-    let storage_key = sess.storage_key;
+    let paths = sess.paths.clone();
+    let group_id = sess.group_id.clone();
+    let storage_key = sess.storage_key.clone();
     let genesis_owned = sess.identity.genesis_oid.clone();
     let genesis = (!genesis_owned.is_empty()).then_some(genesis_owned.as_str());
 
@@ -142,8 +142,17 @@ where
         None
     };
     if let Some(url) = &remote {
-        publication::refresh(root, url, false)?;
+        let mut history = publication::refresh(root, url, false)?;
         epoch_log::recover_crashed_epoch_backup_online(&paths, &storage_key, &group_id, genesis);
+        if !paths.state_dir().join("mls.sqlite.bak").try_exists()?
+            && history
+                .epoch_meta
+                .roster
+                .iter()
+                .any(|m| m.member_id == sess.identity.member_id)
+        {
+            history.promote(&sess)?;
+        }
     }
 
     let lock_file = std::fs::OpenOptions::new()
@@ -155,46 +164,48 @@ where
     epoch_log::recover_crashed_epoch_backup(&paths, &storage_key, &group_id, genesis);
     epoch_log::try_restore_pending_own_commit_db(&paths, &storage_key, &group_id, genesis)?;
 
-    let sync_res = epoch_log::with_sync_backup(&paths, || {
-        let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
-        let mut group = mls::load_group(&provider, &group_id)?;
-        epoch_log::sync_and_resolve_archive(
-            root, &paths, &storage_key, &provider, &mut group, &group_id, genesis,
-        )?;
-        let ep = group.epoch().as_u64();
-        let p_oid = epoch_log::resolve_ref(root, EPOCH_REF)
-            .or_else(|| epoch_log::resolve_ref(root, epoch_log::REMOTE_EPOCH_REF))
-            .ok_or_else(|| anyhow::anyhow!("missing control plane ref `{}`", EPOCH_REF))?;
-        Ok((ep, p_oid))
-    });
-    let (old_epoch, parent_oid) = match sync_res {
-        Ok(v) => v,
-        Err(err) => {
-            let _ = lock_file.unlock();
-            return Err(err);
-        }
-    };
-
-    let parent_meta = epoch_log::read_epoch_meta(root, &parent_oid)?;
-    if parent_meta.epoch != old_epoch {
-        let _ = lock_file.unlock();
-        anyhow::bail!(
-            "control plane ref `{}` is at epoch {}, local MLS state is at epoch {} (run `mlsgit sync`)",
-            EPOCH_REF,
-            parent_meta.epoch,
-            old_epoch
-        );
-    }
-
-    // Declare `guard` BEFORE opening `provider` so Rust's drop order ALWAYS closes SQLite
-    // BEFORE `EpochTx::drop` restores `mls.sqlite.bak` on any early `?` error!
     let log_parent = epoch_log::resolve_ref(root, publication::LOG)
         .ok_or_else(|| anyhow::anyhow!("missing publication pin"))?;
-    let chain = epoch_log::verify_epoch_chain(root, &parent_oid, &group_id, genesis)?;
-    anyhow::ensure!(
-        publication::verified(root, &chain, &storage_key)?.view.tip == log_parent,
-        "publication advanced; retry"
-    );
+    let base = match index::current(&sess)? {
+        Some((h, secret))
+            if h.view.tip == log_parent
+                && h.covered
+                && epoch_log::journal_secret(&paths, &storage_key, h.epoch_meta.epoch)?
+                    .as_ref()
+                    == Some(&*secret) =>
+        {
+            Some(h)
+        }
+        _ => None,
+    };
+    let (old_epoch, parent_oid) = if let Some(h) = &base {
+        (h.epoch_meta.epoch, h.epoch_oid.clone())
+    } else {
+        epoch_log::with_sync_backup(&paths, || {
+            let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
+            let mut group = mls::load_group(&provider, &group_id)?;
+            epoch_log::sync_and_resolve_archive(
+                root,
+                &paths,
+                &storage_key,
+                &provider,
+                &mut group,
+                &group_id,
+                genesis,
+            )?;
+            let parent = epoch_log::resolve_ref(root, EPOCH_REF)
+                .ok_or_else(|| anyhow::anyhow!("missing MLS epoch"))?;
+            let chain = epoch_log::verify_epoch_chain(root, &parent, &group_id, genesis)?;
+            let old_epoch = group.epoch().as_u64();
+            anyhow::ensure!(
+                chain.last().is_some_and(|(_, m)| m.epoch == old_epoch)
+                    && publication::verified(root, &chain, &storage_key)?.view.tip == log_parent,
+                "publication advanced; retry"
+            );
+            Ok((old_epoch, parent))
+        })?
+    };
+
     let guard = EpochTx::begin(root, &paths, &parent_oid)?;
     let identity = LocalIdentity::read(&paths.identity_toml())?;
     let (new_oid, proposal, new_epoch, new_secret, own_pk, extra) = {
@@ -205,17 +216,21 @@ where
         let prev_auth = mls::tree_hash(&group);
         // Self-healing backward key ladder: detect any earlier epochs unreachable on `refs/mlsgit/epoch`
         // (e.g. from a rogue member's poisoned `prev_key.enc`) and pack commitment-verified repair
-        // entries from our local `epoch_secrets.enc` journal into the new epoch's `prev_key.enc`!
-        let repairs = epoch_log::collect_ladder_repairs(
-            root,
-            &paths,
-            &storage_key,
-            &parent_oid,
-            old_epoch,
-            &old_secret,
-            &group_id,
-            genesis,
-        );
+        // entries from our local `epoch_secrets.d` journal into the new epoch's `prev_key.enc`!
+        let repairs = if base.is_some() {
+            Vec::new()
+        } else {
+            epoch_log::collect_ladder_repairs(
+                root,
+                &paths,
+                &storage_key,
+                &parent_oid,
+                old_epoch,
+                &old_secret,
+                &group_id,
+                genesis,
+            )
+        };
 
         let mut_out = mutate(&provider, &mut group, &keys, &paths, &group_id)?;
         let new_epoch = mut_out.new_epoch;
@@ -325,6 +340,16 @@ where
     guard.commit(&paths, &storage_key, &group_id).map_err(|e| {
         anyhow::anyhow!("epoch {new_epoch} committed, but local finalization failed; sync before retrying: {e}")
     })?;
+    crate::recovery::cleanup_pending_own_commit_dbs(&paths, new_epoch);
+    if let Some(h) = base {
+        // The transaction is already durable. Index failures only cost a later replay.
+        let _ = (|| -> anyhow::Result<()> {
+            let chain = epoch_log::verify_suffix(root, &new_oid, &group_id, genesis, Some(&h))?;
+            let mut next =
+                publication::replay(root, &chain, &proposal, Some(&log_parent), Some(h))?;
+            index::save(root, &storage_key, &sess.config.genesis_oid, &mut next)
+        })();
+    }
     let _ = lock_file.unlock();
     Ok((new_epoch, new_secret, own_pk, extra))
 }

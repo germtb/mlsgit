@@ -539,7 +539,7 @@ enum RecoveryAction {
     /// User comes online and runs `mlsgit sync` with `fetch_epoch_ref(root) == true` (normal ladder).
     OnlineSync,
     /// User comes online and runs `mlsgit sync` across a **poisoned `prev_key.enc`** on EVERY stepped rung
-    /// (exercises multi-epoch `E0 -> PeerE1 -> PeerE2` per-step `epoch_secrets.enc` persistence!).
+    /// (exercises multi-epoch `E0 -> PeerE1 -> PeerE2` per-step `epoch_secrets.d` persistence!).
     OnlineSyncPoisonedPrevKey,
     /// User attempts a second `advance_epoch` while `backup` is still present (MUST refuse!).
     AttemptSecondAdvance,

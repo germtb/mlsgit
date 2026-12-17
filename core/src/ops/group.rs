@@ -204,14 +204,12 @@ pub fn join(root: &Path, name: Option<&str>, expect_member_fp: Option<&str>) -> 
     } else {
         let identity = LocalIdentity::read(&paths.identity_toml())?;
         // Allow previously evicted/removed members to cleanly re-join with `--name`!
-        // Also remove the old `epoch_secrets.enc` (encrypted under the discarded identity's key).
         if identity.evicted_at_epoch.is_some() {
             let name = name.ok_or_else(|| {
                 anyhow::anyhow!("you were removed from this group; pass `--name <name>` to request re-joining")
             })?;
             let _ = std::fs::remove_file(paths.mls_sqlite());
             let _ = std::fs::remove_file(paths.identity_toml());
-            let _ = std::fs::remove_file(paths.state_dir().join("epoch_secrets.enc"));
             return join_phase1(root, &paths, name);
         }
         if !identity.group_id.is_empty() {
@@ -240,8 +238,14 @@ fn join_phase1(root: &Path, paths: &MlsGitPaths, name: &str) -> anyhow::Result<(
         crate::paths::remove_durable(&paths.mls_sqlite())?;
     }
     crate::paths::write_file_0600(&request, &[])?;
-    // Clear any stale journal from an earlier discarded identity before creating a fresh StorageKey.
-    let _ = std::fs::remove_file(paths.state_dir().join("epoch_secrets.enc"));
+    // Keep the old journal isolated from a replacement identity.
+    for name in ["epoch_secrets.enc", "epoch_secrets.d"] {
+        let path = paths.state_dir().join(name);
+        if path.try_exists()? {
+            std::fs::rename(&path, path.with_extension(generate_member_id()))?;
+            crate::paths::sync_parent(&path)?;
+        }
+    }
 
     let member_id = generate_member_id();
     let cred = MemberCredential {

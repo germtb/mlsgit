@@ -293,7 +293,7 @@ pub(crate) fn verify_commit_seal_sig(
     group_id: &[u8],
     seal: &CommitSeal,
     unsigned_payload: &[u8],
-    epoch_chain: &[(String, crate::archive::EpochMeta)],
+    index: &super::index::Index,
     live_epoch: u64,
     live_roster: &[crate::archive::ArchivedMember],
     published: bool,
@@ -310,16 +310,21 @@ pub(crate) fn verify_commit_seal_sig(
     );
     let sig_bytes = seal.signature_bytes()?;
     let live_member = live_roster.iter().find(|m| m.member_id == seal.author_id);
-    let hist_member = epoch_chain
-        .iter()
-        .find(|(_, m)| m.epoch == seal.epoch)
-        .and_then(|(_, m)| m.roster.iter().find(|r| r.member_id == seal.author_id));
+    let historical;
+    let hist_member = if seal.epoch == live_epoch {
+        live_member
+    } else {
+        historical = index.meta(seal.epoch)?;
+        historical
+            .roster
+            .iter()
+            .find(|r| r.member_id == seal.author_id)
+    };
 
     // Live key can only authorize `seal.epoch` if that EXACT key was the author's key at `seal.epoch`
     // (blocks a rotated key from backdating a new commit to claim an older pre-rotation `seal.epoch`!).
     let live_key_matches_seal_epoch = match (live_member, hist_member) {
         (Some(m), Some(hm)) => m.signature_key == hm.signature_key,
-        (Some(_), None) => seal.epoch == live_epoch && epoch_chain.is_empty(),
         _ => false,
     };
     let live_sig_ok = match live_member {
@@ -453,7 +458,7 @@ fn commit_message_body(unsigned_payload: &[u8]) -> Option<&str> {
 fn validate_encrypted_commit_message(
     body: &str,
     expected_group_id: &str,
-    auth_ctx: Option<(&[u8], u64, &[(String, crate::archive::EpochMeta)])>,
+    auth_ctx: Option<(&[u8], u64, &super::index::Index)>,
 ) -> Result<Option<u64>, &'static str> {
     if let Some(raw_env) = body.strip_prefix(super::hooks::COMMIT_MSG_PREFIX) {
         let env = crate::box_env::validate_structure(
@@ -466,13 +471,13 @@ fn validate_encrypted_commit_message(
         if env.context != super::hooks::COMMIT_MSG_CONTEXT {
             return Err("invalid mlsgit:box commit message context");
         }
-        if let Some((group_id, seal_epoch, chain)) = auth_ctx {
+        if let Some((group_id, seal_epoch, index)) = auth_ctx {
             if env.epoch > seal_epoch {
                 return Err("commit message box envelope epoch exceeds commit seal epoch");
             }
-            let Some((_, ep_meta)) = chain.get(env.epoch as usize) else {
-                return Err("commit message box envelope epoch not found on refs/mlsgit/epoch");
-            };
+            let ep_meta = index
+                .meta(env.epoch)
+                .map_err(|_| "commit message box envelope epoch not found on refs/mlsgit/epoch")?;
             let Some(sender) = ep_meta.roster.iter().find(|m| m.member_id == env.sender_id) else {
                 return Err("commit message box sender not in MLS roster at envelope epoch");
             };
@@ -552,7 +557,7 @@ fn verify_commit_seal_tree_and_msg(
     group_id: &[u8],
     parsed: &mlsgit_tcb::seal::ParsedCommit,
     seal: &CommitSeal,
-    epoch_chain: &[(String, crate::archive::EpochMeta)],
+    index: &super::index::Index,
     live_epoch: u64,
     live_roster: &[crate::archive::ArchivedMember],
     published: bool,
@@ -571,16 +576,13 @@ fn verify_commit_seal_tree_and_msg(
         anyhow::bail!("invalid Ed25519 signature length on {}", rev);
     }
     verify_parents_monotonic(replay, root, rev, seal.epoch, &parsed.parents)?;
-    if epoch_chain.is_empty() {
-        anyhow::bail!("cannot verify CommitSeal on {}: verified refs/mlsgit/epoch chain is empty", rev);
-    }
     let (signer_name, auth) = verify_commit_seal_sig(
         root,
         rev,
         group_id,
         seal,
         &parsed.unsigned_payload,
-        epoch_chain,
+        index,
         live_epoch,
         live_roster,
         published,
@@ -601,7 +603,7 @@ fn verify_commit_seal_tree_and_msg(
     if let Err(reason) = validate_encrypted_commit_message(
         msg_body,
         expected_group_id_b64,
-        Some((group_id, seal.epoch, epoch_chain)),
+        Some((group_id, seal.epoch, index)),
     ) {
         anyhow::bail!("commit {} failed commit-message check: {}", rev, reason);
     }
@@ -614,7 +616,7 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
     let parsed = parse_git_commit(commit_payload)?;
     let sess = super::RepoSession::open(root)?;
     sess.paths.require_attached()?;
-    let mut st = LoadedVerifyState::from_session(root, sess)?;
+    let mut st = LoadedVerifyState::from_session(sess)?;
     let sess = &st.session;
     let paths = &sess.paths;
     let config = &sess.config;
@@ -666,10 +668,10 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
     let msg_body = commit_message_body(&parsed.unsigned_payload).unwrap_or("");
     let tip = epoch_log::latest_epoch_ref(root).ok_or_else(|| anyhow::anyhow!("missing epoch"))?;
     anyhow::ensure!(
-        st.epoch_chain.last().is_some_and(|(oid, _)| *oid == tip),
+        st.history.epoch_oid == tip,
         "epoch changed while signing; retry"
     );
-    let sign_auth_ctx = Some((group_id.as_slice(), ctx.epoch, st.epoch_chain.as_slice()));
+    let sign_auth_ctx = Some((group_id.as_slice(), ctx.epoch, &st.history.index));
     if let Err(reason) = validate_encrypted_commit_message(msg_body, &config.group_id, sign_auth_ctx) {
         anyhow::bail!(
             "refusing to sign commit ({}; did you pass --no-verify or override core.hooksPath?).\nDrop --no-verify so mlsgit's commit-msg hook encrypts it, or if you must skip other hooks:\n  git commit --no-verify -m \"mlsgit:box:$(printf 'your message' | mlsgit box --context mlsgit-commit-msg-v1)\"",
@@ -715,32 +717,24 @@ struct LoadedVerifyState {
     history: super::publication::History,
     session: super::RepoSession,
     ctx: FilterContext,
-    epoch_chain: Vec<(String, crate::archive::EpochMeta)>,
     live_epoch: u64,
     live_roster: Vec<crate::archive::ArchivedMember>,
 }
 
 impl LoadedVerifyState {
     fn load(root: &Path) -> anyhow::Result<Self> {
-        Self::from_session(root, super::RepoSession::open(root)?)
+        Self::from_session(super::RepoSession::open(root)?)
     }
 
-    fn from_session(root: &Path, sess: super::RepoSession) -> anyhow::Result<Self> {
+    fn from_session(sess: super::RepoSession) -> anyhow::Result<Self> {
         let ctx = filter::load_session(&sess)?;
-        let ep_tip = epoch_log::latest_epoch_ref(root)
-            .ok_or_else(|| anyhow::anyhow!("missing control-plane ref refs/mlsgit/epoch"))?;
-        let epoch_chain =
-            epoch_log::verify_epoch_chain(root, &ep_tip, &sess.group_id, sess.genesis())?;
+        let history = super::publication::pinned(&sess)?;
         let live_epoch = ctx.epoch;
-        let live_roster = epoch_chain
-            .get(live_epoch as usize)
-            .map(|(_, m)| m.roster.clone())
-            .ok_or_else(|| anyhow::anyhow!("missing live MLS roster at epoch {}", live_epoch))?;
+        let live_roster = history.index.meta(live_epoch)?.roster;
         Ok(Self {
-            history: super::publication::verified(root, &epoch_chain, &sess.storage_key)?,
+            history,
             session: sess,
             ctx,
-            epoch_chain,
             live_epoch,
             live_roster,
         })
@@ -876,7 +870,7 @@ fn verify_revision_loaded(
         local_group_id,
         &parsed,
         &seal,
-        &st.epoch_chain,
+        &st.history.index,
         st.live_epoch,
         &st.live_roster,
         st.history.contains(&oid)?,
@@ -923,10 +917,10 @@ pub(super) fn verify_import(
     let mut graph = CodeImport {
         replay: RefCell::new(replay),
         root,
-        bootstrap: parent == chain[0].0,
+        bootstrap: parent == index.genesis,
         chain,
         epoch,
-        gid: B64.decode(&chain[epoch].1.group_id)?,
+        gid: B64.decode(&chain[0].1.group_id)?,
         published,
         index,
         failed: std::cell::Cell::new(false),
@@ -966,7 +960,9 @@ impl crate::protocol::ImportGraph<String, anyhow::Error> for CodeImport<'_> {
         anyhow::ensure!(!self.failed.get(), "invalid publication index");
         let root = self.root;
         let chain = self.chain;
-        let meta = &chain[self.epoch].1;
+        let meta = &mlsgit_publication::at(chain, self.epoch as u64)
+            .ok_or_else(|| anyhow::anyhow!("unknown import epoch"))?
+            .1;
         let sha = id.as_str();
         let mut replay = self.replay.borrow_mut();
         let parsed = parse_git_commit(&replay.read("commit", sha)?)?;
@@ -976,7 +972,7 @@ impl crate::protocol::ImportGraph<String, anyhow::Error> for CodeImport<'_> {
         let raw = replay.read("blob", &config)?;
         let cfg = RepoConfig::parse_bytes(&raw)?;
         anyhow::ensure!(
-            cfg.group_id == meta.group_id && cfg.genesis_oid == chain[0].0,
+            cfg.group_id == meta.group_id && cfg.genesis_oid == self.index.genesis,
             "publication config mismatch"
         );
         let (parsed, seal) = signed_commit(sha, parsed)?;
@@ -1006,7 +1002,7 @@ impl crate::protocol::ImportGraph<String, anyhow::Error> for CodeImport<'_> {
             &self.gid,
             &parsed,
             &seal,
-            chain,
+            self.index,
             meta.epoch,
             &meta.roster,
             false,
@@ -1275,4 +1271,33 @@ fn replay_hit_is_not_inheritance() -> anyhow::Result<()> {
     assert!(visit(&moved, std::slice::from_ref(&moved), 3).is_err());
     assert!(replay.content[&id].check("file", &[0; 32], 3).is_err());
     replay.objects.finish()
+}
+
+/// Both commits are already authenticated. Authenticate the versions about to enter the checkout.
+pub(super) fn check_edits(
+    root: &Path,
+    old: &str,
+    tip: &str,
+    ctx: &FilterContext,
+) -> anyhow::Result<bool> {
+    let mut r = Replay::open(root)?;
+    let before = parse_git_commit(&r.read("commit", old)?)?.tree;
+    let after = parse_git_commit(&r.read("commit", tip)?)?.tree;
+    let Some(edits) = r.trees.edits(
+        &mut r.objects,
+        &after,
+        Some(&before),
+        std::slice::from_ref(&before),
+    )?
+    else {
+        return Ok(false);
+    };
+    for ((_, id, path), _) in edits.files {
+        let raw = r.read("blob", &id)?;
+        if git::is_content_file(&path) {
+            filter::validate_ciphertext(ctx, &path, &raw)?;
+        }
+    }
+    r.objects.finish()?;
+    Ok(true)
 }
