@@ -151,3 +151,46 @@ theorem recover_after_retries {first s : S} {live : Std.U64}
     exact ready.2 e.val (by rw [status.1]; omega) e rfl
 
 end CatchUp
+
+namespace CatchUp.Batch
+
+-- A driver slot is volatile until the transaction commits. The durable cursor
+-- identifies a device image, not just an epoch number (two forks can tie).
+variable {S E : Type} {slot : S → Nat → Prop} {cursor : S → Nat} {tip : Std.U64}
+
+inductive Step {E : Type} (slot : S → Nat → Prop) (cursor : S → Nat) (tip : Std.U64) : S → S → Prop where
+  | abort {s} : Step (E := E) slot cursor tip s s
+  | commit {s staged disk : S} {api : protocol.EpochStore S E} {base : Std.U64}
+      (io : Contract api slot cursor tip.val False) (start : cursor s = base.val)
+      (run : protocol.catch_up api s base tip = ok (.Ok (), staged))
+      (durable : Keeps slot staged disk)
+      (install : cursor disk = cursor s ∨ cursor disk = cursor staged) : Step (E := E) slot cursor tip s disk
+
+-- Crashes before journal commit leave the original image. After commit, atomic
+-- replacement or backup recovery may select either cursor, but not lose a slot.
+theorem restart {first last : S} (init : Ready slot cursor first tip.val)
+    (steps : Relation.ReflTransGen (Step (E := E) slot cursor tip) first last) :
+    Keeps slot first last ∧ Ready slot cursor last tip.val ∧
+    (cursor last = cursor first ∨ (cursor last = tip.val ∧ slot last tip.val)) := by
+  induction steps with
+  | refl => exact ⟨fun _ h => h, init, Or.inl rfl⟩
+  | tail _ step ih =>
+    cases step with
+    | abort => exact ih
+    | commit io start run durable install =>
+      have good := driver io _ _ start ih.2.1
+      rw [run, WP.spec_ok] at good
+      obtain ⟨keeps, ready, done⟩ := good
+      simp only at keeps ready done
+      obtain ⟨atTip, key⟩ := done
+      have keep := fun i h => durable i (keeps i (ih.1 i h))
+      cases install with
+      | inl old =>
+        refine ⟨keep, ⟨by rw [old]; exact ih.2.1.1, fun i hi => ?_⟩, ?_⟩
+        · exact durable i (keeps i (ih.2.1.2 i (by rwa [old] at hi)))
+        · rw [old]; exact ih.2.2.imp_right fun h => ⟨h.1, durable _ key⟩
+      | inr new =>
+        exact ⟨keep, ⟨by rw [new]; exact ready.1, fun i hi => durable i (ready.2 i (by rwa [new] at hi))⟩,
+          Or.inr ⟨new.trans atTip, durable _ key⟩⟩
+
+end CatchUp.Batch

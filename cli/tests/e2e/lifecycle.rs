@@ -245,6 +245,7 @@ fn remove(fault: &str) -> Vec<String> {
 fn catch_up(fault: &str) -> Vec<String> {
     let (tmp, bare, alice) = fixture();
     let (bob, _) = onboard_member(&bare, tmp.path(), &alice, "bob", "bob");
+    git(&bob, &["fetch", "origin"]);
     mlsgit(&alice, &["update"]);
     std::fs::write(alice.join("middle"), "intermediate").unwrap();
     git(&alice, &["add", "middle"]);
@@ -277,7 +278,7 @@ fn removal_faults() {
 }
 #[test]
 fn intermediate_epoch_faults() {
-    catch_up("full:write:epoch_secrets.enc");
+    catch_up("crash:batch-durable:epoch_secrets.enc");
 }
 
 #[test]
@@ -423,13 +424,10 @@ fn lifecycle_traces() {
             }
             "catch-up" => {
                 ordered(&t, "mls.sqlite.sync.bak", "rename:mls.sqlite");
-                ordered(&t, "epoch_secrets.enc", "rename:mls.sqlite");
-                assert_eq!(
-                    t.iter()
-                        .filter(|p| *p == "dir-sync:epoch_secrets.enc")
-                        .count(),
-                    3 // reaffirm the device cursor, then persist each of two successors
-                );
+                let position = |point| t.iter().rposition(|p| p == point).unwrap();
+                assert_eq!(t.iter().filter(|e| *e == "batch-commit:epoch_secrets.enc").count(), 1);
+                assert!(position("batch-commit:epoch_secrets.enc") < position("dir-sync:epoch_secrets.enc"));
+                assert!(position("dir-sync:epoch_secrets.enc") < position("rename:mls.sqlite"));
             }
             "rollback" => {
                 assert!(!t.iter().any(|p| p.ends_with(":sender")));
@@ -522,7 +520,10 @@ fn interrupted_peer_catch_up_keeps_keys_and_local_edits() {
     git(&alice, &["commit", "-m", "intermediate"]);
     git(&alice, &["push", "origin", "main"]);
     mlsgit(&alice, &["update"]);
+    let previous = std::fs::read(state_dir(&bob).join("mls.sqlite")).unwrap();
     run(&bob, &["sync"], "full:write:epoch_secrets.enc");
+    run(&bob, &["sync"], "crash:batch-commit:epoch_secrets.enc");
+    assert_eq!(std::fs::read(state_dir(&bob).join("mls.sqlite")).unwrap(), previous);
     run(&bob, &["sync"], "crash:rename:mls.sqlite");
     std::fs::remove_file(bob.join(".git/mlsgit/verified.sqlite")).unwrap();
     mlsgit(&alice, &["update"]);

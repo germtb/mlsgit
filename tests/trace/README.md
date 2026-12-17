@@ -71,7 +71,13 @@ Local macOS samples against `7c37bd9` (before → after). Same offline histories
 | Fetch 100 commits | 24 → 23 | 22,843 → 2,456 | 578 → 630 | 1,321 → 1,388 |
 | Fetch 100 epochs | 426 → 29 | 20,996 → 6,959 | 7,324 → 1,323 | 14,855 → 3,675 |
 
-The epoch fetch still processed 200 MLS commits (dry-run plus application), performed 200 Ed25519 checks, 102 file syncs and 104 directory syncs. No transaction or durability barriers were removed. Commit replay kept 300 Ed25519 checks. Each open verified store reuses at most 4,096 digest-checked public records of at most 1 KiB each. No cross-command secret cache.
+Before single-pass promotion, the batched Git fetch still processed 200 MLS commits (dry-run plus application), performed 200 Ed25519 checks, 102 file syncs and 104 directory syncs. No transaction or durability barriers were removed. Commit replay kept 300 Ed25519 checks. Each open verified store reuses at most 4,096 digest-checked public records of at most 1 KiB each. No cross-command secret cache.
+
+### Single-pass MLS catch-up
+
+`make bench-costs ARGS=epochs` requires one private application per missed commit and one successful durable key transaction. Counts for `file-sync` and `dir-sync` cover explicit MLSGit calls only, **not** SQLite's internal barriers. The disposable checkout index and durable key transaction are separate. Invalidated candidates, revocation and recovery can take the slower path.
+
+On the same two-member, 100-rotation fixture as above, single-pass promotion changed `process_commit` 200 → 100, group loads 2 → 1, codec output 6,038,999 → 3,019,695 bytes, explicit file/directory sync calls 102/104 → 3/5, and helper Unix calls 6,959 → 5,119. Both runs checked 200 Ed25519 signatures. One measured comparison: CPU 1,323 → 991 ms; elapsed 3,675 → 10,425 ms under different competing loads. No elapsed-time improvement established.
 
 ### Membership batching experiment
 

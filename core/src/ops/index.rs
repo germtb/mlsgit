@@ -211,6 +211,7 @@ pub(crate) fn load(root: &Path, sk: &StorageKey, genesis: &str) -> Result<Histor
         s.trie.check_root()?;
     }
     Ok(History {
+        prepared: None,
         view: mlsgit_publication::View {
             tip: header.tip,
             epoch: header.epoch,

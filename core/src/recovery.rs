@@ -386,10 +386,10 @@ pub(crate) fn with_sync_backup<T>(
     }
 }
 
-fn pending_snapshot_key(root: &Path, commit_oid: &str) -> anyhow::Result<String> {
+pub(crate) fn pending_snapshot(paths: &MlsGitPaths, epoch: u64, oid: &str) -> anyhow::Result<std::path::PathBuf> {
     use sha2::{Digest, Sha256};
-    let commit = git::show_rev_blob(root, commit_oid, "commit.mls")?;
-    Ok(crate::aead::hex_encode(&Sha256::digest(commit)))
+    let key = crate::aead::hex_encode(&Sha256::digest(git::show_rev_blob(&paths.root, oid, "commit.mls")?));
+    Ok(paths.state_dir().join(format!("mls.sqlite.pending.{epoch}.{key}")))
 }
 
 /// Persist the sender DB before transport, even if the server publishes only after rollback.
@@ -398,10 +398,7 @@ pub(crate) fn save_pending_own_commit_db(
     epoch: u64,
     commit_oid: &str,
 ) -> anyhow::Result<()> {
-    let key = pending_snapshot_key(&paths.root, commit_oid)?;
-    let pending_db = paths
-        .state_dir()
-        .join(format!("mls.sqlite.pending.{}.{}", epoch, key));
+    let pending_db = pending_snapshot(paths, epoch, commit_oid)?;
     atomic_copy_0600(&paths.mls_sqlite(), &pending_db)
 }
 
@@ -448,8 +445,7 @@ pub(crate) fn try_restore_pending_own_commit_db(
     for ep in [cur, cur + 1] {
         let Some((oid, meta)) = chain.get(ep as usize) else { break };
         if ep == 0 { continue; }
-        let key = pending_snapshot_key(&paths.root, oid)?;
-        let pending = paths.state_dir().join(format!("mls.sqlite.pending.{ep}.{key}"));
+        let pending = pending_snapshot(paths, ep, oid)?;
         if pending.try_exists()? {
             let source = if ep > cur { pending.clone() } else { paths.mls_sqlite() };
             let candidate = SqliteProvider::open_readonly_memory(&source, storage_key)?;

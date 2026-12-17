@@ -54,6 +54,7 @@ def sample(repo, label, *args):
         ),
         flush=True,
     )
+    return totals
 
 
 def edits(root):
@@ -97,7 +98,10 @@ def offline(root, kind, depth):
 
 def catchup(root, kind, depth):
     b = root / "bob"
-    sample(b, f"fetch-{depth}-{kind}", "git", "fetch", "origin")
+    totals = sample(b, f"fetch-{depth}-{kind}", "git", "fetch", "origin")
+    if kind == "epochs" and depth:
+        require(totals["process_commit"] == depth, "repeated MLS processing")
+        require(totals["batch-durable"] == 1, "unbatched journal")
     for name in (LOG, EPOCH):
         require(rev(b, name) == rev(root / "origin.git", name), "incomplete catch-up")
     require(rev(b, "origin/main") == rev(root / "origin.git", "main"), "missing edit")

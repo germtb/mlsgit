@@ -71,7 +71,7 @@ impl RepoConfig {
 }
 
 /// Local untracked member identity (~/.mlsgit/groups/<gid>/identity.toml).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalIdentity {
     pub member_id: String,
     pub name: String,

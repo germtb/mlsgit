@@ -121,6 +121,7 @@ pub struct SqliteProvider {
     flushed_changes: Cell<u64>,
     existed_on_open: Cell<bool>,
     readonly: bool,
+    generation: Vec<u8>,
 }
 
 impl SqliteProvider {
@@ -129,8 +130,7 @@ impl SqliteProvider {
         Self::open_inner(db_path, storage_key, false)
     }
 
-    /// Open an isolated in-memory throwaway copy of an existing `MLSE3` database that NEVER writes
-    /// back to disk (used by `git-remote-mlsgit` to dry-run OpenMLS commits before advancing refs!).
+    /// Isolated snapshot. Neither flush nor Drop can write it back; only explicit installation can.
     pub fn open_readonly_memory(db_path: &Path, storage_key: &StorageKey) -> anyhow::Result<Self> {
         Self::open_inner(db_path, storage_key, true)
     }
@@ -150,8 +150,10 @@ impl SqliteProvider {
         if readonly && !existed_on_open {
             anyhow::bail!("MLS store not found for read-only dry-run");
         }
+        let mut generation = Vec::new();
         if existed_on_open {
             let raw = std::fs::read(db_path)?;
+            if readonly { generation = crate::archive::hash_meta_bytes(&raw); }
             let plain_db = decrypt_sqlite_blob(storage_key, &raw)?;
             conn.deserialize_read_exact(
                 MAIN_DB,
@@ -177,6 +179,7 @@ impl SqliteProvider {
             flushed_changes: Cell::new(initial_changes),
             existed_on_open: Cell::new(existed_on_open),
             readonly,
+            generation,
         };
         if !existed_on_open && !readonly {
             provider.flush()?;
@@ -184,9 +187,16 @@ impl SqliteProvider {
         Ok(provider)
     }
 
+    // Compare the exact image we validated, not just its epoch (forks can tie).
+    pub(crate) fn unchanged(&self, path: &Path, sk: &StorageKey) -> anyhow::Result<bool> {
+        Ok(self.readonly && path == self.db_path && &self.storage_key == sk
+            && self.generation == crate::archive::hash_meta_bytes(&std::fs::read(path)?))
+    }
+
     /// Atomically encrypt and persist the entire SQLite database to disk (`temp + sync_all + rename`).
     /// Updates `flushed_changes` on success so `Drop` never rewrites an already-flushed DB outside `sync.lock`.
     pub fn flush(&self) -> anyhow::Result<()> {
+        if self.readonly { return Ok(()); }
         self.persist(None)
     }
 
@@ -196,13 +206,15 @@ impl SqliteProvider {
     }
 
     pub(crate) fn flush_live(&self, group: &MlsGroup, oid: &str) -> anyhow::Result<()> {
+        ensure!(!self.readonly, "read-only MLS state");
+        self.install(group, oid)
+    }
+
+    pub(crate) fn install(&self, group: &MlsGroup, oid: &str) -> anyhow::Result<()> {
         self.persist(Some((oid, self.signer(group)?)))
     }
 
     fn persist(&self, live: Option<(&str, SignatureKeyPair)>) -> anyhow::Result<()> {
-        if self.readonly {
-            return Ok(());
-        }
         let data = self.conn.serialize(MAIN_DB)?;
         let (nonce, ct) = crate::aead::aead_siv_encrypt(&self.storage_key, &data, SQLITE_AAD_V3)?;
         let head = [SQLITE_MAGIC_V3.as_slice(), &nonce].concat();
@@ -675,7 +687,10 @@ mod tests {
         assert_eq!(live_signer(&db, &sk, "tip")?.public(), k.public());
         assert!(live_signer(&db, &sk, "sibling").is_err());
         let first = std::fs::read(&db)?;
+        let candidate = SqliteProvider::open_readonly_memory(&db, &sk)?;
+        assert!(candidate.unchanged(&db, &sk)?);
         p.flush_live(&g, "tip")?;
+        assert!(!candidate.unchanged(&db, &sk)?);
         let mut second = std::fs::read(&db)?;
         second[..LIVE].copy_from_slice(&first[..LIVE]);
         std::fs::write(&db, second)?;

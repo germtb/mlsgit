@@ -83,13 +83,14 @@ fn snapshot(sess: &crate::ops::RepoSession, keep: bool) -> anyhow::Result<(Filte
     }, None))
 }
 
-/// Ordinary peer catch-up. Recovery, eviction and missing coverage use the full locked path.
+/// Promote a verified private candidate only against its unchanged device and publication.
 pub(crate) fn incoming(
     sess: &crate::ops::RepoSession,
-    h: &crate::ops::publication::History,
+    h: &mut crate::ops::publication::History,
 ) -> anyhow::Result<FilterContext> {
-    if h.covered
-        && h.epochs.len() > 1
+    let Some(mut batch) = h.prepared.take() else { return load_session(sess) };
+    let Some((&live, first)) = batch.keys.first_key_value() else { return load_session(sess) };
+    if (h.covered || h.epochs.first().is_some_and(|(_, m)| m.epoch == 0))
         && h.epoch_meta.roster.get(&sess.identity.member_id)?.is_some()
     {
         let p = &sess.paths;
@@ -98,7 +99,7 @@ pub(crate) fn incoming(
             .write(true)
             .open(p.sync_lock())?;
         lock.lock()?;
-        let oid = &h.epochs[0].0;
+        let (oid, _) = mlsgit_publication::at(&h.epochs, live).ok_or_else(|| anyhow::anyhow!("missing batch base"))?;
         if !p.state_dir().join("mls.sqlite.bak").try_exists()?
             && !p.state_dir().join("mls.sqlite.sync.bak").try_exists()?
             && !crate::recovery::has_pending(p)?
@@ -110,11 +111,18 @@ pub(crate) fn incoming(
         {
             let sk = &sess.storage_key;
             let gid = &sess.group_id;
-            let epoch_secret = epoch_log::with_sync_backup(p, || {
-                let provider = mls::SqliteProvider::open(&p.mls_sqlite(), sk)?;
-                let mut group = mls::load_group(&provider, gid)?;
-                epoch_log::apply_steps(p, sk, &provider, &mut group, gid, &h.epochs)?;
-                Ok(Zeroizing::new(mls::export_epoch_secret(&provider, &group)?))
+            anyhow::ensure!(batch.provider.unchanged(&p.mls_sqlite(), sk)? && LocalIdentity::read(&p.identity_toml())? == sess.identity,
+                "MLS state advanced; retry");
+            let epoch_secret = Zeroizing::new(mls::export_epoch_secret(&batch.provider, &batch.group)?);
+            epoch_log::check_epoch(&batch.group, &h.epoch_meta, &epoch_secret, gid)?;
+            if !h.covered {
+                // Preserve reachable history before passing the cold device cursor, even across a bad new rung.
+                let (old, _) = epoch_log::unwrap_key_ladder_counted(&p.root, &h.epochs, live, first.clone(), gid)?;
+                batch.keys.extend(old.iter_secrets().map(|(i, k)| (i, k.to_vec())));
+            }
+            epoch_log::with_sync_backup(p, || {
+                epoch_log::persist_epoch_secrets_journal(p, sk, &batch.keys)?;
+                batch.provider.install(&batch.group, &h.epoch_oid)
             })?;
             git::git_run(
                 &p.root,

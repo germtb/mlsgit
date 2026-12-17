@@ -390,25 +390,27 @@ fn check_retirement(
     Ok(())
 }
 
-/// Dry-run OpenMLS validation of a candidate `refs/mlsgit/epoch` tip inside an isolated read-only
-/// in-memory copy of `mls.sqlite` (NEVER modifies disk state!). Blocks a rogue insider's corrupt
-/// `commit.mls` or forged `secret_commitment` BEFORE `git-remote-mlsgit` advances `REMOTE_EPOCH_REF`
-/// so honest members' local checkouts (`diff`, `checkout`, `verify`, `unbox`) are never wedged!
-pub(crate) fn verify_epoch_chain_with_openmls(
-    root: &Path,
-    paths: &MlsGitPaths,
-    sk: &StorageKey,
-    group_id: &[u8],
-    candidate_tip: &str,
-    expected_genesis_oid: Option<&str>,
-    base: Option<&crate::ops::publication::History>,
-) -> anyhow::Result<Vec<(String, EpochMeta)>> {
-    let chain = verify_suffix(root, candidate_tip, group_id, expected_genesis_oid, base)?;
+pub(crate) struct Prepared {
+    pub provider: SqliteProvider,
+    pub group: MlsGroup,
+    pub keys: std::collections::BTreeMap<u64, Vec<u8>>,
+}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.keys.values_mut().for_each(Zeroize::zeroize);
+    }
+}
+
+/// Validate in a provider that cannot write on drop, even on eviction or rejected replay.
+pub(crate) fn prepare(sess: &crate::ops::RepoSession, chain: &mlsgit_publication::Chain) -> anyhow::Result<Option<Prepared>> {
+    let (paths, sk, group_id) = (&sess.paths, &sess.storage_key, &sess.group_id);
     let mut provider = SqliteProvider::open_readonly_memory(&paths.mls_sqlite(), sk)?;
     let mut group = mls::load_group(&provider, group_id)?;
     let mut cur = group.epoch().as_u64();
     // A competing membership change may have the same epoch number as our tentative DB.
-    if !mlsgit_publication::at(&chain, cur)
+    if !mlsgit_publication::at(chain, cur)
         .is_some_and(|(_, m)| m.epoch_authenticator == mls::tree_hash(&group))
     {
         provider =
@@ -416,61 +418,24 @@ pub(crate) fn verify_epoch_chain_with_openmls(
         group = mls::load_group(&provider, group_id)?;
         cur = group.epoch().as_u64();
     }
-    let current = mlsgit_publication::at(&chain, cur).context("remote epoch rollback")?;
-    check_base(paths, sk, &group, current)?;
-    check_epoch(
-        &group,
-        &current.1,
-        &mls::export_epoch_secret(&provider, &group)?,
-        group_id,
-    )?;
-    let mut objects = git::ObjectReader::open(root)?;
-    // If a delayed own commit snapshot (`mls.sqlite.pending.<cur+1>.<sha256(commit.mls)>`) exists,
-    // start the read-only dry-run from that stashed post-commit DB (avoids false OwnPrivateMessage!).
-    if let Some((next_oid, next_meta)) = mlsgit_publication::at(&chain, cur + 1) {
-        if let Some(cm) = objects.blob(root, next_oid, "commit.mls")? {
-            let key = crate::aead::hex_encode(&sha256_32(&cm));
-            let pending_db = paths.state_dir().join(format!("mls.sqlite.pending.{}.{}", cur + 1, key));
-            if pending_db.exists() {
-                if let Ok(p2) = SqliteProvider::open_readonly_memory(&pending_db, sk) {
-                    if let Ok(g2) = mls::load_group(&p2, group_id) {
-                        anyhow::ensure!(g2.epoch().as_u64() == cur + 1, "pending epoch mismatch");
-                        check_live(
-                            &g2,
-                            next_meta,
-                            &mls::export_epoch_secret(&p2, &g2)?,
-                            group_id,
-                        )?;
-                        provider = p2;
-                        group = g2;
-                        cur = group.epoch().as_u64();
-                    }
-                }
-            }
+    // Delayed own commits cannot be replayed with the pre-commit state.
+    let pending = crate::recovery::has_pending(paths)?;
+    if let Some((oid, meta)) = mlsgit_publication::at(chain, cur + 1).filter(|_| pending) {
+        let pending = crate::recovery::pending_snapshot(paths, cur+1, oid)?;
+        if pending.try_exists()? {
+            let current = mlsgit_publication::at(chain, cur).context("remote epoch rollback")?;
+            check_live(&group, &current.1, &mls::export_epoch_secret(&provider, &group)?, group_id)?;
+            provider = SqliteProvider::open_readonly_memory(&pending, sk)?;
+            group = mls::load_group(&provider, group_id)?;
+            check_live(&group, meta, &mls::export_epoch_secret(&provider, &group)?, group_id)?;
         }
     }
-    for (oid, meta) in &chain {
-        if meta.epoch <= cur {
-            continue;
-        }
-        let commit_bytes = objects.blob(root, oid, "commit.mls")?.context("missing MLS commit")?;
-        match mls::process_commit(&provider, &mut group, &commit_bytes, &meta.author_id, &meta.roster.change) {
-            Ok(_) => {}
-            // Legitimate eviction of this member is a valid MLS Commit (not a corrupt commit.mls!).
-            Err(e) if e.downcast_ref::<mls::EvictedError>().is_some() => return Ok(chain),
-            Err(e) => {
-                anyhow::bail!(
-                    "OpenMLS rejected commit.mls at epoch {} (refusing to advance REMOTE_EPOCH_REF): {}",
-                    meta.epoch,
-                    e
-                );
-            }
-        }
-        let stepped_sec = mls::export_epoch_secret(&provider, &group)?;
-        check_epoch(&group, meta, &stepped_sec, group_id)?;
+    let mut batch = Prepared { provider, group, keys: Default::default() };
+    match drive(paths, sk, &batch.provider, &mut batch.group, group_id, chain, Some(&mut batch.keys)) {
+        Ok(()) => Ok((batch.keys.len() > 1 && !pending).then_some(batch)),
+        Err(e) if e.is::<mls::EvictedError>() => Ok(None),
+        Err(e) => Err(e.context("OpenMLS rejected epoch chain")),
     }
-    objects.finish()?;
-    Ok(chain)
 }
 
 // An MLSE4 image binds its checked roster to this exact Git epoch, not just its number.
@@ -665,6 +630,7 @@ fn merge_archive_with_journal(
 }
 
 struct CatchUp<'a> {
+    batch: Option<&'a mut std::collections::BTreeMap<u64, Vec<u8>>>,
     objects: &'a mut git::ObjectReader,
     paths: &'a MlsGitPaths,
     sk: &'a StorageKey,
@@ -679,11 +645,12 @@ impl crate::protocol::EpochStore<anyhow::Error> for CatchUp<'_> {
         let (_, meta) = mlsgit_publication::at(self.chain, epoch).context("live MLS epoch outside verified suffix")?;
         let secret = mls::export_epoch_secret(self.provider, self.group)?;
         check_epoch(self.group, meta, &secret, self.gid)?;
-        persist_epoch_secrets_journal(
-            self.paths,
-            self.sk,
-            &std::collections::BTreeMap::from([(epoch, secret)]),
-        )
+        if let Some(batch) = &mut self.batch {
+            batch.insert(epoch, secret);
+            Ok(())
+        } else {
+            persist_epoch_secrets_journal(self.paths, self.sk, &std::collections::BTreeMap::from([(epoch, secret)]))
+        }
     }
 
     fn advance(&mut self, epoch: u64) -> anyhow::Result<()> {
@@ -693,23 +660,26 @@ impl crate::protocol::EpochStore<anyhow::Error> for CatchUp<'_> {
     }
 }
 
-pub(crate) fn apply_steps(
+fn drive(
     paths: &MlsGitPaths,
     sk: &StorageKey,
     provider: &SqliteProvider,
     group: &mut MlsGroup,
     gid: &[u8],
     chain: &mlsgit_publication::Chain,
+    batch: Option<&mut std::collections::BTreeMap<u64, Vec<u8>>>,
 ) -> anyhow::Result<()> {
     // A second checkout or interrupted ref write can leave the device ahead of the index.
     let live = group.epoch().as_u64();
     let (oid, meta) = chain.last().ok_or_else(|| anyhow::anyhow!("missing MLS epoch"))?;
     let tip = meta.epoch;
-    let start = mlsgit_publication::at(chain, live).ok_or_else(|| anyhow::anyhow!("missing MLS predecessor"))?;
+    let start = mlsgit_publication::at(chain, live).context("missing MLS predecessor or remote epoch rollback")?;
     check_base(paths, sk, group, start)?;
+    let install = batch.is_none() && live < tip;
     let mut objects = git::ObjectReader::open(&paths.root)?;
     crate::protocol::catch_up(
         &mut CatchUp {
+            batch,
             objects: &mut objects,
             paths,
             sk,
@@ -722,7 +692,7 @@ pub(crate) fn apply_steps(
         tip,
     )?;
     objects.finish()?;
-    if live < tip {
+    if install {
         provider.flush_live(group, oid)?;
     }
     Ok(())
@@ -770,7 +740,7 @@ pub(crate) fn sync_and_resolve_archive(
         merge_archive_with_journal(paths, sk, &chain, group_id, cur, &mut pre_archive, true)?;
     }
 
-    apply_steps(paths, sk, provider, group, group_id, &chain)?;
+    drive(paths, sk, provider, group, group_id, &chain, None)?;
 
     let local_epoch = group.epoch().as_u64();
     let (local_oid, local_meta) = chain

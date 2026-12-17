@@ -16,6 +16,7 @@ use super::index::{self, Index};
 use crate::{archive::EpochMeta, keychain::StorageKey};
 
 pub struct History {
+    pub(crate) prepared: Option<epoch_log::Prepared>,
     // Only the suffix in memory; every historical query also checks the authenticated prefix.
     pub(super) spine: Vec<String>,
     pub(crate) epoch_oid: String,
@@ -174,6 +175,7 @@ pub(super) fn replay(
     );
     let genesis = cached.as_ref().map_or(first, |h| &h.index.genesis).clone();
     let mut h = cached.unwrap_or_else(|| History {
+        prepared: None,
         view: View::genesis(&genesis),
         spine: vec![genesis.clone()],
         published: HashSet::new(),
@@ -340,16 +342,10 @@ pub(super) fn refresh_with(root: &Path, url: &str, session: Option<&super::RepoS
             }
         } else {
             let check = |base: Option<History>| -> Result<History> {
-                let chain = epoch_log::verify_epoch_chain_with_openmls(
-                    root,
-                    &sess.paths,
-                    &sess.storage_key,
-                    &sess.group_id,
-                    epoch,
-                    Some(genesis),
-                    base.as_ref(),
-                )?;
-                replay(root, &chain, head, pin_oid.as_deref(), base)
+                let chain = epoch_log::verify_suffix(root, epoch, &sess.group_id, Some(genesis), base.as_ref())?;
+                let mut h = replay(root, &chain, head, pin_oid.as_deref(), base)?;
+                h.prepared = epoch_log::prepare(sess, &chain)?;
+                Ok(h)
             };
             match cached {
                 Some(h) if advertised => h,
@@ -480,23 +476,23 @@ pub fn push_code(
         refresh_with(root, url, Some(&sess), listed)?
     };
     let parent = history.view.tip.clone();
-    let old = history.view.heads.get(name).map(String::as_str);
+    let old = history.view.heads.get(name).cloned();
     ensure!(
         bootstrap || advertised.get(LOG) == Some(&parent),
         "publication changed after advertisement; retry"
     );
     ensure!(
-        advertised.get(name).map(String::as_str) == old,
+        advertised.get(name) == old.as_ref(),
         "remote destination disagrees with publication; retry"
     );
-    ensure!(old != new, "no publication change");
-    if let (Some(a), Some(b)) = (old, new) {
+    ensure!(old.as_deref() != new, "no publication change");
+    if let (Some(a), Some(b)) = (old.as_deref(), new) {
         if !force {
             git_run(root, &["merge-base", "--is-ancestor", a, b])
                 .context("non-fast-forward publication")?;
         }
     }
-    let ctx = crate::filter::incoming(&sess, &history)?;
+    let ctx = crate::filter::incoming(&sess, &mut history)?;
     // The read-only eviction fallback intentionally stays behind the published epoch.
     if let Some(epoch) = ctx.evicted_at {
         anyhow::bail!("cannot push: removed from this mlsgit group at epoch {epoch}");
@@ -532,7 +528,7 @@ pub fn push_code(
             parent: parent.clone(),
             epoch: epoch.clone(),
             destination: name.into(),
-            old: old.map(String::from),
+            old,
             new: new.map(String::from),
         },
         &keys,

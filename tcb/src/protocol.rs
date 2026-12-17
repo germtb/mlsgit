@@ -757,7 +757,7 @@ pub trait EpochStore<E> {
     fn advance(&mut self, epoch: u64) -> Result<(), E>;
 }
 
-/// No OpenMLS step can erase a key until its checked slot is durable. Start at the device cursor.
+/// Preserve each checked key before stepping; staged keys must commit before installing the device.
 pub fn catch_up<E, S: EpochStore<E>>(store: &mut S, mut live: u64, tip: u64) -> Result<(), E> {
     while live < tip {
         if let Err(e) = store.preserve(live) {
