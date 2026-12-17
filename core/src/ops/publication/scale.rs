@@ -86,16 +86,17 @@ fn packed_history() -> Result<()> {
         "files={files} fixture_base_s={:.2}",
         start.elapsed().as_secs_f64()
     );
-    // Only this slot changes. The timed production verifier rebuilds every root independently.
+    // Only this slot changes. The Python oracle reconstructs the roots independently.
     let hot = seal::compute_leaf_with_mode(seal::LeafKind::File, "100644", "hot", b"");
     let key = hot.path.clone();
     leaves.push(hot);
     leaves.sort_by(|a, b| (a.kind, &a.path).cmp(&(b.kind, &b.path)));
     let slot = leaves.iter().position(|l| l.path == key).unwrap();
-    let mut levels = merkle::levels(&leaves);
+    let mut levels = crate::ops::merkle::levels(&leaves);
     let mut parents = Vec::<String>::new();
     let mut published = None;
     let mut log = epoch.clone();
+    let mut first_lists = None;
     for i in 1..=depth {
         let text = format!("edit {i}");
         let blob =
@@ -108,7 +109,8 @@ fn packed_history() -> Result<()> {
         )?;
         let leaf =
             seal::compute_leaf_with_mode(seal::LeafKind::File, "100644", "hot", blob.as_bytes());
-        let hash = crate::crypto::hex_encode(&merkle::replace(&mut levels, slot, leaf.hash));
+        let hash =
+            crate::crypto::hex_encode(&crate::ops::merkle::replace(&mut levels, slot, leaf.hash));
         let message = box_env::seal_envelope(
             PROTOCOL_VERSION,
             &ctx.group_id,
@@ -224,13 +226,21 @@ fn packed_history() -> Result<()> {
             launches > 0 && resolve_ref(root, LOG) == Some(log.clone()),
             "unmeasured fetch or moved pin"
         );
+        let lists = events
+            .lines()
+            .filter(|l| l.contains("\"name\":\"ls-tree\""))
+            .count();
+        ensure!(
+            lists > 0 && lists <= *first_lists.get_or_insert(lists),
+            "per-commit tree enumeration: {lists}"
+        );
         let start = Instant::now();
         git_run(root, &["fsck", "--full", "--no-reflogs"])?;
         let fsck = start.elapsed().as_secs_f64();
         let objects = git_run(root, &["rev-list", "--objects", "--no-object-names", LOG])?
             .lines()
             .count();
-        eprintln!("files={files} depth={i} appearances={} objects={objects} git={launches} fetch_s={seconds:.3} fsck_s={fsck:.3}", files*i);
+        eprintln!("files={files} depth={i} appearances={} objects={objects} git={launches} ls_tree={lists} fetch_s={seconds:.3} fsck_s={fsck:.3}", files*i);
     }
     let experiment = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/trace/point.py");
     let status = std::process::Command::new("python3")

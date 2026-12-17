@@ -1,6 +1,7 @@
 pub mod group;
 pub mod hooks;
 pub mod integrity;
+mod merkle;
 pub mod session;
 pub mod publication;
 

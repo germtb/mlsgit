@@ -116,7 +116,7 @@ MLSGIT_DIFF_SEED=4 MLSGIT_DIFF_STEPS=90 cargo test -p mlsgit --test e2e differen
 MLSGIT_DIFF_SEED=42 MLSGIT_DIFF_ROUNDS=3 cargo test -p mlsgit --test e2e -- differential::history_edits differential::diverged_clones --nocapture
 make bench    # native Git vs MLSGit, local debug binaries (see tests/trace)
 make bench-history FILES=1000 DEPTH=100 # optimized no-change fetch on a generated signed history
-make bench-merkle # fixed-position update experiment vs full root rebuild
+make bench-merkle # production fixed-position updates vs full root rebuild
 make trace    # signed-history replay, plaintext/restore oracle, compaction and cost checks
 make trace-stress # slow: four-writer races, membership churn and long offline catch-up
 make trace-disk # macOS: real ENOSPC and SIGKILL during competing publications
@@ -125,5 +125,5 @@ make recovery-test # restore without the original device, server or MLS state
 make faults   # Unix debug binaries: filesystem failures, restarts and crash-prefix model
 make faults-full # slow: fresh rotation and lifecycle fixtures per trace point and fault
 make tamarin  # MLS, publication and post-removal history (separate symbolic models)
-make lean     # hax -> Lean 4 extraction + zero-sorry proofs on 42 extracted Rust entry points in mlsgit-tcb (does not cover core/ Git I/O glue)
+make lean     # hax -> Lean 4 extraction + zero-sorry proofs on 44 extracted Rust entry points in mlsgit-tcb (does not cover core/ Git I/O glue)
 ```

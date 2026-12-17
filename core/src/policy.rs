@@ -26,9 +26,10 @@ pub enum OutgoingFreshnessError {
     },
 }
 
-/// One end offset per content leaf, including fully inherited files.
+/// Only non-inherited files need offsets for stale-block diagnostics.
 #[derive(Default)]
 pub struct Outgoing {
+    inherited: usize,
     epochs: Vec<u64>,
     ends: Vec<(usize, String)>,
 }
@@ -61,12 +62,12 @@ impl Outgoing {
         Ok(())
     }
 
-    pub(crate) fn inherited(&mut self, path: &str) {
-        self.ends.push((self.epochs.len(), path.to_owned()));
+    pub(crate) fn inherited(&mut self, count: usize) {
+        self.inherited += count;
     }
 
     pub fn file_count(&self) -> usize {
-        self.ends.len()
+        self.ends.len() + self.inherited
     }
 
     pub fn check(

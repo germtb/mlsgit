@@ -2314,6 +2314,39 @@ def protocol.reuse_content
        else ok false
   else ok false
 
+/-- [mlsgit_tcb::protocol::merkle_step]:
+    Source: 'tcb/src/protocol.rs', lines 741:0-749:1
+    Visibility: public -/
+def protocol.merkle_step
+  (width : Std.Usize) (index : Std.Usize) :
+  RustM (core.option.Option (Std.Usize × Std.Usize × Std.Usize))
+  := do
+  if width <= 1#usize
+  then ok core.option.Option.None
+  else
+    if index >= width
+    then ok core.option.Option.None
+    else
+      let parent ← index / 2#usize
+      let left ← parent * 2#usize
+      let i ← left + 1#usize
+      if i < width
+      then ok (core.option.Option.Some (left, i, parent))
+      else ok (core.option.Option.Some (left, left, parent))
+
+/-- [mlsgit_tcb::protocol::untouched]:
+    Source: 'tcb/src/protocol.rs', lines 752:0-756:1
+    Visibility: public -/
+def protocol.untouched
+  (current : Slice Std.U8) (previous : Slice Std.U8) (parent : Slice Std.U8) :
+  RustM Bool
+  := do
+  let unchanged ← protocol.same_bytes current previous
+  let inherited ← protocol.same_bytes current parent
+  if unchanged
+  then ok inherited
+  else ok false
+
 /-- [mlsgit_tcb::seal::{mlsgit_tcb::seal::LeafKind}::tag]:
     Source: 'tcb/src/seal.rs', lines 29:4-34:5 -/
 def seal.LeafKind.tag (self : seal.LeafKind) : RustM Std.U8 := do

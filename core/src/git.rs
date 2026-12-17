@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 
 /// Walk up from `start` (or cwd) to locate the repository root (standard, worktree, or bare).
 pub fn find_git_root(start: Option<&Path>) -> anyhow::Result<PathBuf> {
@@ -54,15 +55,7 @@ pub fn ls_index_all(root: &Path) -> anyhow::Result<Vec<String>> {
 /// List `(mode, blob_oid, path)` entries in a commit or tree using STRICT UTF-8 (`git ls-tree -r -z`).
 /// Rejects any non-UTF-8 path bytes fail-closed (blocks lossy UTF-8 filename aliasing attacks!).
 pub fn ls_tree_entries_with_oid(root: &Path, rev: &str) -> anyhow::Result<Vec<(String, String, String)>> {
-    tree_rows(root, rev, true)
-}
-
-fn tree_rows(root: &Path, rev: &str, recursive: bool) -> anyhow::Result<Vec<TreeEntry>> {
-    let raw = if recursive {
-        git_run_bytes(root, &["ls-tree", "-r", "-z", rev])?
-    } else {
-        git_run_bytes(root, &["ls-tree", "-z", rev])?
-    };
+    let raw = git_run_bytes(root, &["ls-tree", "-r", "-z", rev])?;
     let mut entries = Vec::new();
     for rec in raw.split(|&b| b == 0).filter(|s| !s.is_empty()) {
         let rec_str = std::str::from_utf8(rec)
@@ -83,69 +76,123 @@ fn tree_rows(root: &Path, rev: &str, recursive: bool) -> anyhow::Result<Vec<Tree
     Ok(entries)
 }
 
-/// Root and subtree rows are relative; the same subtree may occur at several paths.
+/// Parsed directories, never path-expanded snapshots. Only valid for this object reader.
 #[derive(Default)]
 pub(crate) struct Trees {
-    roots: HashMap<String, Vec<TreeEntry>>,
-    subtrees: HashMap<String, Vec<TreeEntry>>,
+    dirs: HashMap<String, Rc<[TreeEntry]>>,
     rows: usize,
 }
 
-type TreeEntry = (String, String, String);
+pub(crate) type TreeEntry = (String, String, String);
+
+/// Git's binary tree framing: ASCII mode, space, name, NUL, raw SHA-1 or SHA-256.
+fn directory(mut raw: &[u8], width: usize) -> anyhow::Result<Vec<TreeEntry>> {
+    let mut entries = Vec::new();
+    let mut names = HashSet::new();
+    while !raw.is_empty() {
+        let end = raw
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or_else(|| anyhow::anyhow!("unterminated tree entry"))?;
+        let text = std::str::from_utf8(&raw[..end])
+            .map_err(|_| anyhow::anyhow!("forbidden non-UTF-8 filename in git tree"))?;
+        let (mode, name) = text
+            .split_once(' ')
+            .ok_or_else(|| anyhow::anyhow!("missing tree mode"))?;
+        anyhow::ensure!(
+            is_regular_file_mode(mode) || mode == "40000",
+            "forbidden non-regular git entry '{name}' (mode {mode})"
+        );
+        anyhow::ensure!(
+            !matches!(name, "" | "." | "..") && !name.contains('/') && names.insert(name),
+            "invalid or duplicate tree name"
+        );
+        let (id, rest) = raw[end + 1..]
+            .split_at_checked(width)
+            .ok_or_else(|| anyhow::anyhow!("truncated tree OID"))?;
+        entries.push((
+            mode.to_owned(),
+            crate::crypto::hex_encode(id),
+            name.to_owned(),
+        ));
+        raw = rest;
+    }
+    Ok(entries)
+}
 
 impl Trees {
-    pub fn files(&mut self, root: &Path, tree: &str) -> anyhow::Result<Vec<TreeEntry>> {
-        // Bound retained directory metadata, not the size of a permitted tree.
+    pub fn load(
+        &mut self,
+        objects: &mut ObjectReader,
+        oid: &str,
+    ) -> anyhow::Result<Rc<[TreeEntry]>> {
+        if let Some(dir) = self.dirs.get(oid) {
+            return Ok(dir.clone());
+        }
+        let dir: Rc<[TreeEntry]> = directory(&objects.read("tree", oid)?, oid.len() / 2)?.into();
         if self.rows > 250_000 {
             *self = Self::default();
         }
-        if !self.roots.contains_key(tree) {
-            let rows = tree_rows(root, tree, false)?;
-            self.rows += rows.len() + 1;
-            self.roots.insert(tree.to_owned(), rows);
-        }
-        let top = &self.roots[tree];
-        let mut missing = top
-            .iter()
-            .filter(|(mode, oid, _)| mode == "040000" && !self.subtrees.contains_key(oid));
-        if let Some((_, oid, _)) = missing.next() {
-            if missing.next().is_some() {
-                // Cold or wide change: one recursive Git call, not one per directory.
-                let files = ls_tree_entries_with_oid(root, tree)?;
-                let mut groups = HashMap::<&str, Vec<TreeEntry>>::new();
-                for (mode, id, name) in &files {
-                    if let Some((dir, path)) = name.split_once('/') {
-                        groups.entry(dir).or_default().push((
-                            mode.clone(),
-                            id.clone(),
-                            path.to_owned(),
-                        ));
-                    }
-                }
-                for (mode, id, name) in top {
-                    if mode == "040000" && !self.subtrees.contains_key(id) {
-                        let rows = groups.remove(name.as_str()).unwrap_or_default();
-                        self.rows += rows.len() + 1;
-                        self.subtrees.insert(id.clone(), rows);
-                    }
-                }
-                return Ok(files);
+        self.rows += dir.len() + 1;
+        self.dirs.insert(oid.to_owned(), dir.clone());
+        Ok(dir)
+    }
+
+    /// Return all differences against either tree at the same path. None means rebuild.
+    pub fn edits(
+        &mut self,
+        objects: &mut ObjectReader,
+        current: &str,
+        previous: &str,
+        parent: &str,
+    ) -> anyhow::Result<Option<Vec<(TreeEntry, String)>>> {
+        let mut edits = Vec::new();
+        let mut stack = vec![(
+            String::new(),
+            current.to_owned(),
+            previous.to_owned(),
+            parent.to_owned(),
+        )];
+        while let Some((prefix, tree, old, base)) = stack.pop() {
+            if crate::protocol::untouched(tree.as_bytes(), old.as_bytes(), base.as_bytes()) {
+                continue;
             }
-            let rows = ls_tree_entries_with_oid(root, oid)?;
-            self.rows += rows.len() + 1;
-            self.subtrees.insert(oid.clone(), rows);
-        }
-        let mut files = Vec::new();
-        for (mode, oid, name) in top {
-            if mode == "040000" {
-                for (m, id, path) in &self.subtrees[oid] {
-                    files.push((m.clone(), id.clone(), format!("{name}/{path}")));
+            let current = self.load(objects, &tree)?;
+            let previous = self.load(objects, &old)?;
+            let parent = self.load(objects, &base)?;
+            if current.len() != previous.len() || current.len() != parent.len() {
+                return Ok(None);
+            }
+            for (i, (mode, id, name)) in current.iter().enumerate() {
+                let (om, before, on) = &previous[i];
+                let (pm, inherited, pn) = &parent[i];
+                if name != on || name != pn || mode != om || mode != pm {
+                    return Ok(None);
                 }
-            } else {
-                files.push((mode.clone(), oid.clone(), name.clone()));
+                if crate::protocol::untouched(
+                    id.as_bytes(),
+                    before.as_bytes(),
+                    inherited.as_bytes(),
+                ) {
+                    continue;
+                }
+                let path = format!("{prefix}{name}");
+                if mode == "40000" {
+                    if path.matches('/').count() >= 512 {
+                        return Ok(None);
+                    }
+                    stack.push((
+                        format!("{path}/"),
+                        id.clone(),
+                        before.clone(),
+                        inherited.clone(),
+                    ));
+                } else {
+                    edits.push(((mode.clone(), id.clone(), path), inherited.clone()));
+                }
             }
         }
-        Ok(files)
+        Ok(Some(edits))
     }
 }
 
@@ -548,27 +595,68 @@ fn shell_quote(s: &str) -> String {
 }
 
 #[test]
-fn cached_trees_match_recursive_git_at_every_prefix() -> anyhow::Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let root = tmp.path();
-    git_run(root, &["init"])?;
-    let mut trees = Trees::default();
-    for i in 0..12 {
-        // The same subtree OID appears at different paths, across different roots.
-        let dir = root.join(format!("dir {i}/nested"));
-        std::fs::create_dir_all(&dir)?;
-        std::fs::write(dir.join("name"), format!("{}", i % 10))?;
-        git_run(root, &["add", "."])?;
-        let tree = git_run(root, &["write-tree"])?;
-        let mut expected = ls_tree_entries_with_oid(root, tree.trim())?;
-        expected.sort();
-        for reader in [&mut trees, &mut Trees::default()] {
-            for _ in 0..2 {
-                let mut actual = reader.files(root, tree.trim())?;
-                actual.sort();
-                assert_eq!(actual, expected);
+fn tree_edits_match_git_for_every_base_and_parent() -> anyhow::Result<()> {
+    for format in ["sha1", "sha256"] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        git_run(root, &["init", &format!("--object-format={format}")])?;
+        let mut trees = Trees::default();
+        let mut versions = Vec::new();
+        for path in [
+            "a/nested/name",
+            "b/nested/name",
+            "plain",
+            "a/nested/name",
+            "plain",
+            "b/nested/name",
+            "new",
+        ] {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap())?;
+            std::fs::write(file, format!("v{}", versions.len()))?;
+            git_run(root, &["add", "."])?;
+            let tree = git_run(root, &["write-tree"])?.trim().to_owned();
+            versions.push((ls_tree_entries_with_oid(root, &tree)?, tree));
+        }
+        for args in [["mv", "new", "renamed"], ["update-index", "--chmod=+x", "plain"]] {
+            git_run(root, &args)?;
+            let tree = git_run(root, &["write-tree"])?.trim().to_owned();
+            versions.push((ls_tree_entries_with_oid(root, &tree)?, tree));
+        }
+        let mut objects = ObjectReader::open(root)?;
+        for (files, current) in &versions {
+            for (old, previous) in &versions {
+                for (parents, parent) in &versions {
+                    let result = trees.edits(&mut objects, current, previous, parent)?;
+                    let shape = |(mode, _, path): &TreeEntry| (mode.clone(), path.clone());
+                    if !files.iter().map(shape).eq(old.iter().map(shape)) || !files.iter().map(shape).eq(parents.iter().map(shape)) {
+                        assert!(result.is_none());
+                        continue;
+                    }
+                    let mut expected: Vec<_> = files
+                        .iter()
+                        .zip(old)
+                        .zip(parents)
+                        .filter(|((f, o), p)| f != o || f != p)
+                        .map(|((f, _), p)| (f.clone(), p.1.clone()))
+                        .collect();
+                    let mut actual = result.unwrap();
+                    actual.sort();
+                    expected.sort();
+                    assert_eq!(actual, expected);
+                }
             }
         }
+        objects.finish()?;
     }
     Ok(())
+}
+
+#[test]
+fn invalid_directory_cannot_hide_a_leaf() {
+    let record = b"100644 f\x0012345678901234567890";
+    assert!(directory(&record[..record.len() - 1], 20).is_err());
+    assert!(directory(&[record.as_slice(), record].concat(), 20).is_err());
+    assert!(directory(b"100644 a/b\x0012345678901234567890", 20).is_err());
+    assert!(directory(b"120000 f\x0012345678901234567890", 20).is_err());
 }

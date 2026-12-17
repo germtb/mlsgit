@@ -46,19 +46,19 @@ One 4 KiB file per initial path, one changing path per commit, full replacements
 ```
 make bench-history FILES=1 DEPTH=2000
 make bench-history FILES=1000 DEPTH=1000
-make bench-history FILES=20000 DEPTH=1000  # slow: 20 million content appearances
+make bench-history FILES=20000 DEPTH=1000  # 20 million logical content appearances
 make bench-merkle
 ```
 
 - Optimized `history` profile with core debug assertions for the mock keychain. Disposable local SHA-1 repositories, one member at epoch zero, one linear branch. No WAN or interactive keychain cost.
 - `FILES` includes a changing file at the root. Other files are 128-byte synthetic inputs in directories of about 100 files. At depths 1, 10, 100, 1000 and the requested final depth, publish a signed batch, pack the repository and time **one** real `git fetch --no-auto-maintenance origin` with unchanged pins. `appearances` is width × depth, not the number of distinct objects. `git` counts Trace2 starts. `fsck_s` is a separate integrity control, not MLSGit verification. At final depth the median of three plain Git fetches uses a separate no-checkout clone of the same code history.
-- Setup skips normal commit hooks, push verification and checkout to avoid repeatedly verifying the fixture while building it. It uses production encryption, message boxes, commit signatures and publication signing. The benchmark-only Merkle updater changes one leaf in memory; production fetch checks the resulting roots independently. Setup is not a commit benchmark.
+- Setup skips normal commit hooks, push verification and checkout to avoid repeatedly verifying the fixture while building it. It uses production encryption, message boxes, commit signatures and publication signing. Generation and replay share production Merkle arithmetic; the Python oracle independently checks the resulting roots. The benchmark rejects increasing `ls-tree` counts for this fixed layout. Setup is not a commit benchmark.
 - `bench-merkle` times 1,024 updates of prehashed leaves at known indices and one full rebuild. No Git I/O, path discovery, insertion, sorting changes or decryption in the update timing.
 - `roots_only` is an independent Python check on that fixture, **not a fetch speedup**. It holds the reachable objects in memory, checks Git IDs, rebuilds the first Merkle tree, then requires the root Git tree to be byte-identical except for the last `hot` OID. It compares each updated root with the embedded seal. It does not verify signatures, membership, AEAD, freshness or publication order.
 
-### Scaling findings
+### Before incremental replay
 
-Local macOS, Git 2.54, optimized binaries with mock keychain. One timed fetch per cell; some runs overlapped with builds and other benchmarks. Illustrative, not CI thresholds. Fixture creation originally rebuilt roots in full; the checked-in generator now uses the point prototype. The timed fetch is unchanged.
+Local macOS, Git 2.54, optimized binaries with mock keychain. One timed fetch per cell; some runs overlapped with builds and other benchmarks. Illustrative, not CI thresholds. Baseline `e6d1744` rebuilt full roots in both setup and fetch.
 
 | Files | 1 commit | 10 | 100 | 1,000 | 2,000 |
 |---:|---:|---:|---:|---:|---:|
@@ -68,4 +68,9 @@ Local macOS, Git 2.54, optimized binaries with mock keychain. One timed fetch pe
 
 - At 1,000 commits: 1,036 Git launches irrespective of width. The wide fixture has 20 million content appearances but only 23,213 reachable objects. Native no-change fetch took 0.25 s; the root-only experiment matched all 1,000 roots in 0.53 s (medians of three). Neither does MLSGit's full verification.
 - For fixed positions, 999 edits cost 14,985 internal hashes after initialization. The [point proof](../../tcb/proofs/lean/MlsgitTcb/Verification/Point.lean) also explains why this cannot be assumed for insertion/deletion in a sorted tree.
-- Target: read each distinct object in batches, reuse verified subtrees only at the same prefix, derive exact changes from authenticated trees, and update affected Merkle paths. Preserve per-commit authorization and parent-specific freshness. Fall back to full reconstruction on layout changes. This targets logarithmic **marginal Merkle work**, not logarithmic cold replay or free detection of missing objects.
+
+### Incremental replay
+
+A fixed-position edit now costs `ceil(log₂ n)` internal hashes after initialization. Replay still checks each historical commit and scans the directory entries along changed paths. A flat directory can be linear in its width. Layout changes and merges rebuild in full; a cold reader still authenticates distinct content. No across-command cache.
+
+On the same 20,000-file workload, incremental fetch measured 1.295, 1.061, 1.045 and 1.316 seconds at depths 1, 10, 100 and 1,000 respectively. All four used 36 Git processes, including four `ls-tree` calls. At depth 1,000 the independent root check matched all 1,000 roots (14,985 internal hashes for 999 updates). Native Git took 0.054 s on that run. These are separate local runs, not a latency guarantee or a benchmark of layout churn.

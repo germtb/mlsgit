@@ -1124,3 +1124,30 @@ fn replay_matches_full_ancestry_after_merges_rewrites_and_retirement() {
     );
     mlsgit(&bare, &["audit", "--history", "release"]);
 }
+
+#[test]
+fn incremental_fetch_checks_superseded_nested_blobs() {
+    let tmp = TempDir::new().unwrap();
+    let (_, repo) = setup_bare_and_alice(tmp.path());
+    std::fs::create_dir(repo.join("nested")).unwrap();
+    for text in ["one", "two", "three"] {
+        std::fs::write(repo.join("nested/file"), text).unwrap();
+        git(&repo, &["add", "nested/file"]);
+        git(&repo, &["commit", "-m", text]);
+    }
+    git(&repo, &["push", "origin", "main"]);
+    let object = |rev| {
+        let id = git(&repo, &["rev-parse", rev]);
+        repo.join(".git/objects").join(&id[..2]).join(&id[2..])
+    };
+    let old = object("HEAD~1:nested/file");
+    let saved = tmp.path().join("original");
+    std::fs::rename(&old, &saved).unwrap();
+    // A valid older ciphertext for this exact path must not pass for the missing version.
+    std::fs::copy(object("HEAD~2:nested/file"), &old).unwrap();
+    let err = git_try(&repo, &["fetch", "origin"]).unwrap_err();
+    assert!(err.contains("Merkle mismatch"), "{err}");
+    std::fs::remove_file(&old).unwrap();
+    std::fs::rename(saved, old).unwrap();
+    git(&repo, &["fetch", "origin"]);
+}

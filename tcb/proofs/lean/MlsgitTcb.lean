@@ -7,3 +7,4 @@ import MlsgitTcb.Verification.Git
 import MlsgitTcb.Verification.Transport
 import MlsgitTcb.Verification.Reuse
 import MlsgitTcb.Verification.Point
+import MlsgitTcb.Verification.Incremental

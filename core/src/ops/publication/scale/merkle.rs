@@ -1,44 +1,10 @@
-//! Benchmark-only path updates. No persistent cache, keys, tree parser or protocol change.
+//! Compare production path updates with full root reconstruction.
+use crate::ops::merkle::{levels, replace};
 use mlsgit_tcb::{
     aead::hex_encode,
     seal::{self, LeafKind, MerkleLeaf},
 };
-use sha2::{Digest, Sha256};
 use std::time::Instant;
-
-type Hash = [u8; 32];
-
-fn pair(left: &Hash, right: &Hash) -> Hash {
-    Sha256::digest(seal::merkle_node_preimage(left, right)).into()
-}
-
-// The input order is fixed at (kind, mode:path). An unpaired node is its own sibling.
-pub(super) fn levels(leaves: &[MerkleLeaf]) -> Vec<Vec<Hash>> {
-    let mut tree: Vec<Vec<Hash>> = vec![leaves.iter().map(|l| l.hash).collect()];
-    while tree.last().unwrap().len() > 1 {
-        let next = tree
-            .last()
-            .unwrap()
-            .chunks(2)
-            .map(|p| pair(&p[0], p.last().unwrap()))
-            .collect();
-        tree.push(next);
-    }
-    tree
-}
-
-pub(super) fn replace(tree: &mut [Vec<Hash>], mut i: usize, mut hash: Hash) -> Hash {
-    for layer in tree {
-        layer[i] = hash;
-        if layer.len() == 1 {
-            break;
-        }
-        let left = i & !1;
-        hash = pair(&layer[left], layer.get(left + 1).unwrap_or(&layer[left]));
-        i /= 2;
-    }
-    hash
-}
 
 fn leaf(i: usize, version: usize) -> MerkleLeaf {
     seal::compute_leaf_with_mode(
