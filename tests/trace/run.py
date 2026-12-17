@@ -121,6 +121,9 @@ def audit_cost(repo):
 def execute(plan, root, compact, record, writers):
     origin, plain, a, b, history = setup(root, compact)
     record("anchor", dict(genesis=history.tip, group=history.group))
+    if "interrupt" in plan:
+        import composition
+
     ledger = []
     depths = []
 
@@ -228,6 +231,46 @@ def execute(plan, root, compact, record, writers):
             publish(*batch)
             for writer, _, _ in batch:
                 command(writer, "mlsgit", "sync")
+        elif action == "merge":
+            # Both versions predate the rotation. Each must come from a different real parent.
+            side = f"refs/heads/side-{i}"
+            publish(prepare(a, side))
+            publish(prepare(a))
+            publish((a, ["rotate"], ["mlsgit", "update"]))
+            expected = {"text": ledger[-1][2]["text"], "data.bin": ledger[-2][2]["data.bin"]}
+            record("intent", expected)
+            for repo in (plain, a):
+                git(repo, "merge", "--no-ff", "--no-commit", "-s", "ours", side)
+                git(repo, "restore", "--source", side, "--staged", "--worktree", "--", "data.bin")
+                git(repo, "commit", "-m", f"revision {len(ledger)}")
+            oid = rev(a, "HEAD")
+            require([rev(a, "HEAD^1"), rev(a, "HEAD^2")] == [ledger[-1][1], ledger[-2][1]], "merge parents")
+            for path, parent in (("text", "HEAD^1"), ("data.bin", "HEAD^2")):
+                require(rev(a, f"HEAD:{path}") == rev(a, f"{parent}:{path}"), "lost inherited version")
+            ledger.append((rev(plain, "HEAD"), oid, expected))
+            record("revision", dict(oid=oid, epoch=history.number, merge=True))
+            publish((a, [MAIN, oid], ["git", "push", "origin", f"{oid}:{MAIN}"]))
+            publish((a, [side, None], ["git", "push", "origin", f":{side}"]))
+        elif action == "interrupt":
+            # Make the eventual backup writer miss a whole epoch containing a real edit.
+            peer = active[1]
+            command(peer, "mlsgit", "sync")
+            rotate = peer, ["rotate"], ["mlsgit", "update"]
+            publish(rotate)
+            publish(prepare(peer))
+            publish(rotate)
+            for fault in ("full:write:epoch_secrets.enc", "crash:rename:mls.sqlite"):
+                result = command(a, "mlsgit", "sync", extra={"MLSGIT_FS_TEST": "sync:" + fault}, check=False)
+                mode, event = fault.split(":", 1)
+                require(any(line.startswith(b"fs-fault ") and line.endswith(f" {event} {mode}".encode())
+                            for line in result.stderr.splitlines()), "missed fault (build with fs-faults)")
+                require(result.returncode == (86 if fault.startswith("crash:") else 1), "wrong fault outcome")
+                record("fault", fault)
+            (a / ".git/mlsgit/verified.sqlite").unlink()
+            publish(rotate)
+            command(a, "mlsgit", "sync")
+            require(rev(a, "HEAD") == rev(peer, "HEAD"), "incomplete restart")
+            publish(prepare(a))
         elif action == "churn":
             peer = active.pop(1)
             retire(peer)
@@ -241,6 +284,19 @@ def execute(plan, root, compact, record, writers):
     retire(active.pop(1))
     for writer in active:
         command(writer, "mlsgit", "sync")
+    if "interrupt" in plan:
+        # Compare the independent signed replay to actual Rust results, including deleted tips.
+        index = a / ".git/mlsgit/verified.sqlite"
+        for mode in ("warm", "rebuilt"):
+            if mode == "rebuilt":
+                index.unlink()
+                git(a, "fetch", "origin")
+            require(index.is_file(), "no verified index")
+            for oid, expected in history.published.items():
+                result = json.loads(command(a, "mlsgit", "verify", "--json", oid).stdout)
+                require(result["ok"] and result["rev"] == oid and expected.items() <= result.items(),
+                        f"{mode} adapter disagrees with signed replay")
+            record(mode, len(history.published))
     # Check every revision available to each device, including before it joined.
     key = secrets.token_hex(32).encode()
     archive = root / "archive"
@@ -288,8 +344,11 @@ def execute(plan, root, compact, record, writers):
     for repo in readers:
         shutil.rmtree(repo)
         shutil.rmtree(root / (repo.name + "-state"))
-    for path in (origin, root / "kc"):
+    for path in (origin, root / "kc", plain):
         shutil.rmtree(path)
+    if "interrupt" in plan:
+        composition.check(lambda *args: git(mirror, *args), archive.read_bytes(), key, history, ledger)
+        record("independent", dict(epochs=history.number + 1, revisions=len(ledger)))
     recovered = []
     for _, oid, expected in ledger:
         for path, sha in expected.items():
@@ -336,9 +395,10 @@ def shrink(plan, reproduces):
 
 def main():
     actions = ["edit", "branch", "rotate", "race", "gc", "fanout", "peer", "churn", "mixed"]
+    explicit = actions + ["interrupt", "merge"]
     parser = argparse.ArgumentParser()
     inputs = parser.add_mutually_exclusive_group()
-    inputs.add_argument("--plan", nargs="*", choices=actions)
+    inputs.add_argument("--plan", nargs="*", choices=explicit)
     inputs.add_argument("--seed", type=int)
     inputs.add_argument("--replay", type=Path)
     parser.add_argument("--writers", type=int, default=2)
@@ -361,7 +421,7 @@ def main():
         plan = ["edit", "race", "branch", "rotate", "edit", "gc"]
     if type(args.writers) is not int or not 2 <= args.writers <= 16:
         parser.error("expected 2 to 16 writers")
-    if not isinstance(plan, list) or not all(x in actions for x in plan):
+    if not isinstance(plan, list) or not all(x in explicit for x in plan):
         parser.error("unknown action")
     print("writers:", args.writers, "plan:", plan, "trace:", args.trace, flush=True)
     try:

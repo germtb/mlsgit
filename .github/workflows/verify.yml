@@ -29,6 +29,12 @@ jobs:
       - run: make faults
       - run: make recovery-test
       - run: make trace
+      - name: Independent crypto and full-history recovery after faults
+        run: |
+          python3 -m venv "$RUNNER_TEMP/oracle"
+          source "$RUNNER_TEMP/oracle/bin/activate"
+          python -m pip install --only-binary=:all: cryptography==51.0.1
+          make trace-recovery
 
   tamarin:
     name: Tamarin Prover (Symbolic Protocol Proofs)

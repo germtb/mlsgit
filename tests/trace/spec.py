@@ -187,7 +187,7 @@ class History:
         self.retired = set()
         self.previous = None
         self.number = -1
-        self.published = set()
+        self.published = {}
 
     def epoch(self, git, oid, author):
         files = git("ls-tree", "--name-only", oid).decode().splitlines()
@@ -251,7 +251,7 @@ class History:
     def import_code(self, git, tip):
         # Full positive ancestry only. Never prune by publication time or stop at a known parent.
         ancestry = set(git("rev-list", tip).decode().splitlines())
-        for oid in ancestry - self.published:
+        for oid in ancestry - self.published.keys():
             raw = git("cat-file", "commit", oid)
             headers, body = raw.split(b"\n\n", 1)
             field = b"\ngpgsig-sha256 " if len(oid) == 64 else b"\ngpgsig "
@@ -281,7 +281,9 @@ class History:
                 + digest(unsigned + b"\n\n" + body)
             )
             verify(self.scratch, self.keys[author], digest(payload), base64.b64decode(seal["sig"]))
-        self.published.update(ancestry)
+            self.published[oid] = dict(
+                author_id=author, epoch=self.number, files=seal["file_count"], merkle_root=seal["root_hash"]
+            )
 
     def observe(self, git, calls):
         actual = {}

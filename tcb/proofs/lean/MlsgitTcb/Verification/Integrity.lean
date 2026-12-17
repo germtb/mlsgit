@@ -159,7 +159,7 @@ theorem protected_history (v : Inspection) (ps : Oid → List Oid) (xs : List En
 -- the previous-key label is intentionally shared between HKDF info and AAD.
 inductive Domain where
   | block | box | boxSig | epoch | commit | publication | fileKey | boxKey | prev | commitment
-  | database | journal | recovery
+  | database | journal | slot | verifiedIndex | recovery
   deriving DecidableEq
 
 def label : Domain → String
@@ -175,6 +175,8 @@ def label : Domain → String
   | .commitment => "mlsgit-secret-commit-v1"
   | .database => "mlsgit-sqlite-v3"
   | .journal => "mlsgit-epoch-secrets-v1"
+  | .slot => "mlsgit-epoch-secret-v2\x00"
+  | .verifiedIndex => "mlsgit-verified-v3-structure\x00"
   | .recovery => "MLSR1"
 
 def tag (d : Domain) := (label d).toList.map Char.toNat

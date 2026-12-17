@@ -116,7 +116,7 @@ echo "LGTM" | mlsgit box --context pr-comment-v1 | mlsgit unbox --context pr-com
 ```bash
 python3 tests/budget.py  # review production Rust size and core API growth
 make test     # Rust unit, proptest, 5 Stateright BFS models, real Git clean-filter state matrix, real-binary chaos fuzzer, E2E & adversarial tests
-MLSGIT_DIFF_SEED=4 MLSGIT_DIFF_STEPS=90 cargo test -p mlsgit --test e2e differential::random_worktree -- --nocapture
+make test-long # 200 worktree operations, six history-edit rounds and diverged clones vs Git
 MLSGIT_DIFF_SEED=42 MLSGIT_DIFF_ROUNDS=3 cargo test -p mlsgit --test e2e -- differential::history_edits differential::diverged_clones --nocapture
 make bench    # native Git vs MLSGit, local debug binaries (see tests/trace)
 make bench-history FILES=1000 DEPTH=100 # optimized no-change fetch on a generated signed history
@@ -124,6 +124,7 @@ make bench-history CASE=mixed FILES=20000 DEPTH=1000 REPEAT=3 # layout churn and
 make bench-merkle # compressed trie replacements, insertions and deletions
 make bench-epochs # two members, one edit at increasing MLS epoch depths
 make trace    # signed-history replay, plaintext/restore oracle, compaction and cost checks
+make trace-recovery # combined faults + independent crypto reader (test-only Python dependency; see tests/trace)
 make trace-stress # slow: four-writer races, membership churn and long offline catch-up
 make trace-disk # macOS: real ENOSPC and SIGKILL during competing publications
 make trace-mutations # slow: build broken variants in a disposable workspace

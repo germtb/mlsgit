@@ -1,6 +1,6 @@
 # External execution traces
 
-Run from the workspace root. Python 3.11+, Git and OpenSSL 3+; no Python packages. Use debug binaries (isolated mock keychain). Never point this harness at real repositories.
+Run from the workspace root. Python 3.11+, Git and OpenSSL 3+. Only the explicit `interrupt` action needs the test-only `cryptography` package. Use debug binaries (isolated mock keychain). Never point this harness at real repositories.
 
 ```
 make trace
@@ -20,6 +20,20 @@ python3 -B tests/trace/run.py --plan rotate rotate edit branch gc --compare
 - `scale.py` gates staging, no-change fetch/sync and audit Git process growth for narrow/wide histories using Trace2, not wall time or total algorithmic cost. Trace2 files are temporary.
 - `make trace-mutations` builds four isolated source mutations offline after dependencies have been fetched. A compile failure or unrelated test failure is not a kill. The runner must reject incorrect generated scripts, detect lost edits, truncated restores and a false publication acknowledgement.
 - `make trace-disk` uses macOS `hdiutil`. Only the writer's group state is on a disposable 32 MiB HFS+ image. A Git receive hook holds a rotation before or after acceptance while a peer publishes a branch or rotates. Fill the volume or kill the writer before releasing the hook. Check the signed order, remount, recover, verify original bytes and publish again after each of the eight cases. A clean remount is **not** a simulated power failure. Git storage, device caches and physical power loss are outside this test.
+
+## Preservation and independent reconstruction
+
+```sh
+make test-long
+uv run --no-project --with cryptography==51.0.1 make trace-recovery
+# Same setup, extended run with multiple interruptions and writer races:
+uv run --no-project --with cryptography==51.0.1 python3 -B tests/trace/run.py --writers 3 --plan edit branch interrupt fanout churn peer race interrupt edit gc
+```
+
+- `make test-long` uses seed 42 against ordinary Git, checking 200 worktree operations, six history-edit rounds and diverged clones. It is opt-in, not routine CI.
+- `make trace-recovery` builds the debug binaries with `fs-faults` and runs the three-writer scenario used in Linux CI. `interrupt` makes the backup writer miss two rotations with an intervening commit, injects `StorageFull` at a key-slot write and exits at MLS DB replacement on retry. Delete the verification index, advance the peer again, recover and republish. Both injection points must fire. No real disk is filled.
+- `merge` takes text from one parent and binary from the other after rotating keys. Both blobs must retain their exact parent OIDs. `interrupt` and `merge` are explicit actions so existing seeded plans are unchanged.
+- The fault run compares `verify --json` to the independent signed replay for every revision before and after rebuilding the index. Then it deletes the original repos, device state and mock keychain. [composition.py](composition.py) independently opens the generated MLSR1 archive, checks each commitment and direct ladder link, verifies and decrypts commit messages and reconstructs SGitChar files. It is a test oracle, not a recovery command. Use `--compare` to repeat with forced compaction.
 
 ## Local adoption benchmark
 

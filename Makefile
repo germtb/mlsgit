@@ -1,4 +1,4 @@
-.PHONY: offboarding-proof offboarding-negative continuation-proof continuation-negative journal-proof journal-negative history-negative bench bench-epochs bench-history bench-merkle trace trace-stress trace-disk trace-mutations recovery-test faults faults-full history-proof publication-proof mls-proof build install test clean tamarin lean verify-all
+.PHONY: test-long trace-recovery offboarding-proof offboarding-negative continuation-proof continuation-negative journal-proof journal-negative history-negative bench bench-epochs bench-history bench-merkle trace trace-stress trace-disk trace-mutations recovery-test faults faults-full history-proof publication-proof mls-proof build install test clean tamarin lean verify-all
 
 APPLE_TEAM_ID ?= 95A98B2E76
 SIGN_CERT ?= mlsgit-dev
@@ -23,6 +23,9 @@ install:
 
 test:
 	cargo test --all-targets
+
+test-long:
+	MLSGIT_DIFF_SEED=42 MLSGIT_DIFF_STEPS=200 MLSGIT_DIFF_ROUNDS=6 cargo test --locked -p mlsgit --test e2e -- differential::random_worktree differential::history_edits differential::diverged_clones --nocapture
 
 bench:
 	cargo build --locked --bins
@@ -49,6 +52,11 @@ trace:
 	python3 -B tests/trace/run.py --compare
 	python3 -B tests/trace/run.py --writers 3 --trace target/churn.jsonl --plan churn mixed rotate peer
 	python3 -B tests/trace/scale.py
+
+# Test-only independent implementation; run with Python cryptography (see tests/trace).
+trace-recovery:
+	cargo build --locked --bins --features fs-faults
+	python3 -B tests/trace/run.py --writers 3 --trace target/recovery.jsonl --plan edit interrupt merge churn peer gc
 
 trace-stress:
 	cargo build --locked --bins
