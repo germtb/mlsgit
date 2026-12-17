@@ -45,7 +45,46 @@ This serializes unrelated pushes too. A log advance is not an MLS rotation. Atom
 - `no_resurrection`, `pins_survive_races` and `retry`: preserve every accepted prefix and its retirements, including lost acknowledgements. Arbitrary appends can race conditional repair; stale plans have no effect. The model assumes an atomic exact snapshot lease. It does not implement a Git ref transaction or preserve discarded raw evidence by itself.
 - `rotate_then_write`: with an eligible survivor, a fresh replacement key, admissible signed inputs and an uncontested opportunity to publish, continuation can rotate and change a branch without changing other destinations or removing peers.
 
-The checked examples cover a valid removal followed by a signed stale epoch and arbitrary junk, disagreement over a removal, a blind decision with missing evidence, and a stale overwrite race. They do not establish that concrete OpenMLS clients always agree. The next obligation is to classify actual failures as **accepted**, **provably invalid** or **unknown**. Never turn unknown into authorization to rewind.
+The checked examples cover a valid removal followed by a signed stale epoch and arbitrary junk, disagreement over a removal, a blind decision with missing evidence, and a stale overwrite race. They do not establish that concrete OpenMLS clients always agree. The classification below separates global evidence from device outcomes. Never turn unknown into authorization to rewind.
+
+## What can justify rejecting a log link?
+
+[Admission.lean](../tcb/proofs/lean/MlsgitTcb/Verification/Admission.lean) extends the non-bricking model. **No suffix replacement is implemented.** A reason to refuse a command is not necessarily evidence against a publication.
+
+**Unit of evidence:** one candidate, its exact first parent and retention parent, a common trusted genesis, the authenticated state immediately before it, and the relevant immutable objects. Check the same protocol version and rules. Preserve all earlier admissions, not just this checkout's pin. A mismatch between local bytes and an object ID is evidence about the copy, not evidence that the named object is invalid. An aggregate replay error cannot identify the first bad link.
+
+| Class | What is established | Consequence in the model |
+|---|---|---|
+| Public contradiction | A mandatory shared rule fails on authenticated inputs | Only candidate for a cut, at the first such link after an agreed valid prefix |
+| Private failure | Correct device-specific evidence establishes a failure to process or open something | Refuse that use. No authority to discard a structural pin |
+| Unknown | Incomplete, ambiguous, stale or operational evidence | Retain pins, keys and pending state; acquire evidence or retry |
+| Valid revocation | An admitted transition ends this device's access | Keep the transition and retirement. Do not demand future decryption from that device |
+
+### Decision map (format 3)
+
+These are evidence requirements, **not** a mapping from error strings. The same Rust error can cover several rows. An unparseable object is only attributable to a link if its identity and the predecessor boundary can be independently established. Unsupported versions and local policy differences are unknown, not evidence of invalidity.
+
+| Decision and source | Public contradiction with complete inputs | Private failure, unknown, or revocation |
+|---|---|---|
+| [`Signed::parse`, `View::apply`](../publication/src/lib.rs) | Invalid canonical framing, retention parent, group, signer, signature, predecessor roster, epoch, old/new destination or membership author/target | Absent object, untrusted local genesis or inability to establish the expected parent: unknown |
+| [`verify_suffix`, `check_retirement`](../core/src/epoch_log.rs) | Invalid canonical epoch commit/tree/metadata, required blob absent from the complete tree, invalid link, epoch number, field length, signature, duplicate ID or returning retired pair | Wrong local cache, missing roster evidence, incomplete history or a competing genesis: unknown. A well-sized signed commitment is not proof that the secret matches |
+| [`validate_commit_wire`, `process_commit`](../core/src/mls.rs) | Malformed outer TLS message, wrong protocol kind, group or predecessor epoch | Inner processing or resulting roster/authenticator/exporter mismatch with a verified predecessor: private. Generic OpenMLS error, stale sender state or missing pending DB: unknown. Authenticated self-removal in an admitted transition: revocation |
+| [`verify_import`, `inspect_tree`, commit checks](../core/src/ops/integrity.rs) | Wrong config in the bound tree, disallowed entry, invalid seal/parents/message signature, incorrect root/count, stale first exposure, malformed public [block framing](../tcb/src/delta.rs) | Missing parent, uncertain pre-init boundary, uncertain first exposure, incomplete diff or failed index lookup: unknown. Do not rejudge published ancestors using today's roster |
+| [`verify_content`](../core/src/ops/integrity.rs), [filter](../core/src/filter.rs) | Only independently reproducible structural violations above | Bad AEAD or invalid decrypted edit script with the exact bytes, path and committed key: private. Missing key or changed bytes: unknown |
+| [Welcome and join](../core/src/ops/group.rs), [backward ladder](../core/src/epoch_log.rs) | Missing mandatory Welcome/ladder entry from a complete signed tree, or publicly invalid framing where required by replay | Welcome sender or decrypted group mismatch and a proven bad rung: private. Missing KeyPackage, fingerprint mismatch or incomplete key coverage alone: unknown. A later honest repair can restore coverage without undoing membership |
+| [Transport](../cli/src/remote_helper.rs), [pins](../core/src/ops/publication.rs) | Only an intrinsic contradiction in a bound transition, not a conflicting advertisement | Missing/moved mirror, fork relative to a pin, failed lease, interrupted send or lost ACK: unknown as to global invalidity. Never cut through a pin |
+| [Index](../core/src/ops/index.rs), [journal](../core/src/epoch_log/journal.rs), [recovery](../core/src/recovery.rs) | None from a local failure alone | Device divergence, slot corruption, backup ownership, lock/write/flush errors and incomplete finalization: unknown. Reconstruct or reconcile rather than voting against a remote link |
+| [Direct verify/audit](../core/src/ops/integrity.rs), [checkout](../core/src/ops/session.rs), standalone envelopes and [backup](../cli/src/bin/mlsgit-backup.rs) | A failed command is not itself a log check. Re-establish any applicable public contradiction at its original position | Target-name mismatch, local edits, stale checkout, retired envelope key, unavailable archive or restore failure: refuse locally; no cut |
+
+### The pin/use boundary
+
+`refresh_with` checks the epoch candidate and replays the publication log before `pin`. Joined readers normally dry-run OpenMLS first. Joining uses public replay; eviction can legitimately end private processing. `for_fetch` calls `History::promote` **after** `pin`: new file contents are authenticated before promotion and advertisement, not before the structural ref transaction. A pin is therefore not evidence that every content key was usable.
+
+- `Gate.total` covers nine families of extracted checks on typed inputs. `gate_certificate_iff` requires a completed negative result when signer eligibility, the state transition and non-extracted checks pass. `stale_import` instantiates it for a stale newly introduced block. Correct input binding, Git enumeration, parsing, signature checks, and agreement on what gates apply are adapter obligations.
+- `cut_iff_public_fault` protects a possible structural receipt as well as readers with extra requirements. `incomplete_evidence` requires the proposed cut to work in **every** compatible world. `robust_recovery_iff` covers arbitrary replacement plans: for a fixed observed log, if a prefix could be structurally pinned in even one compatible world, a common plan exists only if every required reader in every world admits that prefix. The condition for all prefixes is also sufficient. These are semantic conditions, not a means of discovering missing facts.
+- `pinned_private_failure` and `bound_private_failure`: even if commitment binding proves no matching key can open the bytes, requiring every pinned publication to be usable by every reader can make a common continuation impossible. `eviction_is_not_rejection` preserves valid removals on every safe continuation. The model protects a possible structural receipt conservatively; it does not assert that a particular device actually recorded one, or that a malformed encrypted version is reachable with an honest writer.
+
+**Design implication:** keep history admission distinct from local materialization. For content, the next question is whether an unrelated operation can proceed without using the unreadable version. For MLS, a successor depends on the preceding group state; a private processing failure cannot be skipped by the same argument. Neither case licenses exposing unauthenticated plaintext or automatically rewinding the log.
 
 ## Code ancestry proof
 

@@ -87,7 +87,7 @@ theorem certified_cut {good : Log} {bad : Entry} (accepted : ∀ v, Valid check 
   · exact False.elim (invalid v (prefix_valid ok h))
 
 -- Different evidence predicates cannot give different states for an identical accepted log.
-private theorem deterministic {u t : State} (h : Run (check r) pin s xs u)
+theorem deterministic {u t : State} (h : Run (check r) pin s xs u)
     (other : Run (check q) pin s xs t) : u = t := by
   induction h generalizing t with
   | stop => cases other; rfl
