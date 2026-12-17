@@ -7,7 +7,7 @@ pub use mlsgit_tcb::{
     DEFAULT_COMPACTION_THRESHOLD, DELTA_SEPARATOR, MLS_CIPHERSUITE_ID, PROTOCOL_VERSION,
 };
 
-const REPO_VERSION: u32 = 3;
+const REPO_VERSION: u32 = 4;
 
 /// Tracked repository configuration (.mlsgit/config.toml).
 #[derive(Debug, Clone, Serialize, Deserialize)]

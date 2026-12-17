@@ -80,10 +80,7 @@ pub(crate) fn incoming(
 ) -> anyhow::Result<FilterContext> {
     if h.covered
         && h.epochs.len() > 1
-        && h.epoch_meta
-            .roster
-            .iter()
-            .any(|m| m.member_id == sess.identity.member_id)
+        && h.epoch_meta.roster.get(&sess.identity.member_id)?.is_some()
     {
         let p = &sess.paths;
         let lock = std::fs::OpenOptions::new()
@@ -722,8 +719,8 @@ impl FilterContext {
     pub(crate) fn member(&self, epoch: u64, id: &str) -> anyhow::Result<Option<crate::archive::ArchivedMember>> {
         if epoch > self.epoch { return Ok(None); }
         if let Some((index, _, _)) = &self.indexed {
-            return Ok(index.meta(epoch)?.roster.into_iter().find(|m| m.member_id == id));
+            return index.meta(epoch)?.roster.get(id);
         }
-        Ok(self.archive.roster_member(epoch, id).cloned())
+        self.archive.rosters.get(&epoch).map(|r| r.get(id)).transpose().map(Option::flatten)
     }
 }

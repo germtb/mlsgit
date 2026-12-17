@@ -1,4 +1,4 @@
-# Authenticated publication — repository format 3
+# Authenticated publication — repository format 4
 
 `refs/mlsgit/publications` replaces `EpochMeta.checkpoints`. There is no fallback to earlier formats. The log starts at the pinned MLS genesis commit. The first code push atomically creates the publication, epoch and destination refs.
 
@@ -15,6 +15,14 @@ The log is a first-parent chain of canonical Git commits with an empty tree and 
 - First publication of new content must validate its seals, ancestry and outgoing freshness. Previously accepted history remains authenticated by its original publication, even after key retirement. Republishing existing content requires a new authorized destination change. No blanket endorsement of unseen retired-key ancestors.
 - A missing physical code ref is **not** a signed deletion. Joined fetches warn and keep the signed destination via the retained log, including under `--prune`. Push still requires the physical expected-old ref; missing refs are not recreated implicitly. A present but different OID, or missing publication/epoch ref, still blocks verification.
 - The log must retain Git reachability of historical objects even after branch deletion. OIDs in JSON alone do **not** keep objects alive through Git GC. Use the second parent for retention. Defer pruning, not reachability.
+
+## Roster
+
+- `mlsgit-epoch-meta-v12` signs a length-prefixed canonical JSON `roster` (`root`, `count`, `change`) in place of the full array and separate Welcome ID. All other signed fields retain their order. The predecessor metadata hash commits to the previous root.
+- Genesis puts the founder. A `Put` of the author rotates its key; a `Put` of another ID requires absence and a Welcome. `Remove` deletes one present non-author. Previously retired ID/key pairs cannot return. Check the epoch signature against the predecessor, never the newly supplied key (except genesis).
+- The existing binary Patricia trie routes by SHA-256 of the UTF-8 member ID; its value is SHA-256 of canonical member JSON. Replay recomputes root and count. Only the new path and member record need storing; no public page distribution, second checkpoint or history pruning.
+- After a checked base, compare the OpenMLS sender, single proposal and optional committer path with the signed edit before merging. Preserve the committer's identity and signing key on Add/Remove. Continue checking epoch authenticators and exporter commitments. A join or unbound device image requires independent roster reconstruction from MLS.
+- The public projection does not change MLS: tree growth, Welcome size, lookup of a removal target's MLS leaf, full database writes and listing all members can still scale with membership.
 
 ## Transaction
 
@@ -53,7 +61,7 @@ A surviving device can still access the intermediate epochs. The cutoff protects
 
 ## Non-bricking: model only
 
-[NonBricking.lean](../tcb/proofs/lean/MlsgitTcb/Verification/NonBricking.lean) studies a **candidate** recovery rule. Format 3 still rejects an invalid publication chain. No client replaces a suffix.
+[NonBricking.lean](../tcb/proofs/lean/MlsgitTcb/Verification/NonBricking.lean) studies a **candidate** recovery rule. Format 4 still rejects an invalid publication chain. No client replaces a suffix.
 
 - Start at a common trusted pin. `raw` is the ordered suffix on one consistent server. Each validator has a fixed admission predicate over the exact prefix, epoch and entry, in addition to the shared roster, retirement and transition checks. Validity is not the result of one network or storage attempt.
 - `append_only_stuck`: once a link fails admission, no ordinary append repairs that history under the same predicate.
@@ -77,7 +85,7 @@ The checked examples cover a valid removal followed by a signed stale epoch and 
 | Unknown | Incomplete, ambiguous, stale or operational evidence | Retain pins, keys and pending state; acquire evidence or retry |
 | Valid revocation | An admitted transition ends this device's access | Keep the transition and retirement. Do not demand future decryption from that device |
 
-### Decision map (format 3)
+### Decision map (format 4)
 
 These are evidence requirements, **not** a mapping from error strings. The same Rust error can cover several rows. An unparseable object is only attributable to a link if its identity and the predecessor boundary can be independently established. Unsupported versions and local policy differences are unknown, not evidence of invalidity.
 

@@ -4,6 +4,7 @@
 //! malicious Git hosting server or rogue insider) and asserts fail-closed rejection across
 //! `verify`, `smudge`, `gpg.program`, and `pre-push`.
 
+use mlsgit_tcb::{archive::ArchivedMember, roster::{Change, Roster}};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -597,15 +598,10 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
         let mut rogue = mlsgit_core::mls::create_group(&mal_p, &mal_keys, &gid, &mal_cred).unwrap();
         let auth0 = mlsgit_core::mls::tree_hash(&rogue);
         let sec0 = mlsgit_core::mls::export_epoch_secret(&mal_p, &rogue).unwrap();
-        let r0: Vec<_> = mlsgit_core::mls::roster(&rogue)
-            .unwrap()
-            .into_iter()
-            .map(|m| mlsgit_tcb::archive::ArchivedMember {
-                member_id: m.member_id,
-                name: m.name,
-                signature_key: m.signature_key,
-            })
-            .collect();
+        let member = mlsgit_core::mls::roster(&rogue).unwrap().into_iter().find(|m| m.member_id == mal_id).unwrap();
+        let r0 = Roster::next(None, &mal_id, Change::Put(ArchivedMember {
+            member_id: member.member_id, name: member.name, signature_key: member.signature_key,
+        })).unwrap();
         let sc0 = mlsgit_tcb::archive::compute_secret_commitment(&sec0, &gid, 0);
         let mut m0 = mlsgit_tcb::archive::EpochMeta {
             v: 1,
@@ -617,7 +613,6 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
             secret_commitment: sc0,
             author_id: mal_id.clone(),
             roster: r0,
-            welcomed_member_id: None,
             sig: vec![],
         };
         m0.sig = mlsgit_core::mls::sign_bytes(&mal_keys, &m0.signing_payload_for_blobs(&gid, &[], &[], &[])).unwrap();
@@ -625,21 +620,15 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
         let c0 = mlsgit_core::epoch_log::write_epoch_commit(&carol, None, &m0, None, None, None).unwrap();
 
         let (replayed_bob_kp, _) = mlsgit_core::mls::parse_key_package(&mal_p, &bob_kp_bytes).unwrap();
-        let (cm1, _, _) = mlsgit_core::mls::add_member(&mal_p, &mut rogue, &mal_keys, replayed_bob_kp).unwrap();
+        let (cm1, w1, _) = mlsgit_core::mls::add_member(&mal_p, &mut rogue, &mal_keys, replayed_bob_kp).unwrap();
         let auth1 = mlsgit_core::mls::tree_hash(&rogue);
         let sec1 = mlsgit_core::mls::export_epoch_secret(&mal_p, &rogue).unwrap();
         let sc1 = mlsgit_tcb::archive::compute_secret_commitment(&sec1, &gid, 1);
         let pk1 = mlsgit_tcb::archive::wrap_prev_epoch_secret(&gid, 1, &auth0, &sec1, &sec0).unwrap();
-        let mut r1: Vec<_> = mlsgit_core::mls::roster(&rogue)
-            .unwrap()
-            .into_iter()
-            .map(|m| mlsgit_tcb::archive::ArchivedMember {
-                member_id: m.member_id,
-                name: m.name,
-                signature_key: m.signature_key,
-            })
-            .collect();
-        r1.sort_by(|a, b| a.member_id.cmp(&b.member_id));
+        let member = mlsgit_core::mls::roster(&rogue).unwrap().into_iter().find(|m| m.member_id == bob_id).unwrap();
+        let r1 = Roster::next(Some(&m0.roster), &mal_id, Change::Put(ArchivedMember {
+            member_id: member.member_id, name: member.name, signature_key: member.signature_key,
+        })).unwrap();
         let mut m1 = mlsgit_tcb::archive::EpochMeta {
             v: 1,
             group_id: cfg.group_id.clone(),
@@ -650,12 +639,11 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
             secret_commitment: sc1,
             author_id: mal_id.clone(),
             roster: r1,
-            welcomed_member_id: None,
             sig: vec![],
         };
-        m1.sig = mlsgit_core::mls::sign_bytes(&mal_keys, &m1.signing_payload_for_blobs(&gid, &cm1, &[], &pk1)).unwrap();
+        m1.sig = mlsgit_core::mls::sign_bytes(&mal_keys, &m1.signing_payload_for_blobs(&gid, &cm1, &w1, &pk1)).unwrap();
         let m1_hash = mlsgit_tcb::archive::hash_meta_bytes(&serde_json::to_vec(&m1).unwrap());
-        let c1 = mlsgit_core::epoch_log::write_epoch_commit(&carol, Some(&c0), &m1, Some(&cm1), None, Some(&pk1)).unwrap();
+        let c1 = mlsgit_core::epoch_log::write_epoch_commit(&carol, Some(&c0), &m1, Some(&cm1), Some(&w1), Some(&pk1)).unwrap();
 
         let (carol_kp, _) = mlsgit_core::mls::parse_key_package(&mal_p, &carol_kp_bytes).unwrap();
         let (cm2, rogue_welcome, _) = mlsgit_core::mls::add_member(&mal_p, &mut rogue, &mal_keys, carol_kp).unwrap();
@@ -663,16 +651,10 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
         let sec2 = mlsgit_core::mls::export_epoch_secret(&mal_p, &rogue).unwrap();
         let sc2 = mlsgit_tcb::archive::compute_secret_commitment(&sec2, &gid, 2);
         let pk2 = mlsgit_tcb::archive::wrap_prev_epoch_secret(&gid, 2, &auth1, &sec2, &sec1).unwrap();
-        let mut r2: Vec<_> = mlsgit_core::mls::roster(&rogue)
-            .unwrap()
-            .into_iter()
-            .map(|m| mlsgit_tcb::archive::ArchivedMember {
-                member_id: m.member_id,
-                name: m.name,
-                signature_key: m.signature_key,
-            })
-            .collect();
-        r2.sort_by(|a, b| a.member_id.cmp(&b.member_id));
+        let member = mlsgit_core::mls::roster(&rogue).unwrap().into_iter().find(|m| m.member_id == carol_id).unwrap();
+        let r2 = Roster::next(Some(&m1.roster), &mal_id, Change::Put(ArchivedMember {
+            member_id: member.member_id, name: member.name, signature_key: member.signature_key,
+        })).unwrap();
         let mut m2 = mlsgit_tcb::archive::EpochMeta {
             v: 1,
             group_id: cfg.group_id.clone(),
@@ -683,7 +665,6 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
             secret_commitment: sc2,
             author_id: mal_id,
             roster: r2,
-            welcomed_member_id: Some(carol_id.clone()),
             sig: vec![],
         };
         m2.sig = mlsgit_core::mls::sign_bytes(&mal_keys, &m2.signing_payload_for_blobs(&gid, &cm2, &rogue_welcome, &pk2)).unwrap();
@@ -936,15 +917,10 @@ fn attack_poisoned_prev_key_preserves_live_and_existing_member_history() {
     assert_eq!(new_ep2, 3);
     let new_sec2 = mlsgit_core::mls::export_epoch_secret(&bob_p, &bob_g).unwrap();
     let new_auth2 = mlsgit_core::mls::tree_hash(&bob_g);
-    let roster2: Vec<_> = mlsgit_core::mls::roster(&bob_g)
-        .unwrap()
-        .into_iter()
-        .map(|m| mlsgit_tcb::archive::ArchivedMember {
-            member_id: m.member_id,
-            name: m.name,
-            signature_key: m.signature_key,
-        })
-        .collect();
+    let chain = mlsgit_core::epoch_log::verify_epoch_chain(&bob, &parent_oid, &gid, None).unwrap();
+    let roster2 = Roster::next(Some(&chain.last().unwrap().1.roster), &bob_id, Change::Put(ArchivedMember {
+        member_id: bob_id.clone(), name: bob_cred.name, signature_key: new_pk2,
+    })).unwrap();
     // Wrap WRONG 32-byte secret [0xDE; 32] instead of real epoch_secret[1]!
     let poisoned_pk2 = mlsgit_tcb::archive::wrap_prev_epoch_secret(
         &gid, new_ep2, &prev_auth, &new_sec2, &[0xDE; 32],
@@ -2075,6 +2051,10 @@ fn hostile_host_malleability_all_six_wire_formats_rejected() {
         &[0x44; 32],
     )
     .unwrap();
+    let chain = mlsgit_core::epoch_log::verify_epoch_chain(&alice, &good_ep_oid, &alice_gid, None).unwrap();
+    let next = Roster::next(Some(&chain.last().unwrap().1.roster), &alice_id_rec.member_id, Change::Put(ArchivedMember {
+        member_id: alice_id_rec.member_id.clone(), name: alice_id_rec.name.clone(), signature_key: vec![42; 32],
+    })).unwrap();
     let poisoned_ep_oid = mlsgit_core::epoch_log::build_and_write_epoch_commit(
         &alice,
         Some(&good_ep_oid),
@@ -2085,7 +2065,7 @@ fn hostile_host_malleability_all_six_wire_formats_rejected() {
         &[0x33; 32],
         &alice_id_rec.member_id,
         &alice_keys,
-        good_ep_meta.roster.clone(),
+        next,
         Some(&bad_cm),
         None,
         Some(&fake_pk),

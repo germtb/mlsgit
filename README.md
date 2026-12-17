@@ -18,7 +18,9 @@ These are **explicit requirements of the protocol**, not flaws or oversights:
 4. **Git-compatible structural metadata & hook boundaries (intentionally native Git):** File paths, directory tree, pushed branch names, commit DAG (`parents`/`tree`), and Git `author`/`committer`/`timestamp` headers stay plaintext so standard Git hosting and plumbing work unmodified. Only regular files are permitted (symlinks, submodules, and annotated tags are intentionally rejected). Because `mlsgit` wraps native Git rather than building a custom VCS, file encryption is enforced in the clean filter + `gpg.program` + `pre-push`/`git-remote-mlsgit`, and commit-message encryption is enforced in `gpg.program` + `pre-push` (blocking `git commit --no-verify` plaintext leaks; passing both `--no-verify --no-gpg-sign` still requires `pre-push` / `git-remote-mlsgit` or `mlsgit audit` to block).
 5. **Pre-init history on migrated repos:** Running `mlsgit init` on an existing repo encrypts the current tree and all subsequent commits; pre-init commits remain plaintext (use `mlsgit audit --history` to verify clean history or start fresh).
 
-**Repository format 3 is incompatible with formats 1 and 2.** Start a new group; keep old binaries, device state and repositories for old history. Do not change the version field by hand.
+**Repository format 4 is incompatible with formats 1–3.** Start a new group; keep old binaries, device state and repositories for old history. Do not change the version field by hand.
+
+**[Roster](docs/publication.md#roster):** Each epoch signs one membership edit, the resulting authenticated root and the active count. Git retains the edits; the disposable index shares unchanged paths between epochs.
 
 **[Publication](docs/publication.md):** One signed log orders every code branch, lightweight tag and MLS change. Push one destination at a time with `git-remote-mlsgit` on PATH. The host must support atomic pushes and both `refs/mlsgit/{epoch,publications}`. A signed publication proves member authorization, not review or global freshness.
 

@@ -289,7 +289,6 @@ pub(crate) fn verify_commit_seal_sig(
     unsigned_payload: &[u8],
     index: &super::index::Index,
     live_epoch: u64,
-    live_roster: &[crate::archive::ArchivedMember],
     published: bool,
 ) -> anyhow::Result<(String, crate::protocol::CommitAuth)> {
     let payload = seal_payload_v3(
@@ -303,48 +302,20 @@ pub(crate) fn verify_commit_seal_sig(
         unsigned_payload,
     );
     let sig_bytes = seal.signature_bytes()?;
-    let live_member = live_roster.iter().find(|m| m.member_id == seal.author_id);
-    let historical;
-    let hist_member = if seal.epoch == live_epoch {
-        live_member
-    } else {
-        historical = index.meta(seal.epoch)?;
-        historical
-            .roster
-            .iter()
-            .find(|r| r.member_id == seal.author_id)
+    let live = index.meta(live_epoch)?.roster.get(&seal.author_id)?;
+    let historical = if seal.epoch == live_epoch { live.clone() } else {
+        index.meta(seal.epoch)?.roster.get(&seal.author_id)?
     };
-
-    // Live key can only authorize `seal.epoch` if that EXACT key was the author's key at `seal.epoch`
-    // (blocks a rotated key from backdating a new commit to claim an older pre-rotation `seal.epoch`!).
-    let live_key_matches_seal_epoch = match (live_member, hist_member) {
-        (Some(m), Some(hm)) => m.signature_key == hm.signature_key,
-        _ => false,
-    };
-    let live_sig_ok = match live_member {
-        Some(m) if live_key_matches_seal_epoch => verify_ed25519(&m.signature_key, &payload, &sig_bytes)?,
-        _ => false,
-    };
-    let hist_sig_ok = match hist_member {
-        Some(_) if live_key_matches_seal_epoch => live_sig_ok,
-        Some(hm) => verify_ed25519(&hm.signature_key, &payload, &sig_bytes)?,
+    let hist_sig_ok = match &historical {
+        Some(m) => verify_ed25519(&m.signature_key, &payload, &sig_bytes)?,
         None => false,
     };
-    let author_in_seal_epoch_roster = hist_member.is_some();
+    let live_sig_ok = hist_sig_ok && live.as_ref().zip(historical.as_ref())
+        .is_some_and(|(l, h)| l.signature_key == h.signature_key);
     match crate::protocol::verify_commit_decision(
-        seal.epoch,
-        live_epoch,
-        author_in_seal_epoch_roster,
-        live_sig_ok,
-        hist_sig_ok,
-        published,
+        seal.epoch, live_epoch, historical.is_some(), live_sig_ok, hist_sig_ok, published,
     ) {
-        Ok(auth @ crate::protocol::CommitAuth::ActiveLiveKey) => {
-            Ok((live_member.map(|m| m.name.clone()).unwrap_or_default(), auth))
-        }
-        Ok(auth @ crate::protocol::CommitAuth::PublishedHistoricalKey) => {
-            Ok((hist_member.map(|m| m.name.clone()).unwrap_or_default(), auth))
-        }
+        Ok(auth) => Ok((historical.unwrap().name, auth)),
         Err(3) => {
             anyhow::bail!(
                 "commit {} author '{}' was NOT a member at claimed epoch {} (pre-join epoch backdating rejected)",
@@ -354,7 +325,7 @@ pub(crate) fn verify_commit_seal_sig(
             );
         }
         Err(_) => {
-            if seal.epoch < live_epoch && !published && (live_member.is_none() || hist_sig_ok) {
+            if seal.epoch < live_epoch && !published && (live.is_none() || hist_sig_ok) {
                 anyhow::bail!(
                     "commit {} author '{}' used a removed or retired key and commit is NOT an ancestor of the authenticated publication log (epoch {}) — rejecting potential post-removal/post-PCS forgery!",
                     rev,
@@ -362,7 +333,7 @@ pub(crate) fn verify_commit_seal_sig(
                     seal.epoch
                 );
             }
-            if live_member.is_none() && hist_member.is_none() {
+            if live.is_none() && historical.is_none() {
                 anyhow::bail!(
                     "commit {} author '{}' is not an active member in the MLS roster (epoch {})",
                     rev,
@@ -472,7 +443,7 @@ fn validate_encrypted_commit_message(
             let ep_meta = index
                 .meta(env.epoch)
                 .map_err(|_| "commit message box envelope epoch not found on refs/mlsgit/epoch")?;
-            let Some(sender) = ep_meta.roster.iter().find(|m| m.member_id == env.sender_id) else {
+            let Some(sender) = ep_meta.roster.get(&env.sender_id).map_err(|_| "invalid sender proof")? else {
                 return Err("commit message box sender not in MLS roster at envelope epoch");
             };
             if !crate::box_env::verify_envelope_sig(&env, group_id, &sender.signature_key)
@@ -553,7 +524,6 @@ fn verify_commit_seal_tree_and_msg(
     seal: &CommitSeal,
     index: &super::index::Index,
     live_epoch: u64,
-    live_roster: &[crate::archive::ArchivedMember],
     published: bool,
     tree_mode: TreeValidation<'_>,
 ) -> anyhow::Result<(String, crate::protocol::CommitAuth)> {
@@ -578,7 +548,6 @@ fn verify_commit_seal_tree_and_msg(
         &parsed.unsigned_payload,
         index,
         live_epoch,
-        live_roster,
         published,
     )?;
     let (computed_root, content_count) =
@@ -745,7 +714,6 @@ struct LoadedVerifyState {
     session: super::RepoSession,
     ctx: FilterContext,
     live_epoch: u64,
-    live_roster: Vec<crate::archive::ArchivedMember>,
 }
 
 impl LoadedVerifyState {
@@ -757,13 +725,11 @@ impl LoadedVerifyState {
         let ctx = filter::load_session(&sess)?;
         let history = super::publication::pinned(&sess)?;
         let live_epoch = ctx.epoch;
-        let live_roster = history.index.meta(live_epoch)?.roster;
         Ok(Self {
             history,
             session: sess,
             ctx,
             live_epoch,
-            live_roster,
         })
     }
 }
@@ -914,7 +880,6 @@ fn verify_revision_loaded(
         &seal,
         &st.history.index,
         st.live_epoch,
-        &st.live_roster,
         st.history.contains(&oid)?,
         TreeValidation::Files(
             ctx,
@@ -1051,7 +1016,6 @@ impl crate::protocol::ImportGraph<String, anyhow::Error> for CodeImport<'_> {
             &seal,
             self.index,
             meta.epoch,
-            &meta.roster,
             false,
             TreeValidation::Publication {
                 parent_trees: &parent_trees,

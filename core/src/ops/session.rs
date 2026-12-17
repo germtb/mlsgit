@@ -34,11 +34,7 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
         // so an interrupted offline epoch push can NEVER livelock `mlsgit sync`!
         let mut history =
             super::publication::refresh(root, &super::publication::origin(root)?, false)?;
-        if history
-            .epoch_meta
-            .roster
-            .iter()
-            .any(|m| m.member_id == sess.identity.member_id)
+        if history.epoch_meta.roster.get(&sess.identity.member_id)?.is_some()
             && current_branch != "HEAD"
             && !sess.paths.state_dir().join("mls.sqlite.bak").try_exists()?
             && !sess.paths.state_dir().join("mls.sqlite.sync.bak").try_exists()?
@@ -72,7 +68,7 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
                         println!(
                             "Synced (epoch {}, {} active members)",
                             history.epoch_meta.epoch,
-                            history.epoch_meta.roster.len()
+                            history.epoch_meta.roster.count
                         );
                         return Ok(());
                     }
@@ -462,7 +458,6 @@ pub fn unbox_commit_message(root: &Path, envelope_bytes: &[u8]) -> anyhow::Resul
 /// Reusable O(1)-loaded session for Layer-5 commit log decryption & seal badge checking.
 pub struct CommitLogSession {
     ctx: crate::filter::FilterContext,
-    live_roster: Vec<crate::archive::ArchivedMember>,
     history: super::publication::History,
 }
 
@@ -471,10 +466,8 @@ impl CommitLogSession {
         let sess = super::RepoSession::open(root)?;
         let ctx = crate::filter::load_session(&sess)?;
         let history = super::publication::pinned(&sess)?;
-        let live_roster = history.index.meta(ctx.epoch)?.roster;
         Ok(Self {
             ctx,
-            live_roster,
             history,
         })
     }
@@ -505,7 +498,6 @@ impl CommitLogSession {
                     &p.unsigned_payload,
                     &self.history.index,
                     self.ctx.epoch,
-                    &self.live_roster,
                     self.history.contains(sha).ok()?,
                 )
                 .ok()

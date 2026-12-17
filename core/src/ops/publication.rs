@@ -55,24 +55,11 @@ impl History {
             let g = mls::load_group(&p, &s.group_id)?;
             let secret = zeroize::Zeroizing::new(mls::export_epoch_secret(&p, &g)?);
             epoch_log::check_live(&g, m, &secret, &s.group_id)?;
-            Ok((
-                secret,
-                mls::load_signing_keys(
-                    &p,
-                    g.own_leaf()
-                        .context("not active")?
-                        .signature_key()
-                        .as_slice(),
-                )?,
-            ))
+            Ok((secret, p.signer(&g)?))
         })?;
-        let i = m
-            .roster
-            .binary_search_by(|r| r.member_id.cmp(&s.identity.member_id))
-            .ok()
-            .context("not active")?;
+        let member = m.roster.get(&s.identity.member_id)?.context("not active")?;
         ensure!(
-            signer.public() == m.roster[i].signature_key
+            signer.public() == member.signature_key
                 && signer.public() == s.identity.public_key_bytes()?,
             "signing identity mismatch"
         );

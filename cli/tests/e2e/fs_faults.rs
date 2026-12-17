@@ -1,7 +1,7 @@
 use super::*;
 use mlsgit_core::{
     config::{LocalIdentity, RepoConfig},
-    epoch_log::read_epoch_meta,
+    epoch_log::verify_epoch_chain,
 };
 use std::process::Output;
 
@@ -102,13 +102,9 @@ pub(super) fn check_member(bare: &Path, alice: &Path) {
     );
     assert!(!state.join("mls.sqlite.bak").exists());
     let id = LocalIdentity::read(&state.join("identity.toml")).unwrap();
-    let meta = read_epoch_meta(bare, &epoch).unwrap();
-
-    let me = meta
-        .roster
-        .iter()
-        .find(|m| m.member_id == id.member_id)
-        .unwrap();
+    let gid = RepoConfig::read(&alice.join(".mlsgit/config.toml")).unwrap().group_id_bytes().unwrap();
+    let chain = verify_epoch_chain(bare, &epoch, &gid, Some(&id.genesis_oid)).unwrap();
+    let me = chain.last().unwrap().1.roster.get(&id.member_id).unwrap().unwrap();
     assert_eq!(
         id.public_key_bytes().unwrap(),
         me.signature_key,

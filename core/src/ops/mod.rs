@@ -50,14 +50,14 @@ impl RepoSession {
     }
 }
 
-use crate::epoch_log::snapshot_roster;
+use mlsgit_tcb::roster::{Roster, Change};
 
 /// Payload produced by a control-plane mutation inside `advance_epoch`.
 pub(crate) struct EpochMutation<T> {
     pub commit_mls: Vec<u8>,
     pub new_epoch: u64,
     pub welcome_mls: Option<Vec<u8>>,
-    pub welcomed_member_id: Option<String>,
+    pub change: Change,
     pub extra: T,
 }
 
@@ -66,14 +66,14 @@ pub(crate) struct EpochMutation<T> {
 pub(crate) fn advance_epoch<T, F>(
     root: &Path,
     mutate: F,
-) -> anyhow::Result<(u64, Vec<u8>, Vec<u8>, T)>
+) -> anyhow::Result<(u64, Vec<u8>, T)>
 where
     F: FnOnce(
         &SqliteProvider,
         &mut MlsGroup,
         &SignatureKeyPair,
         &MlsGitPaths,
-        &index::Index,
+        &publication::History,
     ) -> anyhow::Result<EpochMutation<T>>,
 {
     let sess = RepoSession::open(root)?;
@@ -81,23 +81,14 @@ where
     let paths = sess.paths.clone();
     let group_id = sess.group_id.clone();
     let storage_key = sess.storage_key.clone();
-    let genesis_owned = sess.identity.genesis_oid.clone();
-    let genesis = (!genesis_owned.is_empty()).then_some(genesis_owned.as_str());
+    let genesis = sess.genesis();
 
-    let remote = if has_origin(root) {
-        Some(publication::origin(root)?)
-    } else {
-        None
-    };
+    let remote = has_origin(root).then(|| publication::origin(root)).transpose()?;
     if let Some(url) = &remote {
         let mut history = publication::refresh(root, url, false)?;
         epoch_log::recover_crashed_epoch_backup_online(&paths, &storage_key, &group_id, genesis);
         if !paths.state_dir().join("mls.sqlite.bak").try_exists()?
-            && history
-                .epoch_meta
-                .roster
-                .iter()
-                .any(|m| m.member_id == sess.identity.member_id)
+            && history.epoch_meta.roster.get(&sess.identity.member_id)?.is_some()
         {
             history.promote(&sess)?;
         }
@@ -158,18 +149,18 @@ where
     let parent_oid = h.epoch_oid.clone();
     let guard = EpochTx::begin(root, &paths, &parent_oid)?;
     let identity = LocalIdentity::read(&paths.identity_toml())?;
-    let (new_oid, proposal, new_epoch, new_secret, own_pk, extra) = {
+    let (new_oid, proposal, new_epoch, own_pk, extra) = {
         let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
         let mut group = mls::load_group(&provider, &group_id)?;
         let keys = mls::load_signing_keys(&provider, &identity.public_key_bytes()?)?;
         let old_secret = mls::export_epoch_secret(&provider, &group)?;
-        epoch_log::check_live(&group, &h.epoch_meta, &old_secret, &group_id)?;
+        epoch_log::check_epoch(&group, &h.epoch_meta, &old_secret, &group_id)?;
         let prev_auth = mls::tree_hash(&group);
-        let mut_out = mutate(&provider, &mut group, &keys, &paths, &h.index)?;
+        let mut_out = mutate(&provider, &mut group, &keys, &paths, &h)?;
         let new_epoch = mut_out.new_epoch;
         let new_secret = mls::export_epoch_secret(&provider, &group)?;
         let new_auth = mls::tree_hash(&group);
-        let new_roster = snapshot_roster(&group)?;
+        let new_roster = Roster::next(Some(&h.epoch_meta.roster), &identity.member_id, mut_out.change)?;
         let mut wrap_entries: Vec<(u64, &[u8])> = Vec::with_capacity(1 + repairs.len());
         wrap_entries.push((old_epoch, &old_secret));
         for (ep, sec) in &repairs {
@@ -182,10 +173,6 @@ where
             &new_secret,
             &wrap_entries,
         )?;
-        let welcome_pair = mut_out
-            .welcomed_member_id
-            .as_deref()
-            .zip(mut_out.welcome_mls.as_deref());
         let new_oid = epoch_log::build_and_write_epoch_commit(
             root,
             Some(&parent_oid),
@@ -198,7 +185,7 @@ where
             &keys,
             new_roster,
             Some(&mut_out.commit_mls),
-            welcome_pair,
+            mut_out.welcome_mls.as_deref(),
             Some(&prev_key_enc),
         )?;
         // Explicitly flush & check errors on the encrypted MLSE3 store BEFORE pushing the new epoch
@@ -213,14 +200,7 @@ where
             &new_oid,
             &log_parent,
         )?;
-        (
-            new_oid,
-            proposal,
-            new_epoch,
-            new_secret,
-            keys.to_public_vec(),
-            mut_out.extra,
-        )
+        (new_oid, proposal, new_epoch, keys.to_public_vec(), mut_out.extra)
     }; // `provider` & `group` cleanly closed here BEFORE push or rollback!
 
     if let Some(url) = remote {
@@ -284,5 +264,5 @@ where
         })();
     }
     let _ = lock_file.unlock();
-    Ok((new_epoch, new_secret, own_pk, extra))
+    Ok((new_epoch, own_pk, extra))
 }

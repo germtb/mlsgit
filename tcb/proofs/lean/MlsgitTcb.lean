@@ -18,3 +18,4 @@ import MlsgitTcb.Verification.Continuation
 import MlsgitTcb.Verification.Governance
 import MlsgitTcb.Verification.Adapter
 import MlsgitTcb.Verification.Live
+import MlsgitTcb.Verification.Roster

@@ -59,18 +59,27 @@ def framed(data):
     return len(data).to_bytes(4, "big") + data
 
 
+def canonical(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+def roster_step(members, roster):
+    ((action, value),) = roster["change"].items()
+    if action == "Put":
+        members[value["member_id"]] = value
+    else:
+        require(action == "Remove" and value in members, "invalid removal")
+        del members[value]
+    root, _ = radix([(k.encode(), digest(canonical(m))) for k, m in members.items()])
+    require(len(members) == roster["count"] and list(root) == roster["root"], "roster root")
+    return {k: v["signature_key"] for k, v in members.items()}
+
+
 def epoch_message(meta, objects):
-    body = b"mlsgit-epoch-meta-v11" + framed(decode(meta["group_id"])) + meta["epoch"].to_bytes(8, "big")
+    body = b"mlsgit-epoch-meta-v12" + framed(decode(meta["group_id"])) + meta["epoch"].to_bytes(8, "big")
     for field in ("prev_meta_hash", "prev_epoch_authenticator", "epoch_authenticator", "secret_commitment"):
         body += framed(decode(meta[field]))
-    body += framed(meta["author_id"].encode()) + len(meta["roster"]).to_bytes(4, "big")
-    for member in meta["roster"]:
-        body += (
-            framed(member["member_id"].encode())
-            + framed(member["name"].encode())
-            + framed(decode(member["signature_key"]))
-        )
-    body += framed(meta.get("welcomed_member_id", "").encode())
+    body += framed(meta["author_id"].encode()) + framed(canonical(meta["roster"]))
     return digest(
         body + b"".join(digest(objects.get(k, b"")) for k in ("commit.mls", "welcome.mls", "prev_key.enc"))
     )
@@ -183,6 +192,7 @@ class History:
         self.tip = genesis
         self.group = group
         self.refs = {EPOCH: genesis}
+        self.members = {}
         self.keys = {}
         self.retired = set()
         self.previous = None
@@ -195,8 +205,7 @@ class History:
         raw = objects["epoch_meta.json"]
         meta = json.loads(raw)
         require(meta["group_id"] == self.group and meta["epoch"] == self.number + 1, "epoch sequence")
-        roster = {m["member_id"]: m["signature_key"] for m in meta["roster"]}
-        require(len(roster) == len(meta["roster"]), "duplicate member")
+        roster = roster_step(self.members, meta["roster"])
         expected = {"epoch_meta.json"}
         if self.previous is not None:
             expected.update(["commit.mls", "prev_key.enc"])
@@ -210,14 +219,9 @@ class History:
                 "authenticator chain",
             )
             require(meta["author_id"] == author, "epoch author")
-            if "welcomed_member_id" in meta:
+            if roster.keys() > self.keys.keys():
                 expected.add("welcome.mls")
-                kind = ["welcome", meta["welcomed_member_id"]]
-                require(
-                    roster.keys() - self.keys.keys() == {meta["welcomed_member_id"]}
-                    and roster.keys() > self.keys.keys(),
-                    "welcome roster",
-                )
+                kind = ["welcome", *sorted(roster.keys() - self.keys.keys())]
             elif roster.keys() < self.keys.keys():
                 kind = ["remove", *sorted(self.keys.keys() - roster.keys())]
             else:

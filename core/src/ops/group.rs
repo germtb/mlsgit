@@ -1,3 +1,4 @@
+use anyhow::Context;
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -13,7 +14,8 @@ use crate::keychain;
 use crate::mls::{self, MemberCredential, SqliteProvider};
 use crate::paths::MlsGitPaths;
 
-use super::EpochMutation;
+use super::{EpochMutation, Roster, Change};
+use crate::archive::ArchivedMember;
 
 /// Initialize mlsgit at epoch 0 on `refs/mlsgit/epoch`, migrating any pre-existing tracked files in the index.
 pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
@@ -39,7 +41,9 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
     let epoch = group.epoch().as_u64();
     let epoch_secret = mls::export_epoch_secret(&provider, &group)?;
     let auth = mls::tree_hash(&group);
-    let roster = super::snapshot_roster(&group)?;
+    let roster = Roster::next(None, &member_id, Change::Put(ArchivedMember {
+        member_id: member_id.clone(), name: name.into(), signature_key: keys.to_public_vec(),
+    }))?;
 
     let mut config = RepoConfig::new(&group_id);
     // Write genesis control-plane commit C_0 on `refs/mlsgit/epoch` and pin its OID in `.mlsgit/config.toml`!
@@ -508,7 +512,7 @@ fn join_phase2(
     };
 
     let epoch = group.epoch().as_u64();
-    let member_count = mls::roster(&group)?.len();
+    let member_count = group.members().count();
     let main_branch = git::get_main_branch(root)?;
     let remote_main = format!("refs/remotes/origin/{main_branch}");
 
@@ -580,16 +584,18 @@ pub fn welcome(root: &Path, member_id: &str, expect_fp: Option<&str>) -> anyhow:
     }
 
     let mid = member_id.to_string();
-    let (new_epoch, _secret, own_pk, ()) =
-        super::advance_epoch(root, |provider, group, keys, paths, index| {
-            let (kp, _) = mls::parse_key_package(provider, &kp_bytes)?;
+    let (new_epoch, own_pk, ()) =
+        super::advance_epoch(root, |provider, group, keys, paths, history| {
+            let (kp, cred) = mls::parse_key_package(provider, &kp_bytes)?;
+            let signature_key = kp.leaf_node().signature_key().as_slice().to_vec();
             // A new arrival must be absent now and must never have held this key.
-            let seen = index.seen(&mid, kp.leaf_node().signature_key().as_slice())?;
+            anyhow::ensure!(history.epoch_meta.roster.get(&mid)?.is_none(), "member already active");
+            let seen = history.index.seen(&mid, &signature_key)?;
             anyhow::ensure!(
                 crate::protocol::validate_key_never_resurrected(&[seen, false, true]),
                 "KeyPackage rejected: signing key for '{mid}' is already active or retired"
             );
-            let (commit_mls, welcome_mls, new_epoch) = mls::add_member(provider, group, keys, kp)?;
+            let (commit_mls, welcome_mls, new_epoch) = mls::add_checked(provider, group, keys, kp)?;
             let local_kp = paths.pending_kp(&mid);
             if local_kp.exists() {
                 let _ = std::fs::remove_file(&local_kp);
@@ -598,7 +604,7 @@ pub fn welcome(root: &Path, member_id: &str, expect_fp: Option<&str>) -> anyhow:
                 commit_mls,
                 new_epoch,
                 welcome_mls: Some(welcome_mls),
-                welcomed_member_id: Some(mid),
+                change: Change::Put(ArchivedMember { member_id: mid, name: cred.name, signature_key }),
                 extra: (),
             })
         })?;
@@ -618,18 +624,19 @@ pub fn remove(root: &Path, member_id: &str) -> anyhow::Result<()> {
         anyhow::bail!("cannot remove yourself from the group");
     }
 
-    let (new_epoch, _secret, _pk, target_name) =
-        super::advance_epoch(root, |provider, group, keys, _, _| {
-            let target = mls::roster(group)?
-                .into_iter()
-                .find(|m| m.member_id == member_id)
-                .ok_or_else(|| anyhow::anyhow!("member '{}' not found in MLS roster", member_id))?;
-            let (commit_mls, new_epoch) = mls::remove_member(provider, group, keys, target.index)?;
+    let (new_epoch, _pk, target_name) =
+        super::advance_epoch(root, |provider, group, keys, _, history| {
+            let target = history.epoch_meta.roster.get(member_id)?
+                .ok_or_else(|| anyhow::anyhow!("member '{member_id}' not found in MLS roster"))?;
+            let leaf = group.members().find(|m| m.signature_key == target.signature_key &&
+                MemberCredential::from_credential(&m.credential).is_ok_and(|c| c.member_id == member_id))
+                .context("missing MLS leaf")?;
+            let (commit_mls, new_epoch) = mls::remove_member(provider, group, keys, leaf.index)?;
             Ok(EpochMutation {
                 commit_mls,
                 new_epoch,
                 welcome_mls: None,
-                welcomed_member_id: None,
+                change: Change::Remove(target.member_id),
                 extra: target.name,
             })
         })?;
@@ -647,7 +654,7 @@ pub fn update(root: &Path) -> anyhow::Result<()> {
         member_id: identity.member_id,
         name: identity.name,
     };
-    let (new_epoch, _, _, new_fp) =
+    let (new_epoch, _, new_fp) =
         super::advance_epoch(root, |provider, group, keys, _, _| {
             let (commit_mls, new_epoch, new_pub) =
                 mls::self_update_with_new_signer(provider, group, keys, &cred)?;
@@ -656,7 +663,7 @@ pub fn update(root: &Path) -> anyhow::Result<()> {
                 commit_mls,
                 new_epoch,
                 welcome_mls: None,
-                welcomed_member_id: None,
+                change: Change::Put(ArchivedMember { member_id: cred.member_id, name: cred.name, signature_key: new_pub }),
                 extra: fp,
             })
         })?;

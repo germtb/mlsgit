@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use crate::roster::{Roster, Change};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine};
 use hkdf::Hkdf;
@@ -30,7 +31,7 @@ pub struct ArchivedMember {
 }
 
 /// Signed per-epoch metadata stored in `epoch_meta.json` on each commit of `refs/mlsgit/epoch`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EpochMeta {
     pub v: u32,
@@ -47,9 +48,7 @@ pub struct EpochMeta {
     #[serde(default, with = "b64url")]
     pub secret_commitment: Vec<u8>,
     pub author_id: String,
-    pub roster: Vec<ArchivedMember>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub welcomed_member_id: Option<String>,
+    pub roster: Roster,
     #[serde(with = "b64url")]
     pub sig: Vec<u8>,
 }
@@ -71,6 +70,13 @@ pub fn compute_secret_commitment(epoch_secret: &[u8], group_id: &[u8], epoch: u6
 }
 
 impl EpochMeta {
+    pub fn welcome(&self) -> Option<&str> {
+        match &self.roster.change {
+            Change::Put(m) if m.member_id != self.author_id => Some(&m.member_id),
+            _ => None,
+        }
+    }
+
     /// Canonical SHA-256 signing payload binding this `EpochMeta` and every blob in its `refs/mlsgit/epoch` tree.
     pub fn signing_payload_for_blobs(
         &self,
@@ -80,7 +86,7 @@ impl EpochMeta {
         prev_key_enc: &[u8],
     ) -> [u8; 32] {
         let mut h = Sha256::new();
-        h.update(b"mlsgit-epoch-meta-v11");
+        h.update(b"mlsgit-epoch-meta-v12");
         hash_len_prefixed(&mut h, group_id);
         h.update(self.epoch.to_be_bytes());
         hash_len_prefixed(&mut h, &self.prev_meta_hash);
@@ -88,15 +94,7 @@ impl EpochMeta {
         hash_len_prefixed(&mut h, &self.epoch_authenticator);
         hash_len_prefixed(&mut h, &self.secret_commitment);
         hash_len_prefixed(&mut h, self.author_id.as_bytes());
-        let mut sorted = self.roster.clone();
-        sorted.sort();
-        h.update((sorted.len() as u32).to_be_bytes());
-        for m in &sorted {
-            hash_len_prefixed(&mut h, m.member_id.as_bytes());
-            hash_len_prefixed(&mut h, m.name.as_bytes());
-            hash_len_prefixed(&mut h, &m.signature_key);
-        }
-        hash_len_prefixed(&mut h, self.welcomed_member_id.as_deref().unwrap_or("").as_bytes());
+        hash_len_prefixed(&mut h, &serde_json::to_vec(&self.roster).expect("canonical roster"));
         h.update(Sha256::digest(commit_mls));
         h.update(Sha256::digest(welcome_mls));
         h.update(Sha256::digest(prev_key_enc));
@@ -259,10 +257,10 @@ pub fn unwrap_prev_epoch_secret(
 
 /// Resolved in-memory table of verified epoch secrets and per-epoch authenticated rosters
 /// (reconstructed strictly from the immutable `refs/mlsgit/epoch` chain + `prev_key.enc` ladder).
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct EpochKeyArchive {
     secrets: BTreeMap<u64, Vec<u8>>,
-    rosters: BTreeMap<u64, Vec<ArchivedMember>>,
+    pub rosters: BTreeMap<u64, Roster>,
 }
 
 impl EpochKeyArchive {
@@ -276,20 +274,11 @@ impl EpochKeyArchive {
         self.secrets.insert(epoch, secret);
     }
 
-    pub fn insert_roster(&mut self, epoch: u64, mut members: Vec<ArchivedMember>) {
-        members.sort();
-        self.rosters.insert(epoch, members);
-    }
-
     pub fn get(&self, epoch: u64) -> Option<&[u8]> {
         self.secrets.get(&epoch).map(Vec::as_slice)
     }
 
     pub fn iter_secrets(&self) -> impl Iterator<Item = (u64, &[u8])> {
         self.secrets.iter().map(|(&e, v)| (e, v.as_slice()))
-    }
-
-    pub fn roster_member(&self, epoch: u64, member_id: &str) -> Option<&ArchivedMember> {
-        self.rosters.get(&epoch)?.iter().find(|m| m.member_id == member_id)
     }
 }

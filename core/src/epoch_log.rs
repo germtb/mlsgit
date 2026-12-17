@@ -8,13 +8,15 @@
 //!   - `welcome.mls`    : HPKE-encrypted OpenMLS Welcome (on `welcome` / recovery epochs)
 
 use std::path::Path;
+use anyhow::Context;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use mlsgit_tcb::roster::{Change, Roster};
 use openmls::prelude::MlsGroup;
 use openmls_basic_credential::SignatureKeyPair;
 
 use crate::archive::{
-    compute_secret_commitment, hash_meta_bytes, unwrap_prev_epoch_secrets, ArchivedMember,
+    compute_secret_commitment, hash_meta_bytes, unwrap_prev_epoch_secrets,
     EpochKeyArchive, EpochMeta,
 };
 use crate::config::PROTOCOL_VERSION;
@@ -131,17 +133,15 @@ pub fn build_and_write_epoch_commit(
     epoch_secret: &[u8],
     author_id: &str,
     keys: &SignatureKeyPair,
-    mut roster: Vec<ArchivedMember>,
+    roster: Roster,
     commit_mls: Option<&[u8]>,
-    welcome_mls: Option<(&str, &[u8])>,
+    welcome_mls: Option<&[u8]>,
     prev_key_enc: Option<&[u8]>,
 ) -> anyhow::Result<String> {
-    roster.sort_by(|a, b| a.member_id.cmp(&b.member_id));
     let prev_meta_hash = match parent_oid {
         Some(p) => hash_meta_bytes(&git::show_rev_blob(root, p, "epoch_meta.json")?),
         None => Vec::new(),
     };
-    let welcome_bytes = welcome_mls.map(|(_, b)| b);
     let mut meta = EpochMeta {
         v: PROTOCOL_VERSION,
         group_id: B64.encode(group_id),
@@ -152,17 +152,16 @@ pub fn build_and_write_epoch_commit(
         secret_commitment: compute_secret_commitment(epoch_secret, group_id, epoch),
         author_id: author_id.to_string(),
         roster,
-        welcomed_member_id: welcome_mls.map(|(m, _)| m.to_string()),
         sig: Vec::new(),
     };
     let payload = meta.signing_payload_for_blobs(
         group_id,
         commit_mls.unwrap_or(&[]),
-        welcome_bytes.unwrap_or(&[]),
+        welcome_mls.unwrap_or(&[]),
         prev_key_enc.unwrap_or(&[]),
     );
     meta.sig = mls::sign_bytes(keys, &payload)?;
-    write_epoch_commit(root, parent_oid, &meta, commit_mls, welcome_bytes, prev_key_enc)
+    write_epoch_commit(root, parent_oid, &meta, commit_mls, welcome_mls, prev_key_enc)
 }
 
 /// Walk and cryptographically verify the linear control-plane chain `C_0 .. C_E` at `tip_rev`
@@ -250,16 +249,11 @@ pub(crate) fn verify_suffix(
             objects.read("blob", id)
         };
         let meta_raw = blob("epoch_meta.json")?;
-        let meta: EpochMeta = serde_json::from_slice(&meta_raw)?;
+        let mut meta: EpochMeta = serde_json::from_slice(&meta_raw)?;
         if meta.v != PROTOCOL_VERSION || meta.group_id != expected_gid_b64 {
             anyhow::bail!("epoch_meta.json version or group_id mismatch on {}", &oid[..8]);
         }
-        // Strict canonical JSON + sorted roster check: blocks hostile-host whitespace/key/roster
-        // re-serialization malleability on tip `epoch_meta.json` (which would otherwise mint C_E' != C_E
-        // with the exact same Ed25519 signature, causing split-brain or OwnPrivateMessage lockout!).
-        if !meta.roster.windows(2).all(|w| w[0].member_id < w[1].member_id)
-            || meta_raw != serde_json::to_vec(&meta)?
-        {
+        if meta_raw != serde_json::to_vec(&meta)? {
             anyhow::bail!(
                 "non-canonical epoch_meta.json on refs/mlsgit/epoch commit {} (possible JSON malleability)",
                 &oid[..8.min(oid.len())]
@@ -267,7 +261,7 @@ pub(crate) fn verify_suffix(
         }
         // Strict Lean-verified exact tree-entry & mode check (`100644`, zero duplicates/unknowns,
         // exact presence of `epoch_meta.json`, `commit.mls`, `prev_key.enc`, `welcome.mls`).
-        let expect_welcome = meta.welcomed_member_id.is_some();
+        let expect_welcome = meta.welcome().is_some();
         let tagged_entries: Vec<(bool, u8)> = tree_entries
             .iter()
             .map(|(mode, _, path)| {
@@ -299,18 +293,7 @@ pub(crate) fn verify_suffix(
         if meta.secret_commitment.len() != 32 {
             anyhow::bail!("epoch {} on refs/mlsgit/epoch is missing 32-byte secret_commitment", meta.epoch);
         }
-        // Reject duplicate `member_id` via Lean-verified `validate_roster_unique` (prevents key shadowing!).
-        let id_hashes: Vec<[u8; 32]> = meta
-            .roster
-            .iter()
-            .map(|m| sha256_32(m.member_id.as_bytes()))
-            .collect();
-        if !crate::protocol::validate_roster_unique(&id_hashes) {
-            anyhow::bail!(
-                "duplicate member_id in refs/mlsgit/epoch roster at epoch {}",
-                meta.epoch
-            );
-        }
+        meta.roster.verify(chain.last().map(|(_, m)| &m.roster), &meta.author_id)?;
         // Enforce exact byte-for-byte canonical commit object on `refs/mlsgit/epoch`:
         // blocks both plaintext message smuggling AND hostile-host timestamp/header re-commit
         // malleability (which could otherwise fork `refs/mlsgit/epoch` or forge `genesis_oid`!).
@@ -339,11 +322,7 @@ pub(crate) fn verify_suffix(
         };
 
         let roster_src = if idx == 0 { &meta.roster } else { &chain[idx - 1].1.roster };
-        let signer_key = roster_src
-            .iter()
-            .find(|m| m.member_id == meta.author_id)
-            .map(|m| m.signature_key.clone());
-
+        let signer_key = roster_src.get(&meta.author_id)?;
         let payload = meta.signing_payload_for_blobs(
             expected_group_id,
             &commit_mls,
@@ -351,7 +330,7 @@ pub(crate) fn verify_suffix(
             &prev_key_enc,
         );
         let sig_valid = match &signer_key {
-            Some(sk) => verify_ed25519(sk, &payload, &meta.sig)?,
+            Some(m) => verify_ed25519(&m.signature_key, &payload, &meta.sig)?,
             None => false,
         };
 
@@ -404,31 +383,12 @@ fn check_retirement(
     base: Option<&crate::ops::index::Index>,
 ) -> anyhow::Result<()> {
     let mut seen = std::collections::HashSet::new();
-    for (i, (_, meta)) in chain.iter().enumerate().skip(usize::from(base.is_some())) {
-        for m in &meta.roster {
-            let pair = (&m.member_id, &m.signature_key);
-            let previous = i.checked_sub(1).map(|j| &chain[j].1.roster);
-            let active = previous
-                .and_then(|r| {
-                    r.binary_search_by(|p| p.member_id.cmp(&m.member_id))
-                        .ok()
-                        .map(|j| &r[j])
-                })
-                .is_some_and(|p| p.signature_key == m.signature_key);
-            if active {
-                continue;
-            }
-            let known = !seen.insert(pair)
-                || match base {
-                    Some(index) => index.seen(&m.member_id, &m.signature_key)?,
-                    None => false,
-                };
-            anyhow::ensure!(
-                crate::protocol::validate_key_never_resurrected(&[known, active, true]),
-                "retired signing key for member '{}' was resurrected on refs/mlsgit/epoch",
-                m.member_id
-            );
-        }
+    for (_, meta) in chain.iter().skip(usize::from(base.is_some())) {
+        let Change::Put(m) = &meta.roster.change else { continue };
+        let known = !seen.insert((&m.member_id, &m.signature_key))
+            || base.map(|i| i.seen(&m.member_id, &m.signature_key)).transpose()?.unwrap_or(false);
+        anyhow::ensure!(crate::protocol::validate_key_never_resurrected(&[known, false, true]),
+            "retired signing key for member '{}' was resurrected on refs/mlsgit/epoch", m.member_id);
     }
     Ok(())
 }
@@ -459,9 +419,9 @@ pub(crate) fn verify_epoch_chain_with_openmls(
         group = mls::load_group(&provider, group_id)?;
         cur = group.epoch().as_u64();
     }
-    let current = mlsgit_publication::at(&chain, cur)
-        .ok_or_else(|| anyhow::anyhow!("remote epoch rollback"))?;
-    check_live(
+    let current = mlsgit_publication::at(&chain, cur).context("remote epoch rollback")?;
+    check_base(paths, sk, &group, current)?;
+    check_epoch(
         &group,
         &current.1,
         &mls::export_epoch_secret(&provider, &group)?,
@@ -496,7 +456,7 @@ pub(crate) fn verify_epoch_chain_with_openmls(
             continue;
         }
         let commit_bytes = git::show_rev_blob(root, oid, "commit.mls")?;
-        match mls::process_commit(&provider, &mut group, &commit_bytes) {
+        match mls::process_commit(&provider, &mut group, &commit_bytes, &meta.author_id, &meta.roster.change) {
             Ok(_) => {}
             // Legitimate eviction of this member is a valid MLS Commit (not a corrupt commit.mls!).
             Err(e) if e.downcast_ref::<mls::EvictedError>().is_some() => return Ok(chain),
@@ -509,26 +469,30 @@ pub(crate) fn verify_epoch_chain_with_openmls(
             }
         }
         let stepped_sec = mls::export_epoch_secret(&provider, &group)?;
-        check_live(&group, meta, &stepped_sec, group_id)?;
+        check_epoch(&group, meta, &stepped_sec, group_id)?;
     }
     Ok(chain)
 }
 
-pub(crate) fn check_live(
-    group: &MlsGroup,
-    meta: &EpochMeta,
-    secret: &[u8],
-    group_id: &[u8],
-) -> anyhow::Result<()> {
-    if group.epoch().as_u64() != meta.epoch
-        || mls::tree_hash(group) != meta.epoch_authenticator
-        || snapshot_roster(group)? != meta.roster
-    {
-        anyhow::bail!(
-            "OpenMLS state at epoch {} diverged from signed epoch_meta.json",
-            meta.epoch
-        );
-    }
+// An MLSE4 image binds its checked roster to this exact Git epoch, not just its number.
+fn check_base(paths: &MlsGitPaths, sk: &StorageKey, group: &MlsGroup, (oid, meta): &(String, EpochMeta)) -> anyhow::Result<()> {
+    if mls::live_signer(&paths.mls_sqlite(), sk, oid).is_err() { check_roster(group, meta)?; }
+    Ok(())
+}
+
+fn check_roster(group: &MlsGroup, meta: &EpochMeta) -> anyhow::Result<()> {
+    anyhow::ensure!(meta.roster.matches(mls::roster(group)?.into_iter())?, "OpenMLS roster diverged from signed epoch_meta.json");
+    Ok(())
+}
+
+pub(crate) fn check_live(group: &MlsGroup, meta: &EpochMeta, secret: &[u8], group_id: &[u8]) -> anyhow::Result<()> {
+    check_roster(group, meta)?;
+    check_epoch(group, meta, secret, group_id)
+}
+
+pub(crate) fn check_epoch(group: &MlsGroup, meta: &EpochMeta, secret: &[u8], group_id: &[u8]) -> anyhow::Result<()> {
+    anyhow::ensure!(group.epoch().as_u64() == meta.epoch && mls::tree_hash(group) == meta.epoch_authenticator,
+        "OpenMLS state at epoch {} diverged from signed epoch_meta.json", meta.epoch);
     if compute_secret_commitment(secret, group_id, meta.epoch) != meta.secret_commitment {
         anyhow::bail!(
             "OpenMLS epoch {} secret_commitment mismatch in epoch_meta.json",
@@ -536,19 +500,6 @@ pub(crate) fn check_live(
         );
     }
     Ok(())
-}
-
-pub(crate) fn snapshot_roster(group: &MlsGroup) -> anyhow::Result<Vec<ArchivedMember>> {
-    let mut members: Vec<ArchivedMember> = mls::roster(group)?
-        .into_iter()
-        .map(|m| ArchivedMember {
-            member_id: m.member_id,
-            name: m.name,
-            signature_key: m.signature_key,
-        })
-        .collect();
-    members.sort();
-    Ok(members)
 }
 
 /// Verify `chain[epoch]` was genuinely signed by `(sender_id, sender_sig_key)` (transitive join anti-hijack).
@@ -591,7 +542,7 @@ pub(crate) fn unwrap_key_ladder_counted(
     }
     let mut archive = EpochKeyArchive::with_secret(local_epoch, live_secret);
     for (_, m) in chain.iter().take((local_epoch as usize) + 1) {
-        archive.insert_roster(m.epoch, m.roster.clone());
+        archive.rosters.insert(m.epoch, m.roster.clone());
     }
 
     // Walk backward `local_epoch -> 1`. Each rung `e` decrypts a canonical bundle of
@@ -726,7 +677,7 @@ impl crate::protocol::EpochStore<anyhow::Error> for CatchUp<'_> {
         let (_, meta) = mlsgit_publication::at(self.chain, epoch)
             .ok_or_else(|| anyhow::anyhow!("live MLS epoch outside verified suffix"))?;
         let secret = mls::export_epoch_secret(self.provider, self.group)?;
-        check_live(self.group, meta, &secret, self.gid)?;
+        check_epoch(self.group, meta, &secret, self.gid)?;
         persist_epoch_secrets_journal(
             self.paths,
             self.sk,
@@ -735,10 +686,10 @@ impl crate::protocol::EpochStore<anyhow::Error> for CatchUp<'_> {
     }
 
     fn advance(&mut self, epoch: u64) -> anyhow::Result<()> {
-        let (oid, _) = mlsgit_publication::at(self.chain, epoch)
+        let (oid, meta) = mlsgit_publication::at(self.chain, epoch)
             .ok_or_else(|| anyhow::anyhow!("missing epoch successor"))?;
         let bytes = git::show_rev_blob(&self.paths.root, oid, "commit.mls")?;
-        mls::process_commit(self.provider, self.group, &bytes).map(|_| ())
+        mls::process_commit(self.provider, self.group, &bytes, &meta.author_id, &meta.roster.change).map(|_| ())
     }
 }
 
@@ -754,6 +705,8 @@ pub(crate) fn apply_steps(
     let live = group.epoch().as_u64();
     let (oid, meta) = chain.last().ok_or_else(|| anyhow::anyhow!("missing MLS epoch"))?;
     let tip = meta.epoch;
+    let start = mlsgit_publication::at(chain, live).ok_or_else(|| anyhow::anyhow!("missing MLS predecessor"))?;
+    check_base(paths, sk, group, start)?;
     crate::protocol::catch_up(
         &mut CatchUp {
             paths,
@@ -864,7 +817,7 @@ pub(crate) fn find_welcome_for_member(
         .ok_or_else(|| anyhow::anyhow!("no refs/mlsgit/epoch found (has an existing member welcomed you?)"))?;
     let chain = verify_epoch_chain(root, &tip, group_id, expected_genesis_oid)?;
     for (oid, meta) in chain.into_iter().rev() {
-        if meta.welcomed_member_id.as_deref() == Some(member_id) {
+        if meta.welcome() == Some(member_id) {
             return Ok((meta.epoch, git::show_rev_blob(root, &oid, "welcome.mls")?));
         }
     }
@@ -885,24 +838,24 @@ fn indexed_retirement_matches_whole_timelines() -> anyhow::Result<()> {
             })
         };
         let mut chain = Vec::new();
+        let mut prior = 0;
         for (i, &state) in states.iter().enumerate() {
-            let mut m: EpochMeta = serde_json::from_value(serde_json::json!({
+            if state == prior { continue; }
+            prior = state;
+            let change = if state == 0 { Change::Remove("a".into()) } else {
+                Change::Put(crate::archive::ArchivedMember { member_id: "a".into(), name: "alice".into(), signature_key: vec![state as u8; 32] })
+            };
+            let m: EpochMeta = serde_json::from_value(serde_json::json!({
                 "v":1,"group_id":"g","epoch":i,"prev_epoch_authenticator":"",
-                "epoch_authenticator":"","secret_commitment":"","author_id":"a","roster":[],"sig":""
+                "epoch_authenticator":"","secret_commitment":"","author_id":"a",
+                "roster":{"root":vec![0;32], "count":1, "change":change},"sig":""
             }))?;
-            if state != 0 {
-                m.roster.push(ArchivedMember {
-                    member_id: "a".into(),
-                    name: "alice".into(),
-                    signature_key: vec![state as u8; 32],
-                });
-            }
             chain.push((String::new(), m));
         }
         let mut index = crate::ops::index::Index::default();
         assert_eq!(check_retirement(&chain, None).is_ok(), valid(&states));
         for i in 0..chain.len() {
-            if !valid(&states[..=i]) {
+            if !valid(&states[..=chain[i].1.epoch as usize]) {
                 break;
             }
             index.remember(&chain[i].1)?;

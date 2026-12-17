@@ -2,7 +2,7 @@
 use super::{merkle::Snapshot, publication::History};
 use crate::{crypto, keychain::StorageKey, paths::MlsGitPaths};
 use anyhow::{ensure, Context, Result};
-use mlsgit_tcb::radix::{Hash, Source, Trie};
+use mlsgit_tcb::{radix::{Hash, Source, Trie}, roster::{Change, Pages}};
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -102,6 +102,7 @@ pub(crate) struct Index {
     facts: Trie,
     store: Option<Rc<Store>>,
     metadata: BTreeMap<Hash, Vec<u8>>,
+    pages: Rc<Pages>,
     pub(crate) genesis: String,
 }
 
@@ -129,7 +130,8 @@ impl Index {
         self.metadata.insert(digest, raw);
         self.facts
             .set(fact(3, &meta.epoch.to_string(), ""), Some(digest))?;
-        for m in &meta.roster {
+        self.pages = meta.roster.pages.clone();
+        if let Change::Put(m) = &meta.roster.change {
             self.facts.set(pair(&m.member_id, &m.signature_key), Some([0; 32]))?;
         }
         Ok(())
@@ -152,7 +154,8 @@ impl Index {
             Hash::from(Sha256::digest(&raw)) == hash,
             "epoch record mismatch"
         );
-        let m: crate::archive::EpochMeta = serde_json::from_slice(&raw)?;
+        let mut m: crate::archive::EpochMeta = serde_json::from_slice(&raw)?;
+        m.roster.pages = self.pages.clone();
         ensure!(m.epoch == epoch, "misplaced epoch record");
         Ok(m)
     }
@@ -165,7 +168,7 @@ pub(crate) fn load(root: &Path, sk: &StorageKey, genesis: &str) -> Result<Histor
     let (nonce, ct) = data
         .split_at_checked(crypto::NONCE_SIZE)
         .context("short index header")?;
-    let header: Header = serde_json::from_slice(&crypto::aead_siv_decrypt(
+    let mut header: Header = serde_json::from_slice(&crypto::aead_siv_decrypt(
         &key(sk, genesis),
         nonce,
         ct,
@@ -181,7 +184,9 @@ pub(crate) fn load(root: &Path, sk: &StorageKey, genesis: &str) -> Result<Histor
         group: B64.decode(&header.epoch_meta.group_id)?,
         repaired: Default::default(),
     });
+    header.epoch_meta.roster.pages = Rc::new(Pages {base: Some(db.clone()), ..Default::default()});
     let index = Index {
+        pages: header.epoch_meta.roster.pages.clone(),
         facts: Trie::open(header.facts, db.clone()),
         store: Some(db.clone()),
         genesis: genesis.to_owned(),
@@ -217,6 +222,7 @@ pub(crate) fn load(root: &Path, sk: &StorageKey, genesis: &str) -> Result<Histor
 }
 
 fn collect(h: &mut History) -> Result<()> {
+    h.index.metadata.extend(h.index.pages.nodes.borrow().iter().map(|(k,v)| (*k,v.clone())));
     let facts = &mut h.index.facts;
     for id in &h.published {
         facts.set(fact(0, id, ""), Some([0; 32]))?;

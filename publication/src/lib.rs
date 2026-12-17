@@ -105,10 +105,7 @@ impl View {
         let t = entry.transition;
         let (epoch, meta) = at(chain, self.epoch as u64)
             .ok_or_else(|| anyhow::anyhow!("unknown publication epoch"))?;
-        let key = meta
-            .roster
-            .iter()
-            .find(|m| m.member_id == t.signer)
+        let key = meta.roster.get(&t.signer)?
             .ok_or_else(|| anyhow::anyhow!("inactive publication signer"))?;
         let verified = verify_ed25519(&key.signature_key, &t.payload()?, &entry.signature)?;
         let name = &t.destination;

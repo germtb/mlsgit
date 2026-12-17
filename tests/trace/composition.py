@@ -10,7 +10,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCMSIV
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from spec import EPOCH, decode, digest, framed, require
+from spec import EPOCH, decode, digest, framed, require, roster_step
 
 
 def u64(n):
@@ -38,13 +38,13 @@ def epochs(git, archive, key, group, expected_tip):
     require(len(raw) == 32 * len(ids), "archive coverage")
     keys = [raw[i : i + 32] for i in range(0, len(raw), 32)]
     rosters = []
+    members = {}
     for i, oid in enumerate(ids):
         meta = json.loads(git("show", oid.decode() + ":epoch_meta.json"))
         commitment = derive(keys[i], group, b"mlsgit-secret-commit-v1" + u64(i))
         require(commitment == decode(meta["secret_commitment"]), "epoch commitment")
-        rosters.append(
-            {m["member_id"]: decode(m["signature_key"]) for m in meta["roster"]}
-        )
+        keys_at_epoch = roster_step(members, meta["roster"])
+        rosters.append({k: decode(v) for k, v in keys_at_epoch.items()})
         if i:
             blob = git("show", oid.decode() + ":prev_key.enc")
             label = b"mlsgit-prev-key-v1"
