@@ -30,9 +30,11 @@ bench:
 
 FILES ?= 1000
 DEPTH ?= 100
+CASE ?= edit
+REPEAT ?= 1
 bench-history:
 	cargo build --profile history --locked --bins
-	FILES=$(FILES) DEPTH=$(DEPTH) cargo test --locked --profile history -p mlsgit-core --lib -- --ignored --exact ops::publication::scale::packed_history --nocapture
+	CASE=$(CASE) REPEAT=$(REPEAT) FILES=$(FILES) DEPTH=$(DEPTH) cargo test --locked --profile history -p mlsgit-core --lib -- --ignored --exact ops::publication::scale::packed_history --nocapture
 
 bench-merkle:
 	cargo test --locked --profile history -p mlsgit-core --lib ops::publication::scale::merkle:: -- --include-ignored --nocapture

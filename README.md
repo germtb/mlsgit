@@ -116,6 +116,7 @@ MLSGIT_DIFF_SEED=4 MLSGIT_DIFF_STEPS=90 cargo test -p mlsgit --test e2e differen
 MLSGIT_DIFF_SEED=42 MLSGIT_DIFF_ROUNDS=3 cargo test -p mlsgit --test e2e -- differential::history_edits differential::diverged_clones --nocapture
 make bench    # native Git vs MLSGit, local debug binaries (see tests/trace)
 make bench-history FILES=1000 DEPTH=100 # optimized no-change fetch on a generated signed history
+make bench-history CASE=mixed FILES=20000 DEPTH=1000 REPEAT=3 # layout churn and merges (slow)
 make bench-merkle # production fixed-position updates vs full root rebuild
 make trace    # signed-history replay, plaintext/restore oracle, compaction and cost checks
 make trace-stress # slow: four-writer races, membership churn and long offline catch-up

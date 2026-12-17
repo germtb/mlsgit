@@ -12,6 +12,26 @@ fn packed_history() -> Result<()> {
     let files: usize = env::var("FILES")?.parse()?;
     let depth: usize = env::var("DEPTH")?.parse()?;
     ensure!(files > 0 && depth > 0, "positive FILES and DEPTH required");
+    let case = env::var("CASE").unwrap_or_else(|_| "edit".into());
+    let case = case.as_str();
+    ensure!(
+        matches!(
+            case,
+            "edit" | "flat" | "add" | "delete" | "rename" | "merge" | "mixed"
+        ),
+        "unknown CASE"
+    );
+    ensure!(
+        case != "merge" || depth % 3 == 1,
+        "finish each three-commit diamond"
+    );
+    ensure!(
+        case != "mixed" || depth % 100 == 0,
+        "mixed needs complete 100-commit cycles"
+    );
+    let repeat: usize = env::var("REPEAT").unwrap_or_else(|_| "1".into()).parse()?;
+    ensure!(repeat % 2 == 1, "REPEAT must be positive and odd");
+    eprintln!("case={case} files={files} depth={depth} repeat={repeat}");
     let tmp = tempfile::tempdir()?;
     let root = &tmp.path().join("writer");
     let remote = tmp.path().join("origin.git");
@@ -55,9 +75,14 @@ fn packed_history() -> Result<()> {
     let epoch = &sess.config.genesis_oid;
     let start = Instant::now();
     for i in 1..files {
-        let dir = root.join(format!("dir{:04}", i / 100));
-        fs::create_dir_all(&dir)?;
-        fs::write(dir.join(i.to_string()), format!("{i:0128}"))?;
+        let path = if case == "flat" {
+            root.join(format!("file{i}"))
+        } else {
+            let dir = root.join(format!("dir{:04}", i / 100));
+            fs::create_dir_all(&dir)?;
+            dir.join(i.to_string())
+        };
+        fs::write(path, format!("{i:0128}"))?;
     }
     git_run(root, &["add", "."])?;
     let base = git_run(root, &["write-tree"])?;
@@ -86,31 +111,80 @@ fn packed_history() -> Result<()> {
         "files={files} fixture_base_s={:.2}",
         start.elapsed().as_secs_f64()
     );
-    // Only this slot changes. The Python oracle reconstructs the roots independently.
-    let hot = seal::compute_leaf_with_mode(seal::LeafKind::File, "100644", "hot", b"");
-    let key = hot.path.clone();
-    leaves.push(hot);
-    leaves.sort_by(|a, b| (a.kind, &a.path).cmp(&(b.kind, &b.path)));
-    let slot = leaves.iter().position(|l| l.path == key).unwrap();
-    let mut levels = crate::ops::merkle::levels(&leaves);
-    let mut parents = Vec::<String>::new();
+    // Add and delete traverse the same widths in opposite directions. Renames move
+    // unchanged plaintext across the sort order, re-encrypting under the new path.
+    let version = |path: &str, data: &str| -> Result<_> {
+        let blob = delta::encrypt_full(data.as_bytes(), &ctx.epoch_secret, &ctx.group_id, path, 0)?;
+        let id = git::hash_object_write(root, blob.as_bytes())?;
+        let leaf =
+            seal::compute_leaf_with_mode(seal::LeafKind::File, "100644", path, blob.as_bytes());
+        Ok((format!("100644 blob {id}\t{path}\n"), leaf))
+    };
+    let extra = |i| version(&format!("a{i:08}"), &format!("edit {i}"));
+    let mut changing = Vec::new();
+    if case == "delete" {
+        for i in 1..=depth {
+            changing.push(extra(i)?);
+        }
+    }
+    let mut commits = Vec::<String>::new();
     let mut published = None;
     let mut log = epoch.clone();
     let mut first_lists = None;
+    let mut appearances = 0;
     for i in 1..=depth {
         let text = format!("edit {i}");
-        let blob =
-            delta::encrypt_full(text.as_bytes(), &ctx.epoch_secret, &ctx.group_id, "hot", 0)?;
-        let id = git::hash_object_write(root, blob.as_bytes())?;
-        let tree = git::git_run_stdin(
-            root,
-            &["mktree"],
-            format!("{fixed}100644 blob {id}\thot\n").as_bytes(),
-        )?;
-        let leaf =
-            seal::compute_leaf_with_mode(seal::LeafKind::File, "100644", "hot", blob.as_bytes());
-        let hash =
-            crate::crypto::hex_encode(&crate::ops::merkle::replace(&mut levels, slot, leaf.hash));
+        // Mixed: one transient addition, two path moves and one merge per hundred commits.
+        let phase = if case == "mixed" { i % 100 } else { 0 };
+        match (case, phase) {
+            ("delete", _) if i == 1 => {}
+            ("delete", _) | (_, 3) => {
+                changing.pop();
+            }
+            ("add", _) | (_, 2) => changing.push(extra(i)?),
+            _ => {
+                let next = match (case, phase) {
+                    ("rename", _) => {
+                        let prefix = if i % 2 == 0 { 'z' } else { 'a' };
+                        version(&format!("{prefix}{i:08}"), "same")?
+                    }
+                    (_, 4 | 5) => {
+                        let path = if phase == 4 { "away" } else { "hot" };
+                        version(path, &format!("edit {}", i - phase + 1))?
+                    }
+                    _ => version("hot", &text)?,
+                };
+                changing.clear();
+                changing.push(next);
+            }
+        }
+        let count = files - 1 + changing.len();
+        appearances += count;
+        let mut listing = fixed.clone();
+        for (row, _) in &changing {
+            listing.push_str(row);
+        }
+        let tree = git::git_run_stdin(root, &["mktree"], listing.as_bytes())?;
+        // Use independent full reconstruction even when replay uses point updates.
+        let all = leaves.iter().chain(changing.iter().map(|(_, leaf)| leaf));
+        let hash = seal::compute_merkle_root(
+            all.map(|l| seal::MerkleLeaf {
+                kind: l.kind,
+                path: l.path.clone(),
+                hash: l.hash,
+            })
+            .collect(),
+        );
+        // Two divergent edits to hot, then a two-parent resolution. No extra commits.
+        let parents = if i == 1 {
+            vec![]
+        } else if (case == "merge" && i % 3 == 0) || phase == 7 {
+            vec![commits[i - 3].clone()]
+        } else if (case == "merge" && i % 3 == 1) || phase == 8 {
+            commits[i - 3..].to_vec()
+        } else {
+            vec![commits[i - 2].clone()]
+        };
         let message = box_env::seal_envelope(
             PROTOCOL_VERSION,
             &ctx.group_id,
@@ -123,10 +197,7 @@ fn packed_history() -> Result<()> {
             text.as_bytes(),
             |p| mls::sign_bytes(&keys, p),
         )?;
-        let parent = parents
-            .first()
-            .map(|p| format!("parent {p}\n"))
-            .unwrap_or_default();
+        let parent: String = parents.iter().map(|p| format!("parent {p}\n")).collect();
         let who = format!("bench <bench@example.org> {i} +0000");
         let header = format!(
             "tree {}\n{parent}author {who}\ncommitter {who}",
@@ -139,7 +210,7 @@ fn packed_history() -> Result<()> {
             0,
             signer,
             &parents,
-            files,
+            count,
             &hash,
             format!("{header}{body}").as_bytes(),
         );
@@ -149,7 +220,7 @@ fn packed_history() -> Result<()> {
             epoch: 0,
             author_id: signer.clone(),
             parents,
-            file_count: files,
+            file_count: count,
             root_hash: hash,
             sig: B64.encode(mls::sign_bytes(&keys, &payload)?),
         }
@@ -165,7 +236,7 @@ fn packed_history() -> Result<()> {
         )?
         .trim()
         .to_owned();
-        parents = vec![id.clone()];
+        commits.push(id.clone());
         if i != depth && ![1, 10, 100, 1000].contains(&i) {
             continue;
         }
@@ -204,35 +275,60 @@ fn packed_history() -> Result<()> {
         )?;
         git_run(root, &["update-ref", "refs/remotes/origin/main", &id])?;
         git_run(root, &["gc", "--prune=now"])?;
-        let trace = tmp.path().join(format!("{i}.json"));
-        let start = Instant::now();
-        let result = std::process::Command::new("git")
-            .current_dir(root)
-            .args(["fetch", "--no-auto-maintenance", "origin"])
-            .env("GIT_TRACE2_EVENT", &trace)
-            .output()?;
-        let seconds = start.elapsed().as_secs_f64();
+        let mut samples = Vec::new();
+        for attempt in 0..if i == depth { repeat } else { 1 } {
+            let trace = tmp.path().join(format!("{i}-{attempt}.json"));
+            let start = Instant::now();
+            let result = std::process::Command::new("git")
+                .current_dir(root)
+                .args(["fetch", "--no-auto-maintenance", "origin"])
+                .env("GIT_TRACE2_EVENT", &trace)
+                .output()?;
+            let seconds = start.elapsed().as_secs_f64();
+            ensure!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let events = fs::read_to_string(trace)?;
+            let launches = events
+                .lines()
+                .filter(|l| l.contains("\"event\":\"start\""))
+                .count();
+            ensure!(
+                launches > 0 && resolve_ref(root, LOG) == Some(log.clone()),
+                "unmeasured fetch or moved pin"
+            );
+            let lists = events
+                .lines()
+                .filter(|l| l.contains("\"name\":\"ls-tree\""))
+                .count();
+            let initial = *first_lists.get_or_insert(lists);
+            if matches!(case, "edit" | "flat") {
+                ensure!(
+                    lists > 0 && lists <= initial,
+                    "per-commit tree enumeration: {lists}"
+                );
+            }
+            samples.push((seconds, launches, lists));
+        }
+        samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (seconds, launches, lists) = samples[samples.len() / 2];
+        let merges = git_run(root, &["rev-list", "--count", "--merges", "main"])?
+            .trim()
+            .parse::<usize>()?;
+        let expected_merges = match case {
+            "merge" => (i - 1) / 3,
+            "mixed" => (i + 92) / 100,
+            _ => 0,
+        };
+        ensure!(merges == expected_merges, "wrong merge count");
         ensure!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        let events = fs::read_to_string(trace)?;
-        let launches = events
-            .lines()
-            .filter(|l| l.contains("\"event\":\"start\""))
-            .count();
-        ensure!(
-            launches > 0 && resolve_ref(root, LOG) == Some(log.clone()),
-            "unmeasured fetch or moved pin"
-        );
-        let lists = events
-            .lines()
-            .filter(|l| l.contains("\"name\":\"ls-tree\""))
-            .count();
-        ensure!(
-            lists > 0 && lists <= *first_lists.get_or_insert(lists),
-            "per-commit tree enumeration: {lists}"
+            git_run(root, &["rev-list", "--count", "main"])?
+                .trim()
+                .parse::<usize>()?
+                == i,
+            "wrong depth"
         );
         let start = Instant::now();
         git_run(root, &["fsck", "--full", "--no-reflogs"])?;
@@ -240,21 +336,50 @@ fn packed_history() -> Result<()> {
         let objects = git_run(root, &["rev-list", "--objects", "--no-object-names", LOG])?
             .lines()
             .count();
-        eprintln!("files={files} depth={i} appearances={} objects={objects} git={launches} ls_tree={lists} fetch_s={seconds:.3} fsck_s={fsck:.3}", files*i);
+        eprintln!("case={case} files={count} depth={i} merges={merges} appearances={appearances} objects={objects} git={launches} ls_tree={lists} fetch_s={seconds:.3} fsck_s={fsck:.3} samples={samples:?}");
     }
-    let experiment = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/trace/point.py");
-    let status = std::process::Command::new("python3")
-        .current_dir(root)
-        .arg("-B")
-        .arg(experiment)
-        .arg(files.to_string())
-        .arg(depth.to_string())
-        .status()?;
+    // Check the generated graph with Git, independently of the replay implementation.
+    // Path-bound ciphertext moves appear as a delete and an add.
+    let delta = git_run(
+        root,
+        &[
+            "log",
+            "--format=",
+            "--no-renames",
+            "--diff-merges=off",
+            "--name-status",
+            &format!("{}..main", commits[0]),
+        ],
+    )?;
+    let count = |kind: &str| delta.lines().filter(|line| line.starts_with(kind)).count();
+    let observed = (count("A\t"), count("D\t"), count("M\t"));
+    let n = depth - 1;
+    let expected = match case {
+        "add" => (n, 0, 0),
+        "delete" => (0, n, 0),
+        "rename" => (n, n, 0),
+        "merge" => (0, 0, n - n / 3),
+        "mixed" => (3 * (depth / 100), 3 * (depth / 100), n - 5 * (depth / 100)),
+        _ => (0, 0, n),
+    };
     ensure!(
-        status.success(),
-        "independent point-update experiment failed"
+        observed == expected,
+        "Git changes {observed:?} differ from planned {expected:?}"
     );
-
+    if matches!(case, "edit" | "flat" | "merge") {
+        let experiment = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/trace/point.py");
+        let status = std::process::Command::new("python3")
+            .current_dir(root)
+            .arg("-B")
+            .arg(experiment)
+            .arg(files.to_string())
+            .arg(depth.to_string())
+            .status()?;
+        ensure!(
+            status.success(),
+            "independent point-update experiment failed"
+        );
+    }
     // Same code graph, ordinary Git transport. No checkout or MLSGit verification.
     git_run(
         tmp.path(),

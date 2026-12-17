@@ -50,11 +50,12 @@ make bench-history FILES=20000 DEPTH=1000  # 20 million logical content appearan
 make bench-merkle
 ```
 
-- Optimized `history` profile with core debug assertions for the mock keychain. Disposable local SHA-1 repositories, one member at epoch zero, one linear branch. No WAN or interactive keychain cost.
-- `FILES` includes a changing file at the root. Other files are 128-byte synthetic inputs in directories of about 100 files. At depths 1, 10, 100, 1000 and the requested final depth, publish a signed batch, pack the repository and time **one** real `git fetch --no-auto-maintenance origin` with unchanged pins. `appearances` is width × depth, not the number of distinct objects. `git` counts Trace2 starts. `fsck_s` is a separate integrity control, not MLSGit verification. At final depth the median of three plain Git fetches uses a separate no-checkout clone of the same code history.
-- Setup skips normal commit hooks, push verification and checkout to avoid repeatedly verifying the fixture while building it. It uses production encryption, message boxes, commit signatures and publication signing. Generation and replay share production Merkle arithmetic; the Python oracle independently checks the resulting roots. The benchmark rejects increasing `ls-tree` counts for this fixed layout. Setup is not a commit benchmark.
+- Optimized `history` profile, isolated mock keychain, local SHA-1 repositories, one member at epoch zero. No WAN or interactive keychain cost.
+- At depths 1, 10, 100, 1000 and the requested final depth, publish a signed batch, pack it and time real `git fetch --no-auto-maintenance origin` with unchanged pins. `REPEAT` (positive odd, default 1) sets final-depth samples. Report the median and raw `(seconds, Git launches, ls-tree calls)` tuples. Each fetch starts a fresh helper, not a cold OS cache.
+- `appearances` sums content file counts over reachable commits. `fsck_s` and the median of three native Git fetches on a separate no-checkout clone are controls, not MLSGit verification.
+- Setup bypasses ordinary commit hooks, push verification and checkout. It uses production encryption, message boxes, full Merkle reconstruction and signatures. Git checks the reachable commit, merge and file-change counts. Timings measure replay, not the user action creating the commit.
 - `bench-merkle` times 1,024 updates of prehashed leaves at known indices and one full rebuild. No Git I/O, path discovery, insertion, sorting changes or decryption in the update timing.
-- `roots_only` is an independent Python check on that fixture, **not a fetch speedup**. It holds the reachable objects in memory, checks Git IDs, rebuilds the first Merkle tree, then requires the root Git tree to be byte-identical except for the last `hot` OID. It compares each updated root with the embedded seal. It does not verify signatures, membership, AEAD, freshness or publication order.
+- `roots_only` is an independent Python check on the edit, flat and merge fixtures, **not a fetch speedup**. It holds the reachable objects in memory, checks Git IDs, rebuilds the first Merkle tree, then requires the root Git tree to be byte-identical except for the last `hot` OID. It compares each updated root with the embedded seal. It does not verify signatures, membership, AEAD, freshness or publication order.
 
 ### Before incremental replay
 
@@ -74,3 +75,36 @@ Local macOS, Git 2.54, optimized binaries with mock keychain. One timed fetch pe
 A fixed-position edit now costs `ceil(log₂ n)` internal hashes after initialization. Replay still checks each historical commit and scans the directory entries along changed paths. A flat directory can be linear in its width. Layout changes and merges rebuild in full; a cold reader still authenticates distinct content. No across-command cache.
 
 On the same 20,000-file workload, incremental fetch measured 1.295, 1.061, 1.045 and 1.316 seconds at depths 1, 10, 100 and 1,000 respectively. All four used 36 Git processes, including four `ls-tree` calls. At depth 1,000 the independent root check matched all 1,000 roots (14,985 internal hashes for 999 updates). Native Git took 0.054 s on that run. These are separate local runs, not a latency guarantee or a benchmark of layout churn.
+
+### Churn cases
+
+```bash
+for c in edit flat add delete rename merge; do
+  make bench-history CASE="$c" FILES=20000 DEPTH=100 REPEAT=3
+done
+make bench-history CASE=edit FILES=20000 DEPTH=1000 REPEAT=3
+make bench-history CASE=mixed FILES=20000 DEPTH=1000 REPEAT=3
+```
+
+`FILES` is the minimum width. Static inputs are 128 bytes, grouped in directories of about 100 files except in `flat`. `DEPTH` counts all reachable code commits, not just first parents.
+
+- `edit` (default): change one root file. `flat`: same edit, all content at the root.
+- `add` / `delete`: add or remove one path per step before the fixed paths in sort order. Width goes from `FILES` to `FILES + DEPTH − 1` or the reverse.
+- `rename`: move one unchanged plaintext between opposite ends of the sort order and re-encrypt at every step. Git sees a deletion and an addition.
+- `merge`: from one base, repeatedly make two divergent edits to the same file and a two-parent resolution. `DEPTH = 3k + 1` gives `k` merges.
+- `mixed`: per 100 commits, add and remove a transient file, move one file away and back, and merge one pair of divergent edits. Other changes are ordinary edits. Use a multiple of 100 commits.
+
+**No-change fetch, 100 commits.** Local macOS, Git 2.54, optimized mock-keychain build, three final samples per case, run sequentially. Time is a local observation, not a CI threshold. `add` and `delete` have 2,004,950 file appearances each; the others have 2,000,000.
+
+| Case | Median | Range | Git starts | `ls-tree` |
+|---|---:|---:|---:|---:|
+| Grouped edit | 1.12 s | 1.00–1.20 s | 36 | 4 |
+| Flat edit | 2.70 s | 2.61–2.79 s | 36 | 4 |
+| 33 merges | 4.84 s | 4.17–6.59 s | 135 | 103 |
+| 99 additions | 8.02 s | 7.77–8.51 s | 234 | 202 |
+| 99 renames | 9.91 s | 8.51–12.69 s | 234 | 202 |
+| 99 deletions | 15.87 s | 12.05–23.07 s | 234 | 202 |
+
+The flat case scans wide Git directories without more launches. A single-parent layout change lists the current tree and its parent; a merge lists all three trees. Additions and deletions triggered the same work counts. The timing spread does not establish that deletion itself costs more.
+
+**1,000 commits, same 20,000-file minimum.** The matched `edit` control took 2.66 s (1.57–2.95 s), 36 Git starts and four tree listings. `mixed` took 6.41 s (5.96–7.44 s), 166 starts and 134 listings. The latter is consistent with four baseline listings, 80 for 40 layout changes, 30 for ten merges and 20 for ten additional rebuilds when the previous traversal snapshot differs in layout from the current tree despite an unchanged parent layout. Do not compare timing ratios against the earlier single-sample run.
