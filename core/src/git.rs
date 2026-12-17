@@ -173,17 +173,24 @@ impl Trees {
         Ok(dir)
     }
 
-    pub fn config_oid(
+    pub fn file(
         &mut self,
         objects: &mut ObjectReader,
         tree: &str,
-    ) -> anyhow::Result<Option<String>> {
-        let rows = self.load(objects, tree)?;
-        let Some(dir) = find(&rows, 0, ".mlsgit").filter(|e| e.dir()) else {
-            return Ok(None);
-        };
-        let meta = self.load(objects, &dir.oid())?;
-        Ok(find(&meta, 0, "config.toml").map(Entry::oid))
+        path: &str,
+    ) -> anyhow::Result<Option<(&'static str, String)>> {
+        let mut rows = self.load(objects, tree)?;
+        let mut parts = path.split('/').peekable();
+        while let Some(name) = parts.next() {
+            let Some(row) = find(&rows, 0, name) else {
+                return Ok(None);
+            };
+            if !row.dir() {
+                return Ok(parts.peek().is_none().then(|| (row.mode, row.oid())));
+            }
+            rows = self.load(objects, &row.oid())?;
+        }
+        Ok(None)
     }
 
     /// Compare each path with the verified snapshot and every real parent at that prefix.

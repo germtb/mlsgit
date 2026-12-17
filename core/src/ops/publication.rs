@@ -22,7 +22,6 @@ pub struct History {
     pub(crate) epoch_meta: EpochMeta,
     pub(crate) epochs: Vec<(String, EpochMeta)>,
     pub(crate) covered: bool,
-    pub(super) content: std::collections::HashMap<String, super::integrity::Content>,
     pub view: View,
     pub published: HashSet<String>,
     pub(super) destinations: HashSet<(String, String)>,
@@ -37,20 +36,8 @@ impl History {
         }
         let root = &sess.paths.root;
         let ctx = crate::filter::incoming(sess, self)?;
-        self.authenticate(root, &ctx)?;
         if ctx.evicted_at.is_none() && ctx.epoch == self.epoch_meta.epoch {
             let _ = index::save(root, &sess.storage_key, &sess.config.genesis_oid, self);
-        }
-        Ok(())
-    }
-
-    fn authenticate(&self, root: &Path, ctx: &crate::filter::FilterContext) -> Result<()> {
-        super::integrity::verify_content(root, &self.content, ctx)?;
-        // An old tip made current again is now in use, even if no code was imported.
-        for (name, id) in &self.destinations {
-            if self.view.heads.get(name) == Some(id) && !self.published.contains(id) {
-                super::integrity::verify_revision_for_ref(root, id, Some(name), false, false)?;
-            }
         }
         Ok(())
     }
@@ -144,7 +131,6 @@ pub(super) fn replay(
         epoch_meta: meta.clone(),
         epochs: Vec::new(),
         covered: false,
-        content: Default::default(),
         snapshot: None,
         index: Index::default(),
     });
@@ -211,7 +197,6 @@ pub(super) fn replay(
         "publication and epoch tips disagree"
     );
     (h.epoch_oid, h.epoch_meta) = chain.last().unwrap().clone();
-    h.content = reader.content;
     h.snapshot = reader.snapshot;
     Ok(h)
 }
@@ -364,7 +349,7 @@ fn refresh_with(root: &Path, url: &str, joining: bool, listed: Option<History>) 
     Ok(history)
 }
 
-/// Promote a structural result only after every new version passes authenticated decryption.
+/// Admit the signed history and MLS state, never a claim of plaintext readability.
 pub fn for_fetch(root: &Path, url: &str) -> Result<History> {
     let mut history = refresh(root, url, false)?;
     if !history.spine.is_empty() {
@@ -480,9 +465,8 @@ pub fn push_code(
     if let Some(epoch) = ctx.evicted_at {
         anyhow::bail!("cannot push: removed from this mlsgit group at epoch {epoch}");
     }
-    history.authenticate(root, &ctx)?;
     if let Some(id) = new {
-        if history.index.code(id)? {
+        if history.contains(id)? {
             super::integrity::verify_revision(root, id, false, false)?;
         }
     }

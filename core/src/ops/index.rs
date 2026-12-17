@@ -12,7 +12,7 @@ use std::{
     rc::Rc,
 };
 
-const DOMAIN: &[u8] = b"mlsgit-verified-v3-epochs\0";
+const DOMAIN: &[u8] = b"mlsgit-verified-v3-structure\0";
 
 #[derive(Serialize, Deserialize)]
 struct Header {
@@ -213,7 +213,6 @@ pub(crate) fn load(root: &Path, sk: &StorageKey, genesis: &str) -> Result<Histor
         spine: vec![],
         published: Default::default(),
         destinations: Default::default(),
-        content: Default::default(),
     })
 }
 
@@ -276,7 +275,7 @@ fn ladder(root: &Path, sk: &StorageKey, h: &History) -> Result<bool> {
     Ok(true)
 }
 
-// Never save a structural-only replay. A failed write must not change the pin or fail a push.
+// Cache public verification and MLS evidence only. A cache hit never authorizes plaintext.
 pub(super) fn save(root: &Path, sk: &StorageKey, genesis: &str, h: &mut History) -> Result<()> {
     if h.spine.is_empty() {
         return Ok(());
@@ -342,12 +341,25 @@ pub(crate) fn current(
     {
         return Ok(None);
     }
-    let Ok(h) = load(&p.root, &sess.storage_key, &sess.config.genesis_oid) else {
+    let Some(epoch) = resolve_ref(&p.root, EPOCH_REF) else {
         return Ok(None);
     };
-    if resolve_ref(&p.root, EPOCH_REF).as_ref() != Some(&h.epoch_oid)
-        || resolve_ref(&p.root, REMOTE_EPOCH_REF).as_ref() != Some(&h.epoch_oid)
-    {
+    if resolve_ref(&p.root, REMOTE_EPOCH_REF).as_ref() != Some(&epoch) {
+        return Ok(None);
+    }
+    // Losing the disposable index must not force every historical key to open.
+    // Legacy migration and enrollment still need the full journal transaction.
+    let h = match load(&p.root, &sess.storage_key, &sess.config.genesis_oid) {
+        Ok(h) => h,
+        Err(_)
+            if p.attaching().try_exists()?
+                || p.state_dir().join("epoch_secrets.enc").try_exists()? =>
+        {
+            return Ok(None)
+        }
+        Err(_) => super::publication::pinned(sess)?,
+    };
+    if h.epoch_oid != epoch {
         return Ok(None);
     }
     let provider =

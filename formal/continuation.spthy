@@ -1,0 +1,50 @@
+theory Continuation
+begin
+builtins: symmetric-encryption, hashing, signing
+
+// Stronger than removal: disclose the entire source snapshot and its credentials.
+rule Source:
+  [ Fr(~root), Fr(~secret), Fr(~signer), Fr(~base) ] -->
+  [ !Source(~root,~secret,~signer,~base), Out(<~root,~secret,~signer,~base>) ]
+
+// Arbitrarily many separate groups may import the same authenticated snapshot.
+// The new genesis and credentials are independently established, not delivered by the old host.
+rule Continue:
+  [ !Source(root,old,previous,base), Fr(~g), Fr(~key), Fr(~writer) ]
+  --[ Started(root,~g,base) ]->
+  [ !Member(~g,~key,~writer), !Verifier(~g,pk(~writer)),
+    Out(<~g,pk(~writer),senc(base,h(<'base',~g,~key>))>) ]
+
+rule Publish:
+  let ct = senc(~m,h(<'file',g,p,k>))
+      msg = <'write',g,parent,p,ct>
+  in
+  [ !Member(g,k,sk), In(<parent,p>), Fr(~m) ]
+  --[ Written(g,parent,p,ct,~m) ]-> [ Out(<msg,sign(msg,sk)>) ]
+
+rule Accept:
+  let msg = <'write',g,parent,p,ct>
+  in
+  [ !Verifier(g,pk), In(<msg,sig>) ]
+  --[ Eq(verify(sig,msg,pk),true), Accepted(g,parent,p,ct) ]-> []
+
+rule Expose:
+  [ !Member(g,k,sk) ] --[ Exposed(g) ]-> [ Out(<k,sk>) ]
+
+restriction Equality:
+  "All x y #i. Eq(x,y)@i ==> x = y"
+
+lemma sibling_exposure_is_real:
+  exists-trace
+  "Ex r g a b parent p ct m #i #j #k #l #u.
+    Started(r,g,b)@i & Started(r,a,b)@j & Exposed(a)@k & Written(g,parent,p,ct,m)@l
+    & Accepted(g,parent,p,ct)@u & not (a=g) & k<l & l<u & not (Ex #v. Exposed(g)@v)"
+
+lemma independent_confidentiality:
+  "All g parent p ct m #i #j. Written(g,parent,p,ct,m)@i & K(m)@j ==>
+    Ex #u. Exposed(g)@u & u<j"
+
+lemma independent_authority:
+  "All g parent p ct #i. Accepted(g,parent,p,ct)@i ==>
+    (Ex m #j. Written(g,parent,p,ct,m)@j & j<i) | (Ex #u. Exposed(g)@u & u<i)"
+end

@@ -1,9 +1,8 @@
 //! Verify-before-decrypt Git remote helper (`git-remote-mlsgit`, URL format `mlsgit::<real_url>`).
 //!
 //! Intercepts stock `git clone`, `git fetch`, `git pull`, and `git push`:
-//!   - On `fetch`/`pull`: fetches remote objects into temporary staging refs and verifies
-//!     `refs/mlsgit/epoch` + every branch's `CommitSeal` & MerkleDAG BEFORE Git updates
-//!     `refs/remotes/origin/*` or smudges a single file into the working tree.
+//!   - Joined fetch verifies MLS and signed publications before advertising destinations.
+//!     The filter authenticates each requested file before returning plaintext.
 //!   - On `push`: unconditionally runs the `pre-push` airlock (cannot be bypassed with `--no-verify`)
 //!     before forwarding objects to `<real_url>`.
 

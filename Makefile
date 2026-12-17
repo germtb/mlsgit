@@ -1,4 +1,4 @@
-.PHONY: journal-proof journal-negative history-negative bench bench-epochs bench-history bench-merkle trace trace-stress trace-disk trace-mutations recovery-test faults faults-full history-proof publication-proof mls-proof build install test clean tamarin lean verify-all
+.PHONY: continuation-proof continuation-negative journal-proof journal-negative history-negative bench bench-epochs bench-history bench-merkle trace trace-stress trace-disk trace-mutations recovery-test faults faults-full history-proof publication-proof mls-proof build install test clean tamarin lean verify-all
 
 APPLE_TEAM_ID ?= 95A98B2E76
 SIGN_CERT ?= mlsgit-dev
@@ -77,7 +77,8 @@ history-proof: formal/history.spthy
 publication-proof: formal/publication.spthy
 mls-proof: formal/mlsgit.spthy
 journal-proof: formal/journal.spthy
-history-proof publication-proof mls-proof journal-proof:
+continuation-proof: formal/continuation.spthy
+history-proof publication-proof mls-proof journal-proof continuation-proof:
 	@set -e; log=$$(mktemp); trap 'rm -f "$$log"' EXIT; \
 	  tamarin-prover +RTS -N2 -RTS --derivcheck-timeout=30 --prove $< > "$$log"; \
 	  tail -18 "$$log"; test "$$(grep -c '): verified (' "$$log")" -eq "$$(grep -c '^lemma ' $<)"
@@ -101,7 +102,17 @@ journal-negative: formal/journal.spthy
 	    grep "$${name} (all-traces): falsified" "$$dir/log"; \
 	  done
 
-tamarin: history-proof history-negative publication-proof mls-proof journal-proof journal-negative
+# If a continuation reuses the old export or signing key the corresponding claim must fail.
+continuation-negative: formal/continuation.spthy
+	@set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
+	  sed 's/, Fr(~key)//;s/~key/old/g' $< > "$$dir/confidentiality.spthy"; \
+	  sed 's/, Fr(~writer)//;s/~writer/previous/g' $< > "$$dir/authority.spthy"; \
+	  for name in confidentiality authority; do \
+	    tamarin-prover +RTS -N2 -RTS --derivcheck-timeout=30 --prove=independent_$${name} "$$dir/$$name.spthy" > "$$dir/log"; \
+	    grep "independent_$${name} (all-traces): falsified" "$$dir/log"; \
+	  done
+
+tamarin: history-proof history-negative publication-proof mls-proof journal-proof journal-negative continuation-proof continuation-negative
 
 lean:
 	cd tcb && cargo hax into lean --charon-args="--start-from mlsgit_tcb::aead::parse_hex_32 --start-from mlsgit_tcb::aead::write_len_prefixed --start-from mlsgit_tcb::archive::validate_prev_key_bundle_bytes --start-from mlsgit_tcb::seal::is_valid_git_oid_bytes --start-from mlsgit_tcb::seal::merkle_leaf_preimage --start-from mlsgit_tcb::seal::merkle_node_preimage --start-from mlsgit_tcb::seal::find_commit_body_split --start-from mlsgit_tcb::seal::canonical_signed_commit_split --start-from mlsgit_tcb::seal::unindent_gpgsig_block --start-from mlsgit_tcb::delta::apply_ops_bytes --start-from mlsgit_tcb::delta::block_aad_bytes --start-from mlsgit_tcb::box_env::pad_plaintext_bytes --start-from mlsgit_tcb::box_env::unpad_plaintext_bytes --start-from mlsgit_tcb::box_env::box_aad_bytes --start-from mlsgit_tcb::protocol::bytes_eq_32 --start-from mlsgit_tcb::protocol::verify_commit_decision --start-from mlsgit_tcb::protocol::verify_epoch_chain_decision --start-from mlsgit_tcb::protocol::verify_unbox_decision --start-from mlsgit_tcb::protocol::unwrap_ladder_decision --start-from mlsgit_tcb::protocol::verify_join_decision --start-from mlsgit_tcb::protocol::validate_roster_unique --start-from mlsgit_tcb::protocol::publication_step --start-from mlsgit_tcb::protocol::verify_outgoing_epochs_decision --start-from mlsgit_tcb::protocol::merge_decryptable_epochs --start-from mlsgit_tcb::protocol::decide_recovery_action --start-from mlsgit_tcb::protocol::check_epoch_tree_canonical --start-from mlsgit_tcb::protocol::canonical_epoch_commit_bytes --start-from mlsgit_tcb::protocol::validate_key_never_resurrected --start-from mlsgit_tcb::protocol::walk_import --start-from mlsgit_tcb::protocol::same_bytes --start-from mlsgit_tcb::protocol::valid_translation --start-from mlsgit_tcb::protocol::common_prefix --start-from mlsgit_tcb::protocol::archive_offset --start-from mlsgit_tcb::protocol::worktree_action --start-from mlsgit_tcb::protocol::append_new_epochs --start-from mlsgit_tcb::protocol::append_archive_key --start-from mlsgit_tcb::protocol::checked_epoch --start-from mlsgit_tcb::protocol::publication_evidence --start-from mlsgit_tcb::protocol::finalize --start-from mlsgit_tcb::protocol::merge_choice --start-from mlsgit_tcb::protocol::push_plan --start-from mlsgit_tcb::protocol::reuse_content --start-from mlsgit_tcb::protocol::radix_slot --start-from mlsgit_tcb::protocol::untouched --start-from mlsgit_tcb::protocol::catch_up"

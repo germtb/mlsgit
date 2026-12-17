@@ -22,7 +22,7 @@ These are **explicit requirements of the protocol**, not flaws or oversights:
 
 **[Publication](docs/publication.md):** One signed log orders every code branch, lightweight tag and MLS change. Push one destination at a time with `git-remote-mlsgit` on PATH. The host must support atomic pushes and both `refs/mlsgit/{epoch,publications}`. A signed publication proves member authorization, not review or global freshness.
 
-**Verification:** Fetch checks new publications and authenticates new content. It no longer checks whether every previously verified object is still on disk. Use `mlsgit verify HEAD` for the current tree and `mlsgit audit main` for independent replay including deleted branches. The [local index](docs/publication.md#verified-prefix) is disposable, not a backup.
+**Verification:** Fetch checks signed history, trees and ciphertext structure. It does **not** certify that every file decrypts. File reads authenticate before returning plaintext; an unreadable version need not block unrelated edits. Use `mlsgit verify HEAD` for the current tree and `mlsgit audit main` for independent replay including deleted branches. The [local index](docs/publication.md#verified-prefix) is disposable, not a backup.
 
 **Recovery:** Do not rely on a single device or a clone of `main`. Enroll an independent reserve device and back up both custom refs with all reachable objects, including deleted branches. Test the restore. A stale copy of your writing device cannot replay its own later MLS advances. For file recovery without membership, [export an independent key archive](recovery/README.md) after each epoch change. [Recovery limits and client responsibilities](docs/design.md#recovery-boundary).
 
@@ -129,6 +129,6 @@ make trace-mutations # slow: build broken variants in a disposable workspace
 make recovery-test # restore without the original device, server or MLS state
 make faults   # Unix debug binaries: filesystem failures, restarts and crash-prefix model
 make faults-full # slow: fresh rotation and lifecycle fixtures per trace point and fault
-make tamarin  # MLS, publication, history and journal (symbolic models + negative controls)
+make tamarin  # MLS, publication, history, journal and independent continuation (symbolic + negative controls)
 make lean     # hax -> Lean 4 extraction + zero-sorry proofs on 45 extracted Rust entry points in mlsgit-tcb (does not cover core/ Git I/O glue)
 ```

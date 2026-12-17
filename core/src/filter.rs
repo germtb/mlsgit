@@ -282,8 +282,15 @@ fn clean_with_ctx(
             if let Ok(old_ct_str) = std::str::from_utf8(&index_ct) {
                 return Ok(encrypt_next(ctx, file_path, &index_plain, old_ct_str, plaintext)?.into_bytes());
             }
+        } else if plaintext == index_ct && delta::peek_path(&index_ct).is_some() {
+            anyhow::bail!(
+                "{file_path} contains unreadable index ciphertext; refusing to encrypt twice"
+            );
         }
     } else if let Some(head) = reader.objects.blob(&paths.root, "HEAD", file_path)? {
+        if plaintext == head && delta::peek_path(&head).is_some() {
+            anyhow::bail!("{file_path} contains HEAD ciphertext; refusing to encrypt twice");
+        }
         // During `stash pop --index`, reset compares the old path after staging its move.
         paths.require_attached()?;
         if moved(&paths.root, file_path, None, false)

@@ -1225,3 +1225,97 @@ fn deleted_remote_mirror_does_not_block_unrelated_work() {
     assert!(git_try(&bare, &["rev-parse", "--verify", "refs/heads/topic"]).is_err());
     mlsgit(&bare, &["audit", "main"]);
 }
+
+#[test]
+fn unreadable_version_does_not_block_independent_work() {
+    let tmp = TempDir::new().unwrap();
+    let (bare, alice) = setup_bare_and_alice(tmp.path());
+    let publish = |repo: &Path, path: &str, text: &str| {
+        std::fs::write(repo.join(path), text).unwrap();
+        git(repo, &["add", path]);
+        git(repo, &["commit", "-m", text]);
+    };
+    publish(&alice, "old", "original");
+    git(&alice, &["push", "origin", "main"]);
+    let (bob, _) = onboard_member(&bare, tmp.path(), &alice, "bob", "Bob");
+    git(&bob, &["fetch", "origin"]);
+    let original = git(&bob, &["rev-parse", "HEAD:old"]);
+    let slots = std::fs::read_dir(user_home(&bob).join("groups"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("epoch_secrets.d");
+    let saved = std::fs::read(slots.join("0")).unwrap();
+    // One local key is unreadable. Neither the signed history nor Git objects change.
+    std::fs::copy(slots.join("1"), slots.join("0")).unwrap();
+    git(&alice, &["checkout", "-b", "topic"]);
+    publish(&alice, "old", "topic edit");
+    git(&alice, &["push", "origin", "topic"]);
+    git(&bob, &["fetch", "origin"]);
+    let topic = git(&bob, &["rev-parse", "origin/topic:old"]);
+    assert!(git_try(&bob, &["cat-file", "--filters", "origin/topic:old"]).is_err());
+    assert!(mlsgit_try(&bob, &["verify", "origin/topic"]).is_err());
+
+    // The distinction survives discarding every local publication fact.
+    std::fs::remove_file(bob.join(".git/mlsgit/verified.sqlite")).unwrap();
+    git(&bob, &["fetch", "origin"]);
+    assert!(mlsgit_try(&bob, &["verify", "HEAD"]).is_err());
+
+    // Explicit copying is a dependency, unlike preserving the same published slot.
+    assert!(git_try(&bob, &["push", "origin", "HEAD:refs/heads/copy"]).is_err());
+    assert!(git_try(&bare, &["rev-parse", "--verify", "refs/heads/copy"]).is_err());
+    let raw = run_cmd(&bob, "git", &["cat-file", "blob", "HEAD:old"]);
+    assert!(raw.status.success());
+    std::fs::write(bob.join("old"), raw.stdout).unwrap();
+    assert!(git_try(&bob, &["add", "--renormalize", "old"]).is_err());
+    assert_eq!(git(&bob, &["rev-parse", ":old"]), original);
+    std::fs::write(bob.join("old"), "original").unwrap();
+
+    // A structurally indexed sibling is not an authenticated input to this commit.
+    git(
+        &bob,
+        &["update-index", "--cacheinfo", "100644", &topic, "old"],
+    );
+    let err = git_try(&bob, &["commit", "-m", "import unreadable version"]).unwrap_err();
+    assert!(err.contains("cannot authenticate new version"), "{err}");
+    git(
+        &bob,
+        &["update-index", "--cacheinfo", "100755", &original, "old"],
+    );
+    assert!(git_try(&bob, &["commit", "-m", "change opaque mode"]).is_err());
+    git(
+        &bob,
+        &["update-index", "--cacheinfo", "100644", &original, "old"],
+    );
+    git(&alice, &["checkout", "main"]);
+    publish(&alice, "remote", "unrelated change");
+    git(&alice, &["push", "origin", "main"]);
+    mlsgit(&bob, &["sync"]);
+    assert_eq!(
+        std::fs::read(bob.join("remote")).unwrap(),
+        b"unrelated change"
+    );
+    assert_eq!(std::fs::read(bob.join("old")).unwrap(), b"original");
+    assert_eq!(git(&bob, &["rev-parse", ":old"]), original);
+    publish(&bob, "other", "one");
+    publish(&bob, "other", "two");
+    git(&bob, &["push", "origin", "main"]);
+    assert_eq!(git(&bare, &["rev-parse", "main:old"]), original);
+    assert!(mlsgit_try(&bob, &["verify", "HEAD"]).is_err());
+    mlsgit(&bob, &["update"]);
+    publish(&bob, "old", "full replacement");
+    git(&bob, &["push", "origin", "main"]);
+    mlsgit(&bob, &["verify", "HEAD"]);
+    std::fs::write(slots.join("0"), saved).unwrap();
+    assert_eq!(
+        git(&bob, &["cat-file", "--filters", "HEAD~1:old"]),
+        "original"
+    );
+    assert_eq!(
+        git(&bob, &["cat-file", "--filters", "origin/topic:old"]),
+        "topic edit"
+    );
+    mlsgit(&bare, &["audit", "main"]);
+}

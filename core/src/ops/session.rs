@@ -98,7 +98,7 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
     drop(group);
     drop(provider);
 
-    // The fetch helper verifies content using the shared DB; finish recovery first.
+    // The fetch helper checks live MLS state in the shared DB; finish recovery first.
     if has_remote {
         git::git_run(root, &["fetch", "--prune", "origin"])?;
     }
