@@ -719,14 +719,11 @@ impl FilterContext {
         anyhow::bail!("missing epoch {} secret in epoch_keys.enc", epoch)
     }
 
-    pub(crate) fn historical_roster(
-        &self,
-        epoch: u64,
-    ) -> anyhow::Result<Option<crate::archive::EpochMeta>> {
-        self.indexed
-            .as_ref()
-            .filter(|_| epoch < self.epoch)
-            .map(|(index, _, _)| index.meta(epoch))
-            .transpose()
+    pub(crate) fn member(&self, epoch: u64, id: &str) -> anyhow::Result<Option<crate::archive::ArchivedMember>> {
+        if epoch > self.epoch { return Ok(None); }
+        if let Some((index, _, _)) = &self.indexed {
+            return Ok(index.meta(epoch)?.roster.into_iter().find(|m| m.member_id == id));
+        }
+        Ok(self.archive.roster_member(epoch, id).cloned())
     }
 }

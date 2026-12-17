@@ -752,11 +752,8 @@ pub(crate) fn apply_steps(
 ) -> anyhow::Result<()> {
     // A second checkout or interrupted ref write can leave the device ahead of the index.
     let live = group.epoch().as_u64();
-    let tip = chain
-        .last()
-        .ok_or_else(|| anyhow::anyhow!("missing MLS epoch"))?
-        .1
-        .epoch;
+    let (oid, meta) = chain.last().ok_or_else(|| anyhow::anyhow!("missing MLS epoch"))?;
+    let tip = meta.epoch;
     crate::protocol::catch_up(
         &mut CatchUp {
             paths,
@@ -770,7 +767,7 @@ pub(crate) fn apply_steps(
         tip,
     )?;
     if live < tip {
-        provider.flush()?;
+        provider.flush_live(group, oid)?;
     }
     Ok(())
 }

@@ -3,7 +3,7 @@ use std::{cell::RefCell, collections::HashMap, path::Path, rc::Rc};
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 
-use crate::config::{LocalIdentity, RepoConfig, PROTOCOL_VERSION};
+use crate::config::{RepoConfig, PROTOCOL_VERSION};
 use crate::crypto::{
     compute_leaf_with_mode, parse_git_commit, seal_payload_v3, verify_ed25519,
     CommitSeal, LeafKind,
@@ -12,7 +12,7 @@ use crate::delta;
 use crate::epoch_log;
 use crate::filter::{self, FilterContext};
 use crate::git;
-use crate::mls::{self, SqliteProvider};
+use crate::mls;
 
 /// Command-local Git objects and validation evidence; never retain decrypted output or keys.
 pub(super) struct Replay {
@@ -707,9 +707,8 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
         );
     }
 
-    let identity = LocalIdentity::read(&paths.identity_toml())?;
-    let provider = SqliteProvider::open(&paths.mls_sqlite(), &sess.storage_key)?;
-    let keys = mls::load_signing_keys(&provider, &identity.public_key_bytes()?)?;
+    let identity = &sess.identity;
+    let keys = st.history.signer(sess, ctx)?;
 
     let payload = seal_payload_v3(
         PROTOCOL_VERSION,

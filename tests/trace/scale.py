@@ -3,11 +3,69 @@
 import json
 import sqlite3
 import tempfile
+import tomllib
 from pathlib import Path
 
 from bench import measure as cost
-from run import audit_cost, command, git, identity, rev, setup
+from run import audit_cost, command, enroll, git, identity, rev, setup
 from spec import EPOCH, LOG, require
+
+
+def warm_device():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        origin, _, repo, peer, _ = setup(root, False)
+        git(repo, "add", ".")
+        git(repo, "commit", "-m", "base")
+        git(repo, "push", "origin", "main")
+        db = next((root / "alice-state/groups").glob("*/mls.sqlite"))
+        old = db.read_bytes()
+        enroll(origin, peer, repo, lambda op: command(op[0], *op[2]))
+        # Build the joiner's disposable verification index.
+        git(peer, "fetch", "origin")
+        require((peer / ".git/mlsgit/verified.sqlite").is_file(), "cold peer")
+        current = db.read_bytes()
+        deny = {"MLSGIT_TEST_DENY_MLS_OPEN": "1"}
+        control = command(repo, "mlsgit", "ls", extra=deny, check=False)
+        require(
+            control.returncode and b"test blocked MLS open" in control.stderr,
+            "missing MLS probe",
+        )
+        (repo / "file").write_bytes(b"payload")
+        for args in (
+            ("add", "file"),
+            ("commit", "-m", "edit"),
+            ("push", "origin", "main"),
+        ):
+            command(repo, "git", *args, extra=deny)
+        command(peer, "mlsgit", "sync", extra=deny)
+        require((peer / "file").read_bytes() == b"payload", "wrong fast-forward")
+        command(peer, "mlsgit", "verify", "HEAD", extra=deny)
+        log = command(peer, "mlsgit", "log", "--oneline", "-n", "1", extra=deny)
+        require(b"edit" in log.stdout, "missing commit message")
+        identity_file = db.with_name("identity.toml")
+        saved = identity_file.read_text()
+        other = next((root / "bob-state/groups").glob("*/identity.toml"))
+        identity_file.write_text(
+            saved.replace(
+                tomllib.loads(saved)["public_key"],
+                tomllib.loads(other.read_text())["public_key"],
+            )
+        )
+        bad = command(repo, "mlsgit", "verify", "HEAD", check=False)
+        require(
+            bad.returncode and b"signing identity mismatch" in bad.stderr,
+            "wrong signer accepted",
+        )
+        identity_file.write_text(saved)
+        # Same signer on either side of an Add: an old DB must not unlock the new slot.
+        db.write_bytes(old)
+        require(
+            command(repo, "mlsgit", "verify", "HEAD", check=False).returncode,
+            "stale DB accepted",
+        )
+        db.write_bytes(current)
+        command(repo, "mlsgit", "verify", "HEAD", extra=deny)
 
 
 def welcome(depth):
@@ -119,6 +177,7 @@ def measure(width, steps):
 
 
 if __name__ == "__main__":
+    warm_device()
     welcome(3)
     narrow, few, small_fetch = measure(2, 3)
     wide, many, large_fetch = measure(32, 3)

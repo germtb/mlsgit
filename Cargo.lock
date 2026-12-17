@@ -2058,6 +2058,7 @@ dependencies = [
  "base64",
  "hkdf 0.12.4",
  "keyring",
+ "libc",
  "mlsgit-publication",
  "mlsgit-tcb",
  "openmls",

@@ -46,6 +46,20 @@ make bench ARGS="--binary --size 1048576 --files 8"
 - JSONL: wall and child CPU time, Trace2 Git launches by command, repeated-operation median/p95, HEAD content blob bytes and whole-run child RSS high-water mark. No secrets, file contents or persistent instrumentation.
 - Not release latency, network measurements, per-operation memory or a controlled cold-cache run. Status may rehash racily timestamped entries. Gate process growth, not timing. Large histories are opt-in.
 
+### Isolated OpenMLS costs
+
+`make bench-mls` (Unix, optimized `history` profile). One sponsor, sequential single-member additions from fresh KeyPackages, no Git or join transport. At each size measure the final add, then three rotations, each followed by an atomic flush, live signer read and independent DB reopen. Compare signing public keys, epochs and exported secrets. `encoded`/`decoded` count JSON bytes at the storage codec, not physical I/O. CPU is process-wide including worker threads; wall time includes scheduling and disk waits.
+
+Local macOS sample, process CPU milliseconds (one add, other columns medians of three; concurrent load):
+
+| Members | Add | Rotate | Flush | Open DB | Load group | Read signer | Rotation encoded bytes | DB bytes |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10 | 7.45 | 7.15 | 4.82 | 3.58 | 0.56 | 0.137 | 157,919 | 299,142 |
+| 100 | 25.46 | 22.89 | 10.67 | 9.20 | 3.21 | 0.219 | 702,762 | 839,814 |
+| 1,000 | 214.81 | 196.56 | 59.79 | 59.93 | 26.67 | 0.117 | 5,613,734 | 5,742,726 |
+
+Signer time covers only the fixed-size credential read/open. Git, roster metadata, journal, pin and commitment checks are additional. `scale.py` denies full provider opens during warm add, commit, push, same-epoch peer sync, verify and log. Cold enrollment, epoch changes and recovery may still load OpenMLS.
+
 ### Epoch depth
 
 ```sh

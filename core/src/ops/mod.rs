@@ -8,11 +8,10 @@ pub mod publication;
 
 use std::path::Path;
 
-use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use openmls::prelude::MlsGroup;
 use openmls_basic_credential::SignatureKeyPair;
 
-use crate::archive::{wrap_prev_epoch_secrets, EpochKeyArchive};
+use crate::archive::wrap_prev_epoch_secrets;
 use crate::config::{LocalIdentity, RepoConfig};
 use crate::epoch_log::{self, EpochTx, EPOCH_REF};
 use crate::git;
@@ -51,58 +50,7 @@ impl RepoSession {
     }
 }
 
-pub(crate) struct GroupState {
-    pub paths: MlsGitPaths,
-    pub config: RepoConfig,
-    pub identity: LocalIdentity,
-    pub provider: SqliteProvider,
-    pub group: MlsGroup,
-}
-
-/// Open repo config, pinned local identity, OS Keychain key, SQLite provider, and OpenMLS group.
-pub(crate) fn open_group_state(root: &Path) -> anyhow::Result<GroupState> {
-    let mut sess = RepoSession::open(root)?;
-    let provider = SqliteProvider::open(&sess.paths.mls_sqlite(), &sess.storage_key)?;
-    let group = mls::load_group(&provider, &sess.group_id)?;
-    // Only locked recovery may persist a signer change.
-    if let Some(leaf) = group.own_leaf() {
-        let leaf_pk_b64 = B64.encode(leaf.signature_key().as_slice());
-        if sess.identity.public_key != leaf_pk_b64 {
-            sess.identity.public_key = leaf_pk_b64;
-        }
-    }
-    Ok(GroupState {
-        paths: sess.paths,
-        config: sess.config,
-        identity: sess.identity,
-        provider,
-        group,
-    })
-}
-
 use crate::epoch_log::snapshot_roster;
-
-/// Resolve `(name, signature_key, is_currently_active)` for `member_id` at `target_epoch`.
-pub(crate) fn lookup_member_at_epoch(
-    group: &MlsGroup,
-    archive: &EpochKeyArchive,
-    target_epoch: u64,
-    member_id: &str,
-) -> anyhow::Result<Option<(String, Vec<u8>, bool)>> {
-    let live_roster = mls::roster(group)?;
-    let live_match = live_roster.iter().find(|m| m.member_id == member_id);
-    let current_epoch = group.epoch().as_u64();
-
-    if target_epoch == current_epoch {
-        return Ok(live_match.map(|m| (m.name.clone(), m.signature_key.clone(), true)));
-    }
-    if target_epoch > current_epoch {
-        return Ok(None);
-    }
-    Ok(archive
-        .roster_member(target_epoch, member_id)
-        .map(|m| (m.name.clone(), m.signature_key.clone(), live_match.is_some())))
-}
 
 /// Payload produced by a control-plane mutation inside `advance_epoch`.
 pub(crate) struct EpochMutation<T> {
@@ -215,6 +163,7 @@ where
         let mut group = mls::load_group(&provider, &group_id)?;
         let keys = mls::load_signing_keys(&provider, &identity.public_key_bytes()?)?;
         let old_secret = mls::export_epoch_secret(&provider, &group)?;
+        epoch_log::check_live(&group, &h.epoch_meta, &old_secret, &group_id)?;
         let prev_auth = mls::tree_hash(&group);
         let mut_out = mutate(&provider, &mut group, &keys, &paths, &h.index)?;
         let new_epoch = mut_out.new_epoch;
@@ -254,7 +203,7 @@ where
         )?;
         // Explicitly flush & check errors on the encrypted MLSE3 store BEFORE pushing the new epoch
         // (never rely on `Drop`, which cannot propagate disk-full / rename errors!).
-        provider.flush()?;
+        provider.flush_live(&group, &new_oid)?;
         let proposal = publication::prepare_epoch(
             root,
             &sess.config.group_id,

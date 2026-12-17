@@ -362,10 +362,6 @@ pub(crate) fn current(
     if h.epoch_oid != epoch {
         return Ok(None);
     }
-    let provider =
-        crate::mls::SqliteProvider::open_readonly_memory(&p.mls_sqlite(), &sess.storage_key)?;
-    let group = crate::mls::load_group(&provider, &sess.group_id)?;
-    let secret = zeroize::Zeroizing::new(crate::mls::export_epoch_secret(&provider, &group)?);
-    crate::epoch_log::check_live(&group, &h.epoch_meta, &secret, &sess.group_id)?;
+    let (secret, _) = h.live(sess)?;
     Ok(Some((h, secret)))
 }

@@ -31,5 +31,6 @@ same-file = "1"
 tempfile = "3"
 
 [dev-dependencies]
+libc = "0.2"
 proptest = "1"
 stateright = "0.31"

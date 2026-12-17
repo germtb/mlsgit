@@ -30,6 +30,70 @@ pub struct History {
 }
 
 impl History {
+    pub(super) fn live(
+        &self,
+        s: &super::RepoSession,
+    ) -> Result<(zeroize::Zeroizing<Vec<u8>>, SignatureKeyPair)> {
+        let m = &self.epoch_meta;
+        let db = s.paths.mls_sqlite();
+        let sk = &s.storage_key;
+        // The verified epoch selects the signer and slot, never the reverse.
+        let cached = || -> Result<_> {
+            let signer = mls::live_signer(&db, sk, &self.epoch_oid)?;
+            let secret = zeroize::Zeroizing::new(
+                epoch_log::journal_secret(&s.paths, sk, m.epoch)?.context("missing slot")?,
+            );
+            ensure!(
+                crate::archive::compute_secret_commitment(&secret, &s.group_id, m.epoch)
+                    == m.secret_commitment,
+                "wrong epoch slot"
+            );
+            Ok((secret, signer))
+        };
+        let (secret, signer) = cached().or_else(|_| -> Result<_> {
+            let p = mls::SqliteProvider::open_readonly_memory(&db, sk)?;
+            let g = mls::load_group(&p, &s.group_id)?;
+            let secret = zeroize::Zeroizing::new(mls::export_epoch_secret(&p, &g)?);
+            epoch_log::check_live(&g, m, &secret, &s.group_id)?;
+            Ok((
+                secret,
+                mls::load_signing_keys(
+                    &p,
+                    g.own_leaf()
+                        .context("not active")?
+                        .signature_key()
+                        .as_slice(),
+                )?,
+            ))
+        })?;
+        let i = m
+            .roster
+            .binary_search_by(|r| r.member_id.cmp(&s.identity.member_id))
+            .ok()
+            .context("not active")?;
+        ensure!(
+            signer.public() == m.roster[i].signature_key
+                && signer.public() == s.identity.public_key_bytes()?,
+            "signing identity mismatch"
+        );
+        Ok((secret, signer))
+    }
+
+    pub(super) fn signer(
+        &self,
+        sess: &super::RepoSession,
+        ctx: &crate::filter::FilterContext,
+    ) -> Result<SignatureKeyPair> {
+        let (secret, signer) = self.live(sess)?;
+        ensure!(
+            ctx.evicted_at.is_none()
+                && self.epoch_meta.epoch == ctx.epoch
+                && secret == ctx.epoch_secret,
+            "epoch changed while signing; retry"
+        );
+        Ok(signer)
+    }
+
     pub(super) fn promote(&mut self, sess: &super::RepoSession) -> Result<()> {
         if self.spine.is_empty() {
             return Ok(());
@@ -272,43 +336,50 @@ fn refresh_with(root: &Path, url: &str, joining: bool, listed: Option<History>) 
         )?;
     }
     ensure!(!config.genesis_oid.is_empty(), "missing pinned genesis");
-    let genesis = Some(config.genesis_oid.as_str());
     let history = if joining {
-        let chain = epoch_log::verify_epoch_chain(root, epoch, &gid, genesis)?;
+        let chain = epoch_log::verify_epoch_chain(root, epoch, &gid, Some(&config.genesis_oid))?;
         replay(root, &chain, head, pin_oid.as_deref(), None)?
     } else {
         let sk = crate::keychain::resolve_storage_key(&identity)?;
         let cached = pin_oid
             .as_ref()
             .and_then(|_| index::load(root, &sk, &config.genesis_oid).ok());
-        // Never check an old log before the pin or let a cache select an epoch.
-        let unchanged = cached
+        let sess = super::RepoSession {
+            paths,
+            config,
+            group_id: gid,
+            identity,
+            storage_key: sk,
+        };
+        // A stale index can seed normal replay, but cannot select a live credential.
+        if cached
             .as_ref()
-            .is_some_and(|h| h.view.tip == head && h.epoch_oid == epoch)
-            && pin_oid.as_deref() == Some(head)
+            .is_some_and(|h| h.epoch_oid == epoch && Some(&h.view.tip) == pin_oid.as_ref())
             && resolve_ref(root, EPOCH_REF).as_deref() == Some(epoch)
-            && !paths.state_dir().join("mls.sqlite.bak").try_exists()?
-            && !paths.state_dir().join("mls.sqlite.sync.bak").try_exists()?;
-        if unchanged {
+            && !sess.paths.state_dir().join("mls.sqlite.bak").try_exists()?
+            && !sess
+                .paths
+                .state_dir()
+                .join("mls.sqlite.sync.bak")
+                .try_exists()?
+        {
             let h = cached.unwrap();
-            let provider = mls::SqliteProvider::open_readonly_memory(&paths.mls_sqlite(), &sk)?;
-            let group = mls::load_group(&provider, &gid)?;
-            epoch_log::check_live(
-                &group,
-                &h.epoch_meta,
-                &mls::export_epoch_secret(&provider, &group)?,
-                &gid,
-            )?;
-            h
+            h.live(&sess)?;
+            if h.view.tip == head {
+                h
+            } else {
+                let chain = [(h.epoch_oid.clone(), h.epoch_meta.clone())];
+                replay(root, &chain, head, pin_oid.as_deref(), Some(h))?
+            }
         } else {
             let check = |base: Option<History>| -> Result<History> {
                 let chain = epoch_log::verify_epoch_chain_with_openmls(
                     root,
-                    &paths,
-                    &sk,
-                    &gid,
+                    &sess.paths,
+                    &sess.storage_key,
+                    &sess.group_id,
                     epoch,
-                    genesis,
+                    sess.genesis(),
                     base.as_ref(),
                 )?;
                 replay(root, &chain, head, pin_oid.as_deref(), base)
@@ -487,21 +558,7 @@ pub fn push_code(
             && history.epoch_meta.epoch == ctx.epoch,
         "stale publication; sync first"
     );
-    let provider =
-        mls::SqliteProvider::open_readonly_memory(&sess.paths.mls_sqlite(), &sess.storage_key)?;
-    let group = mls::load_group(&provider, &sess.group_id)?;
-    ensure!(
-        group.epoch().as_u64() == ctx.epoch,
-        "MLS state advanced; retry"
-    );
-    let keys = mls::load_signing_keys(
-        &provider,
-        group
-            .own_leaf()
-            .context("not active")?
-            .signature_key()
-            .as_slice(),
-    )?;
+    let keys = history.signer(&sess, &ctx)?;
     let next = prepare(
         root,
         Transition {

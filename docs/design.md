@@ -9,7 +9,7 @@ End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://epri
 3. **Silent & agent-proof Git integration:** Standard `git` commands (`add`, `commit`, `diff`, `pull`, `merge`, `rebase`, `cherry-pick`, `push`) work natively while `gpg.program`, `pre-push`, and `git-remote-mlsgit` block plaintext **file** and **commit-message** leaks (including `git commit --no-verify`; commit messages are encrypted automatically by the CLI Layer-5 `commit-msg` hook).
 
 **Protocol layers plus authenticated publication:**
-1. **Layer 1 — Group Key Agreement (`openmls` over dumb queue `refs/mlsgit/epoch`):** All MLS state stays locally in `~/.mlsgit/groups/<gid>/mls.sqlite` (whole-DB RFC 8452 `aes-gcm-siv`, `MLSE3`). Exports `(E, epoch_secret[E], live_roster)`.
+1. **Layer 1 — Group Key Agreement (`openmls` over dumb queue `refs/mlsgit/epoch`):** All MLS state stays locally in `~/.mlsgit/groups/<gid>/mls.sqlite` (whole-DB RFC 8452 `aes-gcm-siv`, `MLSE4`). Exports `(E, epoch_secret[E], live_roster)`.
 2. **Layer 2 — History Ladder (`prev_key.enc` + signed `epoch_meta.json` on `refs/mlsgit/epoch`):** Linearly chains `prev_meta_hash`, pins `genesis_oid` (`C_0`) in `.mlsgit/config.toml`, and wraps `epoch_secret[E-1]` under `epoch_secret[E]` with `secret_commitment`. Exports `(secrets[0..E], verified_rosters[0..E])`.
 3. **Layer 3 — SGitChar Data Plane (`mlsgit-tcb`, Lean 4 verified):** Pure zero-I/O TCB (`HKDF`/`AEAD` framing, `>= 256B` power-of-two bucket-padded `SGitChar` hash-chained deltas, SHA-256 `MerkleDAG` with file modes, non-malleable `CommitSeal` v3) — completely ignorant of MLS and commit messages.
 4. **Layer 4 — Stateless Payload Crypto (`tcb/src/box_env.rs` → `mlsgit box`/`unbox`):** One stateless encrypt/decrypt primitive (`>= 256B` bucket-padded, sender-separated AEAD + Ed25519 leaf sig + injective `box_aad`) using Layer 2's keys. Zero custom Git refs, zero logs, zero DB.
@@ -20,7 +20,7 @@ End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://epri
 **Crate split (compiler-enforced layering):**
 - **`publication/` (`mlsgit-publication`):** Canonical signed transitions, first-parent replay state and atomic push plans. Depends on the TCB, not OpenMLS or private storage.
 - **`tcb/` (`mlsgit-tcb`, pure Rust):** Pure, zero-I/O Trusted Computing Base. Zero Git, filesystem, SQLite, or OS Keychain dependencies.
-- **`core/` (`mlsgit-core`):** Protocol engine only — OpenMLS `MLSE3` adapter (`mls.rs`), linear `refs/mlsgit/epoch` + `prev_key.enc` + `epoch_secrets.d` (`epoch_log.rs`, zero upward dependency on Layer 3), isolated crash/partition recovery (`recovery.rs`), pure policy (`policy.rs`), Git filter/merge/airlock plumbing, unified `sign`/`verify`/`audit`, and Layer-4 `box`/`unbox`. Zero transport-proxy or interactive-CLI UX code.
+- **`core/` (`mlsgit-core`):** Protocol engine only — OpenMLS `MLSE4` adapter (`mls.rs`), linear `refs/mlsgit/epoch` + `prev_key.enc` + `epoch_secrets.d` (`epoch_log.rs`, zero upward dependency on Layer 3), isolated crash/partition recovery (`recovery.rs`), pure policy (`policy.rs`), Git filter/merge/airlock plumbing, unified `sign`/`verify`/`audit`, and Layer-4 `box`/`unbox`. Zero transport-proxy or interactive-CLI UX code.
 - **`recovery/` (`mlsgit-recovery`):** Client archive format and `mlsgit-recover` reader depend on the TCB, not `core`, SQLite or OpenMLS. The `mlsgit-backup` adapter in `cli/` bridges the local journal to this format.
 - **`cli/` (`mlsgit` + `git-remote-mlsgit`, Git integration):** Layer-5 shell strictly on top of `mlsgit-core` — Clap CLI (`main.rs`), `commit-msg` hook + `mlsgit log` / `mlsgit rebase` UX (`ux.rs`), and the `git-remote-mlsgit` verify-before-decrypt transport proxy (`remote_helper.rs`). Biometrics, desktop vault UX, and backup enrollment live in external clients (`mlsgit-client`).
 
@@ -40,7 +40,7 @@ End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://epri
   │       (or encrypted branches)          │          │     └─► OS Keychain (standalone CLI)   │
   └────────────────────────────────────────┘          │                                        │
                                                       │  2. Decrypt ~/.mlsgit/groups/<gid>/    │
-                                                      │     mls.sqlite (whole-DB MLSE3 SIV) +  │
+                                                      │     mls.sqlite (whole-DB MLSE4 SIV) +  │
                                                       │     epoch_secrets.d/ (append-only)    │
                                                       └───────────────────┬────────────────────┘
                                                                           │
@@ -105,7 +105,7 @@ Unmodified upstream primitives only:
 
 - **MLS:** `openmls` + `openmls_libcrux_crypto` (HACL*/F* verified primitives) + `openmls_basic_credential` + `openmls_sqlite_storage`
 - **Ciphersuite:** `MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519` (`0x004D` — X-Wing hybrid `ML-KEM-768 + X25519`, 256-bit ChaCha20-Poly1305, SHA-256, Ed25519, backed by Cryspen's formally verified `libcrux-ml-kem`; defends the entire backward key ladder against harvest-now-decrypt-later)
-- **Symmetric AEAD:** RFC 8452 AES-256-GCM-SIV (`aes-gcm-siv`, nonce-misuse resistant) uniformly across Layers 2 (`prev_key.enc`), 3 (`SGitChar` blocks), 4 (`box`/`unbox`), `mls.sqlite` (`MLSE3`), and `epoch_secrets.d` (epoch-bound slots)
+- **Symmetric AEAD:** RFC 8452 AES-256-GCM-SIV (`aes-gcm-siv`, nonce-misuse resistant) uniformly across Layers 2 (`prev_key.enc`), 3 (`SGitChar` blocks), 4 (`box`/`unbox`), `mls.sqlite` (`MLSE4`), and `epoch_secrets.d` (epoch-bound slots)
 - **KDF / Hashing:** HKDF-SHA-256 (`hkdf`, `sha2`)
 - **Signatures:** Member's MLS Ed25519 signing key (verified strictly against the authenticated MLS roster)
 - **Exact text diffing:** `similar` (deterministic coalesced char-level edit scripts with strict bounds + 64 MiB cap)
@@ -151,7 +151,7 @@ Local `$GIT_DIR/info/attributes` (non-overridable by tracked `.gitattributes`) l
 
 ```text
 ~/.mlsgit/groups/<group_id_hex>/   (override with MLSGIT_HOME)
-  mls.sqlite                # whole-DB AES-256-GCM-SIV encrypted OpenMLS SQLite store (`MLSE3`)
+  mls.sqlite                # whole-DB AES-256-GCM-SIV encrypted OpenMLS SQLite store (`MLSE4`)
   epoch_secrets.d/<epoch>   # immutable AES-256-GCM-SIV slot per epoch
   identity.toml             # member_id, name, group_id, public_key, keychain_account, evicted_at_epoch
   sync.lock                 # exclusive lock for concurrent filter auto-sync
@@ -162,7 +162,9 @@ Local `$GIT_DIR/info/attributes` (non-overridable by tracked `.gitattributes`) l
   gpg-sign.sh / .cmd        # repo-local gpg.program wrapper -> `mlsgit filter gpg`
 ```
 
-- **At-rest encryption (`core/src/mls.rs`, `core/src/keychain.rs`):** `SqliteProvider` runs an isolated in-memory SQLite DB per instance (zero global or thread-local key state) and atomically persists the entire serialized database as `MLSE3 || nonce(12B) || AES-256-GCM-SIV(storage_key, nonce, sqlite_bytes, AAD="mlsgit-sqlite-v3")` via `temp + sync_all + rename` (`0600`), hiding even SQLite table names and row counts on disk. `filter.rs` is completely stateless against Git's own immutable index blobs (zero on-disk filter cache). `mlsgit` checks an optional `0600` client key agent at `${MLSGIT_HOME:-~/.mlsgit}/agent.sock` (`GET`/`PUT` → fails closed on `LOCKED` or `NOTFOUND` when reachable; falls back to OS Keychain only when `agent.sock` is absent). Test-key env overrides (`MLSGIT_TEST_KEY_HEX`, `MLSGIT_MOCK_KEYCHAIN_DIR`) are compiled out of release builds.
+- **At rest:** `mls.sqlite` is one atomic `0600` file. The independently encrypted `MLSE3 || nonce(12) || AES-GCM-SIV(storage_key, nonce, sqlite_bytes, AAD="mlsgit-sqlite-v3")` body remains readable by itself. Active writes prepend `MLSE4 || nonce(12) || sealed TLS Ed25519 keypair(68+16)`. Its separate AAD is `mlsgit-live-v1\0 || body_length_u64be || body_header(17) || body_tag(16) || epoch_commit_oid`. No signer in the checkout index or key journal. Unprefixed stores use the original path until a verified epoch write.
+- **Warm Git:** read both ends of that same file (134 bytes), authenticate the signer against the exact epoch object, check the roster and local identity, then check the authenticated journal slot against the signed commitment. A missing or invalid prefix or slot requires full OpenMLS validation. An unchanged epoch does not exempt new code from signed publication replay. The fast path authenticates the selected credential, not the unread SQLite interior; MLS advancement still opens the whole database and verifies the live group. No protection against rollback of all local state and pins together.
+- **Key access:** `filter.rs` is completely stateless against Git's own immutable index blobs (zero on-disk filter cache). `mlsgit` checks an optional `0600` client key agent at `${MLSGIT_HOME:-~/.mlsgit}/agent.sock` (`GET`/`PUT` → fails closed on `LOCKED` or `NOTFOUND` when reachable; falls back to OS Keychain only when `agent.sock` is absent). Test-key env overrides (`MLSGIT_TEST_KEY_HEX`, `MLSGIT_MOCK_KEYCHAIN_DIR`) are compiled out of release builds.
 - **Zero plaintext exceptions:** Every tracked content file is encrypted (no remote plaintext-allowlist downgrade surface). Only the strict hardcoded metadata whitelist (`.mlsgit/{config.toml,.gitattributes,README.md}`, `.gitattributes`, `.gitignore`) is unencrypted and hashed into `MerkleDAG` (`LeafKind::Meta`).
 - **Immutable backward key ladder & Decryption Monotonicity (`refs/mlsgit/epoch` + `epoch_secrets.d`):** Each epoch commit `C_E` wraps `epoch_secret[E-1]` under `epoch_secret[E]` in `prev_key.enc` and signs `epoch_meta.json` (binding `prev_meta_hash`, `secret_commitment`, `roster`, `commit.mls`, `welcome.mls`, and `prev_key.enc`). `C_0`'s OID is pinned as `genesis_oid` in `.mlsgit/config.toml`, and `refs/mlsgit/epoch` enforces strict fast-forward ancestry. Before OpenMLS ever advances `mls.sqlite` past epoch `E-1`, existing commitment-verified secrets are persisted into the append-only `epoch_secrets.d` journal (cold reconstruction uses `merge_decryptable_epochs`) — guaranteeing a poisoned `prev_key.enc` never bricks live epoch `E` *or* shrinks historical decryption (`S_before ⊆ S_after`) for existing members.
 - **Local journal layout:** `epoch_secrets.d/<decimal epoch>` contains a 12-byte nonce and a sealed 32-byte key with its 16-byte tag. AAD is `mlsgit-epoch-secret-v2` + NUL + epoch (big-endian u64). Authenticate the slot and check its commitment against the indexed epoch metadata before use. A missing slot can fall back to the verified ladder; a malformed or conflicting slot fails closed. Full backup export still requires every slot.
@@ -226,7 +228,7 @@ Mirrors `sgit`'s `MerkleDAG(f_ct, f_acs)` embedded in every commit's `gpgsig` he
 
 Three orthogonal layers enforced in `.github/workflows/verify.yml` (Ubuntu, macOS, Windows), with explicit model boundaries:
 
-1. **Formally verified primitives (`openmls_libcrux_crypto`):** HACL*/F*-extracted Curve25519, Ed25519, SHA-256, HKDF, ChaCha20-Poly1305, and `libcrux-ml-kem` (X-Wing `ML-KEM-768 + X25519`) inside OpenMLS, plus RFC 8452 `aes-gcm-siv` across Layers 2/3/4 and `mls.sqlite` (`MLSE3`).
+1. **Formally verified primitives (`openmls_libcrux_crypto`):** HACL*/F*-extracted Curve25519, Ed25519, SHA-256, HKDF, ChaCha20-Poly1305, and `libcrux-ml-kem` (X-Wing `ML-KEM-768 + X25519`) inside OpenMLS, plus RFC 8452 `aes-gcm-siv` across Layers 2/3/4 and `mls.sqlite` (`MLSE4`).
 2. **Unified untrusted-host symbolic protocol proofs — Tamarin Prover (`formal/mlsgit.spthy`, 2-core capped):**
    - **Stateless CI `mlsgit audit` vs stateful member `mlsgit verify`:** Stateless CI (`mlsgit audit --expect-group-id --expect-genesis`) has zero MLS group keys and verifies the Ed25519-signed `refs/mlsgit/epoch` chain + commit seals against member-signed rosters, whereas **full RFC 9420 RatchetTree-to-roster derivation** requires a stateful member (`mlsgit sync` / `mlsgit verify`) holding `mls.sqlite`.
    - **Zero trusted-host axioms & zero `!ActiveE1Signer` shortcuts** (all `meta0..meta2`, commits, welcomes, `box` envelopes, and ladder blobs come strictly from Dolev-Yao `In(...)`).
@@ -289,7 +291,7 @@ Potential higher-layer extensions deliberately kept out of the current protocol 
   - *Today:* Multi-device enrollment (adding a second laptop/phone/offline device as its own MLS leaf) is the recommended recovery model. Restoring a stale solo backup of `~/.mlsgit/` + Keychain from *before* a self-authored epoch advance (`update`/`welcome`/`remove`) hits OpenMLS `OwnPrivateMessage` (a solo user staying at epoch `0` never hits this, since no self-authored epoch commits exist).
   - *Archive coverage:* `mlsgit-backup` requires every journal secret through the local epoch and checks each commitment. This avoids depending on an intact backward ladder during restore. It cannot recover future keys or restore membership. A filesystem backup without its matching Keychain key is insufficient.
   - *Alternative static recovery key:* A Layer-5 wrapper could optionally wrap `epoch_secret[E]` under a static out-of-band recovery public key (paper/passphrase/YubiKey) on each epoch commit, trading zero manual backup updates for a single permanent offline recovery key.
-- **Local `StorageKey` rotation & in-agent crypto (Layer 5+):** Rotating the OS Keychain / vault `StorageKey` on `mlsgit update` and moving `MLSE3`/journal sealing inside `agent.sock` rather than returning raw key bytes on `GET`.
+- **Local `StorageKey` rotation & in-agent crypto (Layer 5+):** Rotating the OS Keychain / vault `StorageKey` on `mlsgit update` and moving `MLSE4`/journal sealing inside `agent.sock` rather than returning raw key bytes on `GET`.
 - **Ciphersuite & wire-format evolution:** Versioned migration from draft `0x004D` once IETF finalizes PQ MLS ciphersuites, and single-framed binary blocks to reduce storage overhead.
 
 ### Known Operational & Protocol Limits

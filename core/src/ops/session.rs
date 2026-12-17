@@ -23,11 +23,6 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
     if sess.paths.attaching().try_exists()? || !sess.paths.gpg_wrapper().try_exists()? {
         attach(root)?;
     }
-    let before_epoch = {
-        let p = mls::SqliteProvider::open(&sess.paths.mls_sqlite(), &sess.storage_key)?;
-        mls::load_group(&p, &sess.group_id)?.epoch().as_u64()
-    };
-
     let current_branch = git::get_current_branch(root)?;
     let tracking = format!("refs/remotes/origin/{current_branch}");
     let destination = format!("refs/heads/{current_branch}");
@@ -75,7 +70,7 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
                             == Some(&history.view.tip)
                     {
                         println!(
-                            "Synced (epoch {before_epoch} -> {}, {} active members)",
+                            "Synced (epoch {}, {} active members)",
                             history.epoch_meta.epoch,
                             history.epoch_meta.roster.len()
                         );
@@ -116,8 +111,7 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
     }
 
     println!(
-        "Synced (epoch {} -> {}, {} active members)",
-        before_epoch, after_epoch, active_members
+        "Synced (epoch {}, {} active members)", after_epoch, active_members
     );
     Ok(())
 }
@@ -430,8 +424,9 @@ pub fn box_message_chained(
     if let Some(ev_ep) = ctx.evicted_at {
         return Err(mls::EvictedError(ev_ep).into());
     }
-    let st = super::open_group_state(root)?;
-    let keys = mls::load_signing_keys(&st.provider, &st.identity.public_key_bytes()?)?;
+    let st = super::RepoSession::open(root)?;
+    let history = super::publication::pinned(&st)?;
+    let keys = history.signer(&st, &ctx)?;
     box_env::seal_envelope(
         PROTOCOL_VERSION,
         &ctx.group_id,
@@ -455,8 +450,7 @@ pub fn unbox_message(
     envelope_bytes: &[u8],
 ) -> anyhow::Result<UnboxedMessage> {
     let ctx = crate::filter::load_context(&MlsGitPaths::new(root))?;
-    let st = super::open_group_state(root)?;
-    unbox_with_loaded_state(&ctx, &st, expected_context, allow_removed, envelope_bytes)
+    unbox_with_loaded_state(&ctx, expected_context, allow_removed, envelope_bytes)
 }
 
 /// Decrypt an `mlsgit:box:` commit message (called by Layer-5 `mlsgit log` / `rebase_todo`, which
@@ -468,7 +462,6 @@ pub fn unbox_commit_message(root: &Path, envelope_bytes: &[u8]) -> anyhow::Resul
 /// Reusable O(1)-loaded session for Layer-5 commit log decryption & seal badge checking.
 pub struct CommitLogSession {
     ctx: crate::filter::FilterContext,
-    st: super::GroupState,
     live_roster: Vec<crate::archive::ArchivedMember>,
     history: super::publication::History,
 }
@@ -478,11 +471,9 @@ impl CommitLogSession {
         let sess = super::RepoSession::open(root)?;
         let ctx = crate::filter::load_session(&sess)?;
         let history = super::publication::pinned(&sess)?;
-        let st = super::open_group_state(root)?;
         let live_roster = history.index.meta(ctx.epoch)?.roster;
         Ok(Self {
             ctx,
-            st,
             live_roster,
             history,
         })
@@ -491,7 +482,6 @@ impl CommitLogSession {
     pub fn unbox_commit_msg(&self, _root: &Path, env_bytes: &[u8]) -> anyhow::Result<UnboxedMessage> {
         unbox_with_loaded_state(
             &self.ctx,
-            &self.st,
             Some(super::hooks::COMMIT_MSG_CONTEXT),
             true,
             env_bytes,
@@ -526,38 +516,23 @@ impl CommitLogSession {
 
 fn unbox_with_loaded_state(
     ctx: &crate::filter::FilterContext,
-    st: &super::GroupState,
     expected_context: Option<&str>,
     allow_removed: bool,
     envelope_bytes: &[u8],
 ) -> anyhow::Result<UnboxedMessage> {
-    let env = box_env::validate_structure(envelope_bytes, PROTOCOL_VERSION, &st.config.group_id, None)?;
+    let env = box_env::validate_structure(envelope_bytes, PROTOCOL_VERSION, &B64.encode(&ctx.group_id), None)?;
     if let Some(expected) = expected_context {
         if env.context != expected {
             anyhow::bail!("envelope context mismatch: expected '{}', got '{}'", expected, env.context);
         }
     }
-    let mut historical = crate::archive::EpochKeyArchive::default();
-    let archive = if let Some(meta) = ctx.historical_roster(env.epoch)? {
-        historical.insert_roster(env.epoch, meta.roster);
-        &historical
-    } else {
-        &ctx.archive
-    };
-    let (sender_name, sender_sig_key, member_still_in_group) =
-        super::lookup_member_at_epoch(&st.group, archive, env.epoch, &env.sender_id)?.ok_or_else(
-            || {
-                anyhow::anyhow!(
-                    "sender '{}' was not an authenticated member in MLS roster at epoch {}",
-                    env.sender_id,
-                    env.epoch
-                )
-            })?;
-    let key_is_live = member_still_in_group
-        && mls::roster(&st.group)?
-            .iter()
-            .any(|m| m.member_id == env.sender_id && m.signature_key == sender_sig_key);
-
+    let sender = ctx.member(env.epoch, &env.sender_id)?.ok_or_else(|| anyhow::anyhow!(
+        "sender '{}' was not an authenticated member in MLS roster at epoch {}", env.sender_id, env.epoch
+    ))?;
+    let key_is_live = env.epoch == ctx.epoch || ctx.member(ctx.epoch, &env.sender_id)?
+        .is_some_and(|m| m.signature_key == sender.signature_key);
+    let sender_name = sender.name;
+    let sender_sig_key = sender.signature_key;
     let sig_valid = box_env::verify_envelope_sig(&env, &ctx.group_id, &sender_sig_key)?;
     // Stateless Layer-4 `unbox` decision via Lean-verified `verify_unbox_decision`.
     let auth = crate::protocol::verify_unbox_decision(

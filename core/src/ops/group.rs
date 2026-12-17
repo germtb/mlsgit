@@ -63,7 +63,7 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
     epoch_log::persist_epoch_secrets_journal(&paths, &storage_key, &init_journal)?;
     let pub_key_bytes = keys.to_public_vec();
     // Explicitly flush & check errors on MLSE3 store BEFORE spawning git filter subprocesses.
-    provider.flush()?;
+    provider.flush_live(&group, &config.genesis_oid)?;
     drop(group);
     drop(provider);
 
@@ -475,7 +475,7 @@ fn join_phase2(
             return Err(err);
         }
     };
-    let ladder_check_res = (|| -> anyhow::Result<()> {
+    let ladder_check_res = (|| -> anyhow::Result<&str> {
         let (tip, meta) = resolved.chain.last().ok_or_else(|| anyhow::anyhow!("missing MLS epoch"))?;
         anyhow::ensure!(epoch_log::latest_epoch_ref(root).as_ref() == Some(tip), "epoch advanced during join; retry");
         if let Err(code) = crate::protocol::verify_join_decision(
@@ -495,14 +495,17 @@ fn join_phase2(
             };
             anyhow::bail!("Join rejected: {}", reason);
         }
-        Ok(())
+        Ok(tip)
     })();
-    if let Err(err) = ladder_check_res {
-        drop(group);
-        drop(provider);
-        restore_join_bak();
-        return Err(err);
-    }
+    let tip = match ladder_check_res {
+        Ok(tip) => tip,
+        Err(err) => {
+            drop(group);
+            drop(provider);
+            restore_join_bak();
+            return Err(err);
+        }
+    };
 
     let epoch = group.epoch().as_u64();
     let member_count = mls::roster(&group)?.len();
@@ -514,7 +517,7 @@ fn join_phase2(
     let prev_identity = identity.clone();
     identity.group_id = config.group_id.clone();
     identity.genesis_oid = config.genesis_oid.clone();
-    provider.flush()?;
+    provider.flush_live(&group, tip)?;
     drop(group);
     drop(provider);
     let target = epoch_log::resolve_ref(root, &remote_main)
@@ -694,9 +697,11 @@ struct LsJson {
 /// List active members from the authenticated OpenMLS roster AND pending/welcomed join requests
 /// with KeyPackage fingerprints (replacing the separate `review` command).
 pub fn ls(root: &Path, json: bool) -> anyhow::Result<()> {
-    let st = super::open_group_state(root)?;
-    let epoch = st.group.epoch().as_u64();
-    let roster = mls::roster(&st.group)?;
+    let st = super::RepoSession::open(root)?;
+    let p = SqliteProvider::open_readonly_memory(&st.paths.mls_sqlite(), &st.storage_key)?;
+    let group = mls::load_group(&p, &st.group_id)?;
+    let epoch = group.epoch().as_u64();
+    let roster = mls::roster(&group)?;
     let active_ids: HashSet<String> = roster.iter().map(|m| m.member_id.clone()).collect();
     let pending = collect_pending_requests(root, &st.paths, &active_ids)?;
     let awaiting: HashSet<&str> = pending.iter().map(|p| p.member_id.as_str()).collect();

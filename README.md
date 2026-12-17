@@ -2,7 +2,7 @@
 
 End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://eprint.iacr.org/2025/1208)) with **post-quantum hybrid RFC 9420 MLS** (`openmls` + `libcrux-ml-kem`, X-Wing `ML-KEM-768 + X25519`).
 
-- **Layer 1 — Hybrid MLS (`refs/mlsgit/epoch`):** Standard unmodified OpenMLS (`0x004D`: X-Wing `ML-KEM-768 + X25519` for post-quantum confidentiality + classical Ed25519 for authenticity, ChaCha20-Poly1305, SHA-256) using Git itself as the Delivery Service (zero external servers). Local state stays in whole-file AES-256-GCM-SIV encrypted SQLite (`MLSE3`) + append-only `epoch_secrets.d` keyed by OS Keychain or `~/.mlsgit/agent.sock`.
+- **Layer 1 — Hybrid MLS (`refs/mlsgit/epoch`):** Standard unmodified OpenMLS (`0x004D`: X-Wing `ML-KEM-768 + X25519` for post-quantum confidentiality + classical Ed25519 for authenticity, ChaCha20-Poly1305, SHA-256) using Git itself as the Delivery Service (zero external servers). Local state stays in AES-256-GCM-SIV encrypted SQLite with a sealed live signer (`MLSE4`) + append-only `epoch_secrets.d` keyed by OS Keychain or `~/.mlsgit/agent.sock`.
 - **Layer 2 — Backward key ladder (`prev_key.enc`):** Wraps `epoch_secret[E-1]` under `epoch_secret[E]` with signed `secret_commitment`, plus dual-key PCS (`mlsgit update` rotates both HPKE and Ed25519).
 - **Layer 3 — Padded `SGitChar` data plane (`mlsgit-tcb`, Lean 4 verified):** Every tracked content file is encrypted as `>= 256B` power-of-two bucket-padded, SHA-256 hash-chained **AES-256-GCM-SIV** (nonce-misuse resistant) deltas, sealed by a domain-separated SHA-256 `MerkleDAG` (including file modes) and Ed25519 `CommitSeal` v3.
 - **Layer 4 — Stateless payload crypto (`mlsgit box` / `unbox`):** One stateless encrypt/decrypt primitive (`>= 256B` bucket-padded, sender-separated AEAD + Ed25519) using Layer 2's keys. Zero custom collab refs, zero logs, zero DB.
@@ -122,6 +122,7 @@ make bench    # native Git vs MLSGit, local debug binaries (see tests/trace)
 make bench-history FILES=1000 DEPTH=100 # optimized no-change fetch on a generated signed history
 make bench-history CASE=mixed FILES=20000 DEPTH=1000 REPEAT=3 # layout churn and merges (slow)
 make bench-merkle # compressed trie replacements, insertions and deletions
+make bench-mls # isolated OpenMLS CPU, storage codec bytes and persistence at 10/100/1,000 members (Unix)
 make bench-epochs # two members, one edit at increasing MLS epoch depths
 make trace    # signed-history replay, plaintext/restore oracle, compaction and cost checks
 make trace-recovery # combined faults + independent crypto reader (test-only Python dependency; see tests/trace)

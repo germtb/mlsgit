@@ -44,24 +44,43 @@ impl Codec for PlainJsonCodec {
     type Error = CodecError;
 
     fn to_vec<T: Serialize>(value: &T) -> Result<Vec<u8>, Self::Error> {
-        serde_json::to_vec(value).map_err(|e| CodecError(e.to_string()))
+        let bytes = serde_json::to_vec(value).map_err(|e| CodecError(e.to_string()))?;
+        #[cfg(all(test, unix))]
+        scale::ENCODED.fetch_add(bytes.len(), std::sync::atomic::Ordering::Relaxed);
+        Ok(bytes)
     }
 
     fn from_slice<T: DeserializeOwned>(slice: &[u8]) -> Result<T, Self::Error> {
+        #[cfg(all(test, unix))]
+        scale::DECODED.fetch_add(slice.len(), std::sync::atomic::Ordering::Relaxed);
         serde_json::from_slice(slice).map_err(|e| CodecError(e.to_string()))
     }
 }
 
-fn encrypt_sqlite_blob(key: &[u8; 32], plain_db: &[u8]) -> anyhow::Result<Vec<u8>> {
-    let (nonce, ct) = crate::aead::aead_siv_encrypt(key, plain_db, SQLITE_AAD_V3)?;
-    let mut out = Vec::with_capacity(SQLITE_MAGIC_V3.len() + nonce.len() + ct.len());
-    out.extend_from_slice(SQLITE_MAGIC_V3);
-    out.extend_from_slice(&nonce);
-    out.extend_from_slice(&ct);
-    Ok(out)
+// Same atomic file and lifetime as the DB, never a signing key in the checkout index.
+const LIVE: usize = 5 + 12 + 68 + 16; // MLSE4, nonce, TLS Ed25519 keypair, tag
+
+fn live_aad(oid: &str, len: u64, head: &[u8], tag: &[u8]) -> Vec<u8> {
+    [b"mlsgit-live-v1\0".as_slice(), &len.to_be_bytes(), head, tag, oid.as_bytes()].concat()
+}
+
+pub(crate) fn live_signer(path: &Path, sk: &StorageKey, oid: &str) -> anyhow::Result<SignatureKeyPair> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut db = std::fs::File::open(path)?;
+    let mut head = [0; LIVE + 17];
+    db.read_exact(&mut head)?;
+    let mut tag = [0; 16];
+    let end = db.seek(SeekFrom::End(-16))?;
+    db.read_exact(&mut tag)?;
+    anyhow::ensure!(head.starts_with(b"MLSE4") && end >= head.len() as u64, "no live signer");
+    let aad = live_aad(oid, end + 16 - LIVE as u64, &head[LIVE..], &tag);
+    let raw = Zeroizing::new(crate::aead::aead_siv_decrypt(sk, &head[5..17], &head[17..LIVE], &aad)?);
+    Ok(SignatureKeyPair::tls_deserialize_exact(&*raw)?)
 }
 
 fn decrypt_sqlite_blob(key: &[u8; 32], raw: &[u8]) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    // A damaged acceleration prefix must not destroy the independently sealed DB.
+    let raw = if raw.starts_with(SQLITE_MAGIC_V3) { raw } else { raw.get(LIVE..).unwrap_or_default() };
     if raw.len() < SQLITE_MAGIC_V3.len() + 12 + 16 || &raw[..5] != SQLITE_MAGIC_V3 {
         anyhow::bail!("unencrypted or corrupted MLS SQLite store (wrong storage key?)");
     }
@@ -115,6 +134,8 @@ impl SqliteProvider {
     }
 
     fn open_inner(db_path: &Path, storage_key: &StorageKey, readonly: bool) -> anyhow::Result<Self> {
+        #[cfg(debug_assertions)]
+        anyhow::ensure!(std::env::var_os("MLSGIT_TEST_DENY_MLS_OPEN").is_none(), "test blocked MLS open");
         if !readonly {
             if let Some(parent) = db_path.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -164,11 +185,34 @@ impl SqliteProvider {
     /// Atomically encrypt and persist the entire SQLite database to disk (`temp + sync_all + rename`).
     /// Updates `flushed_changes` on success so `Drop` never rewrites an already-flushed DB outside `sync.lock`.
     pub fn flush(&self) -> anyhow::Result<()> {
+        self.persist(None)
+    }
+
+    pub(crate) fn flush_live(&self, group: &MlsGroup, oid: &str) -> anyhow::Result<()> {
+        let leaf = group.own_leaf().ok_or_else(|| anyhow::anyhow!("not active"))?;
+        let key = load_signing_keys(self, leaf.signature_key().as_slice())?;
+        self.persist(Some((oid, key)))
+    }
+
+    fn persist(&self, live: Option<(&str, SignatureKeyPair)>) -> anyhow::Result<()> {
         if self.readonly {
             return Ok(());
         }
         let data = self.conn.serialize(MAIN_DB)?;
-        let enc = encrypt_sqlite_blob(&self.storage_key, &data)?;
+        let (nonce, ct) = crate::aead::aead_siv_encrypt(&self.storage_key, &data, SQLITE_AAD_V3)?;
+        let head = [SQLITE_MAGIC_V3.as_slice(), &nonce].concat();
+        let mut enc = Vec::with_capacity(LIVE + head.len() + ct.len());
+        if let Some((oid, key)) = live {
+            let raw = Zeroizing::new(key.tls_serialize_detached()?);
+            let aad = live_aad(oid, (head.len() + ct.len()) as u64, &head, &ct[ct.len() - 16..]);
+            let (nonce, sealed) = crate::aead::aead_siv_encrypt(&self.storage_key, &raw, &aad)?;
+            enc.extend_from_slice(b"MLSE4");
+            enc.extend_from_slice(&nonce);
+            enc.extend_from_slice(&sealed);
+            anyhow::ensure!(enc.len() == LIVE, "unexpected Ed25519 encoding");
+        }
+        enc.extend_from_slice(&head);
+        enc.extend_from_slice(&ct);
         crate::paths::write_file_0600(&self.db_path, &enc)?;
         self.flushed_changes.set(self.conn.total_changes());
         self.existed_on_open.set(true);
@@ -593,10 +637,37 @@ pub(crate) fn validate_commit_wire(
     Ok(())
 }
 
+#[cfg(all(test, unix))]
+mod scale;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn live_signer_is_bound_to_the_exact_epoch_and_atomic_image() -> anyhow::Result<()> {
+        let tmp = TempDir::new()?;
+        let db = tmp.path().join("mls.sqlite");
+        let sk = Zeroizing::new([1; 32]);
+        let p = SqliteProvider::open(&db, &sk)?;
+        let k = generate_signing_keys(&p)?;
+        let cred = MemberCredential { member_id: "a".into(), name: "a".into() };
+        let g = create_group(&p, &k, b"group", &cred)?;
+        p.flush_live(&g, "tip")?;
+        assert_eq!(live_signer(&db, &sk, "tip")?.public(), k.public());
+        assert!(live_signer(&db, &sk, "sibling").is_err());
+        let first = std::fs::read(&db)?;
+        p.flush_live(&g, "tip")?;
+        let mut second = std::fs::read(&db)?;
+        second[..LIVE].copy_from_slice(&first[..LIVE]);
+        std::fs::write(&db, second)?;
+        assert!(live_signer(&db, &sk, "tip").is_err());
+        let reader = SqliteProvider::open_readonly_memory(&db, &sk)?;
+        let restored = load_group(&reader, b"group")?;
+        assert_eq!(tree_hash(&restored), tree_hash(&g));
+        Ok(())
+    }
 
     #[test]
     fn openmls_sqlite_add_update_remove_roundtrip() {
