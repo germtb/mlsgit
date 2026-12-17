@@ -29,13 +29,34 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
     };
 
     let current_branch = git::get_current_branch(root)?;
+    let tracking = format!("refs/remotes/origin/{current_branch}");
+    let destination = format!("refs/heads/{current_branch}");
     let has_remote = super::has_origin(root);
     let genesis = sess.genesis();
     if has_remote {
         git::ensure_origin_transport(root)?;
         // Fetch `refs/mlsgit/epoch` and reconcile any unresolved `.bak` BEFORE full branch fetch
         // so an interrupted offline epoch push can NEVER livelock `mlsgit sync`!
-        super::publication::refresh(root, &super::publication::origin(root)?, false)?;
+        let history = super::publication::refresh(root, &super::publication::origin(root)?, false)?;
+        // Exact authenticated pin and live MLS state. Still fetch all advertised refs;
+        // a concurrent advance must fall through to normal synchronization.
+        let head = git::head_commit(root);
+        if history.spine.is_empty()
+            && history.epoch_meta.epoch == before_epoch
+            && current_branch != "HEAD"
+            && history.view.heads.get(&destination) == Some(&head)
+            && !sess.paths.state_dir().join("mls.sqlite.bak").try_exists()?
+            && !sess.paths.state_dir().join("mls.sqlite.sync.bak").try_exists()?
+        {
+            git::git_run(root, &["fetch", "--prune", "origin"])?;
+            if epoch_log::resolve_ref(root, super::publication::LOG).as_ref() == Some(&history.view.tip)
+                && epoch_log::resolve_ref(root, &tracking).as_ref() == Some(&head)
+                && git::head_commit(root) == head
+            {
+                println!("Synced (epoch {before_epoch} -> {before_epoch}, {} active members)", history.epoch_meta.roster.len());
+                return Ok(());
+            }
+        }
         epoch_log::recover_crashed_epoch_backup_online(
             &sess.paths,
             &sess.storage_key,
@@ -54,27 +75,13 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
     if has_remote {
         git::git_run(root, &["fetch", "--prune", "origin"])?;
     }
-    let tracking = format!("refs/remotes/origin/{current_branch}");
     if has_remote
         && current_branch != "HEAD"
         && !current_branch.starts_with("welcome/")
         && git::git_run(root, &["rev-parse", "--verify", &tracking]).is_ok()
     {
-        let destination = format!("refs/heads/{current_branch}");
-        // Verify ALL new incoming commits in `HEAD..origin/<branch>` via unified `verify_commit_range` (fail closed!).
-        let head = git::head_commit(root);
-        let range = if head.is_empty() {
-            tracking.clone()
-        } else {
-            format!("{}..{}", head, tracking)
-        };
-        let incoming: Vec<String> = git::git_run(root, &["rev-list", "--reverse", &range])?
-            .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .collect();
-        super::integrity::verify_commit_range(root, &incoming, &tracking, &destination)?;
+        // Fetch already authenticated each import. Check the exact destination we will use.
+        super::integrity::verify_revision_for_ref(root, &tracking, Some(&destination), false, false)?;
         git::git_run(root, &["merge", "--ff-only", &tracking])?;
     }
     if !git::head_commit(root).is_empty() {
@@ -449,7 +456,11 @@ impl CommitLogSession {
             .and_then(|tip| epoch_log::verify_epoch_chain(root, &tip, &ctx.group_id, genesis).ok())
             .unwrap_or_default();
         let live_roster = super::snapshot_roster(&st.group)?;
-        let history = super::publication::local(root, &chain)?;
+        let history = super::publication::verified(
+            root,
+            &chain,
+            &crate::keychain::resolve_storage_key(&st.identity)?,
+        )?;
         Ok(Self {
             ctx,
             st,
@@ -487,7 +498,7 @@ impl CommitLogSession {
                     &self.chain,
                     self.ctx.epoch,
                     &self.live_roster,
-                    self.history.published.contains(sha),
+                    self.history.contains(sha).ok()?,
                 )
                 .ok()
             })

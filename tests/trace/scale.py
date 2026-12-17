@@ -1,5 +1,7 @@
 """Count audit process launches as files, commits and epochs grow. No timing thresholds."""
 
+import json
+import sqlite3
 import tempfile
 from pathlib import Path
 
@@ -25,6 +27,35 @@ def measure(width, steps):
             git(repo, "push", "origin", "main")
             costs.append(audit_cost(origin))
             fetches.append(cost(repo, root / "fetch.trace", "fetch", "origin")["verbs"])
+            trace = root / f"sync{i}.trace"
+            command(repo, "mlsgit", "sync", extra={"GIT_TRACE2_EVENT": str(trace)})
+            verbs = {
+                json.loads(line).get("name") for line in trace.read_text().splitlines()
+            }
+            require(
+                not verbs.intersection({"cat-file", "ls-tree", "show"}),
+                "warm sync replay",
+            )
+        # A cache hit must not walk the log or enumerate Git trees. Force both
+        # authenticated-header rejection and lazy node repair on a real database.
+        require(
+            all(not f["cat-file"] and not f["ls-tree"] for f in fetches), "warm replay"
+        )
+        db = repo / ".git/mlsgit/verified.sqlite"
+        require(db.is_file(), "no verified index")
+        for table in ("state", "nodes"):
+            conn = sqlite3.connect(db)
+            with conn:
+                conn.execute(f"UPDATE {table} SET data=zeroblob(length(data))")
+            conn.close()
+            repaired = cost(repo, root / "repair.trace", "fetch", "origin")["verbs"]
+            require(repaired["cat-file"] > 0, "corrupt cache accepted")
+            require(
+                not cost(repo, root / "warm.trace", "fetch", "origin")["verbs"][
+                    "cat-file"
+                ],
+                "repair not retained",
+            )
         print(f"{width} files, audit: {costs}, add: {staging}")
         return costs, staging, fetches
 

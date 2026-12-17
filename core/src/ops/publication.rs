@@ -12,18 +12,45 @@ use mlsgit_publication::{Chain, Signed, Transition, View};
 use openmls_basic_credential::SignatureKeyPair;
 use std::{collections::HashSet, path::Path};
 
+use super::index::{self, Index};
+use crate::{archive::EpochMeta, keychain::StorageKey};
+
 pub struct History {
-    pub spine: Vec<String>,
-    epoch_oid: String,
-    content: std::collections::HashMap<String, super::integrity::Content>,
+    // Only the suffix in memory; every historical query also checks the authenticated prefix.
+    pub(super) spine: Vec<String>,
+    pub(super) epoch_oid: String,
+    pub(super) epoch_meta: EpochMeta,
+    pub(super) content: std::collections::HashMap<String, super::integrity::Content>,
     pub view: View,
     pub published: HashSet<String>,
     pub(super) destinations: HashSet<(String, String)>,
+    pub(super) index: Index,
+    pub(super) snapshot: Option<super::merkle::Snapshot>,
 }
 
 impl History {
-    pub fn verify_content(&self, root: &Path) -> Result<()> {
-        super::integrity::verify_content(root, &self.content)
+    fn authenticate(&self, root: &Path, ctx: &crate::filter::FilterContext) -> Result<()> {
+        super::integrity::verify_content(root, &self.content, ctx)?;
+        // An old tip made current again is now in use, even if no code was imported.
+        for (name, id) in &self.destinations {
+            if self.view.heads.get(name) == Some(id) && !self.published.contains(id) {
+                super::integrity::verify_revision_for_ref(root, id, Some(name), false, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn includes(&self, id: &str) -> Result<bool> {
+        Ok(self.spine.iter().any(|p| p == id) || self.index.log(id)?)
+    }
+    pub(super) fn contains(&self, id: &str) -> Result<bool> {
+        Ok(self.published.contains(id) || self.index.code(id)?)
+    }
+    pub(super) fn destination(&self, name: &str, id: &str) -> Result<bool> {
+        Ok(self
+            .destinations
+            .contains(&(name.to_owned(), id.to_owned()))
+            || self.index.destination(name, id)?)
     }
 }
 
@@ -33,64 +60,120 @@ fn empty_tree(root: &Path) -> Result<String> {
         .to_owned())
 }
 
+/// Full replay for audit and independent comparisons, never accelerated by device state.
 pub fn local(root: &Path, chain: &Chain) -> Result<History> {
     let head = resolve_ref(root, LOG)
         .context("missing refs/mlsgit/publications; fetch the publication history")?;
-    replay(root, chain, &head, None)
+    replay(root, chain, &head, None, None)
 }
 
-fn replay(root: &Path, chain: &Chain, head: &str, pin: Option<&str>) -> Result<History> {
+pub(super) fn verified(root: &Path, chain: &Chain, sk: &StorageKey) -> Result<History> {
+    let head = resolve_ref(root, LOG).context("missing publication pin")?;
     let genesis = &chain.first().context("empty epoch chain")?.0;
-    let spine = git_run(root, &["rev-list", "--first-parent", "--reverse", head])?;
-    let mut ids = spine.lines();
-    ensure!(ids.next() == Some(genesis), "wrong publication genesis");
-    if let Some(pin) = pin {
+    resume(
+        root,
+        chain,
+        &head,
+        Some(&head),
+        index::load(root, sk, genesis).ok(),
+    )
+}
+
+fn resume(
+    root: &Path,
+    chain: &Chain,
+    head: &str,
+    pin: Option<&str>,
+    cached: Option<History>,
+) -> Result<History> {
+    if let Some(h) = cached {
+        if let Ok(result) = replay(root, chain, head, pin, Some(h)) {
+            return Ok(result);
+        }
+    }
+    replay(root, chain, head, pin, None)
+}
+
+pub(super) fn replay(
+    root: &Path,
+    chain: &Chain,
+    head: &str,
+    pin: Option<&str>,
+    cached: Option<History>,
+) -> Result<History> {
+    let (genesis, meta) = chain.first().context("empty epoch chain")?;
+    let mut h = cached.unwrap_or_else(|| History {
+        view: View::genesis(genesis),
+        spine: vec![genesis.clone()],
+        published: HashSet::new(),
+        destinations: HashSet::new(),
+        epoch_oid: genesis.clone(),
+        epoch_meta: meta.clone(),
+        content: Default::default(),
+        snapshot: None,
+        index: Index::default(),
+    });
+    ensure!(
+        chain
+            .get(h.view.epoch)
+            .is_some_and(|(oid, _)| oid == &h.epoch_oid),
+        "wrong indexed epoch"
+    );
+    let mut reader = super::integrity::Replay::open(root)?;
+    reader.snapshot = h.snapshot.take();
+    let tree = empty_tree(root)?;
+    // Walk signed first parents, never `rev-list --not` or code/retention parents.
+    let mut next = head.to_owned();
+    let mut suffix = Vec::new();
+    let mut seen = HashSet::new();
+    while next != h.view.tip {
         ensure!(
-            spine.lines().any(|id| id == pin),
+            next != *genesis && seen.insert(next.clone()),
             "publication rollback or fork"
         );
+        let entry = Signed::parse(&reader.objects.read("commit", &next)?, &tree)?;
+        let parent = entry.transition.parent.clone();
+        suffix.push((next, entry));
+        next = parent;
     }
-    let tree = empty_tree(root)?;
-    let mut view = View::genesis(genesis);
-    let mut published = HashSet::new();
-    let mut destinations = HashSet::new();
-    let mut replay = super::integrity::Replay::open(root)?;
-    for oid in ids {
-        let entry = Signed::parse(&replay.objects.read("commit", oid)?, &tree)?;
-        if entry.transition.destination != EPOCH_REF {
-            if !view.heads.contains_key(&entry.transition.destination) {
-                git_run(root, &["check-ref-format", &entry.transition.destination])?;
+    ensure!(
+        pin.is_none_or(|id| id == next || seen.contains(id)),
+        "publication rollback or fork"
+    );
+    for (oid, entry) in suffix.into_iter().rev() {
+        let t = &entry.transition;
+        if t.destination != EPOCH_REF {
+            if !h.view.heads.contains_key(&t.destination) {
+                git_run(root, &["check-ref-format", &t.destination])?;
             }
-            if let Some(id) = &entry.transition.new {
-                destinations.insert((entry.transition.destination.clone(), id.clone()));
+            if let Some(id) = &t.new {
+                h.destinations.insert((t.destination.clone(), id.clone()));
             }
         }
-        view.apply(chain, oid, entry, |parent, new, epoch| {
+        h.view.apply(chain, &oid, entry, |parent, new, epoch| {
             super::integrity::verify_import(
-                &mut replay,
+                &mut reader,
                 root,
                 parent,
                 new,
                 chain,
                 epoch,
-                &mut published,
+                &mut h.published,
+                &h.index,
                 None,
             )
         })?;
+        h.spine.push(oid);
     }
-    replay.objects.finish()?;
+    reader.objects.finish()?;
     ensure!(
-        view.tip == head && view.epoch + 1 == chain.len(),
+        h.view.tip == head && h.view.epoch + 1 == chain.len(),
         "publication and epoch tips disagree"
     );
-    Ok(History {
-        content: replay.content,
-        epoch_oid: chain[view.epoch].0.clone(),
-        view,
-        published,
-        destinations,
-        spine: spine.lines().map(str::to_owned).collect(),
-    })
+    (h.epoch_oid, h.epoch_meta) = chain[h.view.epoch].clone();
+    h.content = reader.content;
+    h.snapshot = reader.snapshot;
+    Ok(h)
 }
 
 pub fn origin(root: &Path) -> Result<String> {
@@ -165,20 +248,48 @@ fn refresh_with(root: &Path, url: &str, joining: bool, listed: Option<History>) 
     }
     ensure!(!config.genesis_oid.is_empty(), "missing pinned genesis");
     let genesis = Some(config.genesis_oid.as_str());
-    let chain = if joining {
-        epoch_log::verify_epoch_chain(root, epoch, &gid, genesis)?
+    let history = if joining {
+        let chain = epoch_log::verify_epoch_chain(root, epoch, &gid, genesis)?;
+        replay(root, &chain, head, pin_oid.as_deref(), None)?
     } else {
         let sk = crate::keychain::resolve_storage_key(&identity)?;
-        epoch_log::verify_epoch_chain_with_openmls(root, &paths, &sk, &gid, epoch, genesis)?
-    };
-    // Only reuse this helper's own verified advertisement, never a previous command's pin.
-    let history = match listed {
-        Some(h)
-            if pin_oid.as_deref() == Some(head) && h.view.tip == head && h.epoch_oid == epoch =>
-        {
+        let cached = pin_oid
+            .as_ref()
+            .and_then(|_| index::load(root, &sk, &config.genesis_oid).ok());
+        // Never check an old log before the pin or let a cache select an epoch.
+        let unchanged = cached
+            .as_ref()
+            .is_some_and(|h| h.view.tip == head && h.epoch_oid == epoch)
+            && pin_oid.as_deref() == Some(head)
+            && resolve_ref(root, EPOCH_REF).as_deref() == Some(epoch)
+            && !paths.state_dir().join("mls.sqlite.bak").try_exists()?
+            && !paths.state_dir().join("mls.sqlite.sync.bak").try_exists()?;
+        if unchanged {
+            let h = cached.unwrap();
+            let provider = mls::SqliteProvider::open_readonly_memory(&paths.mls_sqlite(), &sk)?;
+            let group = mls::load_group(&provider, &gid)?;
+            epoch_log::check_live(
+                &group,
+                &h.epoch_meta,
+                &mls::export_epoch_secret(&provider, &group)?,
+                &gid,
+            )?;
             h
+        } else {
+            let chain = epoch_log::verify_epoch_chain_with_openmls(
+                root, &paths, &sk, &gid, epoch, genesis,
+            )?;
+            match listed {
+                Some(h)
+                    if pin_oid.as_deref() == Some(head)
+                        && h.view.tip == head
+                        && h.epoch_oid == epoch =>
+                {
+                    h
+                }
+                _ => resume(root, &chain, head, pin_oid.as_deref(), cached)?,
+            }
         }
-        _ => replay(root, &chain, head, pin_oid.as_deref())?,
     };
     pin(root, pin_oid.as_deref(), head, epoch)?;
     // A process may have died after acceptance but before cleaning its durable proposal.
@@ -193,10 +304,27 @@ fn refresh_with(root: &Path, url: &str, joining: bool, listed: Option<History>) 
     .lines()
     {
         if let Some(id) = name.strip_prefix("refs/mlsgit/pending/") {
-            if history.spine.iter().any(|p| p == id) {
+            if history.includes(id)? {
                 let _ = git_run(root, &["update-ref", "-d", name, id]);
             }
         }
+    }
+    Ok(history)
+}
+
+/// Promote a structural result only after every new version passes authenticated decryption.
+pub fn for_fetch(root: &Path, url: &str) -> Result<History> {
+    let mut history = refresh(root, url, false)?;
+    if !history.spine.is_empty() {
+        let sess = super::RepoSession::open(root)?;
+        let ctx = crate::filter::load_session(&sess)?;
+        history.authenticate(root, &ctx)?;
+        let _ = index::save(
+            root,
+            &sess.storage_key,
+            &sess.config.genesis_oid,
+            &mut history,
+        );
     }
     Ok(history)
 }
@@ -253,7 +381,7 @@ pub(super) fn send(root: &Path, url: &str, next: &str, bootstrap: bool) -> Resul
     crate::faults::boundary("send");
     if let Err(err) = git_run(root, &args) {
         let observed = refresh(root, url, false);
-        if !observed.is_ok_and(|h| h.spine.iter().any(|id| id == next)) {
+        if !observed.and_then(|h| h.includes(next)).unwrap_or(false) {
             return Err(err);
         }
     }
@@ -308,6 +436,12 @@ pub fn push_code(
     if let Some(epoch) = ctx.evicted_at {
         anyhow::bail!("cannot push: removed from this mlsgit group at epoch {epoch}");
     }
+    history.authenticate(root, &ctx)?;
+    if let Some(id) = new {
+        if history.index.code(id)? {
+            super::integrity::verify_revision(root, id, false, false)?;
+        }
+    }
     let lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -360,6 +494,7 @@ pub fn push_code(
         "proposal destination mismatch"
     );
     let mut replay = super::integrity::Replay::open(root)?;
+    replay.snapshot = history.snapshot.take();
     history
         .view
         .apply(&chain, &next, entry, |parent, new, epoch| {
@@ -371,13 +506,27 @@ pub fn push_code(
                 &chain,
                 epoch,
                 &mut history.published,
+                &history.index,
                 Some(&ctx),
             )
         })?;
     replay.objects.finish()?;
+    history.snapshot = replay.snapshot;
+    history.spine.push(next.clone());
+    if let Some(id) = new {
+        history
+            .destinations
+            .insert((name.to_owned(), id.to_owned()));
+    }
     send(root, url, &next, bootstrap)?;
     if resolve_ref(root, LOG).as_deref() == Some(&parent) {
         pin(root, Some(&parent), &next, &epoch)?;
+        let _ = index::save(
+            root,
+            &sess.storage_key,
+            &sess.config.genesis_oid,
+            &mut history,
+        );
     }
     Ok(())
 }

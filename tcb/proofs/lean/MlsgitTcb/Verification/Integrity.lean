@@ -12,35 +12,39 @@ namespace Integrity
 abbrev Leaf := seal.LeafKind × Bytes × Bytes
 variable (hash : Bytes → Preservation.Key)
 
--- Every internal pairing, including duplication of the last subtree at an odd level.
--- Keep the actual hash inputs so collision resistance is only required on this execution.
+-- Format 3 authenticates the routing key on leaves and the branch bit and prefix on forks.
+def terminal (key : Key) (raw : Bytes) := 3#u8 :: (key.val ++ (hash raw).val)
+def fork (raw : Bytes) (bit : Std.U8) (pre : Key) := raw ++ (bit :: pre.val)
+
 inductive Built : List Leaf → List Bytes → Key → Prop where
   | leaf (kind : seal.LeafKind) (path : Buffer) (blob : Bytes) (raw : alloc.vec.Vec Std.U8)
-      (small : path.length < 2^32) (fits : 2 + 4 + path.length + 32 ≤ Std.Usize.max)
+      (key : Key) (small : path.length < 2^32) (fits : 2 + 4 + path.length + 32 ≤ Std.Usize.max)
       (frame : seal.merkle_leaf_preimage kind path (hash blob) = ok raw) :
-      Built [(kind,path.val,blob)] [raw.val,blob] (hash raw.val)
+      Built [(kind,path.val,blob)] [terminal hash key raw.val,raw.val,blob] (hash (terminal hash key raw.val))
   | pair {xs ys ins bs l r} (left : Built xs ins l) (right : Built ys bs r)
-      (raw : alloc.vec.Vec Std.U8) (frame : seal.merkle_node_preimage l r = ok raw) :
-      Built (xs ++ ys) (raw.val :: (ins ++ bs)) (hash raw.val)
+      (raw : alloc.vec.Vec Std.U8) (bit : Std.U8) (pre : Key) (frame : seal.merkle_node_preimage l r = ok raw) :
+      Built (xs ++ ys) (fork raw.val bit pre :: (ins ++ bs)) (hash (fork raw.val bit pre))
 
 def NoCollision (xs ys : List Bytes) :=
   ∀ a ∈ xs, ∀ b ∈ ys, (hash a).val = (hash b).val → a = b
 
-private theorem separate {kind : seal.LeafKind} {path : Buffer} {h l r : Key} {x y : alloc.vec.Vec Std.U8}
-    (small : path.length < 2^32) (fits : 2 + 4 + path.length + 32 ≤ Std.Usize.max)
-    (leaf : seal.merkle_leaf_preimage kind path h = ok x)
-    (node : seal.merkle_node_preimage l r = ok y) : x.val ≠ y.val :=
-  (merkle_preimages_domain_separated_and_injective kind kind path path h h l r l r x x y y
-    small fits small fits leaf leaf node node).1
+private theorem separate {k l r : Key} {x : Bytes} {y : alloc.vec.Vec Std.U8} {bit : Std.U8} {pre : Key}
+    (node : seal.merkle_node_preimage l r = ok y) : terminal hash k x ≠ fork y.val bit pre := by
+  have h := merkle_node_preimage_spec l r
+  rw [node,WP.spec_ok] at h
+  simp [terminal,fork,h]
 
 -- Unlike a blanket assumption of SHA injectivity this gives a concrete collision alternative.
 theorem tree_binding {xs ys ins bs l r} (a : Built hash xs ins l) (b : Built hash ys bs r)
     (safe : NoCollision hash ins bs) (root : l.val = r.val) : xs = ys := by
   induction a generalizing ys bs r with
-  | leaf k p blob raw small fits frame =>
+  | leaf k p blob raw key small fits frame =>
     cases b with
-    | leaf k' p' blob' raw' small' fits' frame' =>
-      have eq := safe _ (by exact List.mem_cons_self) _ (by exact List.mem_cons_self) root
+    | leaf k' p' blob' raw' key' small' fits' frame' =>
+      have top := safe _ (by exact List.mem_cons_self) _ (by exact List.mem_cons_self) root
+      simp only [terminal,List.cons.injEq] at top
+      have inner := (List.append_inj top.2 (by simp)).2
+      have eq := safe raw.val (by simp) raw'.val (by simp) inner
       have h := merkle_leaf_preimage_spec k p (hash blob) small fits
       have h' := merkle_leaf_preimage_spec k' p' (hash blob') small' fits'
       rw [frame, WP.spec_ok] at h
@@ -55,19 +59,21 @@ theorem tree_binding {xs ys ins bs l r} (a : Built hash xs ins l) (b : Built has
       have parts := List.append_inj eq (by simp [be32U8,sz])
       have path := (List.append_inj parts.1 (by simp [be32U8])).2
       exact by rw [tag,path,safe blob (by simp) blob' (by simp) parts.2]
-    | pair _ _ raw' node =>
-      exact False.elim (separate small fits frame node (safe _ List.mem_cons_self _ List.mem_cons_self root))
-  | @pair _ _ _ _ a b left right raw frame ihl ihr =>
+    | pair _ _ raw' _ _ node =>
+      exact False.elim (separate hash node (safe _ List.mem_cons_self _ List.mem_cons_self root))
+  | @pair _ _ _ _ a b left right raw bit pre frame ihl ihr =>
     cases b with
-    | leaf _ _ _ _ small fits leaf =>
-      exact False.elim (separate small fits leaf frame (safe _ List.mem_cons_self _ List.mem_cons_self root).symm)
-    | @pair us vs cs ds c d left' right' raw' node =>
+    | leaf _ _ _ _ _ small fits leaf =>
+      exact False.elim (separate hash frame (safe _ List.mem_cons_self _ List.mem_cons_self root).symm)
+    | @pair us vs cs ds c d left' right' raw' bit' pre' node =>
       have eq := safe _ List.mem_cons_self _ List.mem_cons_self root
       have h := merkle_node_preimage_spec a b
       have h' := merkle_node_preimage_spec c d
       rw [frame, WP.spec_ok] at h
       rw [node, WP.spec_ok] at h'
+      unfold fork at eq
       rw [h,h'] at eq
+      have eq := (List.append_inj eq (by simp)).1
       have parts := List.append_inj eq (by simp)
       have hl := (List.append_inj parts.1 (by simp)).2
       congr 1
@@ -134,7 +140,7 @@ theorem protected_history (v : Inspection) (ps : Oid → List Oid) (xs : List En
     (x : Oid) (known : Covered ps xs x)
     (hash : Bytes → Preservation.Key) {left right ins bs l r}
     (signed : Built hash left ins l) (shown : Built hash right bs r)
-    (padded : ∀ f, f ∈ left ↔ f ∈ v.tree x)
+    (enumerated : ∀ f, f ∈ left ↔ f ∈ v.tree x)
     (safe : NoCollision hash ins bs) (root : l.val = r.val) :
     v.message x = true ∧ ∀ kind path blob, (kind,path,blob) ∈ right →
       (kind = .Meta ∧ v.metadata path = true) ∨
@@ -146,7 +152,7 @@ theorem protected_history (v : Inspection) (ps : Oid → List Oid) (xs : List En
   rw [← tree_binding hash signed shown safe root]
   refine ⟨result.1, ?_⟩
   intro kind path blob mem
-  have ok := result.2 _ ((padded _).mp mem)
+  have ok := result.2 _ ((enumerated _).mp mem)
   cases kind <;> simpa using ok
 
 -- Distinct framing families. File kinds and box contexts are fields within a family;
@@ -161,7 +167,7 @@ def label : Domain → String
   | .box => "mlsgit-box-v1"
   | .boxSig => "mlsgit-box-sig-v1"
   | .epoch => "mlsgit-epoch-meta-v11"
-  | .commit => "mlsgit-seal-v2"
+  | .commit => "mlsgit-seal-v3"
   | .publication => "mlsgit-publication-v1\x00"
   | .fileKey => "mlsgit-file-key"
   | .boxKey => "mlsgit-box-key-v2"

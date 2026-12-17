@@ -82,6 +82,8 @@ struct FilterReader {
     objects: git::ObjectReader,
     index_path: std::path::PathBuf,
     index: Option<same_file::Handle>,
+    packed_path: std::path::PathBuf,
+    packed: Option<same_file::Handle>,
     published_head: Option<(String, bool)>,
 }
 
@@ -96,16 +98,35 @@ impl FilterReader {
 
     fn open(paths: &MlsGitPaths) -> anyhow::Result<Self> {
         // Git knows the alternate index of a partial commit and the per-worktree index.
-        let raw = git::git_run_bytes(&paths.root, &["rev-parse", "--git-path", "index"])?;
-        let index_path = paths.root.join(std::str::from_utf8(
-            raw.strip_suffix(b"\n").unwrap_or(&raw),
-        )?);
+        let git_path = |name: &str| -> anyhow::Result<_> {
+            let raw = git::git_run_bytes(&paths.root, &["rev-parse", "--git-path", name])?;
+            Ok(paths.root.join(std::str::from_utf8(
+                raw.strip_suffix(b"\n").unwrap_or(&raw),
+            )?))
+        };
+        let index_path = git_path("index")?;
+        let packed_path = git_path("packed-refs")?;
         Ok(Self {
+            packed: Self::index(&packed_path)?,
+            packed_path,
             index: Self::index(&index_path)?,
             index_path,
             objects: git::ObjectReader::open(&paths.root)?,
             published_head: None,
         })
+    }
+
+    // Long-lived cat-file can retain a packed ref after Git replaces packed-refs.
+    fn epochs(&mut self, root: &Path) -> anyhow::Result<[Option<String>; 2]> {
+        let packed = Self::index(&self.packed_path)?;
+        if packed != self.packed {
+            self.objects = git::ObjectReader::open(root)?;
+            self.packed = packed;
+        }
+        Ok([
+            self.objects.commit_id(epoch_log::EPOCH_REF)?,
+            self.objects.commit_id(epoch_log::REMOTE_EPOCH_REF)?,
+        ])
     }
 
     // Compaction hint only. The publication guard always checks actual parent bytes.
@@ -380,6 +401,7 @@ pub fn run_process(
     let mut cached = None;
     while !reader.fill_buf()?.is_empty() {
         let (mut command, mut pathname) = (String::new(), String::new());
+        let mut blob_id = None;
         while let Some(pkt) = read_pkt_line(reader)? {
             let line = std::str::from_utf8(&pkt)?;
             // Only the framing LF belongs to Git. Other trailing LFs belong to the path.
@@ -388,6 +410,8 @@ pub fn run_process(
                 command = val.to_string();
             } else if let Some(val) = trimmed.strip_prefix("pathname=") {
                 pathname = val.to_string();
+            } else if let Some(val) = trimmed.strip_prefix("blob=") {
+                blob_id = Some(val.to_owned());
             }
         }
         let mut content = Vec::new();
@@ -399,10 +423,12 @@ pub fn run_process(
             if command == "smudge" && is_unjoined_clone(paths)? {
                 return Ok(content.clone());
             }
-            let refs = [
-                batch.objects.commit_id(epoch_log::EPOCH_REF)?,
-                batch.objects.commit_id(epoch_log::REMOTE_EPOCH_REF)?,
-            ];
+            if command == "smudge" {
+                if let Some(id) = blob_id {
+                    git::check_oid("blob", &id, &content)?;
+                }
+            }
+            let refs = batch.epochs(&paths.root)?;
             if !matches!(&cached, Some((key, _)) if key == &refs) {
                 let ctx = load_context(paths)?;
                 cached = Some((refs, ctx));
@@ -544,7 +570,7 @@ fn clean_across_head_index_and_worktree_states() -> anyhow::Result<()> {
         let id = git::head_commit(root);
         git::git_run(root, &["update-ref", epoch_log::EPOCH_REF, &id])?;
         git::git_run(root, &["pack-refs", "--all"])?;
-        assert_eq!(reader.objects.commit_id(epoch_log::EPOCH_REF)?, Some(id));
+        assert_eq!(reader.epochs(root)?[0], Some(id));
         for staged in ["a", "b"] {
             let index = encrypt(staged)?;
             stage(&index)?;

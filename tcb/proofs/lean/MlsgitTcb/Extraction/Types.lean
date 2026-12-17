@@ -148,7 +148,7 @@ inductive seal.LeafKind where
 | Meta : seal.LeafKind
 
 /-- [mlsgit_tcb::seal::is_valid_git_oid_bytes::{closure}]
-    Source: 'tcb/src/seal.rs', lines 193:17-193:60 -/
+    Source: 'tcb/src/seal.rs', lines 184:17-184:60 -/
 @[reducible]
 def seal.is_valid_git_oid_bytes.closure := Unit
 

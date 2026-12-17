@@ -2,6 +2,7 @@ pub mod group;
 pub mod hooks;
 pub mod integrity;
 mod merkle;
+mod index;
 pub mod session;
 pub mod publication;
 
@@ -191,7 +192,7 @@ where
         .ok_or_else(|| anyhow::anyhow!("missing publication pin"))?;
     let chain = epoch_log::verify_epoch_chain(root, &parent_oid, &group_id, genesis)?;
     anyhow::ensure!(
-        publication::local(root, &chain)?.view.tip == log_parent,
+        publication::verified(root, &chain, &storage_key)?.view.tip == log_parent,
         "publication advanced; retry"
     );
     let guard = EpochTx::begin(root, &paths, &parent_oid)?;
@@ -290,7 +291,13 @@ where
                     e
                 );
             };
-            let accepted_on_remote = observed.spine.contains(&proposal);
+            let accepted_on_remote = match observed.includes(&proposal) {
+                Ok(accepted) => accepted,
+                Err(err) => {
+                    guard.disarm_keep_backups();
+                    return Err(err);
+                }
+            };
             if !accepted_on_remote {
                 guard.rollback().map_err(|err| anyhow::anyhow!(
                     "push rejected; local rollback failed: {err}; run `mlsgit sync` before retrying"

@@ -2,6 +2,7 @@
 mod merkle;
 
 use super::*;
+use sha2::{Digest, Sha256};
 use crate::{box_env, config::PROTOCOL_VERSION, delta, filter, ops::hooks, seal};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use std::{env, fs, time::Instant};
@@ -130,7 +131,11 @@ fn packed_history() -> Result<()> {
     let mut commits = Vec::<String>::new();
     let mut published = None;
     let mut log = epoch.clone();
-    let mut first_lists = None;
+    let mut trie = mlsgit_tcb::radix::Trie::default();
+    for leaf in leaves {
+        trie.set(Sha256::digest(leaf.path.as_bytes()).into(), Some(leaf.hash))?;
+    }
+    let mut last = HashSet::new();
     let mut appearances = 0;
     for i in 1..=depth {
         let text = format!("edit {i}");
@@ -165,16 +170,17 @@ fn packed_history() -> Result<()> {
             listing.push_str(row);
         }
         let tree = git::git_run_stdin(root, &["mktree"], listing.as_bytes())?;
-        // Use independent full reconstruction even when replay uses point updates.
-        let all = leaves.iter().chain(changing.iter().map(|(_, leaf)| leaf));
-        let hash = seal::compute_merkle_root(
-            all.map(|l| seal::MerkleLeaf {
-                kind: l.kind,
-                path: l.path.clone(),
-                hash: l.hash,
-            })
-            .collect(),
-        );
+        let mut current = HashSet::new();
+        for (_, leaf) in &changing {
+            let key = Sha256::digest(leaf.path.as_bytes()).into();
+            trie.set(key, Some(leaf.hash))?;
+            current.insert(key);
+        }
+        for key in last.difference(&current) {
+            trie.set(*key, None)?;
+        }
+        last = current;
+        let hash = crate::crypto::hex_encode(&trie.root().unwrap());
         // Two divergent edits to hot, then a two-parent resolution. No extra commits.
         let parents = if i == 1 {
             vec![]
@@ -204,7 +210,7 @@ fn packed_history() -> Result<()> {
             tree.trim()
         );
         let body = format!("\n\n{}{message}\n", hooks::COMMIT_MSG_PREFIX);
-        let payload = seal::seal_payload_v2(
+        let payload = seal::seal_payload_v3(
             PROTOCOL_VERSION,
             &ctx.group_id,
             0,
@@ -276,7 +282,7 @@ fn packed_history() -> Result<()> {
         git_run(root, &["update-ref", "refs/remotes/origin/main", &id])?;
         git_run(root, &["gc", "--prune=now"])?;
         let mut samples = Vec::new();
-        for attempt in 0..if i == depth { repeat } else { 1 } {
+        for attempt in 0..=if i == depth { repeat } else { 1 } {
             let trace = tmp.path().join(format!("{i}-{attempt}.json"));
             let start = Instant::now();
             let result = std::process::Command::new("git")
@@ -303,10 +309,14 @@ fn packed_history() -> Result<()> {
                 .lines()
                 .filter(|l| l.contains("\"name\":\"ls-tree\""))
                 .count();
-            let initial = *first_lists.get_or_insert(lists);
+            if attempt == 0 {
+                eprintln!("depth={i} extend_s={seconds:.3} git={launches} ls_tree={lists}");
+                continue;
+            }
+            // Native fetch can use rev-list --objects --stdin for connectivity.
             ensure!(
-                lists > 0 && lists <= initial,
-                "per-commit tree enumeration: {lists}"
+                lists == 0 && !events.contains("\"--reverse\"") && !events.contains("\"--batch\""),
+                "warm fetch replayed history"
             );
             samples.push((seconds, launches, lists));
         }

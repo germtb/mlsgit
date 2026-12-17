@@ -5,7 +5,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 
 use crate::config::{LocalIdentity, RepoConfig, PROTOCOL_VERSION};
 use crate::crypto::{
-    compute_leaf_with_mode, compute_merkle_root, parse_git_commit, seal_payload_v2, verify_ed25519,
+    compute_leaf_with_mode, parse_git_commit, seal_payload_v3, verify_ed25519,
     CommitSeal, LeafKind,
 };
 use crate::delta;
@@ -20,7 +20,7 @@ pub(super) struct Replay {
     recent: HashMap<String, (&'static str, Rc<Vec<u8>>)>,
     retained: usize,
     trees: git::Trees,
-    snapshot: Option<super::merkle::Snapshot>,
+    pub snapshot: Option<super::merkle::Snapshot>,
     pub content: HashMap<String, Content>,
 }
 
@@ -106,6 +106,26 @@ fn inspect_tree(
     // The previous verified tree is a Merkle base, never an authority for inheritance.
     let mut base = None;
     let entries = match &mode {
+        // Signing can reuse an authenticated file map. Publication freshness still uses
+        // the actual parents below; direct verification always starts without a snapshot.
+        TreeValidation::Full(_) if replay.snapshot.is_some() => {
+            let old = replay.snapshot.take().unwrap();
+            match replay.trees.edits(
+                &mut replay.objects,
+                tree_oid,
+                Some(&old.tree),
+                std::slice::from_ref(&old.tree),
+            )? {
+                Some(edits) => {
+                    base = Some((old, edits.removed));
+                    edits.files
+                }
+                None => git::ls_tree_entries_with_oid(root, tree_oid)?
+                    .into_iter()
+                    .map(|row| (row, vec![]))
+                    .collect(),
+            }
+        }
         TreeValidation::Full(_) => git::ls_tree_entries_with_oid(root, tree_oid)?
             .into_iter()
             .map(|row| (row, vec![]))
@@ -246,27 +266,22 @@ fn inspect_tree(
         }
     }
 
-    if let TreeValidation::Publication { changes, .. } = mode {
-        let snapshot = if let Some((old, removed)) = base {
-            let updated = old.update(tree_oid, ceiling, leaves, removed)?;
-            let skipped = updated
-                .files
-                .checked_sub(content_count)
-                .ok_or_else(|| anyhow::anyhow!("invalid incremental file count"))?;
+    let snapshot = if let Some((old, removed)) = base {
+        let updated = old.update(tree_oid, ceiling, leaves, removed)?;
+        let skipped = updated
+            .files
+            .checked_sub(content_count)
+            .ok_or_else(|| anyhow::anyhow!("invalid incremental file count"))?;
+        if let TreeValidation::Publication { changes, .. } = mode {
             changes.inherited(skipped);
-            updated
-        } else {
-            super::merkle::Snapshot::build(tree_oid, ceiling, content_count, leaves)?
-        };
-        let result = (snapshot.root(), snapshot.files);
-        replay.snapshot = Some(snapshot);
-        return Ok(result);
-    }
-    let root_hash = compute_merkle_root(leaves);
-    if root_hash.is_empty() {
-        anyhow::bail!("empty tree: nothing to seal or verify");
-    }
-    Ok((root_hash, content_count))
+        }
+        updated
+    } else {
+        super::merkle::Snapshot::build(tree_oid, ceiling, content_count, leaves)?
+    };
+    let result = (snapshot.root(), snapshot.files);
+    replay.snapshot = Some(snapshot);
+    Ok(result)
 }
 
 /// Shared Ed25519 CommitSeal signature & publication verifier used by `verify_revision`, `audit`, and `mlsgit log`.
@@ -283,7 +298,7 @@ pub(crate) fn verify_commit_seal_sig(
     live_roster: &[crate::archive::ArchivedMember],
     published: bool,
 ) -> anyhow::Result<(String, crate::protocol::CommitAuth)> {
-    let payload = seal_payload_v2(
+    let payload = seal_payload_v3(
         seal.v,
         group_id,
         seal.epoch,
@@ -599,11 +614,15 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
     let parsed = parse_git_commit(commit_payload)?;
     let sess = super::RepoSession::open(root)?;
     sess.paths.require_attached()?;
-    let st = LoadedVerifyState::from_session(root, sess)?;
+    let mut st = LoadedVerifyState::from_session(root, sess)?;
     let sess = &st.session;
     let paths = &sess.paths;
     let config = &sess.config;
     let group_id = &sess.group_id;
+    let warm = st.history.spine.is_empty()
+        && st.history.view.epoch == st.ctx.epoch as usize
+        && st.ctx.evicted_at.is_none();
+    let mut replay = Replay::open(root)?;
     for parent in &parsed.parents {
         let parent_has_config = git::show_rev_blob(root, parent, ".mlsgit/config.toml").is_ok();
         if !parent_has_config && (parsed.parents.len() > 1 || ever_had_mlsgit_config(root, parent)) {
@@ -612,7 +631,10 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
                 &parent[..8.min(parent.len())]
             );
         }
-        if parent_has_config {
+        if parent_has_config && warm && st.history.contains(parent)? {
+            // Bind the indexed authorization to the actual commit object we are using.
+            replay.read("commit", parent)?;
+        } else if parent_has_config {
             verify_revision_loaded(root, &st, parent, None, false, false).map_err(|e| {
                 anyhow::anyhow!(
                     "refusing to sign commit on top of unverified parent {}: {}",
@@ -629,7 +651,9 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
             "refusing to sign commit while a previous epoch push is unresolved (mls.sqlite.bak exists); run `mlsgit sync` once online first"
         );
     }
-    let mut replay = Replay::open(root)?;
+    if warm {
+        replay.snapshot = st.history.snapshot.take();
+    }
     let (root_hash, content_count) = inspect_tree(
         &mut replay,
         root,
@@ -657,7 +681,7 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
     let provider = SqliteProvider::open(&paths.mls_sqlite(), &sess.storage_key)?;
     let keys = mls::load_signing_keys(&provider, &identity.public_key_bytes()?)?;
 
-    let payload = seal_payload_v2(
+    let payload = seal_payload_v3(
         PROTOCOL_VERSION,
         group_id,
         ctx.epoch,
@@ -713,7 +737,7 @@ impl LoadedVerifyState {
             .map(|(_, m)| m.roster.clone())
             .ok_or_else(|| anyhow::anyhow!("missing live MLS roster at epoch {}", live_epoch))?;
         Ok(Self {
-            history: super::publication::local(root, &epoch_chain)?,
+            history: super::publication::verified(root, &epoch_chain, &sess.storage_key)?,
             session: sess,
             ctx,
             epoch_chain,
@@ -744,7 +768,7 @@ fn check_tip(
     exact: bool,
 ) -> anyhow::Result<()> {
     let Some(name) = name else { return Ok(()) };
-    let exact = exact || history.published.contains(oid) && history.view.heads.contains_key(name);
+    let exact = exact || history.contains(oid)? && history.view.heads.contains_key(name);
     if let Some(expected) = history.view.heads.get(name) {
         if expected == oid {
             return Ok(());
@@ -765,7 +789,7 @@ pub(super) fn verify_checkout(root: &Path) -> anyhow::Result<()> {
     if let Some(name) = named_tip(root, "HEAD")? {
         if let Some(tip) = st.history.view.heads.get(&name) {
             if tip != &oid
-                && st.history.destinations.contains(&(name, oid.clone()))
+                && st.history.destination(&name, &oid)?
                 && git::git_run(root, &["merge-base", "--is-ancestor", &oid, tip]).is_ok()
             {
                 verify_revision_loaded(root, &st, &oid, None, false, false)?;
@@ -855,7 +879,7 @@ fn verify_revision_loaded(
         &st.epoch_chain,
         st.live_epoch,
         &st.live_roster,
-        st.history.published.contains(&oid),
+        st.history.contains(&oid)?,
         TreeValidation::Full(ctx),
     )?;
     replay.objects.finish()?;
@@ -893,6 +917,7 @@ pub(super) fn verify_import(
     chain: &mlsgit_publication::Chain,
     epoch: usize,
     published: &mut std::collections::HashSet<String>,
+    index: &super::index::Index,
     outgoing: Option<&FilterContext>,
 ) -> anyhow::Result<()> {
     let mut graph = CodeImport {
@@ -903,6 +928,8 @@ pub(super) fn verify_import(
         epoch,
         gid: B64.decode(&chain[epoch].1.group_id)?,
         published,
+        index,
+        failed: std::cell::Cell::new(false),
         outgoing,
     };
     crate::protocol::walk_import(&mut graph, tip.to_owned())
@@ -917,12 +944,18 @@ struct CodeImport<'a> {
     epoch: usize,
     gid: Vec<u8>,
     published: &'a mut std::collections::HashSet<String>,
+    index: &'a super::index::Index,
+    failed: std::cell::Cell<bool>,
     outgoing: Option<&'a FilterContext>,
 }
 
 impl crate::protocol::ImportGraph<String, anyhow::Error> for CodeImport<'_> {
     fn known(&self, id: &String) -> bool {
         self.published.contains(id)
+            || self.index.code(id).unwrap_or_else(|_| {
+                self.failed.set(true);
+                false
+            })
     }
 
     fn mark(&mut self, id: String) {
@@ -930,6 +963,7 @@ impl crate::protocol::ImportGraph<String, anyhow::Error> for CodeImport<'_> {
     }
 
     fn verify(&self, id: &String) -> anyhow::Result<Vec<String>> {
+        anyhow::ensure!(!self.failed.get(), "invalid publication index");
         let root = self.root;
         let chain = self.chain;
         let meta = &chain[self.epoch].1;
@@ -1036,7 +1070,7 @@ pub fn verify_commit_range(
     let st = LoadedVerifyState::load(root)?;
     verify_revision_loaded(root, &st, tip, Some(name), false, false)?;
     for sha in shas {
-        if st.history.published.contains(sha) {
+        if st.history.contains(sha)? {
             verify_revision_loaded(root, &st, sha, None, false, false)?;
         } else if ever_had_mlsgit_config(root, sha) {
             anyhow::bail!("unpublished ancestor {sha}");
@@ -1161,8 +1195,11 @@ pub fn audit_with_pins(
 pub(super) fn verify_content(
     root: &Path,
     content: &HashMap<String, Content>,
+    ctx: &FilterContext,
 ) -> anyhow::Result<()> {
-    let ctx = filter::load_context(&crate::paths::MlsGitPaths::new(root))?;
+    if content.is_empty() {
+        return Ok(());
+    }
     let mut objects = git::ObjectReader::open(root)?;
     for (oid, checked) in content {
         let blob = objects.read("blob", oid)?;
@@ -1171,7 +1208,7 @@ pub(super) fn verify_content(
             digest == checked.digest,
             "content changed during replay: {oid}"
         );
-        let (_, epochs) = filter::validate_ciphertext(&ctx, &checked.path, &blob)?;
+        let (_, epochs) = filter::validate_ciphertext(ctx, &checked.path, &blob)?;
         let highest = epochs
             .into_iter()
             .max()

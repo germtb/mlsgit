@@ -86,7 +86,7 @@ pub fn leaf_from_digest(
     let preimage = merkle_leaf_preimage(kind, key.as_bytes(), &content_hash);
     MerkleLeaf {
         kind,
-        path: key,
+        path: path.to_owned(),
         hash: Sha256::digest(&preimage).into(),
     }
 }
@@ -102,24 +102,19 @@ pub fn compute_leaf(kind: LeafKind, path: &str, blob: &[u8]) -> MerkleLeaf {
     }
 }
 
-/// Compute domain-separated Merkle root hex string from leaves (sorted by (kind, path)).
-pub fn compute_merkle_root(mut leaves: Vec<MerkleLeaf>) -> String {
-    if leaves.is_empty() {
-        return String::new();
-    }
-    leaves.sort_by(|a, b| (a.kind, &a.path).cmp(&(b.kind, &b.path)));
-    let mut level: Vec<[u8; 32]> = leaves.into_iter().map(|l| l.hash).collect();
-
-    while level.len() > 1 {
-        if level.len() % 2 != 0 {
-            level.push(*level.last().unwrap());
+/// Format 3: one path-keyed trie. Duplicates and path-hash collisions are invalid.
+pub fn compute_merkle_root(leaves: Vec<MerkleLeaf>) -> String {
+    let mut tree = crate::radix::Trie::default();
+    for leaf in leaves {
+        if tree
+            .set(Sha256::digest(leaf.path.as_bytes()).into(), Some(leaf.hash))
+            .ok()
+            != Some(false)
+        {
+            return String::new();
         }
-        level = level
-            .chunks_exact(2)
-            .map(|pair| Sha256::digest(merkle_node_preimage(&pair[0], &pair[1])).into())
-            .collect();
     }
-    hex_encode(&level[0])
+    tree.root().map(|id| hex_encode(&id)).unwrap_or_default()
 }
 
 /// Signed Merkle seal embedded inside a Git commit's `gpgsig` header.
@@ -434,8 +429,8 @@ pub fn parse_git_commit(raw: &[u8]) -> anyhow::Result<ParsedCommit> {
     })
 }
 
-/// Canonical length-prefixed payload signed in CommitSeal v2 (binds v, group_id, epoch, author_id, parents, file_count, root_hash, unsigned_commit).
-pub fn seal_payload_v2(
+/// Canonical length-prefixed payload signed in CommitSeal v3 (binds v, group_id, epoch, author_id, parents, file_count, root_hash, unsigned_commit).
+pub fn seal_payload_v3(
     version: u32,
     group_id: &[u8],
     epoch: u64,
@@ -447,7 +442,7 @@ pub fn seal_payload_v2(
 ) -> [u8; 32] {
     let commit_hash = Sha256::digest(unsigned_commit_payload);
     let mut h = Sha256::new();
-    h.update(b"mlsgit-seal-v2");
+    h.update(b"mlsgit-seal-v3");
     h.update(version.to_be_bytes());
     hash_len_prefixed(&mut h, group_id);
     h.update(epoch.to_be_bytes());

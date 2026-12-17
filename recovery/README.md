@@ -28,7 +28,7 @@ mlsgit-recover /backups/project-001.mlsr "$blob" src/main.rs < /vault/project.ke
 
 Use a fresh output path: the shell truncates it before the reader runs. Check exit status and compare known plaintext bytes. The reader checks the Git hash, SGitChar chain, path and authenticated encryption before emitting bytes. No filters, checkout, or log replay. A missing unrelated object need not prevent reading an intact blob. A supplied ID does **not** establish author, branch, completeness or freshness. Use normal verification for those claims. This does not restore commit messages, membership or signing authority.
 
-## MLSR1 (repository format 2)
+## MLSR1 (repository format 3)
 
 - Authenticated public header: ASCII `MLSR1`, 16 raw group-ID bytes, one byte `N` (40 or 64), then genesis and last covered epoch commit IDs (each `N` lowercase hex bytes).
 - 12-byte random nonce, then AES-256-GCM-SIV ciphertext and 16-byte tag. AAD is the entire header. Plaintext is consecutive 32-byte epoch secrets from 0 through the last covered epoch, inclusive. No MLS private state.

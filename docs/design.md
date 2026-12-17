@@ -11,7 +11,7 @@ End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://epri
 **Protocol layers plus authenticated publication:**
 1. **Layer 1 — Group Key Agreement (`openmls` over dumb queue `refs/mlsgit/epoch`):** All MLS state stays locally in `~/.mlsgit/groups/<gid>/mls.sqlite` (whole-DB RFC 8452 `aes-gcm-siv`, `MLSE3`). Exports `(E, epoch_secret[E], live_roster)`.
 2. **Layer 2 — History Ladder (`prev_key.enc` + signed `epoch_meta.json` on `refs/mlsgit/epoch`):** Linearly chains `prev_meta_hash`, pins `genesis_oid` (`C_0`) in `.mlsgit/config.toml`, and wraps `epoch_secret[E-1]` under `epoch_secret[E]` with `secret_commitment`. Exports `(secrets[0..E], verified_rosters[0..E])`.
-3. **Layer 3 — SGitChar Data Plane (`mlsgit-tcb`, Lean 4 verified):** Pure zero-I/O TCB (`HKDF`/`AEAD` framing, `>= 256B` power-of-two bucket-padded `SGitChar` hash-chained deltas, SHA-256 `MerkleDAG` with file modes, non-malleable `CommitSeal` v2) — completely ignorant of MLS and commit messages.
+3. **Layer 3 — SGitChar Data Plane (`mlsgit-tcb`, Lean 4 verified):** Pure zero-I/O TCB (`HKDF`/`AEAD` framing, `>= 256B` power-of-two bucket-padded `SGitChar` hash-chained deltas, SHA-256 `MerkleDAG` with file modes, non-malleable `CommitSeal` v3) — completely ignorant of MLS and commit messages.
 4. **Layer 4 — Stateless Payload Crypto (`tcb/src/box_env.rs` → `mlsgit box`/`unbox`):** One stateless encrypt/decrypt primitive (`>= 256B` bucket-padded, sender-separated AEAD + Ed25519 leaf sig + injective `box_aad`) using Layer 2's keys. Zero custom Git refs, zero logs, zero DB.
 5. **Layer 5 — Clients (`mlsgit` CLI hooks/`log`/`rebase -i`, `mlsgit-client`):** Our CLI's `commit-msg` hook automatically encrypts commit messages via Layer 4 `box` and `mlsgit log`/`rebase -i` decrypt via `unbox`; external clients build PR reviews/issues/chat on top of Layer 4 `box`/`unbox` or regular encrypted Git branches.
 
@@ -51,7 +51,7 @@ End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://epri
                                                       ┌────────────────────────────────────────┐
                                                       │ LAYER 3+4 TCB (mlsgit-tcb, Lean 4)     │
                                                       │  ├─ Padded SGitChar SIV deltas         │
-                                                      │  ├─ CommitSeal v2 + MerkleDAG (gpgsig) │
+                                                      │  ├─ CommitSeal v3 + MerkleDAG (gpgsig) │
                                                       │  └─ Stateless `box`/`unbox` envelopes  │
                                                       └───────────────────┬────────────────────┘
                                                                           │
@@ -198,11 +198,11 @@ Blocks are single-line canonical JSON separated by `\n---MLSGIT-DELTA---\n` (sin
 
 ## 7. Integrity, Unforgeability, & Plaintext Airlocks
 
-Mirrors `sgit`'s `MerkleDAG(f_ct, f_acs)` embedded in every commit's `gpgsig` header (`CommitSeal` v2, `#[serde(deny_unknown_fields)]`, strict Ed25519 `verify_strict`) via `commit.gpgsign = true` + `gpg.program`:
+Mirrors `sgit`'s `MerkleDAG(f_ct, f_acs)` embedded in every commit's `gpgsig` header (`CommitSeal` v3, `#[serde(deny_unknown_fields)]`, strict Ed25519 `verify_strict`) via `commit.gpgsign = true` + `gpg.program`:
 
 - **Content leaves:** `SHA-256(0x00 || 0x01 || lp("mode:path") || SHA-256(ciphertext_blob))`
 - **Metadata leaves** (strict hardcoded whitelist: `.mlsgit/{config.toml,.gitattributes,README.md}`, `.gitattributes`, `.gitignore`): `SHA-256(0x00 || 0x02 || lp("mode:path") || SHA-256(blob))`
-- **Internal nodes:** `SHA-256(0x01 || left || right)` (odd node duplicated).
+- **Compressed sparse tree:** route on `key = SHA-256(path)` (exact path bytes, MSB first). A terminal is `SHA-256(0x03 || key || leaf)`. Split at the first differing bit. A fork is `SHA-256(0x01 || left || right || bit_u8 || prefix_32)`; zero all prefix bits from the split onward. No empty children or duplicate padding. The signature domain is `mlsgit-seal-v3`; SGitChar, MLS, envelope versions and MLSR1 are unchanged.
 - **Commit-time airlock (`mlsgit filter gpg`):** Blocks plaintext files, plaintext commit messages (allowing `mlsgit:box:` and `Revert "mlsgit:box:...` boilerplate), symlinks/submodules, and unwhitelisted `.mlsgit/*` files even on `git commit --no-verify`, `merge`, `rebase`, `cherry-pick`, and `amend`.
 - **Read-boundary protection:** `$GIT_DIR/info/attributes` overrides tracked `.gitattributes`, and `post-checkout` / `post-rewrite` hooks run `mlsgit verify HEAD` (use `mlsgit::<url>` for strict verify-before-decrypt).
 - **Named tips:** `audit branch` and remote verification require the exact published destination. `verify HEAD` also permits local work; use audit for release authorization. An OID or range is a history query, not proof of branch intent.
@@ -269,7 +269,7 @@ Three orthogonal layers enforced in `.github/workflows/verify.yml` (Ubuntu, macO
 
 - **Checkout correctness belongs in core.** A valid signature authenticates bytes, not whether the author intended to commit them. A checkout-local `attaching` marker records the verified destination before filter installation. `join` and `sync` resume unfinished materialization. Only replace exact ciphertext; skip exact plaintext; stop on changed or missing files. Keep edits separately before retrying. Do not edit or switch branches concurrently with attachment. The worktree and Git directory must support atomic rename between them. File replacement is atomic, not a simultaneous switch of the entire tree.
 - **Verification is not a worktree comparison.** `verify HEAD` checks the committed tree and refuses an incomplete attachment. A local checkout hook may visit a previous published tip of the same branch to allow fast-forwarding, without changing the publication pin. `verify HEAD` still rejects that behind tip as current. For an interrupted checkout from before the marker existed, save edits, clone again and reattach. Already published double-encrypted content requires restoration from a known-good revision.
-- **Back up the whole graph.** `audit main` and `verify HEAD` replay the global log, including retained tips of deleted branches. A missing object on an unrelated branch can stop both. This is an availability cost of full replay, not proof that `main` bytes were corrupted. Restore missing objects from a complete copy, not by dropping log entries. Preserve both custom refs, all reachable objects and the trusted pins. Run `git fsck --full` on an isolated restore and check actual plaintext against known bytes. A current file may need keys from several epochs because of its deltas.
+- **Back up the whole graph.** `audit main` replays the global log, including retained tips of deleted branches. Missing unrelated history can block audit or index reconstruction even when `verify HEAD` succeeds using a verified prefix. Restore missing objects from a complete copy, not by dropping log entries. Preserve both custom refs, all reachable objects and the trusted pins. Run `git fsck --full` on an isolated restore and check actual plaintext against known bytes. A current file may need keys from several epochs because of its deltas.
 - **Reserve device, not a cloned identity.** Enroll a separate MLS leaf while a writer is healthy. Keep it independently protected, enrolled and periodically tested. A reserve that has not authored subsequent epoch advances can catch up given intact history. It has full member privileges and is not escrow. Losing all usable leaves or their matching Keychain/vault keys may be permanent. Restoring device and Git snapshots from incompatible points can fail in either direction.
 - **Durability is conditional.** Sensitive state writes sync file contents before rename and the containing directory afterwards on Unix. The sender snapshot must be written before network publication. This is not an atomic transaction across Git, Keychain and the filesystem. Windows has no equivalent directory barrier here. Process interruption tests do not simulate power loss; filesystem, controller and device crash testing is still required.
 - **Client recovery:** [MLSR1](../recovery/README.md) exports verified content keys under an independent recovery key. The offline reader checks an explicitly supplied blob ID and decrypts the original path, not branch authority or freshness. Backup scheduling and off-device custody remain client responsibilities. `epoch_secrets.enc` alone is neither a recovery kit nor a membership backup.
@@ -286,9 +286,9 @@ Potential higher-layer extensions deliberately kept out of the current protocol 
 - **Local `StorageKey` rotation & in-agent crypto (Layer 5+):** Rotating the OS Keychain / vault `StorageKey` on `mlsgit update` and moving `MLSE3`/`MLSK1` sealing inside `agent.sock` rather than returning raw key bytes on `GET`.
 - **Ciphersuite & wire-format evolution:** Versioned migration from draft `0x004D` once IETF finalizes PQ MLS ciphersuites, and single-framed binary blocks to reduce storage overhead.
 
-### Known v2 Operational & Protocol Limits
+### Known Operational & Protocol Limits
 
-Explicitly accepted v2 boundaries (not hidden bugs):
+Explicitly accepted boundaries (not hidden bugs):
 
 - **Branch intent:** The publishing member authorizes a specific ref change. This does not imply peer review. Authorized rewrites and deletions change current tips without expunging retained history.
 - **Contention:** All writers share one publication CAS. Stale operations must retry. Atomic ref updates do not prevent object transmission before rejection, or a host maintaining split views.

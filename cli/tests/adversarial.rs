@@ -749,7 +749,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
     );
     let sig = mlsgit_core::mls::sign_bytes(
         &bob_keys,
-        &mlsgit_core::crypto::seal_payload_v2(
+        &mlsgit_core::crypto::seal_payload_v3(
             mlsgit_core::config::PROTOCOL_VERSION,
             &bob_gid,
             1,

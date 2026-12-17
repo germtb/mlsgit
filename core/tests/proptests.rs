@@ -2,7 +2,7 @@ use proptest::prelude::*;
 
 use mlsgit_core::config::DELTA_SEPARATOR;
 use mlsgit_core::crypto::{
-    compute_leaf, compute_merkle_root, parse_git_commit, seal_payload_v2, CommitSeal, LeafKind,
+    compute_leaf, compute_merkle_root, parse_git_commit, seal_payload_v3, CommitSeal, LeafKind,
 };
 use mlsgit_core::delta;
 
@@ -180,8 +180,8 @@ proptest! {
         let moved = a_short.pop().unwrap();
         if let Ok(ch) = std::str::from_utf8(&[moved]) {
             let b_long = format!("{ch}{b}");
-            let p1 = seal_payload_v2(1, &a, 1, &b, &[], 0, "root", b"commit");
-            let p2 = seal_payload_v2(1, &a_short, 1, &b_long, &[], 0, "root", b"commit");
+            let p1 = seal_payload_v3(1, &a, 1, &b, &[], 0, "root", b"commit");
+            let p2 = seal_payload_v3(1, &a_short, 1, &b_long, &[], 0, "root", b"commit");
             prop_assert_ne!(p1, p2);
         }
     }

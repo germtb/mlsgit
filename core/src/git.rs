@@ -215,17 +215,18 @@ impl Trees {
                 .map(|id| self.load(objects, &id))
                 .transpose()?
                 .unwrap_or_default();
-            let previous = old
-                .map(|id| self.load(objects, &id))
-                .transpose()?
-                .unwrap_or_default();
+            // The last verified tree may belong to an unrelated, now unavailable branch.
+            let previous = match old.map(|id| self.load(objects, &id)).transpose() {
+                Ok(dir) => dir.unwrap_or_default(),
+                Err(_) => return Ok(None),
+            };
             let parents = bases
                 .iter()
                 .map(|id| self.load(objects, id))
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            // A file/directory swap or a mode change removes the old key before adding the new one.
+            // A mode change overwrites the path; a file/directory swap removes the old keys.
             for (i, prior) in previous.iter().enumerate() {
-                if find(&current, i, &prior.name).is_some_and(|e| e.mode == prior.mode) {
+                if find(&current, i, &prior.name).is_some_and(|e| e.dir() == prior.dir()) {
                     continue;
                 }
                 if prior.dir() {
@@ -236,9 +237,7 @@ impl Trees {
                         vec![],
                     ));
                 } else {
-                    edits
-                        .removed
-                        .insert(format!("{}:{prefix}{}", prior.mode, prior.name));
+                    edits.removed.insert(format!("{prefix}{}", prior.name));
                 }
             }
             for (i, row) in current.iter().enumerate() {
@@ -273,6 +272,29 @@ impl Trees {
         }
         Ok(Some(edits))
     }
+}
+
+/// Git can return a valid but misplaced loose object. Verify the name as well as the payload.
+pub(crate) fn check_oid(kind: &str, oid: &str, data: &[u8]) -> anyhow::Result<()> {
+    use sha2::Digest;
+    let header = format!("{kind} {}\0", data.len());
+    let actual = match oid.len() {
+        40 => crate::crypto::hex_encode(
+            &sha1::Sha1::new()
+                .chain_update(header)
+                .chain_update(data)
+                .finalize(),
+        ),
+        64 => crate::crypto::hex_encode(
+            &sha2::Sha256::new()
+                .chain_update(header)
+                .chain_update(data)
+                .finalize(),
+        ),
+        _ => anyhow::bail!("invalid {kind} OID"),
+    };
+    anyhow::ensure!(actual == oid, "Git object ID mismatch for {kind} {oid}");
+    Ok(())
 }
 
 /// One Git process per replay or epoch chain. Read a single object at a time, with no persistent cache.
@@ -337,6 +359,7 @@ impl ObjectReader {
         let mut lf = [0];
         self.output.read_exact(&mut lf)?;
         anyhow::ensure!(n as u64 == size && lf == [b'\n'], "invalid batch framing for {oid}");
+        check_oid(actual, oid, &data)?;
         Ok((actual == kind).then(|| (oid.to_owned(), data)))
     }
 
@@ -748,8 +771,8 @@ fn tree_edits_match_git_for_every_base_and_parent() -> anyhow::Result<()> {
                         assert_eq!(result.files, expected);
                         let removed = old
                             .iter()
-                            .filter(|(m, _, p)| !files.iter().any(|f| &f.0 == m && &f.2 == p))
-                            .map(|(m, _, p)| format!("{m}:{p}"))
+                            .filter(|(_, _, p)| !files.iter().any(|f| &f.2 == p))
+                            .map(|(_, _, p)| p.clone())
                             .collect();
                         assert_eq!(result.removed, removed);
                     }

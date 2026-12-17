@@ -170,7 +170,11 @@ fn handle_list(
         }
     }
     if is_active_joined_member(root)? && !(for_push && refs.is_empty()) {
-        let history = publication::refresh(root, url, false)?;
+        let history = if for_push {
+            publication::refresh(root, url, false)?
+        } else {
+            publication::for_fetch(root, url)?
+        };
         ensure!(
             refs.get(publication::LOG) == Some(&history.view.tip.as_str()),
             "publication changed during fetch; retry"
@@ -207,9 +211,7 @@ fn handle_list(
                 || *name == publication::LOG
                 || history.view.heads.contains_key(*name)
         });
-        if !for_push {
-            history.verify_content(root)?;
-        } else {
+        if for_push {
             listed = Some(history);
         }
     }

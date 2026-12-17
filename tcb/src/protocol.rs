@@ -737,18 +737,15 @@ pub fn reuse_content(
     bound && intact && highest <= ceiling
 }
 
-/// Siblings and destination of a fixed-rank Merkle update, including odd duplication.
-pub fn merkle_step(width: usize, index: usize) -> Option<(usize, usize, usize)> {
-    if width <= 1 || index >= width {
+/// MSB-first, strictly descending radix walk. Each accepted fork consumes at least one bit.
+pub fn radix_slot(min: usize, bit: usize) -> Option<(usize, usize, usize)> {
+    if bit < min || bit >= 256 {
         return None;
     }
-    let parent = index / 2;
-    let left = parent * 2;
-    let right = if left + 1 < width { left + 1 } else { left };
-    Some((left, right, parent))
+    Some((bit / 8, 7 - bit % 8, bit + 1))
 }
 
-/// Reuse requires both an unchanged rank in the previous tree and actual inheritance.
+/// Reuse requires both an unchanged entry in the previous tree and actual inheritance.
 pub fn untouched(current: &[u8], previous: &[u8], parent: &[u8]) -> bool {
     let unchanged = same_bytes(current, previous);
     let inherited = same_bytes(current, parent);

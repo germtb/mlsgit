@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 
-from spec import LOG, digest, framed, require
+from spec import LOG, digest, framed, require, radix
 
 
 def git(*args, data=None):
@@ -17,10 +17,6 @@ def git(*args, data=None):
 
 def leaf(tag, key, raw):
     return digest(b"\0" + tag + framed(key) + digest(raw))
-
-
-def parent(level, i):
-    return digest(b"\1" + level[i] + level[min(i + 1, len(level) - 1)])
 
 
 def sweep():
@@ -45,13 +41,8 @@ def initial(objects, first):
         require(kind == b"blob", "expected regular file")
         key = mode + b":" + path
         tag = b"\2" if path.startswith(b".") else b"\1"
-        leaves.append((tag, key, leaf(tag, key, objects[oid])))
-    leaves.sort()
-    slot = next(i for i, (_, key, _) in enumerate(leaves) if key == b"100644:hot")
-    tree = [[h for _, _, h in leaves]]
-    while len(tree[-1]) > 1:
-        tree.append([parent(tree[-1], j) for j in range(0, len(tree[-1]), 2)])
-    return tree, slot
+        leaves.append((path, leaf(tag, key, objects[oid])))
+    return radix(leaves, digest(b"hot"))
 
 
 def compare(files, depth):
@@ -60,7 +51,7 @@ def compare(files, depth):
     order = git("rev-list", "--reverse", "main").splitlines()
     require(len(order) == depth, "history depth")
     scanned = time.monotonic()
-    tree, slot = initial(objects, order[0])
+    root, proof = initial(objects, order[0])
     built = time.monotonic()
     hashes = 0
     for i, oid in enumerate(order):
@@ -74,16 +65,16 @@ def compare(files, depth):
             require(prefix.endswith(b"100644 hot\0"), "fixture layout")
         else:
             require(raw[:-20] == prefix, "non-point edit")
-            tree[0][slot] = leaf(
-                b"\1", b"100644:hot", objects[raw[-20:].hex().encode()]
+            root = digest(
+                b"\3"
+                + digest(b"hot")
+                + leaf(b"\1", b"100644:hot", objects[raw[-20:].hex().encode()])
             )
-            j = slot
-            for layer, up in zip(tree, tree[1:]):
-                up[j // 2] = parent(layer, j & ~1)
-                j //= 2
+            for left, right, tail in proof:
+                root = digest(b"\1" + (left or root) + (right or root) + tail)
                 hashes += 1
         require(
-            seal["file_count"] == files and tree[-1][0].hex() == seal["root_hash"],
+            seal["file_count"] == files and root.hex() == seal["root_hash"],
             "root mismatch",
         )
     end = time.monotonic()

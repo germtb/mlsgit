@@ -826,6 +826,8 @@ fn publication_binds_active_branch_and_retains_deleted_work() {
     let original = git(&alice, &["rev-parse", "HEAD"]);
     let log = "refs/mlsgit/publications";
     let old_log = git(&bare, &["rev-parse", log]);
+    let cache = alice.join(".git/mlsgit/verified.sqlite");
+    let stale = std::fs::read(&cache).unwrap();
     git(&alice, &["checkout", "-b", "wip"]);
     std::fs::write(alice.join("draft"), "not reviewed").unwrap();
     git(&alice, &["add", "draft"]);
@@ -843,10 +845,14 @@ fn publication_binds_active_branch_and_retains_deleted_work() {
         .contains("publication"));
     git(&bare, &["update-ref", "refs/heads/main", &original]);
     git(&bare, &["update-ref", log, &old_log]);
+    // An authentic but stale device snapshot cannot authorize rollback of the newer pin.
+    std::fs::write(&cache, stale).unwrap();
     assert!(git_try(&alice, &["fetch", "origin"])
         .unwrap_err()
         .contains("rollback"));
     git(&bare, &["update-ref", log, &current]);
+    assert_eq!(git(&alice, &["rev-parse", log]), current);
+    git(&alice, &["fetch", "origin"]); // Resume the suffix from that same older snapshot.
     git(&alice, &["checkout", "main"]);
     git(&alice, &["push", "origin", "--delete", "wip"]);
     // Missing content in a retained, deleted branch must still block full replay.
@@ -854,16 +860,15 @@ fn publication_binds_active_branch_and_retains_deleted_work() {
     let object = alice.join(".git/objects").join(&blob[..2]).join(&blob[2..]);
     let saved = tmp.path().join("saved-blob");
     std::fs::rename(&object, &saved).unwrap();
-    for command in ["verify", "audit"] {
-        let err = mlsgit_try(&alice, &[command, "HEAD"]).unwrap_err();
+    let pin = git(&alice, &["rev-parse", log]);
+    git(&alice, &["fetch", "origin"]);
+    mlsgit(&alice, &["sync"]);
+    mlsgit(&alice, &["verify", "HEAD"]);
+    for cmd in [["verify", &draft], ["audit", "HEAD"]] {
+        let err = mlsgit_try(&alice, &cmd).unwrap_err();
         assert!(err.contains(&blob), "{err}");
     }
-    // The pin and all remote refs are unchanged. A different, valid same-path ciphertext
-    // in the historical object's slot must still fail before any refs are advertised.
-    let pin = git(&alice, &["rev-parse", log]);
-    assert!(git_try(&alice, &["fetch", "origin"])
-        .unwrap_err()
-        .contains(&blob));
+    // Substitution must still be detected on direct use, not by scanning unrelated objects.
     std::fs::write(alice.join("draft"), "replacement").unwrap();
     git(&alice, &["add", "draft"]);
     let other = git(&alice, &["rev-parse", ":draft"]);
@@ -873,8 +878,11 @@ fn publication_binds_active_branch_and_retains_deleted_work() {
         .join(&other[..2])
         .join(&other[2..]);
     std::fs::copy(replacement, &object).unwrap();
-    let err = git_try(&alice, &["fetch", "origin"]).unwrap_err();
-    assert!(err.contains("Merkle mismatch"), "{err}");
+    git(&alice, &["fetch", "origin"]);
+    let err = mlsgit_try(&alice, &["verify", &draft]).unwrap_err();
+    assert!(err.contains("Git object ID mismatch"), "{err}");
+    assert!(git_try(&alice, &["restore", "--source", &draft, "--", "draft"]).is_err());
+    assert!(!alice.join("draft").exists());
     assert_eq!(git(&alice, &["rev-parse", log]), pin);
     std::fs::remove_file(&object).unwrap();
     std::fs::rename(saved, object).unwrap();
@@ -1126,7 +1134,7 @@ fn replay_matches_full_ancestry_after_merges_rewrites_and_retirement() {
 }
 
 #[test]
-fn incremental_fetch_checks_superseded_nested_blobs() {
+fn superseded_blobs_are_checked_on_use_and_audit() {
     let tmp = TempDir::new().unwrap();
     let (_, repo) = setup_bare_and_alice(tmp.path());
     std::fs::create_dir(repo.join("nested")).unwrap();
@@ -1145,9 +1153,22 @@ fn incremental_fetch_checks_superseded_nested_blobs() {
     std::fs::rename(&old, &saved).unwrap();
     // A valid older ciphertext for this exact path must not pass for the missing version.
     std::fs::copy(object("HEAD~2:nested/file"), &old).unwrap();
-    let err = git_try(&repo, &["fetch", "origin"]).unwrap_err();
-    assert!(err.contains("Merkle mismatch"), "{err}");
+    git(&repo, &["fetch", "origin"]);
+    for args in [["audit", "main"], ["verify", "HEAD~1"]] {
+        let err = mlsgit_try(&repo, &args).unwrap_err();
+        assert!(err.contains("Git object ID mismatch"), "{err}");
+    }
+    let cache = repo.join(".git/mlsgit/verified.sqlite");
+    let log = "refs/mlsgit/publications";
+    let pin = git(&repo, &["rev-parse", log]);
+    assert!(cache.is_file());
+    std::fs::write(&cache, b"broken").unwrap();
+    assert!(git_try(&repo, &["fetch", "origin"]).is_err());
+    assert_eq!(git(&repo, &["rev-parse", log]), pin);
     std::fs::remove_file(&old).unwrap();
     std::fs::rename(saved, old).unwrap();
+    git(&repo, &["fetch", "origin"]);
+    assert!(std::fs::metadata(&cache).unwrap().len() > 6);
+    std::fs::remove_file(cache).unwrap();
     git(&repo, &["fetch", "origin"]);
 }

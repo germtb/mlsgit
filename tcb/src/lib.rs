@@ -8,6 +8,7 @@ pub mod archive;
 pub mod box_env;
 pub mod delta;
 pub mod protocol;
+pub mod radix;
 pub mod seal;
 
 pub const PROTOCOL_VERSION: u32 = 1;
