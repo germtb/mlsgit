@@ -420,7 +420,7 @@ fn check_retirement(
             }
             let known = !seen.insert(pair)
                 || match base {
-                    Some(index) => index.seen(m)?,
+                    Some(index) => index.seen(&m.member_id, &m.signature_key)?,
                     None => false,
                 };
             anyhow::ensure!(

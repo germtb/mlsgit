@@ -578,33 +578,14 @@ pub fn welcome(root: &Path, member_id: &str, expect_fp: Option<&str>) -> anyhow:
 
     let mid = member_id.to_string();
     let (new_epoch, _secret, own_pk, ()) =
-        super::advance_epoch(root, |provider, group, keys, paths, gid| {
+        super::advance_epoch(root, |provider, group, keys, paths, index| {
             let (kp, _) = mls::parse_key_package(provider, &kp_bytes)?;
-            // Reject welcoming any previously retired `(member_id, signature_key)` pair (matches
-            // Lean-verified `validate_key_never_resurrected` in `verify_epoch_chain`!).
-            let kp_sig_key = kp.leaf_node().signature_key().as_slice();
-            if let Some(tip) = epoch_log::latest_epoch_ref(root) {
-                let gen = RepoConfig::read(&paths.config_toml())
-                    .ok()
-                    .and_then(|c| (!c.genesis_oid.is_empty()).then_some(c.genesis_oid));
-                if let Ok(chain) = epoch_log::verify_epoch_chain(root, &tip, gid, gen.as_deref()) {
-                    let mut timeline: Vec<bool> = chain
-                        .iter()
-                        .map(|(_, m)| {
-                            m.roster.iter().any(|r| {
-                                r.member_id == mid && r.signature_key.as_slice() == kp_sig_key
-                            })
-                        })
-                        .collect();
-                    timeline.push(true);
-                    if !crate::protocol::validate_key_never_resurrected(&timeline) {
-                        anyhow::bail!(
-                            "KeyPackage rejected: (member_id, signature_key) for '{}' was previously retired and cannot be resurrected",
-                            mid
-                        );
-                    }
-                }
-            }
+            // A new arrival must be absent now and must never have held this key.
+            let seen = index.seen(&mid, kp.leaf_node().signature_key().as_slice())?;
+            anyhow::ensure!(
+                crate::protocol::validate_key_never_resurrected(&[seen, false, true]),
+                "KeyPackage rejected: signing key for '{mid}' is already active or retired"
+            );
             let (commit_mls, welcome_mls, new_epoch) = mls::add_member(provider, group, keys, kp)?;
             let local_kp = paths.pending_kp(&mid);
             if local_kp.exists() {

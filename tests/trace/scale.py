@@ -6,8 +6,53 @@ import tempfile
 from pathlib import Path
 
 from bench import measure as cost
-from run import audit_cost, command, git, setup
-from spec import require
+from run import audit_cost, command, git, identity, rev, setup
+from spec import EPOCH, LOG, require
+
+
+def welcome(depth):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        origin, _, repo, peer, _ = setup(root, False)
+        git(repo, "add", ".")
+        git(repo, "commit", "-m", "base")
+        git(repo, "push", "origin", "main")
+        for _ in range(depth):
+            command(repo, "mlsgit", "update")
+        git(root, "clone", str(origin), peer.name)
+        command(peer, "mlsgit", "join", "--name", peer.name)
+        member = identity(peer)
+        git(peer, "push", "origin", f"welcome/{member}")
+        previous = set(git(repo, "log", "--format=%T", EPOCH).decode().splitlines())
+        trace = root / "welcome.trace"
+        args = ("mlsgit", "welcome", member)
+        command(repo, *args, extra={"GIT_TRACE2_EVENT": str(trace)})
+        starts = [
+            e["argv"]
+            for e in map(json.loads, trace.read_text().splitlines())
+            if e["event"] == "start"
+        ]
+        trees = [a for a in starts if "ls-tree" in a]
+        walks = sum("rev-list" in a and "--reverse" in a for a in starts)
+        print(
+            f"welcome at epoch {depth}: {len(starts)} Git starts, {len(trees)} trees, {walks} walks"
+        )
+        require(starts and len(trees) <= 2 and not walks, "welcome replayed history")
+        require(
+            all(previous.isdisjoint(a) for a in trees), "welcome reread an old epoch"
+        )
+        # Leave the original request on the remote and try to reuse the retired key.
+        command(repo, "mlsgit", "remove", member)
+        tip = rev(origin, LOG)
+        for cold in (False, True):
+            if cold:
+                (repo / ".git/mlsgit/verified.sqlite").unlink()
+            result = command(repo, *args, check=False)
+            require(
+                result.returncode and b"retired" in result.stderr,
+                "retired key accepted",
+            )
+            require(rev(origin, LOG) == tip, "retired key published")
 
 
 def measure(width, steps):
@@ -74,6 +119,7 @@ def measure(width, steps):
 
 
 if __name__ == "__main__":
+    welcome(3)
     narrow, few, small_fetch = measure(2, 3)
     wide, many, large_fetch = measure(32, 3)
     require(many[0] == few[0], "per-file add subprocess regression")

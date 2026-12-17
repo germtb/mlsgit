@@ -105,8 +105,8 @@ pub(crate) struct Index {
     pub(crate) genesis: String,
 }
 
-fn pair(m: &crate::archive::ArchivedMember) -> Hash {
-    fact(4, &m.member_id, &crypto::hex_encode(&m.signature_key))
+fn pair(id: &str, key: &[u8]) -> Hash {
+    fact(4, id, &crypto::hex_encode(key))
 }
 
 impl Index {
@@ -119,8 +119,8 @@ impl Index {
     pub fn destination(&self, name: &str, id: &str) -> Result<bool> {
         Ok(self.facts.get(fact(2, id, name))?.is_some())
     }
-    pub(crate) fn seen(&self, member: &crate::archive::ArchivedMember) -> Result<bool> {
-        Ok(self.facts.get(pair(member))?.is_some())
+    pub(crate) fn seen(&self, id: &str, key: &[u8]) -> Result<bool> {
+        Ok(self.facts.get(pair(id, key))?.is_some())
     }
 
     pub(crate) fn remember(&mut self, meta: &crate::archive::EpochMeta) -> Result<()> {
@@ -130,7 +130,7 @@ impl Index {
         self.facts
             .set(fact(3, &meta.epoch.to_string(), ""), Some(digest))?;
         for m in &meta.roster {
-            self.facts.set(pair(m), Some([0; 32]))?;
+            self.facts.set(pair(&m.member_id, &m.signature_key), Some([0; 32]))?;
         }
         Ok(())
     }

@@ -125,7 +125,7 @@ where
         &mut MlsGroup,
         &SignatureKeyPair,
         &MlsGitPaths,
-        &[u8],
+        &index::Index,
     ) -> anyhow::Result<EpochMutation<T>>,
 {
     let sess = RepoSession::open(root)?;
@@ -178,8 +178,9 @@ where
         }
         _ => None,
     };
-    let (old_epoch, parent_oid, repairs) = if let Some(h) = &base {
-        (h.epoch_meta.epoch, h.epoch_oid.clone(), Vec::new())
+    let extend = base.is_some();
+    let (h, repairs) = if let Some(h) = base {
+        (h, Vec::new())
     } else {
         epoch_log::with_sync_backup(&paths, || {
             let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
@@ -194,17 +195,19 @@ where
                 genesis,
             )?;
             let chain = &resolved.chain;
-            let (parent, meta) = chain.last().ok_or_else(|| anyhow::anyhow!("missing MLS epoch"))?;
+            let h = publication::verified(root, chain, &storage_key)?;
             anyhow::ensure!(
-                meta.epoch == group.epoch().as_u64()
-                    && epoch_log::resolve_ref(root, EPOCH_REF).as_ref() == Some(parent)
-                    && publication::verified(root, chain, &storage_key)?.view.tip == log_parent,
+                h.epoch_meta.epoch == group.epoch().as_u64()
+                    && epoch_log::resolve_ref(root, EPOCH_REF).as_ref() == Some(&h.epoch_oid)
+                    && h.view.tip == log_parent,
                 "publication advanced; retry"
             );
-            Ok((meta.epoch, parent.clone(), resolved.repairs))
+            Ok((h, resolved.repairs))
         })?
     };
 
+    let old_epoch = h.epoch_meta.epoch;
+    let parent_oid = h.epoch_oid.clone();
     let guard = EpochTx::begin(root, &paths, &parent_oid)?;
     let identity = LocalIdentity::read(&paths.identity_toml())?;
     let (new_oid, proposal, new_epoch, new_secret, own_pk, extra) = {
@@ -213,7 +216,7 @@ where
         let keys = mls::load_signing_keys(&provider, &identity.public_key_bytes()?)?;
         let old_secret = mls::export_epoch_secret(&provider, &group)?;
         let prev_auth = mls::tree_hash(&group);
-        let mut_out = mutate(&provider, &mut group, &keys, &paths, &group_id)?;
+        let mut_out = mutate(&provider, &mut group, &keys, &paths, &h.index)?;
         let new_epoch = mut_out.new_epoch;
         let new_secret = mls::export_epoch_secret(&provider, &group)?;
         let new_auth = mls::tree_hash(&group);
@@ -322,7 +325,7 @@ where
         anyhow::anyhow!("epoch {new_epoch} committed, but local finalization failed; sync before retrying: {e}")
     })?;
     crate::recovery::cleanup_pending_own_commit_dbs(&paths, new_epoch);
-    if let Some(h) = base {
+    if extend {
         // The transaction is already durable. Index failures only cost a later replay.
         let _ = (|| -> anyhow::Result<()> {
             let chain = epoch_log::verify_suffix(root, &new_oid, &group_id, genesis, Some(&h))?;
