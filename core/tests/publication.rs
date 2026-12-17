@@ -521,31 +521,32 @@ fn atomic_push_rejects_stale_publication_without_partial_updates() {
     let log = "refs/mlsgit/publications";
     let epoch = "refs/mlsgit/epoch";
     let branch = "refs/heads/topic";
-    git(&[
-        "push",
-        "--atomic",
-        "remote.git",
-        &format!("{base}:{log}"),
-        &format!("{base}:{branch}"),
-        &format!("{base}:{epoch}"),
-    ]);
-    let push = |old: &str, next: &str, target: &str| {
-        run(&[
-            "push",
-            "--atomic",
-            &format!("--force-with-lease={log}:{old}"),
-            "remote.git",
-            &format!("{next}:{log}"),
-            &format!("{next}:{target}"),
-        ])
+    let push = |parent: &str, tip: &str, dst: &str, old: Option<&str>, new: Option<&str>| {
+        let intent = mlsgit_publication::Transition {
+            group: "test".into(),
+            signer: "alice".into(),
+            epoch: base.clone(),
+            destination: dst.into(),
+            parent: parent.into(),
+            old: old.map(String::from),
+            new: new.map(String::from),
+        };
+        let args = intent
+            .push_args("remote.git", tip, parent.is_empty())
+            .unwrap();
+        run(&args.iter().map(String::as_str).collect::<Vec<_>>())
+            .status
+            .success()
     };
-    assert!(push(&base, &winner, epoch).status.success());
-    assert!(!push(&base, &loser, branch).status.success());
+    assert!(push("", &base, branch, None, Some(&base)));
+    assert!(push(&base, &winner, epoch, Some(&base), Some(&winner)));
+    assert!(!push(&base, &loser, branch, Some(&base), Some(&loser)));
+    assert!(!push(&winner, &loser, branch, Some(&winner), Some(&loser)));
     let read = |name: &str| git(&["--git-dir=remote.git", "rev-parse", name]);
     assert_eq!(read(branch), base);
     assert_eq!(read(log), winner);
     assert_eq!(read(epoch), winner);
-    assert!(push(&winner, &loser, branch).status.success());
+    assert!(push(&winner, &loser, branch, Some(&base), Some(&loser)));
     assert_eq!(read(branch), loser);
     assert_eq!(read(log), loser);
 
@@ -570,20 +571,13 @@ fn atomic_push_rejects_stale_publication_without_partial_updates() {
     let topic = node(&[], "independent code root");
     let publish = node(&[&loser, &topic], "publish topic");
     let delete = node(&[&publish], "delete topic");
-    git(&[
-        "push",
-        "--atomic",
-        "remote.git",
-        &format!("{publish}:{log}"),
-        &format!("+{topic}:{branch}"),
-    ]);
-    git(&[
-        "push",
-        "--atomic",
-        "remote.git",
-        &format!("{delete}:{log}"),
-        &format!(":{branch}"),
-    ]);
+    assert!(push(&loser, &publish, branch, Some(&loser), Some(&topic)));
+    assert!(push(&publish, &delete, branch, Some(&topic), None));
+    assert!(
+        !run(&["--git-dir=remote.git", "rev-parse", "--verify", branch])
+            .status
+            .success()
+    );
     git(&["--git-dir=remote.git", "gc", "--prune=now"]);
     git(&[
         "--git-dir=remote.git",

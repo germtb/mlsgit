@@ -74,6 +74,7 @@ pub fn run(
     let real_url = real_url.strip_prefix("mlsgit::").unwrap_or(real_url);
 
     let mut advertised = std::collections::BTreeMap::new();
+    let mut listed = None;
     let mut line = String::new();
     loop {
         line.clear();
@@ -95,7 +96,7 @@ pub fn run(
             writeln!(writer, "unsupported")?;
             writer.flush()?;
         } else if cmd == "list" || cmd == "list for-push" {
-            advertised = handle_list(&root, real_url, cmd == "list for-push", writer)?;
+            (advertised, listed) = handle_list(&root, real_url, cmd == "list for-push", writer)?;
         } else if let Some(first) = cmd.strip_prefix("fetch ") {
             let mut batch = vec![first.to_string()];
             loop {
@@ -129,7 +130,7 @@ pub fn run(
                     batch.push(rest.to_string());
                 }
             }
-            handle_push(&root, real_url, &batch, &advertised, writer)?;
+            handle_push(&root, real_url, &batch, &advertised, listed.take(), writer)?;
             writeln!(writer)?;
             writer.flush()?;
         } else {
@@ -144,7 +145,11 @@ fn handle_list(
     url: &str,
     for_push: bool,
     writer: &mut impl Write,
-) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
+) -> anyhow::Result<(
+    std::collections::BTreeMap<String, String>,
+    Option<publication::History>,
+)> {
+    let mut listed = None;
     let rows = git::git_run(root, &["ls-remote", "--symref", url])?;
     let mut refs = std::collections::BTreeMap::new();
     let mut head = None;
@@ -204,6 +209,8 @@ fn handle_list(
         });
         if !for_push {
             mlsgit_core::ops::integrity::verify_content(root, history.published.iter())?;
+        } else {
+            listed = Some(history);
         }
     }
     if let Some(target) = head.filter(|r| refs.contains_key(*r) && publication::is_code_ref(r)) {
@@ -215,10 +222,12 @@ fn handle_list(
     }
     writeln!(writer)?;
     writer.flush()?;
-    Ok(refs
-        .into_iter()
-        .map(|(r, o)| (r.to_owned(), o.to_owned()))
-        .collect())
+    Ok((
+        refs.into_iter()
+            .map(|(r, o)| (r.to_owned(), o.to_owned()))
+            .collect(),
+        listed,
+    ))
 }
 
 fn handle_fetch(
@@ -255,6 +264,7 @@ fn handle_push(
     url: &str,
     specs: &[String],
     advertised: &std::collections::BTreeMap<String, String>,
+    listed: Option<publication::History>,
     writer: &mut impl Write,
 ) -> anyhow::Result<()> {
     ensure!(
@@ -294,6 +304,7 @@ fn handle_push(
             next.as_deref(),
             spec.starts_with('+'),
             advertised,
+            listed,
         )
     };
     match result {

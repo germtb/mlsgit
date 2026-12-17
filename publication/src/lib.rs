@@ -178,39 +178,41 @@ pub fn is_code_ref(name: &str) -> bool {
 impl Transition {
     /// Derive the transaction exclusively from the signed intent. Use immutable sources, never HEAD.
     pub fn push_args(&self, url: &str, oid: &str, bootstrap: bool) -> Result<Vec<String>> {
-        ensure!(
-            !bootstrap || self.destination != EPOCH,
-            "bootstrap requires a code publication"
-        );
-        let expected = if bootstrap { "" } else { &self.parent };
+        use mlsgit_tcb::protocol::{push_plan, RefEdit};
+        let edit = RefEdit {
+            name: self.destination.as_str(),
+            old: self.old.as_deref(),
+            new: self.new.as_deref(),
+        };
+        let plan = push_plan(
+            LOG,
+            EPOCH,
+            self.parent.as_str(),
+            oid,
+            self.epoch.as_str(),
+            edit,
+            self.destination == EPOCH,
+            bootstrap,
+        )
+        .ok_or_else(|| anyhow::anyhow!("bootstrap requires a new code publication"))?;
+        let edits = [Some(plan.log), Some(plan.destination), plan.genesis];
         let mut args = vec![
             "push".into(),
             "--atomic".into(),
             "--no-verify".into(),
             "--no-follow-tags".into(),
             "--quiet".into(),
-            format!("--force-with-lease={LOG}:{expected}"),
-            format!(
-                "--force-with-lease={}:{}",
-                self.destination,
-                self.old.as_deref().unwrap_or_default()
-            ),
         ];
-        if bootstrap {
-            args.push(format!("--force-with-lease={EPOCH}:"));
+        for e in edits.iter().flatten() {
+            args.push(format!(
+                "--force-with-lease={}:{}",
+                e.name,
+                e.old.unwrap_or_default()
+            ));
         }
-        args.extend([
-            "--".into(),
-            url.into(),
-            format!("{oid}:{LOG}"),
-            format!(
-                "{}:{}",
-                self.new.as_deref().unwrap_or_default(),
-                self.destination
-            ),
-        ]);
-        if bootstrap {
-            args.push(format!("{}:{EPOCH}", self.epoch));
+        args.extend(["--".into(), url.into()]);
+        for e in edits.iter().flatten() {
+            args.push(format!("{}:{}", e.new.unwrap_or_default(), e.name));
         }
         Ok(args)
     }

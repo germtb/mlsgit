@@ -112,22 +112,32 @@ impl Pair {
         let status = |dir: &Path| String::from_utf8(bytes(dir, &args)).unwrap();
         let expected = status(a);
         assert_eq!(expected, status(b), "status");
-        // Generated files are flat. Enumerate the disk too: deletions, destinations and untracked edits matter.
-        let worktree = |dir: &Path| {
-            let mut files = BTreeMap::new();
+        fn worktree(root: &Path, dir: &Path, files: &mut BTreeMap<String, Vec<u8>>) {
             for entry in fs::read_dir(dir).unwrap() {
-                let entry = entry.unwrap();
-                let path = entry.file_name().into_string().unwrap();
-                if !matches!(
-                    path.as_str(),
+                let path = entry.unwrap().path();
+                let name = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .replace(std::path::MAIN_SEPARATOR, "/");
+                if matches!(
+                    name.as_str(),
                     ".git" | ".mlsgit" | ".gitignore" | ".gitattributes"
                 ) {
-                    files.insert(path, fs::read(entry.path()).unwrap());
+                    continue;
+                }
+                if path.is_dir() {
+                    worktree(root, &path, files);
+                } else {
+                    files.insert(name, fs::read(path).unwrap());
                 }
             }
-            files
-        };
-        let mut plain = worktree(a);
+        }
+        let mut plain = BTreeMap::new();
+        let mut encrypted = BTreeMap::new();
+        worktree(a, a, &mut plain);
+        worktree(b, b, &mut encrypted);
         for line in expected.split_terminator('\0') {
             if let Some(path) = line
                 .strip_prefix("UU ")
@@ -136,7 +146,7 @@ impl Pair {
                 normalize_conflict_labels(plain.get_mut(path).unwrap());
             }
         }
-        assert_eq!(plain, worktree(b), "worktree");
+        assert_eq!(plain, encrypted, "worktree");
         let stashes = git(a, &["stash", "list", "--format=%gd"]);
         assert_eq!(
             stashes,
@@ -530,4 +540,71 @@ fn delete_modify_abort_and_revert() {
     pair.git(&["commit", "-m", "recreate"]);
     assert!(!pair.try_git(&["revert", "--no-edit", "HEAD^"]));
     pair.git(&["revert", "--abort"]);
+}
+
+#[test]
+fn nested_partial_commit_repack_and_restore() {
+    let tmp = TempDir::new().unwrap();
+    let mut pair = Pair::new(tmp.path());
+    for repo in [&pair.plain, &pair.encrypted] {
+        fs::create_dir(repo.join("deep")).unwrap();
+    }
+    let name = "deep/naïve file";
+    pair.write(name, b"first\r\n");
+    pair.write("notes", b"stage only\n");
+    pair.git(&["add", "."]);
+    pair.write("notes", b"uncommitted\n");
+    pair.git(&["commit", "-m", "partial", "--", name]);
+    pair.git(&["stash", "push"]);
+    pair.git(&["gc", "--prune=now"]);
+    pair.checked.clear();
+    pair.git(&["stash", "pop", "--index"]);
+    pair.write(name, b"other\n");
+    assert!(!pair.try_git(&["checkout", "HEAD~1"]));
+    pair.git(&["restore", "--", name]);
+}
+
+#[cfg(all(feature = "fs-faults", debug_assertions))]
+#[test]
+fn filter_death_mid_add_preserves_both_versions() {
+    let tmp = TempDir::new().unwrap();
+    let mut pair = Pair::new(tmp.path());
+    pair.write("notes", b"staged");
+    pair.git(&["add", "notes"]);
+    pair.write("notes", b"unstaged");
+    pair.write("with space", b"second");
+    let repo = &pair.encrypted;
+    let before = bytes(repo, &["ls-files", "--stage", "-z"]);
+    let filter = git(repo, &["config", "filter.mlsgit.process"]);
+    let fault =
+        format!("filter.mlsgit.process=MLSGIT_FS_TEST='filter:crash:clean:with space' {filter}");
+    let err = git_try(repo, &["-c", &fault, "add", "notes", "with space"]).unwrap_err();
+    assert!(err.contains("clean:with space crash"), "{err}");
+    assert_eq!(before, bytes(repo, &["ls-files", "--stage", "-z"]));
+    pair.checked.clear();
+    pair.check();
+    pair.git(&["add", "notes", "with space"]);
+}
+
+#[test]
+fn linked_worktree_uses_its_own_index() {
+    let tmp = TempDir::new().unwrap();
+    let mut pair = Pair::new(tmp.path());
+    pair.write("notes", b"main staged\n");
+    pair.git(&["add", "notes"]);
+    for (repo, dir) in [(&pair.plain, "plain-wt"), (&pair.encrypted, "encrypted-wt")] {
+        let linked = tmp.path().join(dir);
+        let path = linked.to_str().unwrap();
+        git(repo, &["worktree", "add", "-b", "linked", path]);
+        std::fs::write(linked.join("notes"), b"linked staged\r\n").unwrap();
+        git(repo, &["-C", path, "add", "notes"]);
+        std::fs::write(linked.join("notes"), b"local edit").unwrap();
+        git(repo, &["-C", path, "restore", "notes"]);
+        assert_eq!(
+            std::fs::read(linked.join("notes")).unwrap(),
+            b"linked staged\r\n"
+        );
+    }
+    pair.checked.clear();
+    pair.check();
 }

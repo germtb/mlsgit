@@ -2185,6 +2185,118 @@ def protocol.finalize
     | core.result.Result.Err _ => ok (r1, io2)
   | core.result.Result.Err _ => ok (r, io1)
 
+/-- [mlsgit_tcb::protocol::merge_choice]:
+    Source: 'tcb/src/protocol.rs', lines 668:0-676:1
+    Visibility: public -/
+def protocol.merge_choice
+  (base : Slice Std.U8) (present : Bool) (ours : Slice Std.U8)
+  (theirs : Slice Std.U8) :
+  RustM protocol.MergeChoice
+  := do
+  let b ← protocol.same_bytes ours theirs
+  if b
+  then ok protocol.MergeChoice.Ours
+  else
+    if present
+    then
+      let b1 ← protocol.same_bytes theirs base
+      if b1
+      then ok protocol.MergeChoice.Ours
+      else
+        if present
+        then
+          let b2 ← protocol.same_bytes ours base
+          if b2
+          then ok protocol.MergeChoice.Theirs
+          else ok protocol.MergeChoice.Both
+        else ok protocol.MergeChoice.Both
+    else
+      if present
+      then
+        let b1 ← protocol.same_bytes ours base
+        if b1
+        then ok protocol.MergeChoice.Theirs
+        else ok protocol.MergeChoice.Both
+      else ok protocol.MergeChoice.Both
+
+/-- [mlsgit_tcb::protocol::push_plan]:
+    Source: 'tcb/src/protocol.rs', lines 692:0-724:1
+    Visibility: public -/
+def protocol.push_plan
+  {R : Type _} {I : Type _} (log : R) (epoch : R) (parent : I) (tip : I)
+  (current : I) (edit : protocol.RefEdit R I) (membership : Bool)
+  (bootstrap : Bool) :
+  RustM (core.option.Option (protocol.PushPlan R I))
+  := do
+  if bootstrap
+  then
+    if membership
+    then ok core.option.Option.None
+    else
+      let b ← core.option.Option.is_some edit.old
+      if b
+      then ok core.option.Option.None
+      else
+        let b1 ← core.option.Option.is_none edit.new
+        if b1
+        then ok core.option.Option.None
+        else
+          let old ←
+            if bootstrap
+            then ok core.option.Option.None
+            else ok (core.option.Option.Some parent)
+          if bootstrap
+          then
+            ok (core.option.Option.Some
+              {
+                log :=
+                  { «name» := log, old, new := (core.option.Option.Some tip)
+                  },
+                destination := edit,
+                genesis :=
+                  (core.option.Option.Some
+                    {
+                      «name» := epoch,
+                      old := core.option.Option.None,
+                      new := (core.option.Option.Some current)
+                    })
+              })
+          else
+            ok (core.option.Option.Some
+              {
+                log :=
+                  { «name» := log, old, new := (core.option.Option.Some tip)
+                  },
+                destination := edit,
+                genesis := core.option.Option.None
+              })
+  else
+    let old ←
+      if bootstrap
+      then ok core.option.Option.None
+      else ok (core.option.Option.Some parent)
+    if bootstrap
+    then
+      ok (core.option.Option.Some
+        {
+          log := { «name» := log, old, new := (core.option.Option.Some tip) },
+          destination := edit,
+          genesis :=
+            (core.option.Option.Some
+              {
+                «name» := epoch,
+                old := core.option.Option.None,
+                new := (core.option.Option.Some current)
+              })
+        })
+    else
+      ok (core.option.Option.Some
+        {
+          log := { «name» := log, old, new := (core.option.Option.Some tip) },
+          destination := edit,
+          genesis := core.option.Option.None
+        })
+
 /-- [mlsgit_tcb::seal::{mlsgit_tcb::seal::LeafKind}::tag]:
     Source: 'tcb/src/seal.rs', lines 29:4-34:5 -/
 def seal.LeafKind.tag (self : seal.LeafKind) : RustM Std.U8 := do

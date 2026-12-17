@@ -336,10 +336,12 @@ fn parse_wire(raw: &str) -> anyhow::Result<RecordWire> {
 }
 
 /// The exact slices used for inheritance, paired by index with their checked epochs.
+pub type CheckedBlocks<'a> = (Vec<&'a str>, Vec<u64>);
+
 pub fn validate_ciphertext_structure<'a>(
     ciphertext: &'a [u8],
     path: &str,
-) -> anyhow::Result<(Vec<&'a str>, Vec<u64>)> {
+) -> anyhow::Result<CheckedBlocks<'a>> {
     visit_chain(ciphertext, path, |_, _, _| Ok(()))
 }
 
@@ -347,7 +349,7 @@ fn visit_chain<'a>(
     ciphertext: &'a [u8],
     path: &str,
     mut visit: impl FnMut(&RecordWire, &[u8], &[u8]) -> anyhow::Result<()>,
-) -> anyhow::Result<(Vec<&'a str>, Vec<u64>)> {
+) -> anyhow::Result<CheckedBlocks<'a>> {
     let blocks: Vec<_> = std::str::from_utf8(ciphertext)?
         .split(DELTA_SEPARATOR)
         .collect();
@@ -478,17 +480,17 @@ pub fn decrypt_chain(
     group_id: &[u8],
     file_path: &str,
 ) -> anyhow::Result<Vec<u8>> {
-    Ok(decrypt_with_epochs(ciphertext, get_epoch_secret, group_id, file_path)?.0)
+    Ok(decrypt_with_blocks(ciphertext, get_epoch_secret, group_id, file_path)?.0)
 }
 
-pub fn decrypt_with_epochs(
-    ciphertext: &[u8],
+pub fn decrypt_with_blocks<'a>(
+    ciphertext: &'a [u8],
     get_epoch_secret: &dyn Fn(u64) -> anyhow::Result<Vec<u8>>,
     group_id: &[u8],
     file_path: &str,
-) -> anyhow::Result<(Vec<u8>, Vec<u64>)> {
+) -> anyhow::Result<(Vec<u8>, CheckedBlocks<'a>)> {
     let mut cur = Vec::new();
-    let (_, epochs) = visit_chain(ciphertext, file_path, |wire, iv, ct| {
+    let blocks = visit_chain(ciphertext, file_path, |wire, iv, ct| {
         let secret = get_epoch_secret(wire.epoch)?;
         let key = derive_file_key(&secret, group_id, file_path, wire.epoch);
         let aad = block_aad(
@@ -516,7 +518,7 @@ pub fn decrypt_with_epochs(
         };
         Ok(())
     })?;
-    Ok((cur, epochs))
+    Ok((cur, blocks))
 }
 
 /// Count delta blocks in a ciphertext chain (0 = single base/binary block).

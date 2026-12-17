@@ -219,28 +219,30 @@ private theorem iteration (contract : Adapter api seen parents permit)
         · simpa [popped] using bound
 
 -- Count actual continuing iterations (successful pops) before the final empty pop or Err.
-inductive Steps (api : protocol.ImportGraph G ι E) : alloc.vec.Vec ι → G → Nat → Prop where
-  | stop {v g} : Steps api v g 0
-  | more {v g n w h} : protocol.walk_import_loop.body api v g = ok (.cont (w,h)) →
-      Steps api w h n → Steps api v g (n+1)
+inductive Steps (api : protocol.ImportGraph G ι E) : alloc.vec.Vec ι → G → Nat → G → Prop where
+  | stop {v g} : Steps api v g 0 g
+  | more {v g n w h last} : protocol.walk_import_loop.body api v g = ok (.cont (w,h)) →
+      Steps api w h n last → Steps api v g (n+1) last
 
 theorem linear_work (contract : Adapter api seen parents permit)
     (nodes : List ι) (covers : ∀ x, Reach parents tip x → x ∈ nodes)
     (cap : 1 + credit parents (fun _ => false) nodes ≤ Std.Usize.max)
     (v : alloc.vec.Vec ι) (g : G) (n : Nat) (start : v.val = [tip])
     (closed : ∀ x, seen g x = true → ∀ y ∈ parents x, seen g y = true)
-    (steps : Steps api v g n) : n ≤ 1 + credit parents (seen g) nodes := by
-  have go {s t k} (run : Steps api s t k)
+    {last : G} (steps : Steps api v g n last) :
+    n + credit parents (seen last) nodes ≤ 1 + credit parents (seen g) nodes := by
+  have go {s t k last} (run : Steps api s t k last)
       (inv : Inv parents permit (fun x => seen g x = true) tip (seen t) s.val)
       (bound : s.val.length + credit parents (seen t) nodes ≤ Std.Usize.max) :
-      k ≤ s.val.length + credit parents (seen t) nodes := by
+      k + credit parents (seen last) nodes ≤ s.val.length + credit parents (seen t) nodes := by
     induction run with
     | stop => omega
     | more head tail ih =>
       have spec := iteration contract nodes covers _ _ inv bound
       rw [head, WP.spec_ok] at spec
       obtain ⟨⟨a,b⟩,decr⟩ := spec
-      exact Nat.succ_le_of_lt (Nat.lt_of_le_of_lt (ih a b) decr)
+      have := ih a b
+      omega
   have init : Inv parents permit (fun x => seen g x = true) tip (seen g) v.val := by
     rw [start]
     refine ⟨fun _ h => h, fun _ h => .inl h, by simp [Reach.root], .inr (by simp), ?_⟩
@@ -248,6 +250,25 @@ theorem linear_work (contract : Adapter api seen parents permit)
   have size : v.val.length = 1 := by simp [start]
   rw [← size]
   exact go steps init (by have := credit_le parents (seen g) nodes; omega)
+
+-- One shared seen set across first publications; each call can have its own roster and policy.
+inductive Walks (parents : ι → List ι) (seen : G → ι → Bool) (nodes : List ι) :
+    G → Nat → Nat → Prop where
+  | stop {g} : Walks parents seen nodes g 0 0
+  | next {g h n calls work tip permit} {v : alloc.vec.Vec ι} {E : Type} {api : protocol.ImportGraph G ι E} :
+      Adapter api seen parents permit → (∀ x, Reach parents tip x → x ∈ nodes) →
+      (∀ x, seen g x = true → ∀ y ∈ parents x, seen g y = true) →
+      v.val = [tip] → Steps api v g n h → Walks parents seen nodes h calls work →
+      Walks parents seen nodes g (calls+1) (work+n)
+
+theorem replay_budget {g calls work nodes}
+    (cap : 1 + credit parents (fun _ => false) nodes ≤ Std.Usize.max)
+    (runs : Walks parents seen nodes g calls work) : work ≤ calls + credit parents (seen g) nodes := by
+  induction runs with
+  | stop => omega
+  | next contract covers closed start steps _ ih =>
+    have := linear_work contract nodes covers cap _ _ _ start closed steps
+    omega
 
 -- Total correctness of the extracted Vec::pop / Vec::append Rust loop.
 theorem walk_spec (contract : Adapter api seen parents permit) (fits : Fits parents tip)

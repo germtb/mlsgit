@@ -16,9 +16,8 @@ use crate::mls::{self, SqliteProvider};
 enum TreeValidation<'a> {
     /// Authenticated AEAD decryption check (used by `sign_commit` and `verify`).
     Full(&'a FilterContext),
-    /// Stateless ciphertext structure check (no keys needed — used by CI/server `audit`).
-    Stateless,
     Publication {
+        outgoing: Option<&'a FilterContext>,
         parents: &'a std::collections::HashMap<String, Vec<String>>,
         changes: &'a mut crate::policy::Outgoing,
     },
@@ -80,25 +79,24 @@ fn inspect_tree(
                                 path, err_str, path, path
                             )
                         }
-                    })?
+                    })?.1
                 }
-                _ => {
-                    let (blocks, epochs) = delta::validate_ciphertext_structure(&blob, path).map_err(|e| {
-                        anyhow::anyhow!("unencrypted or invalid content file '{}': {}", path, e)
-                    })?;
-                    if let TreeValidation::Publication { parents, changes } = &mut mode {
-                        let ids = parents.get(path).map(Vec::as_slice).unwrap_or_default();
-                        if ids.contains(blob_oid) {
-                            changes.add(path, &blocks, &epochs, std::slice::from_ref(&blocks))?;
-                        } else {
-                            let mut prior = Vec::new();
-                            for oid in ids {
-                                prior.push(String::from_utf8(blobs.read("blob", oid)?)?);
-                            }
-                            let prefixes: Vec<Vec<_>> = prior.iter()
-                                .map(|s| s.split(mlsgit_tcb::DELTA_SEPARATOR).collect()).collect();
-                            changes.add(path, &blocks, &epochs, &prefixes)?;
+                TreeValidation::Publication { parents, changes, outgoing } => {
+                    let (blocks, epochs) = match outgoing {
+                        Some(ctx) => filter::validate_ciphertext(ctx, path, &blob),
+                        None => delta::validate_ciphertext_structure(&blob, path),
+                    }.map_err(|e| anyhow::anyhow!("unencrypted or invalid content file '{path}': {e}"))?;
+                    let ids = parents.get(path).map(Vec::as_slice).unwrap_or_default();
+                    if ids.contains(blob_oid) {
+                        changes.add(path, &blocks, &epochs, std::slice::from_ref(&blocks))?;
+                    } else {
+                        let mut prior = Vec::new();
+                        for oid in ids {
+                            prior.push(String::from_utf8(blobs.read("blob", oid)?)?);
                         }
+                        let prefixes: Vec<Vec<_>> = prior.iter()
+                            .map(|s| s.split(mlsgit_tcb::DELTA_SEPARATOR).collect()).collect();
+                        changes.add(path, &blocks, &epochs, &prefixes)?;
                     }
                     epochs
                 }
@@ -174,6 +172,7 @@ pub(crate) fn verify_commit_seal_sig(
         _ => false,
     };
     let hist_sig_ok = match hist_member {
+        Some(_) if live_key_matches_seal_epoch => live_sig_ok,
         Some(hm) => verify_ed25519(&hm.signature_key, &payload, &sig_bytes)?,
         None => false,
     };
@@ -449,12 +448,14 @@ fn verify_commit_seal_tree_and_msg(
 /// Sign a Git commit payload (invoked via `gpg.program`), enforcing file & commit-message airlocks
 /// and verifying sealed parent commits so forged server branches cannot be laundered.
 pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String> {
+    let parsed = parse_git_commit(commit_payload)?;
     let sess = super::RepoSession::open(root)?;
+    sess.paths.require_attached()?;
+    let st = LoadedVerifyState::from_session(root, sess)?;
+    let sess = &st.session;
     let paths = &sess.paths;
-    paths.require_attached()?;
     let config = &sess.config;
     let group_id = &sess.group_id;
-    let parsed = parse_git_commit(commit_payload)?;
     for parent in &parsed.parents {
         let parent_has_config = git::show_rev_blob(root, parent, ".mlsgit/config.toml").is_ok();
         if !parent_has_config && (parsed.parents.len() > 1 || ever_had_mlsgit_config(root, parent)) {
@@ -464,7 +465,7 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
             );
         }
         if parent_has_config {
-            verify_revision(root, parent, false, false).map_err(|e| {
+            verify_revision_loaded(root, &st, parent, None, false, false).map_err(|e| {
                 anyhow::anyhow!(
                     "refusing to sign commit on top of unverified parent {}: {}",
                     &parent[..8.min(parent.len())],
@@ -474,19 +475,26 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
         }
     }
 
-    let ctx = filter::load_context(paths)?;
-    if paths.state_dir().join("mls.sqlite.bak").exists() {
+    let ctx = &st.ctx;
+    if paths.state_dir().join("mls.sqlite.bak").try_exists()? {
         anyhow::bail!(
             "refusing to sign commit while a previous epoch push is unresolved (mls.sqlite.bak exists); run `mlsgit sync` once online first"
         );
     }
-    let (root_hash, content_count) =
-        inspect_tree(root, &parsed.tree, TreeValidation::Full(&ctx), Some(ctx.epoch))?;
+    let (root_hash, content_count) = inspect_tree(
+        root,
+        &parsed.tree,
+        TreeValidation::Full(ctx),
+        Some(ctx.epoch),
+    )?;
 
     let msg_body = commit_message_body(&parsed.unsigned_payload).unwrap_or("");
     let tip = epoch_log::latest_epoch_ref(root).ok_or_else(|| anyhow::anyhow!("missing epoch"))?;
-    let sign_chain = epoch_log::verify_epoch_chain(root, &tip, group_id, sess.genesis())?;
-    let sign_auth_ctx = Some((group_id.as_slice(), ctx.epoch, sign_chain.as_slice()));
+    anyhow::ensure!(
+        st.epoch_chain.last().is_some_and(|(oid, _)| *oid == tip),
+        "epoch changed while signing; retry"
+    );
+    let sign_auth_ctx = Some((group_id.as_slice(), ctx.epoch, st.epoch_chain.as_slice()));
     if let Err(reason) = validate_encrypted_commit_message(msg_body, &config.group_id, sign_auth_ctx) {
         anyhow::bail!(
             "refusing to sign commit ({}; did you pass --no-verify or override core.hooksPath?).\nDrop --no-verify so mlsgit's commit-msg hook encrypts it, or if you must skip other hooks:\n  git commit --no-verify -m \"mlsgit:box:$(printf 'your message' | mlsgit box --context mlsgit-commit-msg-v1)\"",
@@ -530,9 +538,7 @@ pub fn verify(root: &Path) -> anyhow::Result<()> {
 
 struct LoadedVerifyState {
     history: super::publication::History,
-    config: RepoConfig,
-    local_group_id: Vec<u8>,
-    identity: LocalIdentity,
+    session: super::RepoSession,
     ctx: FilterContext,
     epoch_chain: Vec<(String, crate::archive::EpochMeta)>,
     live_epoch: u64,
@@ -541,8 +547,11 @@ struct LoadedVerifyState {
 
 impl LoadedVerifyState {
     fn load(root: &Path) -> anyhow::Result<Self> {
-        let sess = super::RepoSession::open(root)?;
-        let ctx = filter::load_context(&sess.paths)?;
+        Self::from_session(root, super::RepoSession::open(root)?)
+    }
+
+    fn from_session(root: &Path, sess: super::RepoSession) -> anyhow::Result<Self> {
+        let ctx = filter::load_session(&sess)?;
         let ep_tip = epoch_log::latest_epoch_ref(root)
             .ok_or_else(|| anyhow::anyhow!("missing control-plane ref refs/mlsgit/epoch"))?;
         let epoch_chain =
@@ -554,9 +563,7 @@ impl LoadedVerifyState {
             .ok_or_else(|| anyhow::anyhow!("missing live MLS roster at epoch {}", live_epoch))?;
         Ok(Self {
             history: super::publication::local(root, &epoch_chain)?,
-            config: sess.config,
-            local_group_id: sess.group_id,
-            identity: sess.identity,
+            session: sess,
             ctx,
             epoch_chain,
             live_epoch,
@@ -647,9 +654,9 @@ fn verify_revision_loaded(
     verbose: bool,
     json: bool,
 ) -> anyhow::Result<crate::protocol::CommitAuth> {
-    let config = &st.config;
-    let local_group_id = &st.local_group_id;
-    let identity = &st.identity;
+    let config = &st.session.config;
+    let local_group_id = &st.session.group_id;
+    let identity = &st.session.identity;
     let ctx = &st.ctx;
     let oid = epoch_log::resolve_ref(root, rev).ok_or_else(|| anyhow::anyhow!("unknown commit"))?;
     let (parsed, seal) = parse_signed_commit(root, &oid)?;
@@ -728,6 +735,7 @@ pub(super) fn verify_import(
     chain: &mlsgit_publication::Chain,
     epoch: usize,
     published: &mut std::collections::HashSet<String>,
+    outgoing: Option<&FilterContext>,
 ) -> anyhow::Result<()> {
     let mut graph = CodeImport {
         root,
@@ -736,6 +744,7 @@ pub(super) fn verify_import(
         epoch,
         gid: B64.decode(&chain[epoch].1.group_id)?,
         published,
+        outgoing,
     };
     crate::protocol::walk_import(&mut graph, tip.to_owned())
 }
@@ -747,6 +756,7 @@ struct CodeImport<'a> {
     epoch: usize,
     gid: Vec<u8>,
     published: &'a mut std::collections::HashSet<String>,
+    outgoing: Option<&'a FilterContext>,
 }
 
 impl crate::protocol::ImportGraph<String, anyhow::Error> for CodeImport<'_> {
@@ -793,7 +803,11 @@ impl crate::protocol::ImportGraph<String, anyhow::Error> for CodeImport<'_> {
             meta.epoch,
             &meta.roster,
             false,
-            TreeValidation::Publication { parents: &parents, changes: &mut changes },
+            TreeValidation::Publication {
+                parents: &parents,
+                changes: &mut changes,
+                outgoing: self.outgoing,
+            },
         )?;
         let msg = commit_message_body(&parsed.unsigned_payload).unwrap_or("");
         let msg_ep_opt = validate_encrypted_commit_message(msg, &meta.group_id, None)
@@ -840,11 +854,7 @@ impl crate::protocol::ImportGraph<String, anyhow::Error> for CodeImport<'_> {
     }
 }
 
-pub(super) fn verify_import_content(
-    root: &Path,
-    sha: &str,
-    ctx: &FilterContext,
-) -> anyhow::Result<()> {
+fn verify_import_content(root: &Path, sha: &str, ctx: &FilterContext) -> anyhow::Result<()> {
     let (parsed, seal) = parse_signed_commit(root, sha)?;
     inspect_tree(
         root,
@@ -970,48 +980,12 @@ pub fn audit_with_pins(
     };
     check_tip(root, &history, target.as_deref(), &shas[0], true)
         .map_err(|e| anyhow::anyhow!("audit failed: {e}"))?;
-    let latest_epoch = epoch_chain.last().map(|(_, m)| m.epoch).unwrap_or(0);
-    let latest_roster = epoch_chain.last().map(|(_, m)| m.roster.as_slice()).unwrap_or(&[]);
-
-    for sha in &shas {
-        let short = &sha[..8.min(sha.len())];
-        // Validate `.mlsgit/config.toml` on EVERY commit in the audited range (not just `shas[0]`)!
-        let sha_cfg_blob = git::show_rev_blob(root, sha, ".mlsgit/config.toml")
-            .map_err(|_| anyhow::anyhow!("audit failed on {}: missing .mlsgit/config.toml", short))?;
-        let sha_cfg = RepoConfig::parse_bytes(&sha_cfg_blob)
-            .map_err(|e| anyhow::anyhow!("audit failed on {}: invalid .mlsgit/config.toml ({})", short, e))?;
-        if sha_cfg.group_id != cfg.group_id {
-            anyhow::bail!(
-                "audit failed on {}: .mlsgit/config.toml group_id mismatch (commit={}, repo={})",
-                short, sha_cfg.group_id, cfg.group_id
-            );
+    // Replay marks a commit only after checking its config, seal, message, parents and full tree.
+    if let Some(sha) = shas.iter().find(|sha| !history.published.contains(*sha)) {
+        if git::show_rev_blob(root, sha, ".mlsgit/config.toml").is_err() {
+            anyhow::bail!("audit failed on {sha}: missing .mlsgit/config.toml (possibly pre-init history)");
         }
-        if sha_cfg.genesis_oid != pinned_genesis {
-            anyhow::bail!(
-                "audit failed on {}: .mlsgit/config.toml genesis_oid mismatch (commit='{}', pinned='{}')",
-                short, sha_cfg.genesis_oid, pinned_genesis
-            );
-        }
-        let (parsed, seal) = parse_signed_commit(root, sha)
-            .map_err(|e| anyhow::anyhow!("audit failed on {}: {}", short, e))?;
-        anyhow::ensure!(
-            history.published.contains(sha),
-            "audit failed: unpublished commit {sha}"
-        );
-        verify_commit_seal_tree_and_msg(
-            root,
-            sha,
-            &cfg.group_id,
-            &gid,
-            &parsed,
-            &seal,
-            &epoch_chain,
-            latest_epoch,
-            latest_roster,
-            true,
-            TreeValidation::Stateless,
-        )
-        .map_err(|e| anyhow::anyhow!("audit failed on {}: {}", short, e))?;
+        anyhow::bail!("audit failed: unpublished commit {sha}");
     }
 
     println!(

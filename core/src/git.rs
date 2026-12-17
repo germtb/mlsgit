@@ -95,20 +95,52 @@ impl ObjectReader {
     }
 
     pub fn read(&mut self, kind: &str, oid: &str) -> anyhow::Result<Vec<u8>> {
+        anyhow::ensure!(
+            crate::seal::is_valid_git_oid_bytes(oid.as_bytes()),
+            "invalid object OID"
+        );
+        match self.lookup(kind, oid)? {
+            Some((id, bytes)) if id == oid => Ok(bytes),
+            _ => anyhow::bail!("missing or invalid {kind} {oid}"),
+        }
+    }
+
+    pub fn blob(&mut self, root: &Path, rev: &str, path: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        let spec = format!("{rev}:{path}");
+        // LF is the batch delimiter; preserve unusual names via Git's argv interface.
+        if path.contains(['\n', '\r']) {
+            return Ok(git_run_bytes(root, &["cat-file", "blob", &spec]).ok());
+        }
+        Ok(self.lookup("blob", &spec)?.map(|(_, data)| data))
+    }
+
+    fn lookup(&mut self, kind: &str, spec: &str) -> anyhow::Result<Option<(String, Vec<u8>)>> {
         use std::io::{BufRead, Read, Write};
-        anyhow::ensure!(crate::seal::is_valid_git_oid_bytes(oid.as_bytes()), "invalid object OID");
-        writeln!(self.child.stdin.as_mut().unwrap(), "{oid}")?;
+        anyhow::ensure!(!spec.contains(['\n', '\0']), "invalid batch query");
+        writeln!(self.child.stdin.as_mut().unwrap(), "{spec}")?;
         let mut header = String::new();
         self.output.read_line(&mut header)?;
-        let size = header.strip_prefix(&format!("{oid} {kind} "))
-            .ok_or_else(|| anyhow::anyhow!("missing or invalid {kind} {oid}"))?
-            .trim_end().parse::<u64>()?;
-        let mut blob = Vec::new();
-        let n = (&mut self.output).take(size).read_to_end(&mut blob)?;
+        if header == format!("{spec} missing\n") {
+            return Ok(None);
+        }
+        let mut fields = header.split_ascii_whitespace();
+        let oid = fields.next().unwrap_or_default();
+        let actual = fields.next().unwrap_or_default();
+        let size = fields.next().unwrap_or_default().parse::<u64>()?;
+        anyhow::ensure!(
+            crate::seal::is_valid_git_oid_bytes(oid.as_bytes()) && fields.next().is_none(),
+            "invalid batch header"
+        );
+        let mut data = Vec::new();
+        let n = (&mut self.output).take(size).read_to_end(&mut data)?;
         let mut lf = [0];
         self.output.read_exact(&mut lf)?;
         anyhow::ensure!(n as u64 == size && lf == [b'\n'], "invalid batch framing for {oid}");
-        Ok(blob)
+        Ok((actual == kind).then(|| (oid.to_owned(), data)))
+    }
+
+    pub fn commit_id(&mut self, rev: &str) -> anyhow::Result<Option<String>> {
+        Ok(self.lookup("commit", rev)?.map(|(id, _)| id))
     }
 
     pub fn finish(mut self) -> anyhow::Result<()> {

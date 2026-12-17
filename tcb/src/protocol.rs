@@ -657,3 +657,68 @@ pub fn finalize<E, F: Finalize<E>>(io: &mut F) -> Result<(), E> {
     }
     io.clear()
 }
+
+pub enum MergeChoice {
+    Ours,
+    Theirs,
+    Both,
+}
+
+/// Absence of a merge base is not the same as an encrypted empty file.
+pub fn merge_choice(base: &[u8], present: bool, ours: &[u8], theirs: &[u8]) -> MergeChoice {
+    if same_bytes(ours, theirs) || (present && same_bytes(theirs, base)) {
+        MergeChoice::Ours
+    } else if present && same_bytes(ours, base) {
+        MergeChoice::Theirs
+    } else {
+        MergeChoice::Both
+    }
+}
+
+pub struct RefEdit<R, I> {
+    pub name: R,
+    pub old: Option<I>,
+    pub new: Option<I>,
+}
+
+pub struct PushPlan<R, I> {
+    pub log: RefEdit<R, I>,
+    pub destination: RefEdit<R, I>,
+    pub genesis: Option<RefEdit<R, I>>,
+}
+
+/// Every lease and its refspec are rendered from the same edit, including deletion.
+#[allow(clippy::too_many_arguments)]
+pub fn push_plan<R, I>(
+    log: R,
+    epoch: R,
+    parent: I,
+    tip: I,
+    current: I,
+    edit: RefEdit<R, I>,
+    membership: bool,
+    bootstrap: bool,
+) -> Option<PushPlan<R, I>> {
+    if bootstrap && (membership || edit.old.is_some() || edit.new.is_none()) {
+        return None;
+    }
+    let old = if bootstrap { None } else { Some(parent) };
+    let genesis = if bootstrap {
+        Some(RefEdit {
+            name: epoch,
+            old: None,
+            new: Some(current),
+        })
+    } else {
+        None
+    };
+    Some(PushPlan {
+        log: RefEdit {
+            name: log,
+            old,
+            new: Some(tip),
+        },
+        destination: edit,
+        genesis,
+    })
+}

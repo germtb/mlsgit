@@ -103,6 +103,28 @@ private theorem exposure {ps : Oid → List Oid} {x : Oid} {p xs : List Entry}
     obtain ⟨a,f,b,eq,h,n⟩ := ih (p := p ++ [e]) (by simpa using endSeen) now
     exact ⟨e::a,f,b,by simp [eq],by simpa using h,by simpa using n⟩
 
+-- A successful replay makes range audit a membership test, including after signer retirement.
+theorem audit_range {G E : Type} (ps : Oid → List Oid)
+    (facts : List Entry → Entry → Oid → Evidence)
+    (api : List Entry → Entry → protocol.ImportGraph G Oid E) (seen : G → Oid → Bool)
+    (contract : ∀ p e, ImportWalk.Adapter (api p e) seen ps (fun x => (facts p e x).guards))
+    (finite : ∀ t, ImportWalk.Fits ps t) (xs : List Entry) (g out : G) (empty : ∀ x, seen g x = false)
+    (replayed : incremental api [] g xs = ok (some out)) (range : List Oid) :
+    (∀ x ∈ range, seen out x = true) ↔
+      ∀ x ∈ range, Covered ps xs x ∧ ∃ a e b, xs = a ++ e :: b ∧
+        ¬Covered ps a x ∧ Covered ps (a ++ [e]) x ∧ (facts a e x).authorized := by
+  have spec := first_publication_authorization ps facts api seen contract finite xs g empty
+  rw [replayed, WP.spec_ok] at spec
+  have full := spec.1.mp rfl
+  have exactSet := spec.2 out rfl
+  constructor
+  · intro member x hx
+    have known := (exactSet x).mp (member x hx)
+    obtain ⟨a,e,b,h,now,prior⟩ := exposure (ps := ps) (p := []) (xs := xs) (x := x)
+      (by simpa using known) (by simp [Covered,roots])
+    exact ⟨known,a,e,b,h,by simpa using prior,by simpa using now,by simpa using full a e b h x now prior⟩
+  · exact fun valid x hx => (exactSet x).mpr (valid x hx).1
+
 -- Propagate first-publication inspection through arbitrary future rewrites and deletion.
 -- An alternate presentation under the same authenticated root cannot introduce plaintext.
 theorem protected_history (v : Inspection) (ps : Oid → List Oid) (xs : List Entry)

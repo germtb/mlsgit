@@ -129,18 +129,20 @@ pub fn pre_commit(root: &Path) -> anyhow::Result<()> {
     if !paths.config_toml().exists() {
         anyhow::bail!("mlsgit blocked commit: .mlsgit/config.toml is missing");
     }
-    let ctx = filter::load_context(&paths)?;
     let out = git::git_run(
         root,
         &["diff", "--cached", "--diff-filter=ACR", "--name-only", "-z"],
-    )
-    .unwrap_or_default();
+    )?;
+    if out.is_empty() {
+        return Ok(());
+    }
     let mut needs_reencrypt = Vec::new();
+    let mut objects = git::ObjectReader::open(root)?;
     for path in out
         .split('\0')
         .filter(|s| !s.is_empty() && git::is_content_file(s))
     {
-        if let Ok(blob) = git::show_index_blob(root, path) {
+        if let Some(blob) = objects.blob(root, ":0", path)? {
             if let Some(embedded) = delta::peek_path(&blob) {
                 if embedded != path {
                     needs_reencrypt.push((embedded, path));
@@ -148,10 +150,11 @@ pub fn pre_commit(root: &Path) -> anyhow::Result<()> {
             }
         }
     }
+    objects.finish()?;
     if needs_reencrypt.is_empty() {
         return Ok(());
     }
-
+    let ctx = filter::load_context(&paths)?;
     for (old_path, path) in needs_reencrypt {
         // 2E defense: decrypt the STAGED index blob (never reading unstaged working-tree edits from disk!).
         let staged_ct = git::show_index_blob(root, path)?;

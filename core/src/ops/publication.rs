@@ -14,6 +14,7 @@ use std::{collections::HashSet, path::Path};
 
 pub struct History {
     pub spine: Vec<String>,
+    epoch_oid: String,
     pub view: View,
     pub published: HashSet<String>,
     pub(super) destinations: HashSet<(String, String)>,
@@ -46,8 +47,9 @@ fn replay(root: &Path, chain: &Chain, head: &str, pin: Option<&str>) -> Result<H
     let mut view = View::genesis(genesis);
     let mut published = HashSet::new();
     let mut destinations = HashSet::new();
+    let mut commits = git::ObjectReader::open(root)?;
     for oid in ids {
-        let entry = Signed::parse(&git::cat_file_commit(root, oid)?, &tree)?;
+        let entry = Signed::parse(&commits.read("commit", oid)?, &tree)?;
         if entry.transition.destination != EPOCH_REF {
             git_run(root, &["check-ref-format", &entry.transition.destination])?;
             if let Some(id) = &entry.transition.new {
@@ -55,14 +57,16 @@ fn replay(root: &Path, chain: &Chain, head: &str, pin: Option<&str>) -> Result<H
             }
         }
         view.apply(chain, oid, entry, |parent, new, epoch| {
-            super::integrity::verify_import(root, parent, new, chain, epoch, &mut published)
+            super::integrity::verify_import(root, parent, new, chain, epoch, &mut published, None)
         })?;
     }
+    commits.finish()?;
     ensure!(
         view.tip == head && view.epoch + 1 == chain.len(),
         "publication and epoch tips disagree"
     );
     Ok(History {
+        epoch_oid: chain[view.epoch].0.clone(),
         view,
         published,
         destinations,
@@ -93,6 +97,10 @@ pub(super) fn pin(root: &Path, old: Option<&str>, head: &str, epoch: &str) -> Re
 
 /// Fetch immutable objects first. Do not let a code branch update either trusted ref.
 pub fn refresh(root: &Path, url: &str, joining: bool) -> Result<History> {
+    refresh_with(root, url, joining, None)
+}
+
+fn refresh_with(root: &Path, url: &str, joining: bool, listed: Option<History>) -> Result<History> {
     let paths = MlsGitPaths::new(root);
     let config = RepoConfig::read(&paths.config_toml())?;
     let gid = config.group_id_bytes()?;
@@ -144,7 +152,15 @@ pub fn refresh(root: &Path, url: &str, joining: bool) -> Result<History> {
         let sk = crate::keychain::resolve_storage_key(&identity)?;
         epoch_log::verify_epoch_chain_with_openmls(root, &paths, &sk, &gid, epoch, genesis)?
     };
-    let history = replay(root, &chain, head, pin_oid.as_deref())?;
+    // Only reuse this helper's own verified advertisement, never a previous command's pin.
+    let history = match listed {
+        Some(h)
+            if pin_oid.as_deref() == Some(head) && h.view.tip == head && h.epoch_oid == epoch =>
+        {
+            h
+        }
+        _ => replay(root, &chain, head, pin_oid.as_deref())?,
+    };
     pin(root, pin_oid.as_deref(), head, epoch)?;
     // A process may have died after acceptance but before cleaning its durable proposal.
     for name in git_run(
@@ -235,6 +251,7 @@ pub fn push_code(
     new: Option<&str>,
     force: bool,
     advertised: &std::collections::BTreeMap<String, String>,
+    listed: Option<History>,
 ) -> Result<()> {
     ensure!(is_code_ref(name), "unsupported publication destination");
     git_run(root, &["check-ref-format", name])?;
@@ -243,14 +260,14 @@ pub fn push_code(
     let bootstrap = !advertised.contains_key(LOG)
         && !advertised.contains_key(EPOCH_REF)
         && resolve_ref(root, REMOTE_EPOCH_REF).is_none();
-    let history = if bootstrap {
+    let mut history = if bootstrap {
         let epoch = resolve_ref(root, EPOCH_REF).context("missing genesis")?;
         let chain = epoch_log::verify_epoch_chain(root, &epoch, &sess.group_id, sess.genesis())?;
         local(root, &chain)?
     } else {
-        refresh(root, url, false)?
+        refresh_with(root, url, false, listed)?
     };
-    let parent = history.view.tip;
+    let parent = history.view.tip.clone();
     let old = history.view.heads.get(name).map(String::as_str);
     ensure!(
         bootstrap || advertised.get(LOG) == Some(&parent),
@@ -278,13 +295,15 @@ pub fn push_code(
         .open(sess.paths.sync_lock())?;
     lock.lock()?;
     ensure!(
-        !sess.paths.state_dir().join("mls.sqlite.bak").exists(),
+        !sess.paths.state_dir().join("mls.sqlite.bak").try_exists()?,
         "unresolved MLS update"
     );
     let epoch = resolve_ref(root, EPOCH_REF).context("missing MLS epoch")?;
     let chain = epoch_log::verify_epoch_chain(root, &epoch, &sess.group_id, sess.genesis())?;
     ensure!(
-        history.view.epoch == ctx.epoch as usize && chain.len() == history.view.epoch + 1,
+        history.epoch_oid == epoch
+            && history.view.epoch == ctx.epoch as usize
+            && chain.len() == history.view.epoch + 1,
         "stale publication; sync first"
     );
     let provider =
@@ -315,10 +334,25 @@ pub fn push_code(
         },
         &keys,
     )?;
-    let proposed = replay(root, &chain, &next, Some(&parent))?;
-    for oid in proposed.published.difference(&history.published) {
-        super::integrity::verify_import_content(root, oid, &ctx)?;
-    }
+    // Extend the exact verified prefix by one signed object. Drop the tentative state on error.
+    let entry = Signed::parse(&git::cat_file_commit(root, &next)?, &empty_tree(root)?)?;
+    ensure!(
+        entry.transition.destination == name,
+        "proposal destination mismatch"
+    );
+    history
+        .view
+        .apply(&chain, &next, entry, |parent, new, epoch| {
+            super::integrity::verify_import(
+                root,
+                parent,
+                new,
+                &chain,
+                epoch,
+                &mut history.published,
+                Some(&ctx),
+            )
+        })?;
     send(root, url, &next, bootstrap)?;
     if resolve_ref(root, LOG).as_deref() == Some(&parent) {
         pin(root, Some(&parent), &next, &epoch)?;

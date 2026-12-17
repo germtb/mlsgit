@@ -27,14 +27,18 @@ pub fn load_context(paths: &MlsGitPaths) -> anyhow::Result<FilterContext> {
     if !paths.mls_sqlite().exists() || !paths.identity_toml().exists() {
         anyhow::bail!("not an active mlsgit member (no local MLS state; run `mlsgit join`)");
     }
-    let sess = crate::ops::RepoSession::open(&paths.root)?;
+    load_session(&crate::ops::RepoSession::open(&paths.root)?)
+}
+
+pub(crate) fn load_session(sess: &crate::ops::RepoSession) -> anyhow::Result<FilterContext> {
+    let paths = &sess.paths;
     let (provider, group, identity, archive) =
         epoch_log::sync_locked(paths, &sess.storage_key, &sess.group_id, sess.genesis(), true)?;
     let epoch = group.epoch().as_u64();
     let epoch_secret = Zeroizing::new(mls::export_epoch_secret(&provider, &group)?);
 
     Ok(FilterContext {
-        group_id: sess.group_id,
+        group_id: sess.group_id.clone(),
         epoch,
         epoch_secret,
         archive,
@@ -73,7 +77,56 @@ fn encrypt_next(
     }
 }
 
+// cat-file re-resolves refs but holds the index it first read. Git replaces indexes by rename.
+struct FilterReader {
+    objects: git::ObjectReader,
+    index_path: std::path::PathBuf,
+    index: Option<same_file::Handle>,
+    published_head: Option<(String, bool)>,
+}
+
+impl FilterReader {
+    fn index(path: &Path) -> anyhow::Result<Option<same_file::Handle>> {
+        match same_file::Handle::from_path(path) {
+            Ok(h) => Ok(Some(h)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn open(paths: &MlsGitPaths) -> anyhow::Result<Self> {
+        // Git knows the alternate index of a partial commit and the per-worktree index.
+        let raw = git::git_run_bytes(&paths.root, &["rev-parse", "--git-path", "index"])?;
+        let index_path = paths.root.join(std::str::from_utf8(
+            raw.strip_suffix(b"\n").unwrap_or(&raw),
+        )?);
+        Ok(Self {
+            index: Self::index(&index_path)?,
+            index_path,
+            objects: git::ObjectReader::open(&paths.root)?,
+            published_head: None,
+        })
+    }
+
+    // Compaction hint only. The publication guard always checks actual parent bytes.
+    fn published(&mut self, root: &Path) -> anyhow::Result<bool> {
+        let Some(head) = self.objects.commit_id("HEAD")? else {
+            return Ok(false);
+        };
+        if let Some((id, answer)) = &self.published_head {
+            if *id == head {
+                return Ok(*answer);
+            }
+        }
+        let answer = git::git_run(root, &["branch", "-r", "--contains", &head])
+            .is_ok_and(|out| out.lines().any(|l| l.trim().starts_with("origin/")));
+        self.published_head = Some((head, answer));
+        Ok(answer)
+    }
+}
+
 fn clean_with_ctx(
+    reader: &mut FilterReader,
     ctx: &FilterContext,
     file_path: &str,
     plaintext: &[u8],
@@ -81,14 +134,19 @@ fn clean_with_ctx(
 ) -> anyhow::Result<Vec<u8>> {
     // 2C defense: refuse encrypting new edits under an unconfirmed tentative epoch (preserved `.bak`)
     // so offline commits can NEVER become permanently undecryptable if that epoch push rolls back!
-    if paths.state_dir().join("mls.sqlite.bak").exists() {
+    if paths.state_dir().join("mls.sqlite.bak").try_exists()? {
         anyhow::bail!(
             "cannot encrypt edits while a previous epoch push is unresolved (mls.sqlite.bak exists); run `mlsgit sync` once online first"
         );
     }
     // Stateless index-first clean: check Git's own immutable index blob so racy-git stat ties
     // and branch switches return the exact existing ciphertext verbatim (zero on-disk cache state!).
-    if let Ok(index_ct) = git::show_index_blob(&paths.root, file_path) {
+    let index = FilterReader::index(&reader.index_path)?;
+    if reader.index != index {
+        reader.objects = git::ObjectReader::open(&paths.root)?;
+        reader.index = index;
+    }
+    if let Some(index_ct) = reader.objects.blob(&paths.root, ":0", file_path)? {
         if let Ok((index_plain, renamed, epochs)) = decrypt_checkout(ctx, file_path, &index_ct, paths) {
             use crate::policy::{worktree_action, WorktreeAction::*};
             match worktree_action(
@@ -108,7 +166,7 @@ fn clean_with_ctx(
             }
             // `reset --refresh` (including `stash pop --index`) compares against HEAD
             // before it writes the new index. Reuse only authenticated, identical bytes.
-            if let Ok(head) = git::show_rev_blob(&paths.root, "HEAD", file_path) {
+            if let Some(head) = reader.objects.blob(&paths.root, "HEAD", file_path)? {
                 if head != index_ct && decrypt_with_ctx(ctx, file_path, &head).is_ok_and(|p| p == plaintext) {
                     return Ok(head);
                 }
@@ -117,15 +175,14 @@ fn clean_with_ctx(
             // unpushed local commit (not yet on origin/*), compact to a fresh `ctx.epoch` base block
             // instead of appending an epoch-E delta onto an unpushed epoch-(E-1) base!
             let has_stale_block = epochs.iter().any(|&e| e < ctx.epoch);
-            if has_stale_block && !git::git_run(&paths.root, &["branch", "-r", "--contains", "HEAD"])
-                .is_ok_and(|out| out.lines().any(|l| l.trim().starts_with("origin/"))) {
+            if has_stale_block && !reader.published(&paths.root)? {
                 return Ok(delta::encrypt_full(plaintext, &ctx.epoch_secret, &ctx.group_id, file_path, ctx.epoch)?.into_bytes());
             }
             if let Ok(old_ct_str) = std::str::from_utf8(&index_ct) {
                 return Ok(encrypt_next(ctx, file_path, &index_plain, old_ct_str, plaintext)?.into_bytes());
             }
         }
-    } else if let Ok(head) = git::show_rev_blob(&paths.root, "HEAD", file_path) {
+    } else if let Some(head) = reader.objects.blob(&paths.root, "HEAD", file_path)? {
         // During `stash pop --index`, reset compares the old path after staging its move.
         paths.require_attached()?;
         if moved(&paths.root, file_path, None, false)
@@ -159,8 +216,8 @@ fn decrypt_checkout(
     ciphertext: &[u8],
     paths: &MlsGitPaths,
 ) -> anyhow::Result<(Vec<u8>, bool, Vec<u64>)> {
-    match decrypt_with_epochs(ctx, file_path, ciphertext) {
-        Ok((pt, epochs)) => Ok((pt, false, epochs)),
+    match decrypt_with_blocks(ctx, file_path, ciphertext) {
+        Ok((pt, (_, epochs))) => Ok((pt, false, epochs)),
         Err(err) => {
             if let Some(old) = delta::peek_path(ciphertext) {
                 let root = &paths.root;
@@ -169,7 +226,7 @@ fn decrypt_checkout(
                     && (moved(root, &old, Some(file_path), false)
                         || moved(root, &old, Some(file_path), true))
                 {
-                    let (pt, epochs) = decrypt_with_epochs(ctx, &old, ciphertext)?;
+                    let (pt, (_, epochs)) = decrypt_with_blocks(ctx, &old, ciphertext)?;
                     return Ok((pt, true, epochs));
                 }
             }
@@ -209,12 +266,12 @@ pub fn textconv(file_on_disk: &Path, paths: &MlsGitPaths) -> anyhow::Result<Vec<
 }
 
 /// Verify a blob is authentic mlsgit ciphertext bound to `file_path`.
-pub fn validate_ciphertext(
+pub fn validate_ciphertext<'a>(
     ctx: &FilterContext,
     file_path: &str,
-    blob: &[u8],
-) -> anyhow::Result<Vec<u64>> {
-    Ok(decrypt_with_epochs(ctx, file_path, blob)?.1)
+    blob: &'a [u8],
+) -> anyhow::Result<delta::CheckedBlocks<'a>> {
+    Ok(decrypt_with_blocks(ctx, file_path, blob)?.1)
 }
 
 /// Custom 3-way encrypted merge driver (`%O %A %B %P`). Returns true on clean merge, false on conflict.
@@ -239,11 +296,11 @@ pub fn merge_driver(
         Ok(clean)
     };
     // Git's trivial three-way cases must compare authenticated plaintext, not random nonces.
-    if ours_pt == theirs_pt || (base_name.is_some() && theirs_pt == base_pt) {
-        return finish(&ours_pt, true);
-    }
-    if base_name.is_some() && ours_pt == base_pt {
-        return finish(&theirs_pt, true);
+    use crate::protocol::MergeChoice;
+    match crate::protocol::merge_choice(&base_pt, base_name.is_some(), &ours_pt, &theirs_pt) {
+        MergeChoice::Ours => return finish(&ours_pt, true),
+        MergeChoice::Theirs => return finish(&theirs_pt, true),
+        MergeChoice::Both => {}
     }
     // NUL is valid UTF-8 but makes git merge-file abort instead of recording a conflict.
     if [&base_pt, &ours_pt, &theirs_pt].iter().any(|p| {
@@ -319,7 +376,8 @@ pub fn run_process(
     writer.write_all(b"0000")?;
     writer.flush()?;
 
-    let mut cached_ctx: Option<FilterContext> = None;
+    let mut batch = FilterReader::open(paths)?;
+    let mut cached = None;
     while !reader.fill_buf()?.is_empty() {
         let (mut command, mut pathname) = (String::new(), String::new());
         while let Some(pkt) = read_pkt_line(reader)? {
@@ -341,16 +399,17 @@ pub fn run_process(
             if command == "smudge" && is_unjoined_clone(paths)? {
                 return Ok(content.clone());
             }
-            let latest_ep = latest_repo_epoch(paths);
-            if cached_ctx.as_ref().is_some_and(|c| c.epoch != latest_ep) {
-                cached_ctx = None;
+            let refs = [
+                batch.objects.commit_id(epoch_log::EPOCH_REF)?,
+                batch.objects.commit_id(epoch_log::REMOTE_EPOCH_REF)?,
+            ];
+            if !matches!(&cached, Some((key, _)) if key == &refs) {
+                let ctx = load_context(paths)?;
+                cached = Some((refs, ctx));
             }
-            if cached_ctx.is_none() {
-                cached_ctx = Some(load_context(paths)?);
-            }
-            let ctx = cached_ctx.as_ref().unwrap();
+            let ctx = &cached.as_ref().unwrap().1;
             match command.as_str() {
-                "clean" => clean_with_ctx(ctx, &pathname, &content, paths),
+                "clean" => clean_with_ctx(&mut batch, ctx, &pathname, &content, paths),
                 "smudge" => Ok(decrypt_checkout(ctx, &pathname, &content, paths)?.0),
                 other => anyhow::bail!("unsupported filter command '{}'", other),
             }
@@ -358,6 +417,8 @@ pub fn run_process(
 
         match res {
             Ok(out) => {
+                #[cfg(all(feature = "fs-faults", debug_assertions))]
+                crate::faults::step(Path::new(&pathname), &command, || Ok(()))?;
                 write_pkt_line(writer, b"status=success\n")?;
                 writer.write_all(b"0000")?;
                 for chunk in out.chunks(65516) {
@@ -419,15 +480,15 @@ pub(crate) fn decrypt_with_ctx(
     file_path: &str,
     ciphertext: &[u8],
 ) -> anyhow::Result<Vec<u8>> {
-    Ok(decrypt_with_epochs(ctx, file_path, ciphertext)?.0)
+    Ok(decrypt_with_blocks(ctx, file_path, ciphertext)?.0)
 }
 
-fn decrypt_with_epochs(
+fn decrypt_with_blocks<'a>(
     ctx: &FilterContext,
     file_path: &str,
-    ciphertext: &[u8],
-) -> anyhow::Result<(Vec<u8>, Vec<u64>)> {
-    delta::decrypt_with_epochs(
+    ciphertext: &'a [u8],
+) -> anyhow::Result<(Vec<u8>, delta::CheckedBlocks<'a>)> {
+    delta::decrypt_with_blocks(
         ciphertext,
         &|epoch| {
             if let Some(secret) = ctx.archive.get(epoch) {
@@ -475,15 +536,20 @@ fn clean_across_head_index_and_worktree_states() -> anyhow::Result<()> {
         let oid = git::hash_object_write(root, ct.as_bytes())?;
         git::git_run(root, &["update-index", "--add", "--cacheinfo", "100644", &oid, "f"])
     };
+    let mut reader = FilterReader::open(&paths)?;
     for head in ["a", "b"] {
         let committed = encrypt(head)?;
         stage(&committed)?;
         git::git_run(root, &["-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "--no-gpg-sign", "-m", head])?;
+        let id = git::head_commit(root);
+        git::git_run(root, &["update-ref", epoch_log::EPOCH_REF, &id])?;
+        git::git_run(root, &["pack-refs", "--all"])?;
+        assert_eq!(reader.objects.commit_id(epoch_log::EPOCH_REF)?, Some(id));
         for staged in ["a", "b"] {
             let index = encrypt(staged)?;
             stage(&index)?;
             for disk in ["a", "b", "c"] {
-                let raw = clean_with_ctx(&ctx, "f", disk.as_bytes(), &paths)?;
+                let raw = clean_with_ctx(&mut reader, &ctx, "f", disk.as_bytes(), &paths)?;
                 assert_eq!(decrypt_with_ctx(&ctx, "f", &raw)?, disk.as_bytes());
                 if disk == staged {
                     assert_eq!(raw, index.as_bytes());

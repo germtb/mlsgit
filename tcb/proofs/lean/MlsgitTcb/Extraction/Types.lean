@@ -114,6 +114,31 @@ structure protocol.Finalize (Self : Type _) (E : Type _) where
   sync : Self → RustM ((core.result.Result Unit E) × Self)
   clear : Self → RustM ((core.result.Result Unit E) × Self)
 
+/-- [mlsgit_tcb::protocol::MergeChoice]
+    Source: 'tcb/src/protocol.rs', lines 661:0-665:1
+    Visibility: public -/
+@[discriminant isize]
+inductive protocol.MergeChoice where
+| Ours : protocol.MergeChoice
+| Theirs : protocol.MergeChoice
+| Both : protocol.MergeChoice
+
+/-- [mlsgit_tcb::protocol::RefEdit]
+    Source: 'tcb/src/protocol.rs', lines 678:0-682:1
+    Visibility: public -/
+structure protocol.RefEdit (R : Type _) (I : Type _) where
+  «name» : R
+  old : core.option.Option I
+  new : core.option.Option I
+
+/-- [mlsgit_tcb::protocol::PushPlan]
+    Source: 'tcb/src/protocol.rs', lines 684:0-688:1
+    Visibility: public -/
+structure protocol.PushPlan (R : Type _) (I : Type _) where
+  log : protocol.RefEdit R I
+  destination : protocol.RefEdit R I
+  genesis : core.option.Option (protocol.RefEdit R I)
+
 /-- [mlsgit_tcb::seal::LeafKind]
     Source: 'tcb/src/seal.rs', lines 23:0-26:1
     Visibility: public -/
