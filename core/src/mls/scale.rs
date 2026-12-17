@@ -93,3 +93,76 @@ fn members() -> Result<()> {
     }
     Ok(())
 }
+
+// Stock OpenMLS only. Format 4 deliberately accepts exactly one membership edit.
+#[test]
+#[ignore = "make bench-mls-batch"]
+fn batches() -> Result<()> {
+    const N: usize = 100;
+    for size in [1, 10, N] {
+        let tmp = tempfile::tempdir()?;
+        let db = tmp.path().join("sponsor");
+        let sk = Zeroizing::new([1; 32]);
+        let gid = crate::crypto::random_bytes::<16>();
+        let p = SqliteProvider::open(&db, &sk)?;
+        let k = generate_signing_keys(&p)?;
+        let cred = |i| MemberCredential {
+            member_id: format!("{i:032x}"),
+            name: format!("user{i}"),
+        };
+        let mut g = create_group(&p, &k, &gid, &cred(0))?;
+        let requests =
+            SqliteProvider::open(&tmp.path().join("requests"), &Zeroizing::new([2; 32]))?;
+        let peer = SqliteProvider::open(&tmp.path().join("peer"), &Zeroizing::new([3; 32]))?;
+        let mut packages = Vec::new();
+        for i in 1..=N {
+            let device = if i == N { &peer } else { &requests };
+            let raw = generate_key_package(device, &generate_signing_keys(device)?, &cred(i))?;
+            packages.push(parse_key_package(&p, &raw)?.0);
+        }
+        let mut welcome = Vec::new();
+        let mut removed = Vec::new();
+        for op in ["add", "remove"] {
+            let mut wire = 0;
+            let mut persisted = 0;
+            sample(N, op, || {
+                for i in (0..N).step_by(size) {
+                    let range = i..i + size;
+                    let commit = if op == "add" {
+                        let (commit, w, _) = g.add_members(&p, &k, &packages[range])?;
+                        welcome = w.to_bytes()?;
+                        wire += welcome.len();
+                        commit
+                    } else {
+                        g.remove_members(&p, &k, &removed[range])?.0
+                    };
+                    wire += commit.to_bytes()?.len();
+                    g.merge_pending_commit(&p)?;
+                    p.flush()?;
+                    persisted += fs::metadata(&db)?.len();
+                }
+                Ok(())
+            })?;
+            let reader = SqliteProvider::open_readonly_memory(&db, &sk)?;
+            let loaded = load_group(&reader, &gid)?;
+            let secret = export_epoch_secret(&p, &g)?;
+            ensure!(export_epoch_secret(&reader, &loaded)? == secret);
+            if op == "add" {
+                let (joined, _) = join_from_welcome(&peer, &welcome)?;
+                ensure!(export_epoch_secret(&peer, &joined)? == secret);
+                removed = g
+                    .members()
+                    .map(|m| m.index)
+                    .filter(|&i| i != g.own_leaf_index())
+                    .collect();
+                ensure!(removed.len() == N);
+            } else {
+                ensure!(g.members().count() == 1 && g.own_leaf().is_some());
+            }
+            let commits = N / size;
+            ensure!(g.epoch().as_u64() == (commits * if op == "add" { 1 } else { 2 }) as u64);
+            eprintln!("op={op} batch={size} commits={commits} wire_bytes={wire} db_bytes_written={persisted}");
+        }
+    }
+    Ok(())
+}

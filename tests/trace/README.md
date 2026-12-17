@@ -46,6 +46,45 @@ make bench ARGS="--binary --size 1048576 --files 8"
 - JSONL: wall and child CPU time, Trace2 Git launches by command, repeated-operation median/p95, HEAD content blob bytes and whole-run child RSS high-water mark. No secrets, file contents or persistent instrumentation.
 - Not release latency, network measurements, per-operation memory or a controlled cold-cache run. Status may rehash racily timestamped entries. Gate process growth, not timing. Large histories are opt-in.
 
+### Command costs and batching
+
+```sh
+cargo fetch --locked
+make bench-costs                    # one-file and 100-file edits, push, fetch, sync
+make bench-costs ARGS=commits       # peer missed 100 single-commit pushes
+make bench-costs ARGS=epochs        # peer missed 100 rotations
+make bench-mls-batch                # stock OpenMLS only
+```
+
+`costs.py` inserts counters into a temporary source copy and builds offline into `target/measured/history`. No instrumentation or profiling flags in the shipped binaries. Run `python3 -B tests/trace/batching.py epochs --depth 10` to reuse the build. Unix, local remotes and mock Keychain. The offline cases generate the history before timing one fetch, then check publication/epoch pins, branch tip and plaintext.
+
+- Wall and child CPU include Git and its children. Trace2 counts Git starts. Darwin `proc_pidinfo` counts Unix and Mach calls by the measured MLSGit helpers only, not Git. Instrumentation adds work. Counters are not latency thresholds.
+- `read_attempts` counts whole-file reads attempted in core. `read_bytes` includes those successful reads and the live signer reads; `write_bytes` counts atomic file payloads. `git_object_bytes` only covers the batch reader. These are not physical disk totals. `file-sync`, `dir-sync` and `rename` count durability calls. `index_tx` and `receive_tx` count explicit transactions, not SQLite internals.
+- `load` counts verified index loads. `resolve_storage_key` measures mock credential resolutions. Other counters include database opens, loads, serialization bytes, storage codec output, commit processing, and application signature, AEAD and key-derivation calls. They do not count primitives internal to OpenMLS.
+
+Local macOS samples against `7c37bd9` (before → after). Same offline histories restored for each binary; separate generated edit fixtures. Substantial competing load. Git may rerun filters or maintenance.
+
+| Operation | Git starts | Helper Unix calls | Child CPU ms | Wall ms |
+|---|---:|---:|---:|---:|
+| Commit one file | 28 → 21 | 3,601 → 3,153 | 508 → 375 | 1,035 → 661 |
+| Commit 100 files | 23 → 16 | 4,847 → 4,429 | 502 → 360 | 1,103 → 607 |
+| Fetch 100 commits | 24 → 23 | 22,843 → 2,456 | 578 → 630 | 1,321 → 1,388 |
+| Fetch 100 epochs | 426 → 29 | 20,996 → 6,959 | 7,324 → 1,323 | 14,855 → 3,675 |
+
+The epoch fetch still processed 200 MLS commits (dry-run plus application), performed 200 Ed25519 checks, 102 file syncs and 104 directory syncs. No transaction or durability barriers were removed. Commit replay kept 300 Ed25519 checks. Each open verified store reuses at most 4,096 digest-checked public records of at most 1 KiB each. No cross-command secret cache.
+
+### Membership batching experiment
+
+One sponsor, 100 fresh KeyPackages generated and validated outside the timed region. Each chunk calls stock OpenMLS, serializes the Commit and any Welcome, merges and flushes the encrypted DB. Check the final invitee's exporter, reload the sponsor after each phase and remove all invitees. Removing everyone except the sponsor is particularly favorable to batching. Format 4 still only accepts one edit per epoch.
+
+| Batch | Commits per phase | Add CPU ms | Remove CPU ms | Add wire bytes | Remove wire bytes |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 100 | 2,377 | 2,448 | 15,233,697 | 6,221,031 |
+| 10 | 10 | 304 | 251 | 1,897,853 | 567,205 |
+| 100 | 1 | 134 | 24 | 561,775 | 2,302 |
+
+Wire bytes are serialized once, not multiplied by recipient count. No Git, publication, journal or network costs. Process CPU includes worker threads.
+
 ### Roster scaling (format 4)
 
 `cargo test --locked -p mlsgit-tcb --lib roster::tests -- --nocapture`. Deterministic fixture: fixed-width IDs, four-byte names, one founder rotation. Counts only the JSON roster field and newly allocated content-addressed roster pages, not the entire MLS Commit, epoch object or SQLite writes.
@@ -81,7 +120,7 @@ Optimized `history` binaries, two members, local remote, forced compaction, 1 Ki
 
 Trace2 counts Git starts, reverse walks (`chains`), tree listings, listings of the target code tree (`destination_scans`) and separate `prev_key.enc` reads (`ladder`). These are not byte or CPU counts. Timing is one local sample, not a latency threshold.
 
-The benchmark rejects historical reverse walks, destination tree listings, and more than one epoch-tree listing or ladder read per new epoch. On the indexed build at depths 1, 4, 12 and 24, Git starts were 7 for add, 18–23 for commit, 41 for push, 23 for fetch-edit, 46 for fast-forward, 39 for rotation and 30 for fetching a rotation. Warm fetch/sync used 13/30. Fast-forward also used 46 at 1,024 files (epoch 1). There were no historical walks or destination scans. Each rotation and its receipt read one new epoch tree and one ladder link. Trace2 does not count individual records read inside one process or Git directory width.
+The benchmark rejects historical reverse walks, destination tree listings, and more than one separate epoch-tree listing or ladder command per new epoch. Batched reads inside `cat-file` are not separate Git launches. On the indexed build at depths 1, 4, 12 and 24, Git starts were 7 for add, 18–23 for commit, 41 for push, 23 for fetch-edit, 46 for fast-forward, 39 for rotation and 30 for fetching a rotation. Warm fetch/sync used 13/30. Fast-forward also used 46 at 1,024 files (epoch 1). There were no historical walks or destination scans. Each rotation and its receipt read one new epoch tree and one ladder link. Trace2 does not count individual records read inside one process or Git directory width.
 
 Separate local run (`ARGS="1 24"`, no concurrent test runs): add 89/90 ms, commit 253/278 ms, push 420/433 ms, fetch-edit 248/278 ms, fast-forward 994/732 ms, rotation 863/868 ms. The peer caught up from epoch 2 to 24 between samples. Use the work counts, not these individual timings, as the regression check.
 

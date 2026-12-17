@@ -33,11 +33,14 @@ struct Store {
     tip: String,
     epoch: String,
     group: Vec<u8>,
+    recent: std::cell::RefCell<BTreeMap<Hash, Vec<u8>>>,
     repaired: std::cell::OnceCell<std::collections::HashMap<Hash, Vec<u8>>>,
 }
 
 impl Source for Store {
     fn read(&self, id: &Hash) -> Result<Vec<u8>> {
+        // Only digest-checked public pages, scoped to this sealed index handle.
+        if let Some(raw) = self.recent.borrow().get(id) { return Ok(raw.clone()); }
         let query = || -> Result<Vec<u8>> {
             Ok(self
                 .db
@@ -46,6 +49,9 @@ impl Source for Store {
         };
         if let Ok(raw) = query() {
             if Hash::from(Sha256::digest(&raw)) == *id {
+                if raw.len() <= 1024 && self.recent.borrow().len() < 4096 {
+                    self.recent.borrow_mut().insert(*id, raw.clone());
+                }
                 return Ok(raw);
             }
         }
@@ -182,6 +188,7 @@ pub(crate) fn load(root: &Path, sk: &StorageKey, genesis: &str) -> Result<Histor
         tip: header.tip.clone(),
         epoch: header.epoch_oid.clone(),
         group: B64.decode(&header.epoch_meta.group_id)?,
+        recent: Default::default(),
         repaired: Default::default(),
     });
     header.epoch_meta.roster.pages = Rc::new(Pages {base: Some(db.clone()), ..Default::default()});
@@ -264,10 +271,11 @@ fn ladder(root: &Path, sk: &StorageKey, h: &History) -> Result<bool> {
         let chain = verify_epoch_chain(root, &h.epoch_oid, &gid, Some(&h.index.genesis))?;
         return Ok(unwrap_key_ladder_counted(root, &chain, epoch, secret, &gid)?.1 as u64 == epoch);
     }
+    let mut objects = crate::git::ObjectReader::open(root)?;
     for pair in h.epochs.windows(2).rev() {
         let prev = &pair[0].1;
         let (id, m) = &pair[1];
-        let raw = crate::git::show_rev_blob(root, id, "prev_key.enc")?;
+        let raw = objects.blob(root, id, "prev_key.enc")?.context("missing ladder link")?;
         let Ok(key) =
             unwrap_prev_epoch_secret(&raw, &gid, m.epoch, &prev.epoch_authenticator, &secret)
         else {
@@ -278,6 +286,7 @@ fn ladder(root: &Path, sk: &StorageKey, h: &History) -> Result<bool> {
         }
         secret = key;
     }
+    objects.finish()?;
     Ok(true)
 }
 
@@ -363,7 +372,7 @@ pub(crate) fn current(
         {
             return Ok(None)
         }
-        Err(_) => super::publication::pinned(sess)?,
+        Err(_) => super::publication::pinned(sess, None)?,
     };
     if h.epoch_oid != epoch {
         return Ok(None);

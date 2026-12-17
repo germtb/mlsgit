@@ -54,6 +54,7 @@ pub fn read_epoch_meta(root: &Path, rev: &str) -> anyhow::Result<EpochMeta> {
 
 pub(crate) fn latest_epoch_ref(root: &Path) -> Option<String> {
     match (resolve_ref(root, EPOCH_REF), resolve_ref(root, REMOTE_EPOCH_REF)) {
+        (Some(l), Some(r)) if l == r => Some(l),
         (Some(l), Some(r)) => {
             let le = read_epoch_meta(root, &l).map(|m| m.epoch).unwrap_or(0);
             let re = read_epoch_meta(root, &r).map(|m| m.epoch).unwrap_or(0);
@@ -242,7 +243,7 @@ pub(crate) fn verify_suffix(
         let raw_commit = objects.read("commit", oid)?;
         let parsed = crate::seal::parse_git_commit(&raw_commit)?;
         anyhow::ensure!(parsed.tree.len() == oid.len(), "wrong epoch tree OID length");
-        let tree_entries = git::ls_tree_entries_with_oid(root, &parsed.tree)?;
+        let tree_entries = objects.flat_tree(&parsed.tree).context("non-canonical tree on refs/mlsgit/epoch")?;
         let mut blob = |name: &str| {
             let (_, id, _) = tree_entries.iter().find(|(_, _, p)| p == name)
                 .ok_or_else(|| anyhow::anyhow!("missing {name} on {oid}"))?;
@@ -275,11 +276,7 @@ pub(crate) fn verify_suffix(
                 (mode == "100644", tag)
             })
             .collect();
-        let tree_whitelist_ok = crate::protocol::check_epoch_tree_canonical(
-            &tagged_entries,
-            meta.epoch,
-            expect_welcome,
-        );
+        let tree_whitelist_ok = crate::protocol::check_epoch_tree_canonical(&tagged_entries, meta.epoch, expect_welcome);
         if !tree_whitelist_ok {
             anyhow::bail!(
                 "non-canonical tree on refs/mlsgit/epoch commit {} (possible mode/0-byte blob malleability)",
@@ -427,10 +424,11 @@ pub(crate) fn verify_epoch_chain_with_openmls(
         &mls::export_epoch_secret(&provider, &group)?,
         group_id,
     )?;
+    let mut objects = git::ObjectReader::open(root)?;
     // If a delayed own commit snapshot (`mls.sqlite.pending.<cur+1>.<sha256(commit.mls)>`) exists,
     // start the read-only dry-run from that stashed post-commit DB (avoids false OwnPrivateMessage!).
     if let Some((next_oid, next_meta)) = mlsgit_publication::at(&chain, cur + 1) {
-        if let Ok(cm) = git::show_rev_blob(root, next_oid, "commit.mls") {
+        if let Some(cm) = objects.blob(root, next_oid, "commit.mls")? {
             let key = crate::aead::hex_encode(&sha256_32(&cm));
             let pending_db = paths.state_dir().join(format!("mls.sqlite.pending.{}.{}", cur + 1, key));
             if pending_db.exists() {
@@ -455,7 +453,7 @@ pub(crate) fn verify_epoch_chain_with_openmls(
         if meta.epoch <= cur {
             continue;
         }
-        let commit_bytes = git::show_rev_blob(root, oid, "commit.mls")?;
+        let commit_bytes = objects.blob(root, oid, "commit.mls")?.context("missing MLS commit")?;
         match mls::process_commit(&provider, &mut group, &commit_bytes, &meta.author_id, &meta.roster.change) {
             Ok(_) => {}
             // Legitimate eviction of this member is a valid MLS Commit (not a corrupt commit.mls!).
@@ -471,6 +469,7 @@ pub(crate) fn verify_epoch_chain_with_openmls(
         let stepped_sec = mls::export_epoch_secret(&provider, &group)?;
         check_epoch(&group, meta, &stepped_sec, group_id)?;
     }
+    objects.finish()?;
     Ok(chain)
 }
 
@@ -545,6 +544,7 @@ pub(crate) fn unwrap_key_ladder_counted(
         archive.rosters.insert(m.epoch, m.roster.clone());
     }
 
+    let mut objects = git::ObjectReader::open(root)?;
     // Walk backward `local_epoch -> 1`. Each rung `e` decrypts a canonical bundle of
     // `(target_epoch, secret)` entries (always `e - 1`, plus any self-healing repair entries
     // `< e - 1` packed by an honest member!). Every entry is checked against `chain[k].secret_commitment`
@@ -555,7 +555,7 @@ pub(crate) fn unwrap_key_ladder_counted(
         };
         let (oid_e, meta_e) = &chain[e];
         let (_, meta_prev) = &chain[e - 1];
-        let Ok(blob) = git::show_rev_blob(root, oid_e, "prev_key.enc") else {
+        let Some(blob) = objects.blob(root, oid_e, "prev_key.enc")? else {
             continue;
         };
         let Ok(entries) = unwrap_prev_epoch_secrets(
@@ -582,6 +582,7 @@ pub(crate) fn unwrap_key_ladder_counted(
         }
     }
 
+    objects.finish()?;
     // Evaluate final coverage via Lean-verified `unwrap_ladder_decision`.
     let mut rungs = Vec::with_capacity(local_epoch as usize);
     for e in (1..=local_epoch as usize).rev() {
@@ -664,6 +665,7 @@ fn merge_archive_with_journal(
 }
 
 struct CatchUp<'a> {
+    objects: &'a mut git::ObjectReader,
     paths: &'a MlsGitPaths,
     sk: &'a StorageKey,
     provider: &'a SqliteProvider,
@@ -674,8 +676,7 @@ struct CatchUp<'a> {
 
 impl crate::protocol::EpochStore<anyhow::Error> for CatchUp<'_> {
     fn preserve(&mut self, epoch: u64) -> anyhow::Result<()> {
-        let (_, meta) = mlsgit_publication::at(self.chain, epoch)
-            .ok_or_else(|| anyhow::anyhow!("live MLS epoch outside verified suffix"))?;
+        let (_, meta) = mlsgit_publication::at(self.chain, epoch).context("live MLS epoch outside verified suffix")?;
         let secret = mls::export_epoch_secret(self.provider, self.group)?;
         check_epoch(self.group, meta, &secret, self.gid)?;
         persist_epoch_secrets_journal(
@@ -686,9 +687,8 @@ impl crate::protocol::EpochStore<anyhow::Error> for CatchUp<'_> {
     }
 
     fn advance(&mut self, epoch: u64) -> anyhow::Result<()> {
-        let (oid, meta) = mlsgit_publication::at(self.chain, epoch)
-            .ok_or_else(|| anyhow::anyhow!("missing epoch successor"))?;
-        let bytes = git::show_rev_blob(&self.paths.root, oid, "commit.mls")?;
+        let (oid, meta) = mlsgit_publication::at(self.chain, epoch).context("missing epoch successor")?;
+        let bytes = self.objects.blob(&self.paths.root, oid, "commit.mls")?.context("missing MLS commit")?;
         mls::process_commit(self.provider, self.group, &bytes, &meta.author_id, &meta.roster.change).map(|_| ())
     }
 }
@@ -707,8 +707,10 @@ pub(crate) fn apply_steps(
     let tip = meta.epoch;
     let start = mlsgit_publication::at(chain, live).ok_or_else(|| anyhow::anyhow!("missing MLS predecessor"))?;
     check_base(paths, sk, group, start)?;
+    let mut objects = git::ObjectReader::open(&paths.root)?;
     crate::protocol::catch_up(
         &mut CatchUp {
+            objects: &mut objects,
             paths,
             sk,
             provider,
@@ -719,6 +721,7 @@ pub(crate) fn apply_steps(
         live,
         tip,
     )?;
+    objects.finish()?;
     if live < tip {
         provider.flush_live(group, oid)?;
     }

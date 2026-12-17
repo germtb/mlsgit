@@ -33,7 +33,7 @@ pub fn sync(root: &Path) -> anyhow::Result<()> {
         // Fetch `refs/mlsgit/epoch` and reconcile any unresolved `.bak` BEFORE full branch fetch
         // so an interrupted offline epoch push can NEVER livelock `mlsgit sync`!
         let mut history =
-            super::publication::refresh(root, &super::publication::origin(root)?, false)?;
+            super::publication::refresh_with(root, &super::publication::origin(root)?, Some(&sess), None)?;
         if history.epoch_meta.roster.get(&sess.identity.member_id)?.is_some()
             && current_branch != "HEAD"
             && !sess.paths.state_dir().join("mls.sqlite.bak").try_exists()?
@@ -410,9 +410,9 @@ pub fn box_message_chained(
     prev: Option<&str>,
     plaintext: &[u8],
 ) -> anyhow::Result<String> {
-    let paths = MlsGitPaths::new(root);
-    let ctx = crate::filter::load_context(&paths)?;
-    if paths.state_dir().join("mls.sqlite.bak").exists() {
+    let st = super::RepoSession::open(root)?;
+    let (ctx, history) = crate::filter::verified(&st)?;
+    if st.paths.state_dir().join("mls.sqlite.bak").exists() {
         anyhow::bail!(
             "cannot box message while a previous epoch push is unresolved (mls.sqlite.bak exists); run `mlsgit sync` once online first"
         );
@@ -420,8 +420,6 @@ pub fn box_message_chained(
     if let Some(ev_ep) = ctx.evicted_at {
         return Err(mls::EvictedError(ev_ep).into());
     }
-    let st = super::RepoSession::open(root)?;
-    let history = super::publication::pinned(&st)?;
     let keys = history.signer(&st, &ctx)?;
     box_env::seal_envelope(
         PROTOCOL_VERSION,
@@ -464,12 +462,8 @@ pub struct CommitLogSession {
 impl CommitLogSession {
     pub fn open(root: &Path) -> anyhow::Result<Self> {
         let sess = super::RepoSession::open(root)?;
-        let ctx = crate::filter::load_session(&sess)?;
-        let history = super::publication::pinned(&sess)?;
-        Ok(Self {
-            ctx,
-            history,
-        })
+        let (ctx, history) = crate::filter::verified(&sess)?;
+        Ok(Self { ctx, history })
     }
 
     pub fn unbox_commit_msg(&self, _root: &Path, env_bytes: &[u8]) -> anyhow::Result<UnboxedMessage> {

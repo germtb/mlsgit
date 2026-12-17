@@ -612,7 +612,7 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
     let current = st.ctx.evicted_at.is_none() && st.history.epoch_meta.epoch == st.ctx.epoch;
     let mut replay = Replay::open(root)?;
     for parent in &parsed.parents {
-        let parent_has_config = git::show_rev_blob(root, parent, ".mlsgit/config.toml").is_ok();
+        let parent_has_config = replay.objects.blob(root, parent, ".mlsgit/config.toml")?.is_some();
         if !parent_has_config && (parsed.parents.len() > 1 || ever_had_mlsgit_config(root, parent)) {
             anyhow::bail!(
                 "refusing to sign commit with unsigned parent {} lacking .mlsgit/config.toml (C_bridge ciphertext laundering rejected)",
@@ -722,8 +722,7 @@ impl LoadedVerifyState {
     }
 
     fn from_session(sess: super::RepoSession) -> anyhow::Result<Self> {
-        let ctx = filter::load_session(&sess)?;
-        let history = super::publication::pinned(&sess)?;
+        let (ctx, history) = filter::verified(&sess)?;
         let live_epoch = ctx.epoch;
         Ok(Self {
             history,

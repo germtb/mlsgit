@@ -85,7 +85,7 @@ where
 
     let remote = has_origin(root).then(|| publication::origin(root)).transpose()?;
     if let Some(url) = &remote {
-        let mut history = publication::refresh(root, url, false)?;
+        let mut history = publication::refresh_with(root, url, Some(&sess), None)?;
         epoch_log::recover_crashed_epoch_backup_online(&paths, &storage_key, &group_id, genesis);
         if !paths.state_dir().join("mls.sqlite.bak").try_exists()?
             && history.epoch_meta.roster.get(&sess.identity.member_id)?.is_some()

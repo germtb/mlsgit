@@ -36,6 +36,15 @@ pub(crate) fn load_context(paths: &MlsGitPaths) -> anyhow::Result<FilterContext>
 }
 
 pub(crate) fn load_session(sess: &crate::ops::RepoSession) -> anyhow::Result<FilterContext> {
+    Ok(snapshot(sess, false)?.0)
+}
+
+pub(crate) fn verified(sess: &crate::ops::RepoSession) -> anyhow::Result<(FilterContext, crate::ops::publication::History)> {
+    let (ctx, loaded) = snapshot(sess, true)?;
+    Ok((ctx, crate::ops::publication::pinned(sess, loaded)?))
+}
+
+fn snapshot(sess: &crate::ops::RepoSession, keep: bool) -> anyhow::Result<(FilterContext, Option<crate::ops::publication::History>)> {
     let paths = &sess.paths;
     let lock = std::fs::OpenOptions::new()
         .read(true)
@@ -46,15 +55,16 @@ pub(crate) fn load_session(sess: &crate::ops::RepoSession) -> anyhow::Result<Fil
     lock.lock_shared()?;
     if let Some((h, epoch_secret)) = crate::ops::index::current(sess)? {
         let epoch = h.epoch_meta.epoch;
-        return Ok(FilterContext {
+        let (index, loaded) = if keep { (h.index.clone(), Some(h)) } else { (h.index, None) };
+        return Ok((FilterContext {
             group_id: sess.group_id.clone(),
             epoch,
             epoch_secret,
             archive: Default::default(),
-            indexed: Some((h.index, paths.clone(), sess.storage_key.clone())),
+            indexed: Some((index, paths.clone(), sess.storage_key.clone())),
             compaction_threshold: sess.config.compaction_threshold,
             evicted_at: None,
-        });
+        }, loaded));
     }
     drop(lock);
     let (provider, group, identity, archive) =
@@ -62,7 +72,7 @@ pub(crate) fn load_session(sess: &crate::ops::RepoSession) -> anyhow::Result<Fil
     let epoch = group.epoch().as_u64();
     let epoch_secret = Zeroizing::new(mls::export_epoch_secret(&provider, &group)?);
 
-    Ok(FilterContext {
+    Ok((FilterContext {
         group_id: sess.group_id.clone(),
         epoch,
         epoch_secret,
@@ -70,7 +80,7 @@ pub(crate) fn load_session(sess: &crate::ops::RepoSession) -> anyhow::Result<Fil
         indexed: None,
         compaction_threshold: sess.config.compaction_threshold,
         evicted_at: identity.evicted_at_epoch,
-    })
+    }, None))
 }
 
 /// Ordinary peer catch-up. Recovery, eviction and missing coverage use the full locked path.

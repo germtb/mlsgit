@@ -124,6 +124,8 @@ make bench    # native Git vs MLSGit, local debug binaries (see tests/trace)
 make bench-history FILES=1000 DEPTH=100 # optimized no-change fetch on a generated signed history
 make bench-history CASE=mixed FILES=20000 DEPTH=1000 REPEAT=3 # layout churn and merges (slow)
 make bench-merkle # compressed trie replacements, insertions and deletions
+make bench-costs # instrumented commands in a disposable build; ARGS=epochs or ARGS=commits for offline fetch
+make bench-mls-batch # stock OpenMLS, 100 adds/removals, no repository protocol change
 make bench-mls # isolated OpenMLS CPU, storage codec bytes and persistence at 10/100/1,000 members (Unix)
 make bench-epochs # two members, one edit at increasing MLS epoch depths
 make trace    # signed-history replay, plaintext/restore oracle, compaction and cost checks

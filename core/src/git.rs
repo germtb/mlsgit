@@ -336,6 +336,11 @@ impl ObjectReader {
         }
     }
 
+    pub fn flat_tree(&mut self, oid: &str) -> anyhow::Result<Vec<TreeEntry>> {
+        let entries = directory(&self.read("tree", oid)?, oid.len() / 2)?;
+        Ok(entries.into_iter().map(|e| (e.mode.into(), e.oid(), e.name.into())).collect())
+    }
+
     pub fn blob(&mut self, root: &Path, rev: &str, path: &str) -> anyhow::Result<Option<Vec<u8>>> {
         let spec = format!("{rev}:{path}");
         // LF is the batch delimiter; preserve unusual names via Git's argv interface.

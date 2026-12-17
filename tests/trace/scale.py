@@ -66,6 +66,15 @@ def warm_device():
         )
         db.write_bytes(current)
         command(repo, "mlsgit", "verify", "HEAD", extra=deny)
+        for _ in range(3):
+            command(repo, "mlsgit", "update")
+        profile = cost(peer, root / "catchup.trace", "fetch", "origin")
+        require(rev(peer, EPOCH) == rev(origin, EPOCH), "incomplete epoch catch-up")
+        require(
+            not profile["verbs"]["ls-tree"] and not profile["verbs"]["show"],
+            "unbatched epoch reads",
+        )
+        command(peer, "mlsgit", "verify", "HEAD", extra=deny)
 
 
 def welcome(depth):

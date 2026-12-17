@@ -120,11 +120,11 @@ pub fn local(root: &Path, chain: &Chain) -> Result<History> {
     replay(root, chain, &head, None, None)
 }
 
-pub(super) fn pinned(sess: &super::RepoSession) -> Result<History> {
+pub(crate) fn pinned(sess: &super::RepoSession, loaded: Option<History>) -> Result<History> {
     let root = &sess.paths.root;
     let tip =
         epoch_log::latest_epoch_ref(root).context("missing control-plane ref refs/mlsgit/epoch")?;
-    if let Ok(h) = index::load(root, &sess.storage_key, &sess.config.genesis_oid) {
+    if let Some(h) = loaded.or_else(|| index::load(root, &sess.storage_key, &sess.config.genesis_oid).ok()) {
         if h.epoch_oid == tip && resolve_ref(root, LOG).as_ref() == Some(&h.view.tip) {
             return Ok(h);
         }
@@ -275,21 +275,13 @@ pub(super) fn pin(root: &Path, old: Option<&str>, head: &str, epoch: &str) -> Re
 
 /// Fetch immutable objects first. Do not let a code branch update either trusted ref.
 pub fn refresh(root: &Path, url: &str, joining: bool) -> Result<History> {
-    refresh_with(root, url, joining, None)
+    let sess = (!joining).then(|| super::RepoSession::open(root)).transpose()?;
+    refresh_with(root, url, sess.as_ref(), None)
 }
 
-fn refresh_with(root: &Path, url: &str, joining: bool, listed: Option<History>) -> Result<History> {
-    let paths = MlsGitPaths::new(root);
-    let config = RepoConfig::read(&paths.config_toml())?;
-    let gid = config.group_id_bytes()?;
-    let identity = LocalIdentity::read(&paths.identity_toml())?;
-    if !joining {
-        identity.verify_against_config(&config)?;
-        if let Some(epoch) = identity.evicted_at_epoch {
-            return Err(mls::EvictedError(epoch).into());
-        }
-    } else {
-        ensure!(identity.group_id.is_empty(), "already joined");
+pub(super) fn refresh_with(root: &Path, url: &str, session: Option<&super::RepoSession>, listed: Option<History>) -> Result<History> {
+    if let Some(epoch) = session.and_then(|s| s.identity.evicted_at_epoch) {
+        return Err(mls::EvictedError(epoch).into());
     }
     let pin_oid = resolve_ref(root, LOG);
     let remote = git_run(root, &["ls-remote", "--refs", url, LOG, EPOCH_REF])?;
@@ -322,36 +314,24 @@ fn refresh_with(root: &Path, url: &str, joining: bool, listed: Option<History>) 
             ],
         )?;
     }
-    ensure!(!config.genesis_oid.is_empty(), "missing pinned genesis");
-    let history = if joining {
-        let chain = epoch_log::verify_epoch_chain(root, epoch, &gid, Some(&config.genesis_oid))?;
-        replay(root, &chain, head, pin_oid.as_deref(), None)?
-    } else {
-        let sk = crate::keychain::resolve_storage_key(&identity)?;
-        let cached = pin_oid
-            .as_ref()
-            .and_then(|_| index::load(root, &sk, &config.genesis_oid).ok());
-        let sess = super::RepoSession {
-            paths,
-            config,
-            group_id: gid,
-            identity,
-            storage_key: sk,
-        };
+    let history = if let Some(sess) = session {
+        let genesis = sess.config.genesis_oid.as_str();
+        ensure!(!genesis.is_empty(), "missing pinned genesis");
+        // Reuse list-for-push evidence only after rechecking the remote and the local pin.
+        let listed = listed.filter(|h| pin_oid.as_deref() == Some(head) && h.view.tip == head
+            && h.epoch_oid == epoch && h.index.genesis == genesis);
+        let advertised = listed.is_some();
+        let cached = listed.or_else(|| pin_oid.as_ref().and_then(|_| index::load(root, &sess.storage_key, genesis).ok()));
         // A stale index can seed normal replay, but cannot select a live credential.
         if cached
             .as_ref()
             .is_some_and(|h| h.epoch_oid == epoch && Some(&h.view.tip) == pin_oid.as_ref())
             && resolve_ref(root, EPOCH_REF).as_deref() == Some(epoch)
             && !sess.paths.state_dir().join("mls.sqlite.bak").try_exists()?
-            && !sess
-                .paths
-                .state_dir()
-                .join("mls.sqlite.sync.bak")
-                .try_exists()?
+            && !sess.paths.state_dir().join("mls.sqlite.sync.bak").try_exists()?
         {
             let h = cached.unwrap();
-            h.live(&sess)?;
+            h.live(sess)?;
             if h.view.tip == head {
                 h
             } else {
@@ -366,25 +346,24 @@ fn refresh_with(root: &Path, url: &str, joining: bool, listed: Option<History>) 
                     &sess.storage_key,
                     &sess.group_id,
                     epoch,
-                    sess.genesis(),
+                    Some(genesis),
                     base.as_ref(),
                 )?;
                 replay(root, &chain, head, pin_oid.as_deref(), base)
             };
-            match listed {
-                Some(h)
-                    if pin_oid.as_deref() == Some(head)
-                        && h.view.tip == head
-                        && h.epoch_oid == epoch =>
-                {
-                    h
-                }
-                _ => match cached {
-                    Some(h) => check(Some(h)).or_else(|_| check(None))?,
-                    None => check(None)?,
-                },
+            match cached {
+                Some(h) if advertised => h,
+                Some(h) => check(Some(h)).or_else(|_| check(None))?,
+                None => check(None)?,
             }
         }
+    } else {
+        let paths = MlsGitPaths::new(root);
+        let config = RepoConfig::read(&paths.config_toml())?;
+        ensure!(LocalIdentity::read(&paths.identity_toml())?.group_id.is_empty(), "already joined");
+        ensure!(!config.genesis_oid.is_empty(), "missing pinned genesis");
+        let chain = epoch_log::verify_epoch_chain(root, epoch, &config.group_id_bytes()?, Some(&config.genesis_oid))?;
+        replay(root, &chain, head, pin_oid.as_deref(), None)?
     };
     pin(root, pin_oid.as_deref(), head, epoch)?;
     // A process may have died after acceptance but before cleaning its durable proposal.
@@ -409,10 +388,9 @@ fn refresh_with(root: &Path, url: &str, joining: bool, listed: Option<History>) 
 
 /// Admit the signed history and MLS state, never a claim of plaintext readability.
 pub fn for_fetch(root: &Path, url: &str) -> Result<History> {
-    let mut history = refresh(root, url, false)?;
-    if !history.spine.is_empty() {
-        history.promote(&super::RepoSession::open(root)?)?;
-    }
+    let sess = super::RepoSession::open(root)?;
+    let mut history = refresh_with(root, url, Some(&sess), None)?;
+    history.promote(&sess)?;
     Ok(history)
 }
 
@@ -499,7 +477,7 @@ pub fn push_code(
         let chain = epoch_log::verify_epoch_chain(root, &epoch, &sess.group_id, sess.genesis())?;
         local(root, &chain)?
     } else {
-        refresh_with(root, url, false, listed)?
+        refresh_with(root, url, Some(&sess), listed)?
     };
     let parent = history.view.tip.clone();
     let old = history.view.heads.get(name).map(String::as_str);
