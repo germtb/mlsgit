@@ -12,3 +12,5 @@ import MlsgitTcb.Verification.EpochPrefix
 import MlsgitTcb.Verification.CatchUp
 import MlsgitTcb.Verification.NonBricking
 import MlsgitTcb.Verification.Admission
+import MlsgitTcb.Verification.Isolation
+import MlsgitTcb.Verification.Successor
