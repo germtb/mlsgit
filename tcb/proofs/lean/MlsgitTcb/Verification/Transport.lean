@@ -9,7 +9,7 @@ namespace Publication
 
 variable {signed : List Entry → Oid → Entry → Prop} {p a b : List Entry} {s u t : State}
 
-private theorem join_run (pre : Run signed p s a u) (post : Run signed (p ++ a) u b t) :
+theorem join_run (pre : Run signed p s a u) (post : Run signed (p ++ a) u b t) :
     Run signed p s (a ++ b) t := by
   induction pre with
   | stop => simpa using post

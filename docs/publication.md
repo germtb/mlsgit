@@ -34,6 +34,19 @@ This serializes unrelated pushes too. A log advance is not an MLS rotation. Atom
 - **Tamarin** (`make publication-proof`): two keys, one reader, one accepted publication per key and one authenticated retirement. The host chooses signing inputs and learns the retired key. Checks exact tuple authorization, no acceptance by the retired key after retirement, and a reachable publication on each side of retirement. This is not an MLS implementation proof.
 - **Git:** the bare-repository test rejects a stale lease even on a fast-forward, checks no partial ref movement, then retries. It publishes an unrelated code root as a second parent, deletes the branch and checks reachability and first-parent ordering after `git gc --prune=now`.
 
+## Non-bricking: model only
+
+[NonBricking.lean](../tcb/proofs/lean/MlsgitTcb/Verification/NonBricking.lean) studies a **candidate** recovery rule. Format 3 still rejects an invalid publication chain. No client replaces a suffix.
+
+- Start at a common trusted pin. `raw` is the ordered suffix on one consistent server. Each validator has a fixed admission predicate over the exact prefix, epoch and entry, in addition to the shared roster, retirement and transition checks. Validity is not the result of one network or storage attempt.
+- `append_only_stuck`: once a link fails admission, no ordinary append repairs that history under the same predicate.
+- `safe_recovery_iff`: a log accepted by all that retains every prefix valid for **any** validator exists iff the validators agree on validity of every raw prefix. The longest valid prefix is a witness, not an algorithm for finding agreement. This is about one shared history, not independent forks.
+- `public_rejection` and `certified_cut`: keep all valid entries **up to** the first objectively invalid one, not merely the last local pin. An inactive or retired signer or an impossible transition suffices. Other rejection reasons need independent proof that nobody could admit the link. Missing objects, keys or a local OpenMLS error alone do not give that proof.
+- `no_resurrection`, `pins_survive_races` and `retry`: preserve every accepted prefix and its retirements, including lost acknowledgements. Arbitrary appends can race conditional repair; stale plans have no effect. The model assumes an atomic exact snapshot lease. It does not implement a Git ref transaction or preserve discarded raw evidence by itself.
+- `rotate_then_write`: with an eligible survivor, a fresh replacement key, admissible signed inputs and an uncontested opportunity to publish, continuation can rotate and change a branch without changing other destinations or removing peers.
+
+The checked examples cover a valid removal followed by a signed stale epoch and arbitrary junk, disagreement over a removal, a blind decision with missing evidence, and a stale overwrite race. They do not establish that concrete OpenMLS clients always agree. The next obligation is to classify actual failures as **accepted**, **provably invalid** or **unknown**. Never turn unknown into authorization to rewind.
+
 ## Code ancestry proof
 
 [`Import.lean`](../tcb/proofs/lean/MlsgitTcb/Verification/Import.lean) checks the production `protocol::walk_import` loop extracted by hax. `Covered(p)` is full parent reachability from **all** code tips in publication prefix `p`, including superseded or deleted tips.
