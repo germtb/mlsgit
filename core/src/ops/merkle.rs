@@ -68,24 +68,81 @@ impl Snapshot {
     }
 
     pub fn update(
-        &mut self,
+        mut self,
         tree: &str,
         ceiling: u64,
         edits: Vec<MerkleLeaf>,
-    ) -> anyhow::Result<()> {
+        mut removed: std::collections::HashSet<String>,
+    ) -> anyhow::Result<Self> {
+        let mut added = Vec::new();
         for leaf in edits {
-            let index = self
+            let key = (leaf.kind, &leaf.path);
+            match self
                 .keys
-                .binary_search(&(leaf.kind, leaf.path))
-                .map_err(|_| anyhow::anyhow!("unknown Merkle position"))?;
-            replace(&mut self.levels, index, leaf.hash);
+                .binary_search_by(|(kind, path)| (*kind, path).cmp(&key))
+            {
+                Ok(i) => {
+                    replace(&mut self.levels, i, leaf.hash);
+                }
+                Err(_) => added.push(leaf),
+            }
+        }
+        if !added.is_empty() || !removed.is_empty() {
+            // Positions moved. Rebuild from the already bound leaf hashes, never the file bytes.
+            for ((kind, path), hash) in self.keys.into_iter().zip(self.levels.remove(0)) {
+                if !removed.remove(&path) {
+                    added.push(MerkleLeaf { kind, path, hash });
+                }
+            }
+            anyhow::ensure!(removed.is_empty(), "unknown removed Merkle position");
+            let files = added
+                .iter()
+                .filter(|l| l.kind == seal::LeafKind::File)
+                .count();
+            return Self::build(tree, ceiling, files, added);
         }
         self.tree = tree.to_owned();
         self.ceiling = ceiling;
-        Ok(())
+        Ok(self)
     }
 
     pub fn root(&self) -> String {
         crate::crypto::hex_encode(&self.levels.last().unwrap()[0])
     }
+}
+
+#[test]
+fn layout_changes_preserve_bound_leaves() -> anyhow::Result<()> {
+    use seal::{
+        compute_leaf_with_mode as leaf,
+        LeafKind::{File, Meta},
+    };
+    let config = || leaf(Meta, "100644", ".gitignore", b"settings");
+    let file = |i: usize, step: usize| leaf(File, "100644", &i.to_string(), &[step as u8]);
+    let mut snapshot = Snapshot::build("base", 0, 0, vec![config()])?;
+    let mut live = [None; 8];
+    // Exercise mixed replacements, shifts across odd/even widths, then remove everything.
+    for (step, bits) in [0xf0u8, 0x55, 0xaa, 0xff, 0x7f, 0x7f, 0x05, 0]
+        .into_iter()
+        .enumerate()
+    {
+        let mut removed = std::collections::HashSet::new();
+        let mut edits = Vec::new();
+        let mut expected = vec![config()];
+        for (i, version) in live.iter_mut().enumerate() {
+            if bits & (1 << i) != 0 {
+                if version.is_none() || i == step {
+                    edits.push(file(i, step));
+                    *version = Some(step);
+                }
+                expected.push(file(i, version.unwrap()));
+            } else if version.take().is_some() {
+                removed.insert(format!("100644:{i}"));
+            }
+        }
+        snapshot = snapshot.update("next", 0, edits, removed)?;
+        assert_eq!(snapshot.files, expected.len() - 1);
+        assert_eq!(snapshot.root(), seal::compute_merkle_root(expected));
+    }
+    Ok(())
 }

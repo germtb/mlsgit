@@ -304,12 +304,10 @@ fn packed_history() -> Result<()> {
                 .filter(|l| l.contains("\"name\":\"ls-tree\""))
                 .count();
             let initial = *first_lists.get_or_insert(lists);
-            if matches!(case, "edit" | "flat") {
-                ensure!(
-                    lists > 0 && lists <= initial,
-                    "per-commit tree enumeration: {lists}"
-                );
-            }
+            ensure!(
+                lists > 0 && lists <= initial,
+                "per-commit tree enumeration: {lists}"
+            );
             samples.push((seconds, launches, lists));
         }
         samples.sort_by(|a, b| a.0.total_cmp(&b.0));

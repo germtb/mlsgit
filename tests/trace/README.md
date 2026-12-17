@@ -72,7 +72,7 @@ Local macOS, Git 2.54, optimized binaries with mock keychain. One timed fetch pe
 
 ### Incremental replay
 
-A fixed-position edit now costs `ceil(log₂ n)` internal hashes after initialization. Replay still checks each historical commit and scans the directory entries along changed paths. A flat directory can be linear in its width. Layout changes and merges rebuild in full; a cold reader still authenticates distinct content. No across-command cache.
+A fixed-position edit now costs `ceil(log₂ n)` internal hashes after initialization. Replay still checks each historical commit and scans the directory entries along changed paths. A flat directory can be linear in its width. At this stage layout changes and merges rebuilt in full; see the later churn results below. A cold reader still authenticates distinct content. No across-command cache.
 
 On the same 20,000-file workload, incremental fetch measured 1.295, 1.061, 1.045 and 1.316 seconds at depths 1, 10, 100 and 1,000 respectively. All four used 36 Git processes, including four `ls-tree` calls. At depth 1,000 the independent root check matched all 1,000 roots (14,985 internal hashes for 999 updates). Native Git took 0.054 s on that run. These are separate local runs, not a latency guarantee or a benchmark of layout churn.
 
@@ -94,6 +94,8 @@ make bench-history CASE=mixed FILES=20000 DEPTH=1000 REPEAT=3
 - `merge`: from one base, repeatedly make two divergent edits to the same file and a two-parent resolution. `DEPTH = 3k + 1` gives `k` merges.
 - `mixed`: per 100 commits, add and remove a transient file, move one file away and back, and merge one pair of divergent edits. Other changes are ordinary edits. Use a multiple of 100 commits.
 
+### Before churn-aware replay (`90b476a`)
+
 **No-change fetch, 100 commits.** Local macOS, Git 2.54, optimized mock-keychain build, three final samples per case, run sequentially. Time is a local observation, not a CI threshold. `add` and `delete` have 2,004,950 file appearances each; the others have 2,000,000.
 
 | Case | Median | Range | Git starts | `ls-tree` |
@@ -108,3 +110,23 @@ make bench-history CASE=mixed FILES=20000 DEPTH=1000 REPEAT=3
 The flat case scans wide Git directories without more launches. A single-parent layout change lists the current tree and its parent; a merge lists all three trees. Additions and deletions triggered the same work counts. The timing spread does not establish that deletion itself costs more.
 
 **1,000 commits, same 20,000-file minimum.** The matched `edit` control took 2.66 s (1.57–2.95 s), 36 Git starts and four tree listings. `mixed` took 6.41 s (5.96–7.44 s), 166 starts and 134 listings. The latter is consistent with four baseline listings, 80 for 40 layout changes, 30 for ten merges and 20 for ten additional rebuilds when the previous traversal snapshot differs in layout from the current tree despite an unchanged parent layout. Do not compare timing ratios against the earlier single-sample run.
+
+
+### Churn-aware replay
+
+Stable layouts use point updates even with multiple parents. Layout changes rebuild Merkle levels from verified leaf hashes rather than loading every file again. The benchmark now rejects growth in `ls-tree` calls relative to the first publication in **every** case. This does not assert logarithmic layout changes: rebuilding still processes all leaf hashes, and a changed flat Git directory still requires a scan.
+
+Local flat-directory profile: 100 decodes and drops of a sorted 20,000-entry synthetic SHA-1 tree fell from 1.08 s to 0.10 s. An isolated allocator probe counted 500,028 vs 40,014 allocation calls per decode (including vector growth). Formatting all OIDs alone took 0.94 s per 100 trees in the old code. Replay now keeps raw OIDs until a path needs inspection. These isolated measurements exclude Git, I/O and cryptography.
+
+Same 20,000-file, 100-commit cases, median and range of three local no-change fetches. Every row used 35 Git processes and three `ls-tree` calls. These are separate runs under variable machine load, not paired latency guarantees.
+
+| Case | Median | Range |
+|---|---:|---:|
+| Grouped edit | 1.14 s | 1.14–1.45 s |
+| Flat edit | 1.88 s | 1.65–1.92 s |
+| 33 merges | 1.20 s | 1.09–1.25 s |
+| 99 additions | 2.24 s | 1.65–2.76 s |
+| 99 renames | 1.82 s | 1.76–1.91 s |
+| 99 deletions | 3.03 s | 3.01–3.89 s |
+
+At 1,000 commits the matched `mixed` case took **1.58 s** (1.50–1.79 s), 35 Git starts and three listings, down from 6.41 s, 166 starts and 134 listings. Native Git took 0.05 s. This fixture exercises ten merges and forty layout changes; it is not a bound on arbitrary history or the time to create a commit.

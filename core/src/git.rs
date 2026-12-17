@@ -76,19 +76,43 @@ pub fn ls_tree_entries_with_oid(root: &Path, rev: &str) -> anyhow::Result<Vec<(S
     Ok(entries)
 }
 
-/// Parsed directories, never path-expanded snapshots. Only valid for this object reader.
+/// Directory contents are relative to their mount point. Never cache expanded paths.
 #[derive(Default)]
 pub(crate) struct Trees {
-    dirs: HashMap<String, Rc<[TreeEntry]>>,
+    dirs: HashMap<String, Rc<[Entry]>>,
     rows: usize,
 }
 
 pub(crate) type TreeEntry = (String, String, String);
 
-/// Git's binary tree framing: ASCII mode, space, name, NUL, raw SHA-1 or SHA-256.
-fn directory(mut raw: &[u8], width: usize) -> anyhow::Result<Vec<TreeEntry>> {
+struct Entry {
+    mode: &'static str,
+    name: Box<str>,
+    id: Box<[u8]>,
+}
+
+impl Entry {
+    fn dir(&self) -> bool {
+        self.mode == "40000"
+    }
+    fn oid(&self) -> String {
+        crate::crypto::hex_encode(&self.id)
+    }
+}
+
+/// Match by name, never by rank alone. Most entries retain their previous position.
+fn find<'a>(rows: &'a [Entry], i: usize, name: &str) -> Option<&'a Entry> {
+    if let Some(row) = rows.get(i).filter(|r| r.name.as_ref() == name) {
+        return Some(row);
+    }
+    rows.binary_search_by(|r| r.name.as_ref().cmp(name))
+        .ok()
+        .map(|j| &rows[j])
+}
+
+/// Git binary tree: mode, space, name, NUL, raw SHA-1 or SHA-256.
+fn directory(mut raw: &[u8], width: usize) -> anyhow::Result<Vec<Entry>> {
     let mut entries = Vec::new();
-    let mut names = HashSet::new();
     while !raw.is_empty() {
         let end = raw
             .iter()
@@ -99,37 +123,47 @@ fn directory(mut raw: &[u8], width: usize) -> anyhow::Result<Vec<TreeEntry>> {
         let (mode, name) = text
             .split_once(' ')
             .ok_or_else(|| anyhow::anyhow!("missing tree mode"))?;
+        let mode = match mode {
+            "100644" => "100644",
+            "100755" => "100755",
+            "40000" => "40000",
+            _ => anyhow::bail!("forbidden non-regular git entry '{name}' (mode {mode})"),
+        };
         anyhow::ensure!(
-            is_regular_file_mode(mode) || mode == "40000",
-            "forbidden non-regular git entry '{name}' (mode {mode})"
-        );
-        anyhow::ensure!(
-            !matches!(name, "" | "." | "..") && !name.contains('/') && names.insert(name),
-            "invalid or duplicate tree name"
+            !matches!(name, "" | "." | "..") && !name.contains('/'),
+            "invalid tree name"
         );
         let (id, rest) = raw[end + 1..]
             .split_at_checked(width)
             .ok_or_else(|| anyhow::anyhow!("truncated tree OID"))?;
-        entries.push((
-            mode.to_owned(),
-            crate::crypto::hex_encode(id),
-            name.to_owned(),
-        ));
+        entries.push(Entry {
+            mode,
+            name: name.into(),
+            id: id.into(),
+        });
         raw = rest;
     }
+    // Git sorts a directory as if it had a trailing slash. Use plain component order for lookup.
+    entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    anyhow::ensure!(
+        entries.windows(2).all(|p| p[0].name != p[1].name),
+        "duplicate tree name"
+    );
     Ok(entries)
 }
 
+#[derive(Default)]
+pub(crate) struct Edits {
+    pub files: Vec<(TreeEntry, Vec<String>)>,
+    pub removed: HashSet<String>,
+}
+
 impl Trees {
-    pub fn load(
-        &mut self,
-        objects: &mut ObjectReader,
-        oid: &str,
-    ) -> anyhow::Result<Rc<[TreeEntry]>> {
+    fn load(&mut self, objects: &mut ObjectReader, oid: &str) -> anyhow::Result<Rc<[Entry]>> {
         if let Some(dir) = self.dirs.get(oid) {
             return Ok(dir.clone());
         }
-        let dir: Rc<[TreeEntry]> = directory(&objects.read("tree", oid)?, oid.len() / 2)?.into();
+        let dir: Rc<[Entry]> = directory(&objects.read("tree", oid)?, oid.len() / 2)?.into();
         if self.rows > 250_000 {
             *self = Self::default();
         }
@@ -138,57 +172,102 @@ impl Trees {
         Ok(dir)
     }
 
-    /// Return all differences against either tree at the same path. None means rebuild.
+    pub fn config_oid(
+        &mut self,
+        objects: &mut ObjectReader,
+        tree: &str,
+    ) -> anyhow::Result<Option<String>> {
+        let rows = self.load(objects, tree)?;
+        let Some(dir) = find(&rows, 0, ".mlsgit").filter(|e| e.dir()) else {
+            return Ok(None);
+        };
+        let meta = self.load(objects, &dir.oid())?;
+        Ok(find(&meta, 0, "config.toml").map(Entry::oid))
+    }
+
+    /// Compare each path with the verified snapshot and every real parent at that prefix.
     pub fn edits(
         &mut self,
         objects: &mut ObjectReader,
         current: &str,
-        previous: &str,
-        parent: &str,
-    ) -> anyhow::Result<Option<Vec<(TreeEntry, String)>>> {
-        let mut edits = Vec::new();
+        previous: Option<&str>,
+        parents: &[String],
+    ) -> anyhow::Result<Option<Edits>> {
+        let mut edits = Edits::default();
+        if let Some(old) = previous {
+            if parents.iter().any(|p| {
+                crate::protocol::untouched(current.as_bytes(), old.as_bytes(), p.as_bytes())
+            }) {
+                return Ok(Some(edits));
+            }
+        }
         let mut stack = vec![(
             String::new(),
-            current.to_owned(),
-            previous.to_owned(),
-            parent.to_owned(),
+            Some(current.to_owned()),
+            previous.map(str::to_owned),
+            parents.to_vec(),
         )];
-        while let Some((prefix, tree, old, base)) = stack.pop() {
-            if crate::protocol::untouched(tree.as_bytes(), old.as_bytes(), base.as_bytes()) {
-                continue;
-            }
-            let current = self.load(objects, &tree)?;
-            let previous = self.load(objects, &old)?;
-            let parent = self.load(objects, &base)?;
-            if current.len() != previous.len() || current.len() != parent.len() {
+        while let Some((prefix, tree, old, bases)) = stack.pop() {
+            if prefix.matches('/').count() > 512 {
                 return Ok(None);
             }
-            for (i, (mode, id, name)) in current.iter().enumerate() {
-                let (om, before, on) = &previous[i];
-                let (pm, inherited, pn) = &parent[i];
-                if name != on || name != pn || mode != om || mode != pm {
-                    return Ok(None);
-                }
-                if crate::protocol::untouched(
-                    id.as_bytes(),
-                    before.as_bytes(),
-                    inherited.as_bytes(),
-                ) {
+            let current = tree
+                .map(|id| self.load(objects, &id))
+                .transpose()?
+                .unwrap_or_default();
+            let previous = old
+                .map(|id| self.load(objects, &id))
+                .transpose()?
+                .unwrap_or_default();
+            let parents = bases
+                .iter()
+                .map(|id| self.load(objects, id))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            // A file/directory swap or a mode change removes the old key before adding the new one.
+            for (i, prior) in previous.iter().enumerate() {
+                if find(&current, i, &prior.name).is_some_and(|e| e.mode == prior.mode) {
                     continue;
                 }
-                let path = format!("{prefix}{name}");
-                if mode == "40000" {
-                    if path.matches('/').count() >= 512 {
-                        return Ok(None);
-                    }
+                if prior.dir() {
                     stack.push((
-                        format!("{path}/"),
-                        id.clone(),
-                        before.clone(),
-                        inherited.clone(),
+                        format!("{prefix}{}/", prior.name),
+                        None,
+                        Some(prior.oid()),
+                        vec![],
                     ));
                 } else {
-                    edits.push(((mode.clone(), id.clone(), path), inherited.clone()));
+                    edits
+                        .removed
+                        .insert(format!("{}:{prefix}{}", prior.mode, prior.name));
+                }
+            }
+            for (i, row) in current.iter().enumerate() {
+                let prior = find(&previous, i, &row.name).filter(|e| e.mode == row.mode);
+                let sources = parents
+                    .iter()
+                    .filter_map(|dir| find(dir, i, &row.name))
+                    .filter(|e| e.dir() == row.dir());
+                if let Some(old) = prior {
+                    if sources
+                        .clone()
+                        .any(|p| crate::protocol::untouched(&row.id, &old.id, &p.id))
+                    {
+                        continue;
+                    }
+                }
+                let path = format!("{prefix}{}", row.name);
+                let ids = sources.map(Entry::oid).collect();
+                if row.dir() {
+                    stack.push((
+                        format!("{path}/"),
+                        Some(row.oid()),
+                        prior.map(Entry::oid),
+                        ids,
+                    ));
+                } else {
+                    edits
+                        .files
+                        .push(((row.mode.to_owned(), row.oid(), path), ids));
                 }
             }
         }
@@ -602,48 +681,78 @@ fn tree_edits_match_git_for_every_base_and_parent() -> anyhow::Result<()> {
         git_run(root, &["init", &format!("--object-format={format}")])?;
         let mut trees = Trees::default();
         let mut versions = Vec::new();
-        for path in [
+        let mut save = || -> anyhow::Result<()> {
+            let tree = git_run(root, &["write-tree"])?.trim().to_owned();
+            let entries = ls_tree_entries_with_oid(root, &tree)?;
+            versions.push((entries, tree));
+            Ok(())
+        };
+        for (i, path) in [
             "a/nested/name",
             "b/nested/name",
+            "a.b",
             "plain",
             "a/nested/name",
             "plain",
             "b/nested/name",
             "new",
-        ] {
+        ]
+        .iter()
+        .enumerate()
+        {
             let file = root.join(path);
             std::fs::create_dir_all(file.parent().unwrap())?;
-            std::fs::write(file, format!("v{}", versions.len()))?;
+            // Initially mount the same subtree twice. Git sorts a.b before a/.
+            std::fs::write(file, format!("v{}", i.saturating_sub(1)))?;
             git_run(root, &["add", "."])?;
-            let tree = git_run(root, &["write-tree"])?.trim().to_owned();
-            versions.push((ls_tree_entries_with_oid(root, &tree)?, tree));
+            save()?;
         }
-        for args in [["mv", "new", "renamed"], ["update-index", "--chmod=+x", "plain"]] {
+        for args in [
+            ["mv", "new", "renamed"],
+            ["update-index", "--chmod=+x", "plain"],
+            ["rm", "-rf", "b"],
+        ] {
             git_run(root, &args)?;
-            let tree = git_run(root, &["write-tree"])?.trim().to_owned();
-            versions.push((ls_tree_entries_with_oid(root, &tree)?, tree));
+            save()?;
         }
+        std::fs::write(root.join("b"), "now a file")?;
+        git_run(root, &["add", "b"])?;
+        save()?;
         let mut objects = ObjectReader::open(root)?;
         for (files, current) in &versions {
             for (old, previous) in &versions {
                 for (parents, parent) in &versions {
-                    let result = trees.edits(&mut objects, current, previous, parent)?;
-                    let shape = |(mode, _, path): &TreeEntry| (mode.clone(), path.clone());
-                    if !files.iter().map(shape).eq(old.iter().map(shape)) || !files.iter().map(shape).eq(parents.iter().map(shape)) {
-                        assert!(result.is_none());
-                        continue;
+                    // The second parent need not agree with either the snapshot or the first parent.
+                    for second in std::iter::once(None).chain(versions.iter().map(Some)) {
+                        let mut ids = vec![parent.clone()];
+                        if let Some((_, id)) = second {
+                            ids.push(id.clone());
+                        }
+                        let mut result = trees
+                            .edits(&mut objects, current, Some(previous), &ids)?
+                            .unwrap();
+                        let mut expected = vec![];
+                        for file in files {
+                            let sources: Vec<_> = parents
+                                .iter()
+                                .chain(second.into_iter().flat_map(|(rows, _)| rows))
+                                .filter(|p| p.2 == file.2)
+                                .map(|p| p.1.clone())
+                                .collect();
+                            if !old.contains(file) || !sources.contains(&file.1) {
+                                expected.push((file.clone(), sources));
+                            }
+                        }
+                        result.files.sort();
+                        expected.sort();
+                        assert_eq!(result.files, expected);
+                        let removed = old
+                            .iter()
+                            .filter(|(m, _, p)| !files.iter().any(|f| &f.0 == m && &f.2 == p))
+                            .map(|(m, _, p)| format!("{m}:{p}"))
+                            .collect();
+                        assert_eq!(result.removed, removed);
                     }
-                    let mut expected: Vec<_> = files
-                        .iter()
-                        .zip(old)
-                        .zip(parents)
-                        .filter(|((f, o), p)| f != o || f != p)
-                        .map(|((f, _), p)| (f.clone(), p.1.clone()))
-                        .collect();
-                    let mut actual = result.unwrap();
-                    actual.sort();
-                    expected.sort();
-                    assert_eq!(actual, expected);
                 }
             }
         }

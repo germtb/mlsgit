@@ -37,18 +37,7 @@ impl Replay {
     }
 
     fn config_oid(&mut self, tree: &str) -> anyhow::Result<Option<String>> {
-        let rows = self.trees.load(&mut self.objects, tree)?;
-        let Some((_, dir, _)) = rows
-            .iter()
-            .find(|(mode, _, name)| mode == "40000" && name == ".mlsgit")
-        else {
-            return Ok(None);
-        };
-        let meta = self.trees.load(&mut self.objects, dir)?;
-        Ok(meta
-            .iter()
-            .find(|(_, _, name)| name == "config.toml")
-            .map(|(_, id, _)| id.clone()))
+        self.trees.config_oid(&mut self.objects, tree)
     }
 
     // Only immutable OIDs. Eviction costs another read, never a skipped check.
@@ -115,42 +104,49 @@ fn inspect_tree(
     ceiling: u64,
 ) -> anyhow::Result<(String, usize)> {
     // The previous verified tree is a Merkle base, never an authority for inheritance.
-    let mut parents = HashMap::<String, Vec<String>>::new();
     let mut base = None;
     let entries = match &mode {
-        TreeValidation::Full(_) => git::ls_tree_entries_with_oid(root, tree_oid)?,
+        TreeValidation::Full(_) => git::ls_tree_entries_with_oid(root, tree_oid)?
+            .into_iter()
+            .map(|row| (row, vec![]))
+            .collect(),
         TreeValidation::Publication { parent_trees, .. } => {
-            let edits = match (replay.snapshot.as_ref(), *parent_trees) {
-                (Some(old), [parent]) if old.ceiling <= ceiling => {
-                    replay
-                        .trees
-                        .edits(&mut replay.objects, tree_oid, &old.tree, parent)?
+            let previous = replay
+                .snapshot
+                .as_ref()
+                .filter(|s| s.ceiling <= ceiling)
+                .map(|s| s.tree.as_str());
+            if let Some(edits) =
+                replay
+                    .trees
+                    .edits(&mut replay.objects, tree_oid, previous, parent_trees)?
+            {
+                if previous.is_some() {
+                    base = replay.snapshot.take().map(|s| (s, edits.removed));
                 }
-                _ => None,
-            };
-            if let Some(edits) = edits {
-                base = replay.snapshot.take();
-                edits
-                    .into_iter()
-                    .map(|(entry, oid)| {
-                        parents.insert(entry.2.clone(), vec![oid]);
-                        entry
-                    })
-                    .collect()
+                edits.files
             } else {
+                // Very deep trees: delegate to Git and verify every path.
+                let mut parents = HashMap::<String, Vec<String>>::new();
                 for tree in *parent_trees {
                     for (_, oid, path) in git::ls_tree_entries_with_oid(root, tree)? {
                         parents.entry(path).or_default().push(oid);
                     }
                 }
                 git::ls_tree_entries_with_oid(root, tree_oid)?
+                    .into_iter()
+                    .map(|row| {
+                        let ids = parents.remove(&row.2).unwrap_or_default();
+                        (row, ids)
+                    })
+                    .collect()
             }
         }
     };
     let mut leaves = Vec::new();
     let mut content_count = 0usize;
 
-    for (file_mode, blob_oid, path) in &entries {
+    for ((file_mode, blob_oid, path), ids) in &entries {
         if !git::is_regular_file_mode(file_mode) {
             anyhow::bail!(
                 "forbidden non-regular git entry '{}' (mode {}); symlinks and submodules are not permitted",
@@ -200,7 +196,6 @@ fn inspect_tree(
                     })?.1
                 }
                 TreeValidation::Publication { changes, outgoing, .. } => {
-                    let ids = parents.get(path).map(Vec::as_slice).unwrap_or_default();
                     let prior = replay.content.get(blob_oid);
                     if let Some(checked) = prior {
                         checked.check(path, &digest, ceiling)?;
@@ -252,14 +247,14 @@ fn inspect_tree(
     }
 
     if let TreeValidation::Publication { changes, .. } = mode {
-        let snapshot = if let Some(mut old) = base {
-            let skipped = old
+        let snapshot = if let Some((old, removed)) = base {
+            let updated = old.update(tree_oid, ceiling, leaves, removed)?;
+            let skipped = updated
                 .files
                 .checked_sub(content_count)
                 .ok_or_else(|| anyhow::anyhow!("invalid incremental file count"))?;
             changes.inherited(skipped);
-            old.update(tree_oid, ceiling, leaves)?;
-            old
+            updated
         } else {
             super::merkle::Snapshot::build(tree_oid, ceiling, content_count, leaves)?
         };
@@ -1194,16 +1189,20 @@ fn replay_hit_is_not_inheritance() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     git::git_run(root, &["init"])?;
-    let tree = |path: &str, text: &[u8]| -> anyhow::Result<_> {
-        let raw = delta::encrypt_full(text, &[7; 32], b"group", "file", 2)?;
+    let tree = |path: &str, raw: &str| -> anyhow::Result<_> {
         let id = git::hash_object_write(root, raw.as_bytes())?;
         let line = format!("100644 blob {id}\t{path}\n");
         let tree = git::git_run_stdin(root, &["mktree"], line.as_bytes())?;
         Ok((tree.trim().to_owned(), id))
     };
-    let (a, id) = tree("file", b"a")?;
-    let (b, _) = tree("file", b"b")?;
-    let (moved, _) = tree("other", b"a")?;
+    let old = |text: &[u8]| delta::encrypt_full(text, &[7; 32], b"group", "file", 2);
+    let raw = old(b"a")?;
+    let (a, id) = tree("file", &raw)?;
+    let (b, _) = tree("file", &old(b"b")?)?;
+    let (c, _) = tree("file", &old(b"c")?)?;
+    let (moved, _) = tree("other", &raw)?;
+    let delta = delta::encrypt_delta("a", "ab", &raw, &[8; 32], b"group", "file", 3, 1)?;
+    let (extended, _) = tree("file", &delta)?;
     let mut replay = Replay::open(root)?;
     let mut visit = |tree: &str, parents: &[String], seal| -> anyhow::Result<_> {
         let mut changes = crate::policy::Outgoing::default();
@@ -1232,6 +1231,9 @@ fn replay_hit_is_not_inheritance() -> anyhow::Result<()> {
     assert!(fresh);
     assert_ne!(first, second);
     assert_eq!(first, visit(&a, std::slice::from_ref(&a), 3)?.0);
+    // Identical snapshot, but only the first merge has a parent supplying the old prefix.
+    assert!(visit(&extended, &[b.clone(), a.clone()], 3)?.1);
+    assert!(!visit(&extended, &[b, c], 3)?.1);
     assert!(visit(&a, std::slice::from_ref(&a), 1).is_err());
     assert!(visit(&moved, std::slice::from_ref(&moved), 3).is_err());
     assert!(replay.content[&id].check("file", &[0; 32], 3).is_err());
