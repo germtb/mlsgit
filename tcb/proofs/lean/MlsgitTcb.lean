@@ -15,3 +15,4 @@ import MlsgitTcb.Verification.Admission
 import MlsgitTcb.Verification.Isolation
 import MlsgitTcb.Verification.Successor
 import MlsgitTcb.Verification.Continuation
+import MlsgitTcb.Verification.Governance

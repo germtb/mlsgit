@@ -1,4 +1,4 @@
-.PHONY: continuation-proof continuation-negative journal-proof journal-negative history-negative bench bench-epochs bench-history bench-merkle trace trace-stress trace-disk trace-mutations recovery-test faults faults-full history-proof publication-proof mls-proof build install test clean tamarin lean verify-all
+.PHONY: offboarding-proof offboarding-negative continuation-proof continuation-negative journal-proof journal-negative history-negative bench bench-epochs bench-history bench-merkle trace trace-stress trace-disk trace-mutations recovery-test faults faults-full history-proof publication-proof mls-proof build install test clean tamarin lean verify-all
 
 APPLE_TEAM_ID ?= 95A98B2E76
 SIGN_CERT ?= mlsgit-dev
@@ -78,7 +78,8 @@ publication-proof: formal/publication.spthy
 mls-proof: formal/mlsgit.spthy
 journal-proof: formal/journal.spthy
 continuation-proof: formal/continuation.spthy
-history-proof publication-proof mls-proof journal-proof continuation-proof:
+offboarding-proof: formal/offboarding.spthy
+history-proof publication-proof mls-proof journal-proof continuation-proof offboarding-proof:
 	@set -e; log=$$(mktemp); trap 'rm -f "$$log"' EXIT; \
 	  tamarin-prover +RTS -N2 -RTS --derivcheck-timeout=30 --prove $< > "$$log"; \
 	  tail -18 "$$log"; test "$$(grep -c '): verified (' "$$log")" -eq "$$(grep -c '^lemma ' $<)"
@@ -112,7 +113,15 @@ continuation-negative: formal/continuation.spthy
 	    grep "independent_$${name} (all-traces): falsified" "$$dir/log"; \
 	  done
 
-tamarin: history-proof history-negative publication-proof mls-proof journal-proof journal-negative continuation-proof continuation-negative
+# Deliberately leave a device receiving the supposedly post-removal exporter.
+offboarding-negative: formal/offboarding.spthy
+	@set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
+	  sed -e 's/!Live(g,~s), Out/!Live(g,~s), Out(~s), Out/' -e 's/use_induction,reuse/use_induction/' $< > "$$dir/broken.spthy"; \
+	  tamarin-prover +RTS -N2 -RTS --derivcheck-timeout=30 --prove "$$dir/broken.spthy" > "$$dir/log"; \
+	  grep 'exporter_exclusion (all-traces): falsified' "$$dir/log"; \
+	  grep 'new_content_exclusion (all-traces): falsified' "$$dir/log"
+
+tamarin: history-proof history-negative publication-proof mls-proof journal-proof journal-negative continuation-proof continuation-negative offboarding-proof offboarding-negative
 
 lean:
 	cd tcb && cargo hax into lean --charon-args="--start-from mlsgit_tcb::aead::parse_hex_32 --start-from mlsgit_tcb::aead::write_len_prefixed --start-from mlsgit_tcb::archive::validate_prev_key_bundle_bytes --start-from mlsgit_tcb::seal::is_valid_git_oid_bytes --start-from mlsgit_tcb::seal::merkle_leaf_preimage --start-from mlsgit_tcb::seal::merkle_node_preimage --start-from mlsgit_tcb::seal::find_commit_body_split --start-from mlsgit_tcb::seal::canonical_signed_commit_split --start-from mlsgit_tcb::seal::unindent_gpgsig_block --start-from mlsgit_tcb::delta::apply_ops_bytes --start-from mlsgit_tcb::delta::block_aad_bytes --start-from mlsgit_tcb::box_env::pad_plaintext_bytes --start-from mlsgit_tcb::box_env::unpad_plaintext_bytes --start-from mlsgit_tcb::box_env::box_aad_bytes --start-from mlsgit_tcb::protocol::bytes_eq_32 --start-from mlsgit_tcb::protocol::verify_commit_decision --start-from mlsgit_tcb::protocol::verify_epoch_chain_decision --start-from mlsgit_tcb::protocol::verify_unbox_decision --start-from mlsgit_tcb::protocol::unwrap_ladder_decision --start-from mlsgit_tcb::protocol::verify_join_decision --start-from mlsgit_tcb::protocol::validate_roster_unique --start-from mlsgit_tcb::protocol::publication_step --start-from mlsgit_tcb::protocol::verify_outgoing_epochs_decision --start-from mlsgit_tcb::protocol::merge_decryptable_epochs --start-from mlsgit_tcb::protocol::decide_recovery_action --start-from mlsgit_tcb::protocol::check_epoch_tree_canonical --start-from mlsgit_tcb::protocol::canonical_epoch_commit_bytes --start-from mlsgit_tcb::protocol::validate_key_never_resurrected --start-from mlsgit_tcb::protocol::walk_import --start-from mlsgit_tcb::protocol::same_bytes --start-from mlsgit_tcb::protocol::valid_translation --start-from mlsgit_tcb::protocol::common_prefix --start-from mlsgit_tcb::protocol::archive_offset --start-from mlsgit_tcb::protocol::worktree_action --start-from mlsgit_tcb::protocol::append_new_epochs --start-from mlsgit_tcb::protocol::append_archive_key --start-from mlsgit_tcb::protocol::checked_epoch --start-from mlsgit_tcb::protocol::publication_evidence --start-from mlsgit_tcb::protocol::finalize --start-from mlsgit_tcb::protocol::merge_choice --start-from mlsgit_tcb::protocol::push_plan --start-from mlsgit_tcb::protocol::reuse_content --start-from mlsgit_tcb::protocol::radix_slot --start-from mlsgit_tcb::protocol::untouched --start-from mlsgit_tcb::protocol::catch_up"

@@ -25,6 +25,23 @@ The log is a first-parent chain of canonical Git commits with an empty tree and 
 
 This serializes unrelated pushes too. A log advance is not an MLS rotation. Atomicity covers ref changes, not pack uploads: a rejected push may already have transmitted ciphertext. A malicious host can still withhold, fork or refuse publication. A local pin detects rollback relative to that device, not global freshness.
 
+## Offboarding
+
+**The host controls who can submit; MLS controls who can sign and decrypt.** No MLSGit admin or vote. A Git account can control multiple devices. The protocol does not discover this mapping.
+
+1. Pause sensitive uploads. Revoke the person's repository access on the canonical host, including alternate credentials, automation and pending write paths. Resolve in-flight transactions against the signed log; revocation is not retroactive.
+2. From a remaining authorized device with host write access, check `mlsgit ls` against the device inventory. Run `mlsgit remove <member-id>` for each of the person's active devices. Each accepted removal advances the epoch; `update` alone does not remove anyone.
+3. Confirm the final roster and publication. Bring writers through that removal with `mlsgit sync` before creating or uploading sensitive work. Re-encrypt stale unpublished changes first. Aborting a push cannot recall an uploaded pack.
+
+A surviving device can still access the intermediate epochs. The cutoff protects newly encrypted content, not old history, unchanged inherited blocks, caches or metadata. Re-admission deliberately grants history again. If the disruptive writer already removed the only other usable writer, or left a rejected log link, revoking host access cannot repair it. Never rewind an accepted removal.
+
+### Formal boundary
+
+- [Governance.lean](../tcb/proofs/lean/MlsgitTcb/Verification/Governance.lean) separates the submitting principal from the signing key. After effective cutoff, deleting denied requests from any finite interleaving leaves the same log. An allowed relay is **not** a denied request. `isolation_iff` characterizes joint exclusion: all controlled principals must be denied and all their active MLS credentials must be in the removal set. This concerns write access and roster membership, not deletion of old keys.
+- `offboard_and_resume` starts at an agreed, usable prefix after finite disruption. For any distinct list of active target credentials excluding the survivor, it constructs one removal per credential, then a rotation and a branch write. All targets are retired before the write, all later valid extensions exclude their signatures, and other branches are unchanged. Rotation witnesses continued operation, not an extra security prerequisite. `retained_after_cutoff` composes retention with the extracted journal merge for previously covered keys.
+- `finish` assumes one consistent host, matching ref mirrors, atomic exact leases, eventual delivery if stuck and a quiet window for the planned writes. It allows denied submissions, drops and stale retries. It proves eventual publication, not that a CLI process retries automatically or receives an ACK. The availability of a willing writer with both permissions and admissible MLS/signing inputs is essential. `earlier_rejection` and `takeover_before_cutoff` exhibit the limits. This is a host contract, not a proof of GitHub policy or user-to-device mapping.
+- [Offboarding.spthy](../formal/offboarding.spthy) gives the former member every ciphertext and the intermediate exporter through a second device. Under fresh independent post-exclusion exporters it proves new key and payload secrecy until explicit re-admission, with traces for the intermediate gap, stale uploads and regained history. A negative control leaves a device receiving the new exporter; both claims must fail. [The real-binary test](../cli/tests/e2e.rs) uses a local receive hook to simulate write denial while retaining read access.
+
 ## What the model establishes
 
 - **Stateright** (`cargo test -p mlsgit-core --test publication -- --nocapture`): 269,219 reachable states with two interchangeable branches, two writers, one pending operation each and at most four accepted transactions. New preparations stop before the final slot. Covers append, two-parent merge, rewrite (including the ref effect of rebase), reuse of a published tip, deletion/recreation, rotation, removal, crashes and lost acknowledgements. Each new code root gets a symbolic ID; this is not a Git DAG parser.

@@ -1319,3 +1319,67 @@ fn unreadable_version_does_not_block_independent_work() {
     );
     mlsgit(&bare, &["audit", "main"]);
 }
+
+#[cfg(unix)]
+#[test]
+fn host_cutoff_and_last_device_removal_are_distinct() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let (bare, alice) = setup_bare_and_alice(tmp.path());
+    let (laptop, first) = onboard_member(&bare, tmp.path(), &alice, "bob-laptop", "Bob");
+    let (phone, last) = onboard_member(&bare, tmp.path(), &alice, "bob-phone", "Bob");
+    mlsgit(&laptop, &["sync"]);
+    let publish = |path: &str| {
+        std::fs::write(alice.join(path), path).unwrap();
+        git(&alice, &["add", path]);
+        git(&alice, &["commit", "-m", path]);
+        git(&alice, &["push", "origin", "main"]);
+    };
+    publish("before");
+    for device in [&laptop, &phone] {
+        mlsgit(device, &["sync"]);
+    }
+
+    // Test-only transport identity. Deny Bob's writes but deliberately leave reads open.
+    let hook = bare.join("hooks/pre-receive");
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\ncase \"$MLSGIT_HOME\" in *-bob-*) touch denied; exit 1;; esac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let log = "refs/mlsgit/publications";
+    let pin = git(&bare, &["rev-parse", log]);
+    assert!(mlsgit_try(&laptop, &["remove", &read_member_id(&alice)]).is_err());
+    assert!(bare.join("denied").exists());
+    assert_eq!(git(&bare, &["rev-parse", log]), pin);
+    mlsgit(&alice, &["remove", &first]);
+    publish("gap");
+    mlsgit(&phone, &["sync"]);
+    assert_eq!(std::fs::read(phone.join("gap")).unwrap(), b"gap");
+
+    mlsgit(&alice, &["remove", &last]);
+    publish("after");
+    assert_eq!(
+        git(&alice, &["cat-file", "--filters", "HEAD:after"]),
+        "after"
+    );
+    for device in [&laptop, &phone] {
+        let err = mlsgit_try(device, &["sync"]).unwrap_err();
+        assert!(err.contains("removed from this mlsgit group"), "{err}");
+        git(device, &["fetch", bare.to_str().unwrap(), "main"]);
+        assert_eq!(
+            git(device, &["cat-file", "blob", "FETCH_HEAD:after"]),
+            git(&bare, &["cat-file", "blob", "main:after"])
+        );
+        let err = git_try(device, &["cat-file", "--filters", "FETCH_HEAD:after"]).unwrap_err();
+        assert!(err.contains("removed from this mlsgit group"), "{err}");
+        assert_eq!(
+            git(device, &["cat-file", "--filters", "HEAD:before"]),
+            "before"
+        );
+    }
+    mlsgit(&alice, &["update"]);
+    publish("continued");
+    mlsgit(&bare, &["audit", "main"]);
+}

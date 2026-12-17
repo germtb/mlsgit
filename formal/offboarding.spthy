@@ -1,0 +1,65 @@
+theory Offboarding
+begin
+builtins: symmetric-encryption, hashing
+
+// Two devices belong to one departing person. Model the stronger reader who
+// sees every ciphertext even after host access ends. No admin or voting key.
+rule Setup:
+  [ Fr(~g), Fr(~old) ] --> [ Two(~g,~old), Out(<~g,~old>) ]
+
+rule RevokeHost:
+  [ Two(g,old) ] --[ Cut(g) ]-> [ Blocked(g,old) ]
+
+// A remaining device still receives the intermediate exporter. A new payload
+// encrypted in this gap is not protected from the departing person.
+rule RemoveFirst:
+  [ Blocked(g,old), Fr(~middle) ] --[ First(g,~middle) ]->
+  [ One(g,~middle), !OldEpoch(g,~middle), Out(<~middle,senc(old,h(<'prev',g,~middle>))>) ]
+
+rule GapWrite:
+  [ !OldEpoch(g,k), Fr(~m) ] --[ Gap(g,~m) ]->
+  [ Out(senc(~m,h(<'file',g,k>))) ]
+
+// Abstract MLS exclusion. Overapproximate later ladder repairs by allowing
+// arbitrary wraps between protected exporters, without a fixed epoch count.
+rule RemoveLast:
+  [ One(g,k) ] --[ Last(g) ]-> [ !Excluded(g,k) ]
+
+rule NewEpoch:
+  [ !Excluded(g,k), Fr(~s) ] --[ Protected(g,~s) ]->
+  [ !Live(g,~s), Out(senc(k,h(<'prev',g,~s>))) ]
+
+rule Wrap:
+  [ !Live(g,s), !Live(g,t) ] --[ Wrapped(g,s,t) ]->
+  [ Out(senc(s,h(<'prev',g,t>))) ]
+
+rule NewWrite:
+  [ !Live(g,k), Fr(~m) ] --[ New(g,k,~m) ]->
+  [ Out(senc(~m,h(<'file',g,k>))) ]
+
+// Intentionally adding the person back restores access to earlier history.
+rule Readmit:
+  [ !Live(g,k) ] --[ Readmitted(g,k) ]-> [ Out(k) ]
+
+// Host ACL enforcement is modeled separately in Lean. Even after the cutoff,
+// intermediate-epoch bytes are observable, including a stale writer's later upload.
+lemma gap_is_real:
+  exists-trace
+  "Ex g x y s #b #c #d #e #f. Cut(g)@b & Gap(g,x)@c & K(x)@d
+     & Last(g)@e & New(g,s,y)@f & b<c & c<d & d<e & e<f"
+
+lemma stale_writer_after_last:
+  exists-trace
+  "Ex g x #a #b #c. Last(g)@a & Gap(g,x)@b & K(x)@c & a<b & b<c"
+
+lemma recovery_after_readmission:
+  exists-trace
+  "Ex g m s k #a #b #c #d. New(g,s,m)@a & Wrapped(g,s,k)@b & Readmitted(g,k)@c & K(m)@d
+     & a<b & b<c & c<d & not (s=k)"
+
+lemma exporter_exclusion [use_induction,reuse]:
+  "All g s #i #j. Protected(g,s)@i & KU(s)@j ==> Ex k #u. Readmitted(g,k)@u & u<j"
+
+lemma new_content_exclusion:
+  "All g m s #i #j. New(g,s,m)@i & K(m)@j ==> Ex k #u. Readmitted(g,k)@u & u<j"
+end
