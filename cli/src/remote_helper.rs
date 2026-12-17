@@ -208,7 +208,7 @@ fn handle_list(
                 || history.view.heads.contains_key(*name)
         });
         if !for_push {
-            mlsgit_core::ops::integrity::verify_content(root, history.published.iter())?;
+            history.verify_content(root)?;
         } else {
             listed = Some(history);
         }

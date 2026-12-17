@@ -858,7 +858,27 @@ fn publication_binds_active_branch_and_retains_deleted_work() {
         let err = mlsgit_try(&alice, &[command, "HEAD"]).unwrap_err();
         assert!(err.contains(&blob), "{err}");
     }
+    // The pin and all remote refs are unchanged. A different, valid same-path ciphertext
+    // in the historical object's slot must still fail before any refs are advertised.
+    let pin = git(&alice, &["rev-parse", log]);
+    assert!(git_try(&alice, &["fetch", "origin"])
+        .unwrap_err()
+        .contains(&blob));
+    std::fs::write(alice.join("draft"), "replacement").unwrap();
+    git(&alice, &["add", "draft"]);
+    let other = git(&alice, &["rev-parse", ":draft"]);
+    git(&alice, &["rm", "-f", "draft"]);
+    let replacement = alice
+        .join(".git/objects")
+        .join(&other[..2])
+        .join(&other[2..]);
+    std::fs::copy(replacement, &object).unwrap();
+    let err = git_try(&alice, &["fetch", "origin"]).unwrap_err();
+    assert!(err.contains("Merkle mismatch"), "{err}");
+    assert_eq!(git(&alice, &["rev-parse", log]), pin);
+    std::fs::remove_file(&object).unwrap();
     std::fs::rename(saved, object).unwrap();
+    git(&alice, &["fetch", "origin"]);
     mlsgit(&alice, &["verify", "HEAD"]);
     mlsgit(&alice, &["update"]);
     git(&bare, &["gc", "--prune=now"]);

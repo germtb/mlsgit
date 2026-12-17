@@ -243,6 +243,8 @@ theorem appended (f : File) (out : alloc.vec.Vec Std.U64)
 -- Each step is a successful extracted append. A file with no new blocks is a no-op.
 inductive Batch : List File → alloc.vec.Vec Std.U64 → Prop where
   | empty {out : alloc.vec.Vec Std.U64} : out.val = [] → Batch [] out
+  | inherited {fs out} (f : File) : Batch fs out →
+      (∃ c ∈ f.parents, c.parent = f.current) → Batch (fs ++ [f]) out
   | add {fs out next} (f : File) : Batch fs out →
       out.val.length + f.epochs.val.length ≤ Std.Usize.max →
       protocol.append_new_epochs out f.epochs f.cuts = ok next → Batch (fs ++ [f]) next
@@ -250,6 +252,18 @@ inductive Batch : List File → alloc.vec.Vec Std.U64 → Prop where
 theorem flattened {fs out} (batch : Batch fs out) : out.val = fs.flatMap File.newEpochs := by
   induction batch with
   | empty h => exact h
+  | inherited f _ parent ih =>
+    obtain ⟨c,mem,eq⟩ := parent
+    have len : f.current.length ≤ firstNew f.parents := by
+      by_contra missing
+      have lt := Nat.lt_of_not_ge missing
+      have h := (inherited_iff f.current f.parents (firstNew f.parents)).mpr
+        ⟨c,mem,fun j hj => by
+          have bound : j < f.current.length := by omega
+          exact ⟨f.current[j],f.current[j],List.getElem?_eq_getElem bound,
+            by rw [eq]; exact List.getElem?_eq_getElem bound,rfl⟩⟩
+      omega
+    simp [File.newEpochs, List.drop_eq_nil_of_le len, ih]
   | add f _ cap call ih =>
     have h := appended f _ cap
     rw [call, WP.spec_ok] at h

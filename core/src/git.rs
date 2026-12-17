@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -53,7 +54,15 @@ pub fn ls_index_all(root: &Path) -> anyhow::Result<Vec<String>> {
 /// List `(mode, blob_oid, path)` entries in a commit or tree using STRICT UTF-8 (`git ls-tree -r -z`).
 /// Rejects any non-UTF-8 path bytes fail-closed (blocks lossy UTF-8 filename aliasing attacks!).
 pub fn ls_tree_entries_with_oid(root: &Path, rev: &str) -> anyhow::Result<Vec<(String, String, String)>> {
-    let raw = git_run_bytes(root, &["ls-tree", "-r", "-z", rev])?;
+    tree_rows(root, rev, true)
+}
+
+fn tree_rows(root: &Path, rev: &str, recursive: bool) -> anyhow::Result<Vec<TreeEntry>> {
+    let raw = if recursive {
+        git_run_bytes(root, &["ls-tree", "-r", "-z", rev])?
+    } else {
+        git_run_bytes(root, &["ls-tree", "-z", rev])?
+    };
     let mut entries = Vec::new();
     for rec in raw.split(|&b| b == 0).filter(|s| !s.is_empty()) {
         let rec_str = std::str::from_utf8(rec)
@@ -74,7 +83,73 @@ pub fn ls_tree_entries_with_oid(root: &Path, rev: &str) -> anyhow::Result<Vec<(S
     Ok(entries)
 }
 
-/// One Git process per tree or epoch chain. Read a single object at a time, with no persistent cache.
+/// Root and subtree rows are relative; the same subtree may occur at several paths.
+#[derive(Default)]
+pub(crate) struct Trees {
+    roots: HashMap<String, Vec<TreeEntry>>,
+    subtrees: HashMap<String, Vec<TreeEntry>>,
+    rows: usize,
+}
+
+type TreeEntry = (String, String, String);
+
+impl Trees {
+    pub fn files(&mut self, root: &Path, tree: &str) -> anyhow::Result<Vec<TreeEntry>> {
+        // Bound retained directory metadata, not the size of a permitted tree.
+        if self.rows > 250_000 {
+            *self = Self::default();
+        }
+        if !self.roots.contains_key(tree) {
+            let rows = tree_rows(root, tree, false)?;
+            self.rows += rows.len() + 1;
+            self.roots.insert(tree.to_owned(), rows);
+        }
+        let top = &self.roots[tree];
+        let mut missing = top
+            .iter()
+            .filter(|(mode, oid, _)| mode == "040000" && !self.subtrees.contains_key(oid));
+        if let Some((_, oid, _)) = missing.next() {
+            if missing.next().is_some() {
+                // Cold or wide change: one recursive Git call, not one per directory.
+                let files = ls_tree_entries_with_oid(root, tree)?;
+                let mut groups = HashMap::<&str, Vec<TreeEntry>>::new();
+                for (mode, id, name) in &files {
+                    if let Some((dir, path)) = name.split_once('/') {
+                        groups.entry(dir).or_default().push((
+                            mode.clone(),
+                            id.clone(),
+                            path.to_owned(),
+                        ));
+                    }
+                }
+                for (mode, id, name) in top {
+                    if mode == "040000" && !self.subtrees.contains_key(id) {
+                        let rows = groups.remove(name.as_str()).unwrap_or_default();
+                        self.rows += rows.len() + 1;
+                        self.subtrees.insert(id.clone(), rows);
+                    }
+                }
+                return Ok(files);
+            }
+            let rows = ls_tree_entries_with_oid(root, oid)?;
+            self.rows += rows.len() + 1;
+            self.subtrees.insert(oid.clone(), rows);
+        }
+        let mut files = Vec::new();
+        for (mode, oid, name) in top {
+            if mode == "040000" {
+                for (m, id, path) in &self.subtrees[oid] {
+                    files.push((m.clone(), id.clone(), format!("{name}/{path}")));
+                }
+            } else {
+                files.push((mode.clone(), oid.clone(), name.clone()));
+            }
+        }
+        Ok(files)
+    }
+}
+
+/// One Git process per replay or epoch chain. Read a single object at a time, with no persistent cache.
 pub(crate) struct ObjectReader {
     child: std::process::Child,
     output: std::io::BufReader<std::process::ChildStdout>,
@@ -470,4 +545,30 @@ fn shell_quote(s: &str) -> String {
     #[cfg(windows)]
     let s = s.replace('\\', "/");
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+#[test]
+fn cached_trees_match_recursive_git_at_every_prefix() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    git_run(root, &["init"])?;
+    let mut trees = Trees::default();
+    for i in 0..12 {
+        // The same subtree OID appears at different paths, across different roots.
+        let dir = root.join(format!("dir {i}/nested"));
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("name"), format!("{}", i % 10))?;
+        git_run(root, &["add", "."])?;
+        let tree = git_run(root, &["write-tree"])?;
+        let mut expected = ls_tree_entries_with_oid(root, tree.trim())?;
+        expected.sort();
+        for reader in [&mut trees, &mut Trees::default()] {
+            for _ in 0..2 {
+                let mut actual = reader.files(root, tree.trim())?;
+                actual.sort();
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+    Ok(())
 }

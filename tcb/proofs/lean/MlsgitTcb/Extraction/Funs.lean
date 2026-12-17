@@ -2297,6 +2297,23 @@ def protocol.push_plan
           genesis := core.option.Option.None
         })
 
+/-- [mlsgit_tcb::protocol::reuse_content]:
+    Source: 'tcb/src/protocol.rs', lines 727:0-738:1
+    Visibility: public -/
+def protocol.reuse_content
+  (path : Slice Std.U8) (checked_path : Slice Std.U8)
+  (digest : Array Std.U8 32#usize) (checked_digest : Array Std.U8 32#usize)
+  (highest : Std.U64) (ceiling : Std.U64) :
+  RustM Bool
+  := do
+  let bound ← protocol.same_bytes path checked_path
+  let intact ← protocol.bytes_eq_32 digest checked_digest
+  if bound
+  then if intact
+       then ok (highest <= ceiling)
+       else ok false
+  else ok false
+
 /-- [mlsgit_tcb::seal::{mlsgit_tcb::seal::LeafKind}::tag]:
     Source: 'tcb/src/seal.rs', lines 29:4-34:5 -/
 def seal.LeafKind.tag (self : seal.LeafKind) : RustM Std.U8 := do
@@ -2428,7 +2445,7 @@ def seal.merkle_node_preimage
   seal.merkle_node_preimage_loop1 right out2 0#usize
 
 /-- [mlsgit_tcb::seal::is_valid_git_oid_bytes::{impl core::ops::function::FnMut<(&'_0 u8,), bool> for mlsgit_tcb::seal::is_valid_git_oid_bytes::{closure}<'_0>}::call_mut]:
-    Source: 'tcb/src/seal.rs', lines 185:17-185:60 -/
+    Source: 'tcb/src/seal.rs', lines 193:17-193:60 -/
 def
   seal.is_valid_git_oid_bytes.closure.Insts.CoreOpsFunctionFnMutTupleShared0U8Bool.call_mut
   (c : seal.is_valid_git_oid_bytes.closure) (tupled_args : Std.U8) :
@@ -2452,7 +2469,7 @@ def
     else ok (false, ())
 
 /-- [mlsgit_tcb::seal::is_valid_git_oid_bytes::{impl core::ops::function::FnOnce<(&'_0 u8,), bool> for mlsgit_tcb::seal::is_valid_git_oid_bytes::{closure}<'_0>}::call_once]:
-    Source: 'tcb/src/seal.rs', lines 185:17-185:60 -/
+    Source: 'tcb/src/seal.rs', lines 193:17-193:60 -/
 def
   seal.is_valid_git_oid_bytes.closure.Insts.CoreOpsFunctionFnOnceTupleShared0U8Bool.call_once
   (c : seal.is_valid_git_oid_bytes.closure) (i : Std.U8) : RustM Bool := do
@@ -2462,7 +2479,7 @@ def
   ok b
 
 /-- Trait implementation: [mlsgit_tcb::seal::is_valid_git_oid_bytes::{impl core::ops::function::FnOnce<(&'_0 u8,), bool> for mlsgit_tcb::seal::is_valid_git_oid_bytes::{closure}<'_0>}]
-    Source: 'tcb/src/seal.rs', lines 185:17-185:60 -/
+    Source: 'tcb/src/seal.rs', lines 193:17-193:60 -/
 @[reducible]
 def
   seal.is_valid_git_oid_bytes.closure.Insts.CoreOpsFunctionFnOnceTupleShared0U8Bool
@@ -2473,7 +2490,7 @@ def
 }
 
 /-- Trait implementation: [mlsgit_tcb::seal::is_valid_git_oid_bytes::{impl core::ops::function::FnMut<(&'_0 u8,), bool> for mlsgit_tcb::seal::is_valid_git_oid_bytes::{closure}<'_0>}]
-    Source: 'tcb/src/seal.rs', lines 185:17-185:60 -/
+    Source: 'tcb/src/seal.rs', lines 193:17-193:60 -/
 @[reducible]
 def
   seal.is_valid_git_oid_bytes.closure.Insts.CoreOpsFunctionFnMutTupleShared0U8Bool
@@ -2486,7 +2503,7 @@ def
 }
 
 /-- [mlsgit_tcb::seal::is_valid_git_oid_bytes]:
-    Source: 'tcb/src/seal.rs', lines 181:0-186:1
+    Source: 'tcb/src/seal.rs', lines 189:0-194:1
     Visibility: public -/
 def seal.is_valid_git_oid_bytes (oid : Slice Std.U8) : RustM Bool := do
   let i ← core.slice.Slice.len oid
@@ -2510,7 +2527,7 @@ def seal.is_valid_git_oid_bytes (oid : Slice Std.U8) : RustM Bool := do
     else ok false
 
 /-- [mlsgit_tcb::seal::find_commit_body_split]: loop body 0:
-    Source: 'tcb/src/seal.rs', lines 203:4-209:5
+    Source: 'tcb/src/seal.rs', lines 211:4-217:5
     Visibility: public -/
 @[rust_loop_body]
 def seal.find_commit_body_split_loop.body
@@ -2539,7 +2556,7 @@ def seal.find_commit_body_split_loop.body
   else ok (done found)
 
 /-- [mlsgit_tcb::seal::find_commit_body_split]: loop 0:
-    Source: 'tcb/src/seal.rs', lines 203:4-209:5
+    Source: 'tcb/src/seal.rs', lines 211:4-217:5
     Visibility: public -/
 @[rust_loop]
 def seal.find_commit_body_split_loop
@@ -2553,7 +2570,7 @@ def seal.find_commit_body_split_loop
     (i, found, seen)
 
 /-- [mlsgit_tcb::seal::find_commit_body_split]:
-    Source: 'tcb/src/seal.rs', lines 197:0-211:1
+    Source: 'tcb/src/seal.rs', lines 205:0-219:1
     Visibility: public -/
 def seal.find_commit_body_split (raw : Slice Std.U8) : RustM Std.Usize := do
   let n ← core.slice.Slice.len raw
@@ -2563,7 +2580,7 @@ def seal.find_commit_body_split (raw : Slice Std.U8) : RustM Std.Usize := do
   seal.find_commit_body_split_loop raw limit 0#usize n false
 
 /-- [mlsgit_tcb::seal::slice_starts_with]: loop body 0:
-    Source: 'tcb/src/seal.rs', lines 218:4-225:1 -/
+    Source: 'tcb/src/seal.rs', lines 226:4-233:1 -/
 @[rust_loop_body]
 def seal.slice_starts_with_loop.body
   (raw : Slice Std.U8) (pos : Std.Usize) (pat : Slice Std.U8) (k : Std.Usize) :
@@ -2582,7 +2599,7 @@ def seal.slice_starts_with_loop.body
   else ok (done true)
 
 /-- [mlsgit_tcb::seal::slice_starts_with]: loop 0:
-    Source: 'tcb/src/seal.rs', lines 218:4-225:1 -/
+    Source: 'tcb/src/seal.rs', lines 226:4-233:1 -/
 @[rust_loop]
 def seal.slice_starts_with_loop
   (raw : Slice Std.U8) (pos : Std.Usize) (pat : Slice Std.U8) (k : Std.Usize) :
@@ -2593,7 +2610,7 @@ def seal.slice_starts_with_loop
     k
 
 /-- [mlsgit_tcb::seal::slice_starts_with]:
-    Source: 'tcb/src/seal.rs', lines 213:0-225:1 -/
+    Source: 'tcb/src/seal.rs', lines 221:0-233:1 -/
 def seal.slice_starts_with
   (raw : Slice Std.U8) (pos : Std.Usize) («end» : Std.Usize)
   (pat : Slice Std.U8) :
@@ -2609,7 +2626,7 @@ def seal.slice_starts_with
     else seal.slice_starts_with_loop raw pos pat 0#usize
 
 /-- [mlsgit_tcb::seal::find_line_end]: loop body 0:
-    Source: 'tcb/src/seal.rs', lines 229:4-231:5 -/
+    Source: 'tcb/src/seal.rs', lines 237:4-239:5 -/
 @[rust_loop_body]
 def seal.find_line_end_loop.body
   (raw : Slice Std.U8) (split : Std.Usize) (line_end : Std.Usize) :
@@ -2625,7 +2642,7 @@ def seal.find_line_end_loop.body
   else ok (done line_end)
 
 /-- [mlsgit_tcb::seal::find_line_end]: loop 0:
-    Source: 'tcb/src/seal.rs', lines 229:4-231:5 -/
+    Source: 'tcb/src/seal.rs', lines 237:4-239:5 -/
 @[rust_loop]
 def seal.find_line_end_loop
   (raw : Slice Std.U8) (split : Std.Usize) (line_end : Std.Usize) :
@@ -2636,7 +2653,7 @@ def seal.find_line_end_loop
     line_end
 
 /-- [mlsgit_tcb::seal::find_line_end]:
-    Source: 'tcb/src/seal.rs', lines 227:0-233:1 -/
+    Source: 'tcb/src/seal.rs', lines 235:0-241:1 -/
 @[reducible]
 def seal.find_line_end
   (raw : Slice Std.U8) (pos : Std.Usize) (split : Std.Usize) :
@@ -2645,7 +2662,7 @@ def seal.find_line_end
   seal.find_line_end_loop raw split pos
 
 /-- [mlsgit_tcb::seal::is_gpgsig_sha256_line]:
-    Source: 'tcb/src/seal.rs', lines 235:0-237:1 -/
+    Source: 'tcb/src/seal.rs', lines 243:0-245:1 -/
 def seal.is_gpgsig_sha256_line
   (raw : Slice Std.U8) (pos : Std.Usize) («end» : Std.Usize) :
   RustM Bool
@@ -2659,7 +2676,7 @@ def seal.is_gpgsig_sha256_line
   seal.slice_starts_with raw pos «end» s
 
 /-- [mlsgit_tcb::seal::is_committer_line]:
-    Source: 'tcb/src/seal.rs', lines 239:0-241:1 -/
+    Source: 'tcb/src/seal.rs', lines 247:0-249:1 -/
 def seal.is_committer_line
   (raw : Slice Std.U8) (pos : Std.Usize) («end» : Std.Usize) :
   RustM Bool
@@ -2673,7 +2690,7 @@ def seal.is_committer_line
   seal.slice_starts_with raw pos «end» s
 
 /-- [mlsgit_tcb::seal::is_gpgsig_line]:
-    Source: 'tcb/src/seal.rs', lines 243:0-245:1 -/
+    Source: 'tcb/src/seal.rs', lines 251:0-253:1 -/
 def seal.is_gpgsig_line
   (raw : Slice Std.U8) (pos : Std.Usize) («end» : Std.Usize) :
   RustM Bool
@@ -2686,7 +2703,7 @@ def seal.is_gpgsig_line
   seal.slice_starts_with raw pos «end» s
 
 /-- [mlsgit_tcb::seal::step_signed_header_line]:
-    Source: 'tcb/src/seal.rs', lines 247:0-281:1 -/
+    Source: 'tcb/src/seal.rs', lines 255:0-289:1 -/
 def seal.step_signed_header_line
   (raw : Slice Std.U8) (pos : Std.Usize) (split : Std.Usize)
   (seen_committer : Bool) (in_gpgsig : Bool) (gpgsig_start : Std.Usize)
@@ -2765,7 +2782,7 @@ def seal.step_signed_header_line
   else ok (split, n_committer, n_in, n_start, n_ok)
 
 /-- [mlsgit_tcb::seal::canonical_signed_commit_split]: loop body 0:
-    Source: 'tcb/src/seal.rs', lines 302:4-310:5
+    Source: 'tcb/src/seal.rs', lines 310:4-318:5
     Visibility: public -/
 @[rust_loop_body]
 def seal.canonical_signed_commit_split_loop.body
@@ -2784,7 +2801,7 @@ def seal.canonical_signed_commit_split_loop.body
   else ok (done (in_gpgsig, gpgsig_start, ok1))
 
 /-- [mlsgit_tcb::seal::canonical_signed_commit_split]: loop 0:
-    Source: 'tcb/src/seal.rs', lines 302:4-310:5
+    Source: 'tcb/src/seal.rs', lines 310:4-318:5
     Visibility: public -/
 @[rust_loop]
 def seal.canonical_signed_commit_split_loop
@@ -2800,7 +2817,7 @@ def seal.canonical_signed_commit_split_loop
     (pos, seen_committer, in_gpgsig, gpgsig_start, ok1)
 
 /-- [mlsgit_tcb::seal::canonical_signed_commit_split]:
-    Source: 'tcb/src/seal.rs', lines 292:0-316:1
+    Source: 'tcb/src/seal.rs', lines 300:0-324:1
     Visibility: public -/
 def seal.canonical_signed_commit_split
   (raw : Slice Std.U8) :
@@ -2823,7 +2840,7 @@ def seal.canonical_signed_commit_split
     else ok core.option.Option.None
 
 /-- [mlsgit_tcb::seal::unindent_gpgsig_block]: loop body 0:
-    Source: 'tcb/src/seal.rs', lines 339:4-352:5
+    Source: 'tcb/src/seal.rs', lines 347:4-360:5
     Visibility: public -/
 @[rust_loop_body]
 def seal.unindent_gpgsig_block_loop.body
@@ -2859,7 +2876,7 @@ def seal.unindent_gpgsig_block_loop.body
   else ok (done (out, ok1))
 
 /-- [mlsgit_tcb::seal::unindent_gpgsig_block]: loop 0:
-    Source: 'tcb/src/seal.rs', lines 339:4-352:5
+    Source: 'tcb/src/seal.rs', lines 347:4-360:5
     Visibility: public -/
 @[rust_loop]
 def seal.unindent_gpgsig_block_loop
@@ -2873,7 +2890,7 @@ def seal.unindent_gpgsig_block_loop
     (out, i, ok1)
 
 /-- [mlsgit_tcb::seal::unindent_gpgsig_block]:
-    Source: 'tcb/src/seal.rs', lines 323:0-358:1
+    Source: 'tcb/src/seal.rs', lines 331:0-366:1
     Visibility: public -/
 def seal.unindent_gpgsig_block
   (block : Slice Std.U8) (is_sha256 : Bool) :

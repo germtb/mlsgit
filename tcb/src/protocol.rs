@@ -722,3 +722,17 @@ pub fn push_plan<R, I>(
         genesis,
     })
 }
+
+/// A repeated Git OID is only a lookup hint. Bind the observed bytes and path again.
+pub fn reuse_content(
+    path: &[u8],
+    checked_path: &[u8],
+    digest: &[u8; 32],
+    checked_digest: &[u8; 32],
+    highest: u64,
+    ceiling: u64,
+) -> bool {
+    let bound = same_bytes(path, checked_path);
+    let intact = bytes_eq_32(digest, checked_digest);
+    bound && intact && highest <= ceiling
+}

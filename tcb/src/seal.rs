@@ -73,8 +73,16 @@ pub fn merkle_node_preimage(left: &[u8; 32], right: &[u8; 32]) -> Vec<u8> {
 
 /// Compute domain-separated leaf hash: SHA256(merkle_leaf_preimage(kind, mode:path, SHA256(blob))).
 pub fn compute_leaf_with_mode(kind: LeafKind, mode: &str, path: &str, blob: &[u8]) -> MerkleLeaf {
+    leaf_from_digest(kind, mode, path, Sha256::digest(blob).into())
+}
+
+pub fn leaf_from_digest(
+    kind: LeafKind,
+    mode: &str,
+    path: &str,
+    content_hash: [u8; 32],
+) -> MerkleLeaf {
     let key = format!("{}:{}", mode, path);
-    let content_hash: [u8; 32] = Sha256::digest(blob).into();
     let preimage = merkle_leaf_preimage(kind, key.as_bytes(), &content_hash);
     MerkleLeaf {
         kind,

@@ -1,4 +1,5 @@
-use std::path::Path;
+use sha2::{Digest, Sha256};
+use std::{cell::RefCell, collections::HashMap, path::Path};
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 
@@ -13,6 +14,46 @@ use crate::filter::{self, FilterContext};
 use crate::git;
 use crate::mls::{self, SqliteProvider};
 
+/// No keys or plaintext. Discarded with this single replay, including on rejection.
+pub(super) struct Replay {
+    pub objects: git::ObjectReader,
+    trees: git::Trees,
+    pub content: HashMap<String, Content>,
+}
+
+impl Replay {
+    pub fn open(root: &Path) -> anyhow::Result<Self> {
+        Ok(Self {
+            objects: git::ObjectReader::open(root)?,
+            trees: Default::default(),
+            content: HashMap::new(),
+        })
+    }
+}
+
+pub(super) struct Content {
+    path: String,
+    digest: [u8; 32],
+    highest: u64,
+}
+
+impl Content {
+    fn check(&self, path: &str, digest: &[u8; 32], seal: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            crate::protocol::reuse_content(
+                path.as_bytes(),
+                self.path.as_bytes(),
+                digest,
+                &self.digest,
+                self.highest,
+                seal
+            ),
+            "content changed, path mismatch or block newer than seal: {path}"
+        );
+        Ok(())
+    }
+}
+
 enum TreeValidation<'a> {
     /// Authenticated AEAD decryption check (used by `sign_commit` and `verify`).
     Full(&'a FilterContext),
@@ -25,18 +66,18 @@ enum TreeValidation<'a> {
 
 /// Shared tree validator & domain-separated SHA-256 MerkleDAG builder for `sign`, `verify`, and `audit`.
 /// Every content file MUST be encrypted (only strict hardcoded metadata files are unencrypted).
-/// When `max_block_epoch` is `Some(ep)`, every encrypted block's epoch MUST satisfy `block.epoch <= ep`
-/// (prevents sealing future-epoch file blocks inside a backdated commit seal!).
 fn inspect_tree(
+    replay: &mut Replay,
     root: &Path,
     tree_oid: &str,
     mut mode: TreeValidation<'_>,
-    max_block_epoch: Option<u64>,
+    ceiling: u64,
 ) -> anyhow::Result<(String, usize)> {
-    // Bug #1 fix: strict UTF-8 tree enumeration + read every blob directly by its exact Git OID
-    // (eliminates lossy-UTF-8 filename aliasing attacks!).
-    let entries = git::ls_tree_entries_with_oid(root, tree_oid)?;
-    let mut blobs = git::ObjectReader::open(root)?;
+    let entries = match mode {
+        TreeValidation::Full(_) => git::ls_tree_entries_with_oid(root, tree_oid)?,
+        TreeValidation::Publication { .. } => replay.trees.files(root, tree_oid)?,
+    };
+    let blobs = &mut replay.objects;
     let mut leaves = Vec::new();
     let mut content_count = 0usize;
 
@@ -59,6 +100,14 @@ fn inspect_tree(
         }
         if git::is_content_file(path) {
             let blob = blobs.read("blob", blob_oid)?;
+            let digest = Sha256::digest(&blob).into();
+            leaves.push(crate::seal::leaf_from_digest(
+                LeafKind::File,
+                file_mode,
+                path,
+                digest,
+            ));
+            content_count += 1;
             let epochs = match &mut mode {
                 TreeValidation::Full(ctx) => {
                     filter::validate_ciphertext(ctx, path, &blob).map_err(|e| {
@@ -82,13 +131,22 @@ fn inspect_tree(
                     })?.1
                 }
                 TreeValidation::Publication { parents, changes, outgoing } => {
-                    let (blocks, epochs) = match outgoing {
-                        Some(ctx) => filter::validate_ciphertext(ctx, path, &blob),
-                        None => delta::validate_ciphertext_structure(&blob, path),
-                    }.map_err(|e| anyhow::anyhow!("unencrypted or invalid content file '{path}': {e}"))?;
                     let ids = parents.get(path).map(Vec::as_slice).unwrap_or_default();
+                    let prior = replay.content.get(blob_oid);
+                    if let Some(checked) = prior {
+                        checked.check(path, &digest, ceiling)?;
+                        if ids.contains(blob_oid) {
+                            changes.inherited(path);
+                            continue;
+                        }
+                    }
+                    // A reintroduction still needs its exact new suffix, even on a content hit.
+                    let (blocks, epochs) = match outgoing {
+                        Some(ctx) if prior.is_none() => filter::validate_ciphertext(ctx, path, &blob),
+                        _ => delta::validate_ciphertext_structure(&blob, path),
+                    }.map_err(|e| anyhow::anyhow!("unencrypted or invalid content file '{path}': {e}"))?;
                     if ids.contains(blob_oid) {
-                        changes.add(path, &blocks, &epochs, std::slice::from_ref(&blocks))?;
+                        changes.inherited(path);
                     } else {
                         let mut prior = Vec::new();
                         for oid in ids {
@@ -101,27 +159,27 @@ fn inspect_tree(
                     epochs
                 }
             };
-            if let Some(max_ep) = max_block_epoch {
-                for b_ep in epochs {
-                    if b_ep > max_ep {
-                        anyhow::bail!(
-                            "file '{}' contains block encrypted at epoch {} > commit seal epoch {}",
-                            path,
-                            b_ep,
-                            max_ep
-                        );
-                    }
-                }
+            let highest = epochs
+                .into_iter()
+                .max()
+                .ok_or_else(|| anyhow::anyhow!("empty ciphertext"))?;
+            anyhow::ensure!(highest <= ceiling, "file '{path}' contains block encrypted at epoch {highest} > commit seal epoch {ceiling}");
+            if matches!(mode, TreeValidation::Publication { .. }) {
+                replay
+                    .content
+                    .entry(blob_oid.clone())
+                    .or_insert_with(|| Content {
+                        path: path.clone(),
+                        digest,
+                        highest,
+                    });
             }
-            leaves.push(compute_leaf_with_mode(LeafKind::File, file_mode, path, &blob));
-            content_count += 1;
         } else if git::is_merkle_meta_file(path) {
             let blob = blobs.read("blob", blob_oid)?;
             leaves.push(compute_leaf_with_mode(LeafKind::Meta, file_mode, path, &blob));
         }
     }
 
-    blobs.finish()?;
     let root_hash = compute_merkle_root(leaves);
     if root_hash.is_empty() {
         anyhow::bail!("empty tree: nothing to seal or verify");
@@ -245,13 +303,14 @@ fn ever_had_mlsgit_config(root: &Path, rev: &str) -> bool {
 
 /// Shared parent-epoch monotonicity & anti-`C_bridge` check (used by BOTH `verify_revision` and `audit`).
 fn verify_parents_monotonic(
+    blobs: &mut git::ObjectReader,
     root: &Path,
     rev: &str,
     seal_epoch: u64,
     parents: &[String],
 ) -> anyhow::Result<()> {
     for parent_sha in parents {
-        let p_raw = git::cat_file_commit(root, parent_sha)?;
+        let p_raw = blobs.read("commit", parent_sha)?;
         let p_parsed = parse_git_commit(&p_raw)?;
         match p_parsed.gpgsig.as_deref() {
             Some(p_armor) => {
@@ -370,7 +429,14 @@ pub(crate) fn parse_signed_commit(
     root: &Path,
     rev: &str,
 ) -> anyhow::Result<(mlsgit_tcb::seal::ParsedCommit, CommitSeal)> {
-    let parsed = parse_git_commit(&git::cat_file_commit(root, rev)?)?;
+    signed_bytes(rev, &git::cat_file_commit(root, rev)?)
+}
+
+fn signed_bytes(
+    rev: &str,
+    raw: &[u8],
+) -> anyhow::Result<(mlsgit_tcb::seal::ParsedCommit, CommitSeal)> {
+    let parsed = parse_git_commit(raw)?;
     let armor = parsed
         .gpgsig
         .as_deref()
@@ -383,6 +449,7 @@ pub(crate) fn parse_signed_commit(
 /// so `verify` and `audit` can NEVER drift on seal, parent, MerkleDAG, or commit-message checks!
 #[allow(clippy::too_many_arguments)]
 fn verify_commit_seal_tree_and_msg(
+    replay: &mut Replay,
     root: &Path,
     rev: &str,
     expected_group_id_b64: &str,
@@ -407,7 +474,7 @@ fn verify_commit_seal_tree_and_msg(
     if seal.signature_bytes()?.len() != 64 {
         anyhow::bail!("invalid Ed25519 signature length on {}", rev);
     }
-    verify_parents_monotonic(root, rev, seal.epoch, &parsed.parents)?;
+    verify_parents_monotonic(&mut replay.objects, root, rev, seal.epoch, &parsed.parents)?;
     if epoch_chain.is_empty() {
         anyhow::bail!("cannot verify CommitSeal on {}: verified refs/mlsgit/epoch chain is empty", rev);
     }
@@ -423,7 +490,7 @@ fn verify_commit_seal_tree_and_msg(
         published,
     )?;
     let (computed_root, content_count) =
-        inspect_tree(root, &parsed.tree, tree_mode, Some(seal.epoch))?;
+        inspect_tree(replay, root, &parsed.tree, tree_mode, seal.epoch)?;
     if computed_root != seal.root_hash || content_count != seal.file_count {
         anyhow::bail!(
             "Merkle mismatch on {}: computed=({}, {}), seal=({}, {})",
@@ -481,12 +548,15 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
             "refusing to sign commit while a previous epoch push is unresolved (mls.sqlite.bak exists); run `mlsgit sync` once online first"
         );
     }
+    let mut replay = Replay::open(root)?;
     let (root_hash, content_count) = inspect_tree(
+        &mut replay,
         root,
         &parsed.tree,
         TreeValidation::Full(ctx),
-        Some(ctx.epoch),
+        ctx.epoch,
     )?;
+    replay.objects.finish()?;
 
     let msg_body = commit_message_body(&parsed.unsigned_payload).unwrap_or("");
     let tip = epoch_log::latest_epoch_ref(root).ok_or_else(|| anyhow::anyhow!("missing epoch"))?;
@@ -659,12 +729,15 @@ fn verify_revision_loaded(
     let identity = &st.session.identity;
     let ctx = &st.ctx;
     let oid = epoch_log::resolve_ref(root, rev).ok_or_else(|| anyhow::anyhow!("unknown commit"))?;
-    let (parsed, seal) = parse_signed_commit(root, &oid)?;
+    let mut replay = Replay::open(root)?;
+    let (parsed, seal) = signed_bytes(&oid, &replay.objects.read("commit", &oid)?)?;
 
     // Validate `rev:.mlsgit/config.toml` directly from the target commit (NOT just working tree)
     // so pre-checkout verification catches tampered config/genesis/ciphersuite BEFORE checkout!
-    let rev_cfg_blob = git::show_rev_blob(root, &oid, ".mlsgit/config.toml")
-        .map_err(|_| anyhow::anyhow!("commit {} is missing .mlsgit/config.toml", rev))?;
+    let rev_cfg_blob = replay
+        .objects
+        .blob(root, &oid, ".mlsgit/config.toml")?
+        .ok_or_else(|| anyhow::anyhow!("commit {} is missing .mlsgit/config.toml", rev))?;
     let rev_cfg = RepoConfig::parse_bytes(&rev_cfg_blob)?;
     identity.verify_against_config(&rev_cfg)?;
 
@@ -691,6 +764,7 @@ fn verify_revision_loaded(
     let exact = explicit_target_ref.is_some() || rev != "HEAD";
     check_tip(root, &st.history, target.as_deref(), &oid, exact)?;
     let (signer_name, auth) = verify_commit_seal_tree_and_msg(
+        &mut replay,
         root,
         rev,
         &config.group_id,
@@ -703,6 +777,7 @@ fn verify_revision_loaded(
         st.history.published.contains(&oid),
         TreeValidation::Full(ctx),
     )?;
+    replay.objects.finish()?;
 
     if json {
         println!(
@@ -728,7 +803,9 @@ fn verify_revision_loaded(
 }
 
 /// Validate every new commit at its first publication, not at the reader's current epoch.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn verify_import(
+    replay: &mut Replay,
     root: &Path,
     parent: &str,
     tip: &str,
@@ -738,6 +815,7 @@ pub(super) fn verify_import(
     outgoing: Option<&FilterContext>,
 ) -> anyhow::Result<()> {
     let mut graph = CodeImport {
+        replay: RefCell::new(replay),
         root,
         bootstrap: parent == chain[0].0,
         chain,
@@ -750,6 +828,8 @@ pub(super) fn verify_import(
 }
 
 struct CodeImport<'a> {
+    // Verification can populate the read cache, but only mark() changes the verified set.
+    replay: RefCell<&'a mut Replay>,
     root: &'a Path,
     bootstrap: bool,
     chain: &'a mlsgit_publication::Chain,
@@ -773,26 +853,41 @@ impl crate::protocol::ImportGraph<String, anyhow::Error> for CodeImport<'_> {
         let chain = self.chain;
         let meta = &chain[self.epoch].1;
         let sha = id.as_str();
-        let raw = git::show_rev_blob(root, sha, ".mlsgit/config.toml")
-            .map_err(|_| anyhow::anyhow!("missing .mlsgit/config.toml on publication commit {sha}"))?;
+        let mut replay = self.replay.borrow_mut();
+        let raw = replay
+            .objects
+            .blob(root, sha, ".mlsgit/config.toml")?
+            .ok_or_else(|| {
+                anyhow::anyhow!("missing .mlsgit/config.toml on publication commit {sha}")
+            })?;
         let cfg = RepoConfig::parse_bytes(&raw)?;
         anyhow::ensure!(
             cfg.group_id == meta.group_id && cfg.genesis_oid == chain[0].0,
             "publication config mismatch"
         );
-        let (parsed, seal) = parse_signed_commit(root, sha)?;
+        let (parsed, seal) = signed_bytes(sha, &replay.objects.read("commit", sha)?)?;
         // Pre-init parents supply neither encrypted history nor inherited blocks.
-        let parents_to_verify: Vec<_> = parsed.parents.iter()
-            .filter(|p| !self.bootstrap || ever_had_mlsgit_config(root, p))
-            .cloned().collect();
         let mut changes = crate::policy::Outgoing::default();
-        let mut parents = std::collections::HashMap::<String, Vec<String>>::new();
-        for parent in &parents_to_verify {
-            for (_, oid, path) in git::ls_tree_entries_with_oid(root, parent)? {
+        let mut parents = HashMap::<String, Vec<String>>::new();
+        let mut parents_to_verify = Vec::new();
+        for parent in &parsed.parents {
+            if self.bootstrap
+                && replay
+                    .objects
+                    .blob(root, parent, ".mlsgit/config.toml")?
+                    .is_none()
+                && !ever_had_mlsgit_config(root, parent)
+            {
+                continue;
+            }
+            let commit = parse_git_commit(&replay.objects.read("commit", parent)?)?;
+            for (_, oid, path) in replay.trees.files(root, &commit.tree)? {
                 parents.entry(path).or_default().push(oid);
             }
+            parents_to_verify.push(parent.clone());
         }
         verify_commit_seal_tree_and_msg(
+            &mut replay,
             root,
             sha,
             &meta.group_id,
@@ -852,17 +947,6 @@ impl crate::protocol::ImportGraph<String, anyhow::Error> for CodeImport<'_> {
         }
         Ok(parents_to_verify)
     }
-}
-
-fn verify_import_content(root: &Path, sha: &str, ctx: &FilterContext) -> anyhow::Result<()> {
-    let (parsed, seal) = parse_signed_commit(root, sha)?;
-    inspect_tree(
-        root,
-        &parsed.tree,
-        TreeValidation::Full(ctx),
-        Some(seal.epoch),
-    )?;
-    Ok(())
 }
 
 pub fn verify_commit_range(
@@ -995,13 +1079,68 @@ pub fn audit_with_pins(
     Ok(shas.len())
 }
 
-pub fn verify_content<'a>(
+/// The pin records structural replay, not successful decryption. Check every distinct version now.
+pub(super) fn verify_content(
     root: &Path,
-    commits: impl Iterator<Item = &'a String>,
+    content: &HashMap<String, Content>,
 ) -> anyhow::Result<()> {
     let ctx = filter::load_context(&crate::paths::MlsGitPaths::new(root))?;
-    for oid in commits {
-        verify_import_content(root, oid, &ctx)?;
+    let mut objects = git::ObjectReader::open(root)?;
+    for (oid, checked) in content {
+        let blob = objects.read("blob", oid)?;
+        let digest: [u8; 32] = Sha256::digest(&blob).into();
+        anyhow::ensure!(
+            digest == checked.digest,
+            "content changed during replay: {oid}"
+        );
+        let (_, epochs) = filter::validate_ciphertext(&ctx, &checked.path, &blob)?;
+        let highest = epochs
+            .into_iter()
+            .max()
+            .ok_or_else(|| anyhow::anyhow!("empty ciphertext"))?;
+        anyhow::ensure!(
+            highest == checked.highest,
+            "content changed during replay: {oid}"
+        );
     }
-    Ok(())
+    objects.finish()
+}
+
+#[test]
+fn replay_hit_is_not_inheritance() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    git::git_run(root, &["init"])?;
+    let raw = delta::encrypt_full(b"old", &[7; 32], b"group", "file", 2)?;
+    let id = git::hash_object_write(root, raw.as_bytes())?;
+    let mut replay = Replay::open(root)?;
+    let mut visit = |path: &str, inherited: bool, seal| -> anyhow::Result<bool> {
+        let line = format!("100644 blob {id}\t{path}\n");
+        let tree = git::git_run_stdin(root, &["mktree"], line.as_bytes())?;
+        let mut parents = HashMap::new();
+        if inherited {
+            parents.insert(path.to_owned(), vec![id.clone()]);
+        }
+        let mut changes = crate::policy::Outgoing::default();
+        inspect_tree(
+            &mut replay,
+            root,
+            tree.trim(),
+            TreeValidation::Publication {
+                parents: &parents,
+                changes: &mut changes,
+                outgoing: None,
+            },
+            seal,
+        )?;
+        assert_eq!(changes.file_count(), 1);
+        Ok(changes.check(seal, seal, None).is_ok())
+    };
+    assert!(visit("file", false, 2)?);
+    assert!(visit("file", true, 3)?);
+    assert!(!visit("file", false, 3)?);
+    assert!(visit("other", true, 3).is_err());
+    assert!(visit("file", true, 1).is_err());
+    assert!(replay.content[&id].check("file", &[0; 32], 3).is_err());
+    replay.objects.finish()
 }

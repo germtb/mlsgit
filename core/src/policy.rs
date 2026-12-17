@@ -61,6 +61,10 @@ impl Outgoing {
         Ok(())
     }
 
+    pub(crate) fn inherited(&mut self, path: &str) {
+        self.ends.push((self.epochs.len(), path.to_owned()));
+    }
+
     pub fn file_count(&self) -> usize {
         self.ends.len()
     }

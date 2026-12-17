@@ -15,9 +15,16 @@ use std::{collections::HashSet, path::Path};
 pub struct History {
     pub spine: Vec<String>,
     epoch_oid: String,
+    content: std::collections::HashMap<String, super::integrity::Content>,
     pub view: View,
     pub published: HashSet<String>,
     pub(super) destinations: HashSet<(String, String)>,
+}
+
+impl History {
+    pub fn verify_content(&self, root: &Path) -> Result<()> {
+        super::integrity::verify_content(root, &self.content)
+    }
 }
 
 fn empty_tree(root: &Path) -> Result<String> {
@@ -47,25 +54,37 @@ fn replay(root: &Path, chain: &Chain, head: &str, pin: Option<&str>) -> Result<H
     let mut view = View::genesis(genesis);
     let mut published = HashSet::new();
     let mut destinations = HashSet::new();
-    let mut commits = git::ObjectReader::open(root)?;
+    let mut replay = super::integrity::Replay::open(root)?;
     for oid in ids {
-        let entry = Signed::parse(&commits.read("commit", oid)?, &tree)?;
+        let entry = Signed::parse(&replay.objects.read("commit", oid)?, &tree)?;
         if entry.transition.destination != EPOCH_REF {
-            git_run(root, &["check-ref-format", &entry.transition.destination])?;
+            if !view.heads.contains_key(&entry.transition.destination) {
+                git_run(root, &["check-ref-format", &entry.transition.destination])?;
+            }
             if let Some(id) = &entry.transition.new {
                 destinations.insert((entry.transition.destination.clone(), id.clone()));
             }
         }
         view.apply(chain, oid, entry, |parent, new, epoch| {
-            super::integrity::verify_import(root, parent, new, chain, epoch, &mut published, None)
+            super::integrity::verify_import(
+                &mut replay,
+                root,
+                parent,
+                new,
+                chain,
+                epoch,
+                &mut published,
+                None,
+            )
         })?;
     }
-    commits.finish()?;
+    replay.objects.finish()?;
     ensure!(
         view.tip == head && view.epoch + 1 == chain.len(),
         "publication and epoch tips disagree"
     );
     Ok(History {
+        content: replay.content,
         epoch_oid: chain[view.epoch].0.clone(),
         view,
         published,
@@ -340,10 +359,12 @@ pub fn push_code(
         entry.transition.destination == name,
         "proposal destination mismatch"
     );
+    let mut replay = super::integrity::Replay::open(root)?;
     history
         .view
         .apply(&chain, &next, entry, |parent, new, epoch| {
             super::integrity::verify_import(
+                &mut replay,
                 root,
                 parent,
                 new,
@@ -353,6 +374,7 @@ pub fn push_code(
                 Some(&ctx),
             )
         })?;
+    replay.objects.finish()?;
     send(root, url, &next, bootstrap)?;
     if resolve_ref(root, LOG).as_deref() == Some(&parent) {
         pin(root, Some(&parent), &next, &epoch)?;
