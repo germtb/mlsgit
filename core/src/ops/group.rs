@@ -1,5 +1,5 @@
-use anyhow::Context;
-use std::collections::HashSet;
+use anyhow::{ensure, Context};
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -41,9 +41,9 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
     let epoch = group.epoch().as_u64();
     let epoch_secret = mls::export_epoch_secret(&provider, &group)?;
     let auth = mls::tree_hash(&group);
-    let roster = Roster::next(None, &member_id, Change::Put(ArchivedMember {
+    let roster = Roster::next(None, &member_id, Change::Put(vec![ArchivedMember {
         member_id: member_id.clone(), name: name.into(), signature_key: keys.to_public_vec(),
-    }))?;
+    }]))?;
 
     let mut config = RepoConfig::new(&group_id);
     // Write genesis control-plane commit C_0 on `refs/mlsgit/epoch` and pin its OID in `.mlsgit/config.toml`!
@@ -554,95 +554,88 @@ fn join_phase2(
     Ok(())
 }
 
-/// Approve a pending member's KeyPackage and deliver Welcome atomically on `refs/mlsgit/epoch`.
-pub fn welcome(root: &Path, member_id: &str, expect_fp: Option<&str>) -> anyhow::Result<()> {
+/// Check pins in argument order, then publish one canonical Add batch.
+pub fn welcome(root: &Path, ids: &[String], pins: &[String]) -> anyhow::Result<()> {
+    ensure!(!ids.is_empty() && (pins.is_empty() || pins.len() == ids.len()), "provide one --expect-fp per member or none");
     let paths = MlsGitPaths::new(root);
-    let kp_bytes = fetch_pending_kp(root, &paths, member_id)?;
-    let kp_fp = short_fingerprint(&kp_bytes);
-    if let Some(expected) = expect_fp {
-        if !kp_fp.eq_ignore_ascii_case(expected.trim()) {
-            anyhow::bail!(
-                "KeyPackage fingerprint mismatch for '{}': fetched '{}', expected '{}' (possible server substitution between review and welcome)",
-                member_id,
-                kp_fp,
-                expected.trim()
-            );
+    let mut requests = BTreeMap::new();
+    for (i, id) in ids.iter().enumerate() {
+        ensure!(!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'), "invalid member ID");
+        ensure!(requests.insert(id, i).is_none(), "duplicate member ID");
+    }
+    let remote = super::has_origin(root) && ids.iter().any(|id| !paths.pending_kp(id).exists());
+    if remote { fetch_requests(root)?; }
+    let mut objects = git::ObjectReader::open(root)?;
+    let mut pending = Vec::new();
+    for (id, i) in requests {
+        let bytes = if paths.pending_kp(id).try_exists()? {
+            std::fs::read(paths.pending_kp(id))?
+        } else {
+            let branch = if remote { "refs/remotes/origin" } else { "refs/heads" };
+            objects.blob(root, &format!("{branch}/welcome/{id}"), &format!(".mlsgit/pending/{id}.kp"))?
+                .with_context(|| format!("no pending KeyPackage found for '{id}'"))?
+        };
+        let fp = short_fingerprint(&bytes);
+        if let Some(pin) = pins.get(i) {
+            ensure!(fp.eq_ignore_ascii_case(pin.trim()), "KeyPackage fingerprint mismatch for '{id}': fetched '{fp}', expected '{pin}'");
+        } else {
+            eprintln!("mlsgit warning: TOFU welcome without --expect-fp for '{id}'; verify '{fp}' out-of-band");
         }
-    } else {
-        eprintln!(
-            "mlsgit warning: TOFU welcome without --expect-fp — verify member KeyPackage fingerprint '{}' out-of-band before trusting!",
-            kp_fp
-        );
+        pending.push((id, bytes, fp));
     }
-    let preview = mls::inspect_key_package(&kp_bytes)?;
-    if preview.member_id != member_id {
-        anyhow::bail!(
-            "KeyPackage member_id '{}' does not match '{}'",
-            preview.member_id,
-            member_id
-        );
-    }
-
-    let mid = member_id.to_string();
-    let (new_epoch, own_pk, ()) =
-        super::advance_epoch(root, |provider, group, keys, paths, history| {
-            let (kp, cred) = mls::parse_key_package(provider, &kp_bytes)?;
+    objects.finish()?;
+    let (epoch, own_pk, names) = super::advance_epoch(root, |provider, group, keys, _, history| {
+        let mut packages = Vec::new();
+        let mut members = Vec::new();
+        for (id, bytes, _) in &pending {
+            let (kp, cred) = mls::parse_key_package(provider, bytes)?;
+            ensure!(&cred.member_id == *id, "KeyPackage member_id mismatch for '{id}'");
+            ensure!(history.epoch_meta.roster.get(id)?.is_none(), "member already active");
             let signature_key = kp.leaf_node().signature_key().as_slice().to_vec();
-            // A new arrival must be absent now and must never have held this key.
-            anyhow::ensure!(history.epoch_meta.roster.get(&mid)?.is_none(), "member already active");
-            let seen = history.index.seen(&mid, &signature_key)?;
-            anyhow::ensure!(
-                crate::protocol::validate_key_never_resurrected(&[seen, false, true]),
-                "KeyPackage rejected: signing key for '{mid}' is already active or retired"
-            );
-            let (commit_mls, welcome_mls, new_epoch) = mls::add_checked(provider, group, keys, kp)?;
-            let local_kp = paths.pending_kp(&mid);
-            if local_kp.exists() {
-                let _ = std::fs::remove_file(&local_kp);
-            }
-            Ok(EpochMutation {
-                commit_mls,
-                new_epoch,
-                welcome_mls: Some(welcome_mls),
-                change: Change::Put(ArchivedMember { member_id: mid, name: cred.name, signature_key }),
-                extra: (),
-            })
-        })?;
-
-    println!("Welcomed '{}' ({})", preview.name, member_id);
-    println!("  Member KP fp:  {}", kp_fp);
+            let seen = history.index.seen(id, &signature_key)?;
+            ensure!(crate::protocol::validate_key_never_resurrected(&[seen, false, true]), "KeyPackage rejected: signing key for '{id}' is retired");
+            members.push(ArchivedMember { member_id: cred.member_id, name: cred.name, signature_key });
+            packages.push(kp);
+        }
+        let (commit_mls, welcome, new_epoch) = mls::add_checked(provider, group, keys, &packages)?;
+        let extra = members.iter().map(|m| m.name.clone()).collect::<Vec<_>>();
+        Ok(EpochMutation { commit_mls, new_epoch, welcome_mls: Some(welcome), change: Change::Put(members), extra })
+    })?;
+    for ((id, bytes, fp), name) in pending.into_iter().zip(names) {
+        let path = paths.pending_kp(id);
+        if std::fs::read(&path).as_ref().ok() == Some(&bytes) { let _ = std::fs::remove_file(path); }
+        println!("Welcomed '{name}' ({id})\n  Member KP fp:  {fp}");
+    }
     println!("  Your key fp:   {}", short_fingerprint(&own_pk));
-    println!("  New epoch:     {} (pushed atomically on {})", new_epoch, EPOCH_REF);
+    println!("  New epoch:     {epoch} (pushed atomically on {EPOCH_REF})");
     Ok(())
 }
 
-/// Remove a member by immutable member_id, advancing `refs/mlsgit/epoch` via CAS.
-pub fn remove(root: &Path, member_id: &str) -> anyhow::Result<()> {
-    let paths = MlsGitPaths::new(root);
-    let identity = LocalIdentity::read(&paths.identity_toml())?;
-    if identity.member_id == member_id {
-        anyhow::bail!("cannot remove yourself from the group");
-    }
-
-    let (new_epoch, _pk, target_name) =
-        super::advance_epoch(root, |provider, group, keys, _, history| {
-            let target = history.epoch_meta.roster.get(member_id)?
-                .ok_or_else(|| anyhow::anyhow!("member '{member_id}' not found in MLS roster"))?;
-            let leaf = group.members().find(|m| m.signature_key == target.signature_key &&
-                MemberCredential::from_credential(&m.credential).is_ok_and(|c| c.member_id == member_id))
-                .context("missing MLS leaf")?;
-            let (commit_mls, new_epoch) = mls::remove_member(provider, group, keys, leaf.index)?;
-            Ok(EpochMutation {
-                commit_mls,
-                new_epoch,
-                welcome_mls: None,
-                change: Change::Remove(target.member_id),
-                extra: target.name,
-            })
-        })?;
-
-    println!("Removed '{}' ({})", target_name, member_id);
-    println!("  New epoch: {}", new_epoch);
+/// Resolve every target against the same predecessor and walk the private tree once.
+pub fn remove(root: &Path, ids: &[String]) -> anyhow::Result<()> {
+    ensure!(!ids.is_empty(), "empty removal");
+    let (epoch, _, targets) = super::advance_epoch(root, |provider, group, keys, _, history| {
+        let mut targets = BTreeMap::new();
+        for id in ids {
+            let m = history.epoch_meta.roster.get(id)?.with_context(|| format!("member '{id}' not found in MLS roster"))?;
+            ensure!(targets.insert(id, m).is_none(), "duplicate member ID");
+        }
+        let mut leaves = Vec::new();
+        for leaf in group.members() {
+            let id = MemberCredential::from_credential(&leaf.credential)?.member_id;
+            if let Some(m) = targets.get(&id) {
+                ensure!(leaf.index != group.own_leaf_index(), "cannot remove yourself from the group");
+                ensure!(leaf.signature_key == m.signature_key, "wrong MLS leaf");
+                leaves.push(leaf.index);
+            }
+        }
+        ensure!(leaves.len() == ids.len(), "missing MLS leaf");
+        let (commit_mls, new_epoch) = mls::remove_members(provider, group, keys, &leaves)?;
+        let change = Change::Remove(targets.keys().map(|id| (*id).clone()).collect());
+        Ok(EpochMutation { commit_mls, new_epoch, welcome_mls: None, change, extra: targets })
+    })?;
+    for (id, m) in targets { println!("Removed '{}' ({id})", m.name); }
+    println!("  New epoch: {epoch}");
     Ok(())
 }
 
@@ -663,7 +656,7 @@ pub fn update(root: &Path) -> anyhow::Result<()> {
                 commit_mls,
                 new_epoch,
                 welcome_mls: None,
-                change: Change::Put(ArchivedMember { member_id: cred.member_id, name: cred.name, signature_key: new_pub }),
+                change: Change::Put(vec![ArchivedMember { member_id: cred.member_id, name: cred.name, signature_key: new_pub }]),
                 extra: fp,
             })
         })?;
@@ -801,10 +794,7 @@ fn collect_pending_requests(
         }
     }
     if super::has_origin(root) {
-        let _ = git::git_run(
-            root,
-            &["fetch", "--prune", "origin", "refs/heads/welcome/*:refs/remotes/origin/welcome/*"],
-        );
+        let _ = fetch_requests(root);
     }
     if let Ok(refs) = git::git_run(
         root,
@@ -829,22 +819,8 @@ fn collect_pending_requests(
     Ok(entries)
 }
 
-fn fetch_pending_kp(root: &Path, paths: &MlsGitPaths, member_id: &str) -> anyhow::Result<Vec<u8>> {
-    let local = paths.pending_kp(member_id);
-    if local.exists() {
-        return Ok(std::fs::read(&local)?);
-    }
-    let branch = format!("welcome/{}", member_id);
-    if super::has_origin(root) {
-        let _ = git::git_run(
-            root,
-            &["fetch", "origin", &format!("refs/heads/{}:refs/remotes/origin/{}", branch, branch)],
-        );
-    }
-    let rel = format!(".mlsgit/pending/{}.kp", member_id);
-    git::show_rev_blob(root, &format!("origin/{}", branch), &rel)
-        .or_else(|_| git::show_rev_blob(root, &branch, &rel))
-        .map_err(|_| anyhow::anyhow!("no pending KeyPackage found for '{}'", member_id))
+fn fetch_requests(root: &Path) -> anyhow::Result<String> {
+    git::git_run(root, &["fetch", "--prune", "origin", "refs/heads/welcome/*:refs/remotes/origin/welcome/*"])
 }
 
 fn ensure_gitignore(path: &Path) -> anyhow::Result<()> {

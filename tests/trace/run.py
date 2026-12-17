@@ -251,6 +251,40 @@ def execute(plan, root, compact, record, writers):
             record("revision", dict(oid=oid, epoch=history.number, merge=True))
             publish((a, [MAIN, oid], ["git", "push", "origin", f"{oid}:{MAIN}"]))
             publish((a, [side, None], ["git", "push", "origin", f":{side}"]))
+        elif action == "batch":
+            peers = [root / f"batch-{i}-{n}" for n in range(2)]
+            for peer in peers:
+                git(root, "clone", str(origin), peer.name)
+                command(peer, "mlsgit", "join", "--name", peer.name)
+                git(peer, "push", "origin", f"welcome/{identity(peer)}")
+            ids = sorted(map(identity, peers), reverse=True)
+            pending = json.loads(command(a, "mlsgit", "ls", "--json").stdout)["pending"]
+            fps = {m["member_id"]: m["fingerprint"] for m in pending}
+            pins = [arg for mid in ids for arg in ("--expect-fp", fps[mid])]
+
+            def reject(*args):
+                result = command(a, "mlsgit", *args, check=False)
+                require(result.returncode != 0, "accepted invalid batch")
+                history.observe(lambda *args: git(origin, *args), [])
+
+            reject("welcome", *ids, *pins[:-2])
+            reject("welcome", *ids, *pins[:-1], "wrong")
+            reject("welcome", ids[0], ids[0])
+            publish((a, ["welcome", *sorted(ids)], ["mlsgit", "welcome", *ids, *pins]))
+            command(active[1], "mlsgit", "sync")
+            publish(prepare(a))
+            for peer in peers:
+                command(peer, "mlsgit", "join")
+            reject("remove", ids[0], ids[0])
+            reject("remove", ids[0], identity(a))
+            reject("remove", ids[0], "unknown")
+            publish((a, ["remove", *sorted(ids)], ["mlsgit", "remove", *ids]))
+            for peer in peers:
+                result = command(peer, "mlsgit", "sync", check=False)
+                require(result.returncode and b"removed" in result.stderr, "batch eviction missing")
+                retired[peer] = len(ledger)
+            command(active[1], "mlsgit", "sync")
+            publish(prepare(a))
         elif action == "interrupt":
             # Make the eventual backup writer miss a whole epoch containing a real edit.
             peer = active[1]
@@ -395,7 +429,7 @@ def shrink(plan, reproduces):
 
 def main():
     actions = ["edit", "branch", "rotate", "race", "gc", "fanout", "peer", "churn", "mixed"]
-    explicit = actions + ["interrupt", "merge"]
+    explicit = actions + ["interrupt", "merge", "batch"]
     parser = argparse.ArgumentParser()
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--plan", nargs="*", choices=explicit)

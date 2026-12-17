@@ -196,20 +196,17 @@ fn handle_list(
                 }
             }
         }
+        // Fetch the advertised request objects together, then validate each before advertising it.
+        let requests = refs.iter().filter(|(name, _)| name.starts_with(publication::REQUESTS))
+            .map(|(_, oid)| *oid).collect::<Vec<_>>();
+        let fetch = ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head"];
+        let fetched = requests.is_empty() || git::git_run_stdin(
+            root, &[fetch.as_slice(), &["--stdin", url]].concat(), requests.join("\n").as_bytes(),
+        ).is_ok();
         refs.retain(|name, oid| {
             if name.starts_with(publication::REQUESTS) {
-                return git::git_run(
-                    root,
-                    &[
-                        "fetch",
-                        "--quiet",
-                        "--no-tags",
-                        "--no-write-fetch-head",
-                        url,
-                        name,
-                    ],
-                )
-                .is_ok()
+                // A broken request must not hide unrelated valid requests.
+                return (fetched || git::git_run(root, &[fetch.as_slice(), &[url, *name]].concat()).is_ok())
                     && hooks::verify_welcome_commit(root, oid).is_ok();
             }
             *name == EPOCH_REF

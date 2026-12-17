@@ -2,7 +2,7 @@
 use super::{merkle::Snapshot, publication::History};
 use crate::{crypto, keychain::StorageKey, paths::MlsGitPaths};
 use anyhow::{ensure, Context, Result};
-use mlsgit_tcb::{radix::{Hash, Source, Trie}, roster::{Change, Pages}};
+use mlsgit_tcb::{radix::{Hash, Source, Trie}, roster::Pages};
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -137,7 +137,7 @@ impl Index {
         self.facts
             .set(fact(3, &meta.epoch.to_string(), ""), Some(digest))?;
         self.pages = meta.roster.pages.clone();
-        if let Change::Put(m) = &meta.roster.change {
+        for m in meta.roster.change.puts() {
             self.facts.set(pair(&m.member_id, &m.signature_key), Some([0; 32]))?;
         }
         Ok(())

@@ -56,18 +56,19 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Approve a pending member into the MLS group
+    /// Approve one or more pending members in one MLS epoch
     Welcome {
-        /// Member ID from `mlsgit ls`
-        member_id: String,
-        /// Expected KeyPackage fingerprint from `mlsgit ls` (blocks server substitution TOCTOU)
+        /// Member IDs from `mlsgit ls`
+        #[arg(required = true)]
+        member_id: Vec<String>,
+        /// Repeat once per ID in the same order, or omit all for TOFU
         #[arg(long)]
-        expect_fp: Option<String>,
+        expect_fp: Vec<String>,
     },
-    /// Remove a member from the MLS group
+    /// Remove one or more members in one MLS epoch
     Remove {
-        /// Member ID from `mlsgit ls`
-        member_id: String,
+        #[arg(required = true)]
+        member_id: Vec<String>,
     },
     /// Rotate your own MLS leaf keypair (post-compromise security)
     Update,
@@ -201,7 +202,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Welcome {
             member_id,
             expect_fp,
-        } => mlsgit_core::ops::group::welcome(&root, &member_id, expect_fp.as_deref()),
+        } => mlsgit_core::ops::group::welcome(&root, &member_id, &expect_fp),
         Commands::Remove { member_id } => mlsgit_core::ops::group::remove(&root, &member_id),
         Commands::Update => mlsgit_core::ops::group::update(&root),
         Commands::Ls { json } => mlsgit_core::ops::group::ls(&root, json),

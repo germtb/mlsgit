@@ -11,7 +11,7 @@ use std::path::Path;
 use anyhow::Context;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use mlsgit_tcb::roster::{Change, Roster};
+use mlsgit_tcb::roster::Roster;
 use openmls::prelude::MlsGroup;
 use openmls_basic_credential::SignatureKeyPair;
 
@@ -262,7 +262,7 @@ pub(crate) fn verify_suffix(
         }
         // Strict Lean-verified exact tree-entry & mode check (`100644`, zero duplicates/unknowns,
         // exact presence of `epoch_meta.json`, `commit.mls`, `prev_key.enc`, `welcome.mls`).
-        let expect_welcome = meta.welcome().is_some();
+        let expect_welcome = !meta.welcomed().is_empty();
         let tagged_entries: Vec<(bool, u8)> = tree_entries
             .iter()
             .map(|(mode, _, path)| {
@@ -380,8 +380,7 @@ fn check_retirement(
     base: Option<&crate::ops::index::Index>,
 ) -> anyhow::Result<()> {
     let mut seen = std::collections::HashSet::new();
-    for (_, meta) in chain.iter().skip(usize::from(base.is_some())) {
-        let Change::Put(m) = &meta.roster.change else { continue };
+    for m in chain.iter().skip(usize::from(base.is_some())).flat_map(|(_, m)| m.roster.change.puts()) {
         let known = !seen.insert((&m.member_id, &m.signature_key))
             || base.map(|i| i.seen(&m.member_id, &m.signature_key)).transpose()?.unwrap_or(false);
         anyhow::ensure!(crate::protocol::validate_key_never_resurrected(&[known, false, true]),
@@ -790,7 +789,7 @@ pub(crate) fn find_welcome_for_member(
         .ok_or_else(|| anyhow::anyhow!("no refs/mlsgit/epoch found (has an existing member welcomed you?)"))?;
     let chain = verify_epoch_chain(root, &tip, group_id, expected_genesis_oid)?;
     for (oid, meta) in chain.into_iter().rev() {
-        if meta.welcome() == Some(member_id) {
+        if meta.welcomed().iter().any(|m| m.member_id == member_id) {
             return Ok((meta.epoch, git::show_rev_blob(root, &oid, "welcome.mls")?));
         }
     }
@@ -800,6 +799,7 @@ pub(crate) fn find_welcome_for_member(
 // Every five-epoch sequence of absence, key A or key B for the same member, at every valid cut.
 #[test]
 fn indexed_retirement_matches_whole_timelines() -> anyhow::Result<()> {
+    use mlsgit_tcb::roster::Change;
     for pattern in 0..3usize.pow(5) {
         let states = (0..5)
             .map(|i| pattern / 3usize.pow(i) % 3)
@@ -815,8 +815,8 @@ fn indexed_retirement_matches_whole_timelines() -> anyhow::Result<()> {
         for (i, &state) in states.iter().enumerate() {
             if state == prior { continue; }
             prior = state;
-            let change = if state == 0 { Change::Remove("a".into()) } else {
-                Change::Put(crate::archive::ArchivedMember { member_id: "a".into(), name: "alice".into(), signature_key: vec![state as u8; 32] })
+            let change = if state == 0 { Change::Remove(vec!["a".into()]) } else {
+                Change::Put(vec![crate::archive::ArchivedMember { member_id: "a".into(), name: "alice".into(), signature_key: vec![state as u8; 32] }])
             };
             let m: EpochMeta = serde_json::from_value(serde_json::json!({
                 "v":1,"group_id":"g","epoch":i,"prev_epoch_authenticator":"",

@@ -18,9 +18,9 @@ These are **explicit requirements of the protocol**, not flaws or oversights:
 4. **Git-compatible structural metadata & hook boundaries (intentionally native Git):** File paths, directory tree, pushed branch names, commit DAG (`parents`/`tree`), and Git `author`/`committer`/`timestamp` headers stay plaintext so standard Git hosting and plumbing work unmodified. Only regular files are permitted (symlinks, submodules, and annotated tags are intentionally rejected). Because `mlsgit` wraps native Git rather than building a custom VCS, file encryption is enforced in the clean filter + `gpg.program` + `pre-push`/`git-remote-mlsgit`, and commit-message encryption is enforced in `gpg.program` + `pre-push` (blocking `git commit --no-verify` plaintext leaks; passing both `--no-verify --no-gpg-sign` still requires `pre-push` / `git-remote-mlsgit` or `mlsgit audit` to block).
 5. **Pre-init history on migrated repos:** Running `mlsgit init` on an existing repo encrypts the current tree and all subsequent commits; pre-init commits remain plaintext (use `mlsgit audit --history` to verify clean history or start fresh).
 
-**Repository format 4 is incompatible with formats 1–3.** Start a new group; keep old binaries, device state and repositories for old history. Do not change the version field by hand.
+**Repository format 5 is incompatible with formats 1–4.** Start a new group; keep old binaries, device state and repositories for old history. Do not change the version field by hand.
 
-**[Roster](docs/publication.md#roster):** Each epoch signs one membership edit, the resulting authenticated root and the active count. Git retains the edits; the disposable index shares unchanged paths between epochs.
+**[Roster](docs/publication.md#roster):** Each epoch signs one membership batch, the resulting authenticated root and the active count. Git retains the edits; the disposable index shares unchanged paths between epochs.
 
 **[Publication](docs/publication.md):** One signed log orders every code branch, lightweight tag and MLS change. Push one destination at a time with `git-remote-mlsgit` on PATH. The host must support atomic pushes and both `refs/mlsgit/{epoch,publications}`. A signed publication proves member authorization, not review or global freshness.
 
@@ -79,11 +79,19 @@ mlsgit welcome <member-id> --expect-fp <bob-kp-fp>
 mlsgit join --expect-member-fp <alice-fp>
 ```
 
+To welcome several devices in one epoch, supply the fingerprints in **the same order as the IDs**:
+
+```bash
+mlsgit welcome "$BOB" "$CAROL" --expect-fp "$BOB_FP" --expect-fp "$CAROL_FP"
+```
+
+Supply all fingerprints or omit all for TOFU. Each recipient runs `mlsgit join` independently. One invalid request rejects the entire batch. There is no automatic batching.
+
 Rotation, removal, verification, and signed envelopes:
 
 ```bash
-# Revoke host access first. Repeat for every enrolled device; sync writers before resuming.
-mlsgit remove <member-id>
+# Revoke host access first. Remove all enrolled devices, then sync writers.
+mlsgit remove "$LAPTOP" "$PHONE"
 mlsgit update                          # rotates both HPKE encryption + Ed25519 signing keys
 mlsgit verify [rev]
 mlsgit log [--oneline]
@@ -100,8 +108,8 @@ echo "LGTM" | mlsgit box --context pr-comment-v1 | mlsgit unbox --context pr-com
 | `mlsgit status [--json]` | Show local membership, epoch, keychain status, and next steps |
 | `mlsgit box [--context <domain>] [--prev <hash>]` | Pad (`>=256B`), encrypt, and Ed25519-sign stdin bytes into an authenticated envelope |
 | `mlsgit unbox [--context <domain>] [--allow-removed] [--json]` | Verify sender against MLS roster and decrypt a stateless Layer-4 `box` envelope |
-| `mlsgit welcome <member-id> [--expect-fp <fp>]` | Approve pending KeyPackage and publish Commit + atomic Welcome on `refs/mlsgit/epoch` |
-| `mlsgit remove <member-id>` | Remove member, atomically publish the removal and epoch |
+| `mlsgit welcome <member-id>... [--expect-fp <fp>]...` | Publish one Commit and one shared Welcome on `refs/mlsgit/epoch` |
+| `mlsgit remove <member-id>...` | Remove all listed devices atomically in one epoch |
 | `mlsgit update` | Rotate own MLS HPKE leaf key and Ed25519 signing keypair (full PCS) |
 | `mlsgit ls [--json]` | List active MLS members and pending join requests with fingerprints |
 | `mlsgit sync` | Fetch, verify fast-forward `refs/mlsgit/epoch` chain + the checked-out branch, pull, verify, decrypt |

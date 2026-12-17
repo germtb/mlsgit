@@ -415,13 +415,13 @@ pub fn add_member(
     if roster(group)?.iter().any(|m| m.member_id == new_cred.member_id) {
         anyhow::bail!("member_id '{}' is already present in the MLS roster", new_cred.member_id);
     }
-    add_checked(provider, group, keys, kp)
+    add_checked(provider, group, keys, &[kp])
 }
 
 // The CLI already checked the authenticated predecessor without enumerating OpenMLS.
-pub(crate) fn add_checked(provider: &SqliteProvider, group: &mut MlsGroup, keys: &SignatureKeyPair, kp: KeyPackage) -> anyhow::Result<(Vec<u8>, Vec<u8>, u64)> {
+pub(crate) fn add_checked(provider: &SqliteProvider, group: &mut MlsGroup, keys: &SignatureKeyPair, packages: &[KeyPackage]) -> anyhow::Result<(Vec<u8>, Vec<u8>, u64)> {
     let (commit_out, welcome_out, _group_info) = group
-        .add_members(provider, keys, &[kp])
+        .add_members(provider, keys, packages)
         .map_err(|e| anyhow::anyhow!("MLS add_members failed: {}", e))?;
     group
         .merge_pending_commit(provider)
@@ -436,15 +436,15 @@ pub(crate) fn add_checked(provider: &SqliteProvider, group: &mut MlsGroup, keys:
     Ok((commit_bytes, welcome_bytes, group.epoch().as_u64()))
 }
 
-/// Remove a member by leaf index. Returns (commit_tls_bytes, new_epoch).
-pub(crate) fn remove_member(
+/// Remove a batch by leaf index.
+pub(crate) fn remove_members(
     provider: &SqliteProvider,
     group: &mut MlsGroup,
     keys: &SignatureKeyPair,
-    index: LeafNodeIndex,
+    indices: &[LeafNodeIndex],
 ) -> anyhow::Result<(Vec<u8>, u64)> {
     let (commit_out, _welcome, _group_info) = group
-        .remove_members(provider, keys, &[index])
+        .remove_members(provider, keys, indices)
         .map_err(|e| anyhow::anyhow!("MLS remove_members failed: {}", e))?;
     group
         .merge_pending_commit(provider)
@@ -567,31 +567,38 @@ pub(crate) fn process_commit(
     match processed.into_content() {
         ProcessedMessageContent::StagedCommitMessage(staged) => {
             // Check the complete public effect, including an optional committer path, before merge.
-            let mut proposals = staged.queued_proposals().map(|q| q.proposal());
-            let first = proposals.next();
-            ensure!(proposals.next().is_none(), "multiple MLS proposals");
+            let count = staged.queued_proposals().count();
             let path = staged.update_path_leaf_node();
-            if first.is_some() {
+            if count > 0 {
                 ensure!(path.is_none_or(|l| l.credential() == &old.credential && l.signature_key().as_slice() == old.signature_key), "unexpected signer change");
             }
-            let matches = match (change, first) {
-                (Change::Remove(id), Some(Proposal::Remove(r))) => {
-                    let target = group.member(r.removed()).context("missing removal target")?;
-                    &MemberCredential::from_credential(target)?.member_id == id
+            let matches = match change {
+                Change::Remove(ids) => {
+                    let mut actual = Vec::new();
+                    for r in staged.remove_proposals() {
+                        let target = group.member(r.remove_proposal().removed()).context("missing removal target")?;
+                        actual.push(MemberCredential::from_credential(target)?.member_id);
+                    }
+                    actual.sort_unstable();
+                    count == ids.len() && actual == *ids
                 }
-                (Change::Put(m), op) => {
-                    let leaf = match op {
-                        None if m.member_id == author => path.context("missing signer update")?,
-                        Some(Proposal::Add(a)) if m.member_id != author => a.key_package().leaf_node(),
-                        _ => anyhow::bail!("unexpected MLS proposal"),
-                    };
-                    let cred = MemberCredential::from_credential(leaf.credential())?;
-                    cred.member_id == m.member_id && cred.name == m.name && leaf.signature_key().as_slice() == m.signature_key
+                Change::Put(ms) => {
+                    let mut leaves: Vec<_> = staged.queued_proposals().filter_map(|q| match q.proposal() {
+                        Proposal::Add(a) => Some(a.key_package().leaf_node()), _ => None,
+                    }).collect();
+                    ensure!(leaves.len() == count, "unexpected MLS proposal");
+                    if count == 0 { leaves.push(path.context("missing signer update")?); }
+                    let mut actual = Vec::new();
+                    for leaf in leaves {
+                        let cred = MemberCredential::from_credential(leaf.credential())?;
+                        ensure!((cred.member_id == author) == (count == 0), "invalid rotation");
+                        actual.push(ArchivedMember { member_id: cred.member_id, name: cred.name, signature_key: leaf.signature_key().as_slice().to_vec() });
+                    }
+                    actual.sort_unstable();
+                    actual == *ms
                 }
-                _ => false,
             };
             ensure!(matches, "MLS commit disagrees with signed roster change");
-            drop(proposals);
             if staged.self_removed() {
                 // Leave local SQLite at the last authorized epoch so `git reset --hard HEAD` works.
                 return Err(EvictedError(group.epoch().as_u64() + 1).into());
@@ -802,13 +809,17 @@ mod tests {
         {
             let ap = SqliteProvider::open(&alice_db, &alice_key).unwrap();
             let mut ag = load_group(&ap, &gid).unwrap();
-            let change = Change::Put(ArchivedMember {member_id: bob_cred.member_id.clone(), name: bob_cred.name.clone(), signature_key: pk});
-            assert!(process_commit(&ap, &mut ag, &c2, "m-bob", &Change::Remove("m-alice".into())).is_err());
+            let change = Change::Put(vec![ArchivedMember {member_id: bob_cred.member_id.clone(), name: bob_cred.name.clone(), signature_key: pk}]);
+            assert!(process_commit(&ap, &mut ag, &c2, "m-bob", &Change::Remove(vec!["m-alice".into()])).is_err());
             let mut ag = load_group(&ap, &gid).unwrap();
             assert_eq!(process_commit(&ap, &mut ag, &c2, "m-bob", &change).unwrap(), 2);
         }
 
-        // Carol joins (epoch 2 -> 3), then Alice removes Bob (epoch 3 -> 4)
+        // Reject a subset of either batch before applying any edit, including self-removal.
+        let dave = MemberCredential { member_id: "m-dave".into(), name: "dave".into() };
+        let dp = SqliteProvider::open(&tmp.path().join("dave.sqlite"), &Zeroizing::new([4; 32])).unwrap();
+        let dk = generate_signing_keys(&dp).unwrap();
+        let dave_kp = generate_key_package(&dp, &dk, &dave).unwrap();
         let (carol_kp_bytes, carol_pk) = {
             let p = SqliteProvider::open(&carol_db, &carol_key).unwrap();
             let k = generate_signing_keys(&p).unwrap();
@@ -819,7 +830,8 @@ mod tests {
             let ak = load_signing_keys(&ap, &alice_pk).unwrap();
             let mut ag = load_group(&ap, &gid).unwrap();
             let (kp, _) = parse_key_package(&ap, &carol_kp_bytes).unwrap();
-            add_member(&ap, &mut ag, &ak, kp).unwrap()
+            let (other, _) = parse_key_package(&ap, &dave_kp).unwrap();
+            add_checked(&ap, &mut ag, &ak, &[other, kp]).unwrap()
         };
         {
             let cp = SqliteProvider::open(&carol_db, &carol_key).unwrap();
@@ -829,25 +841,36 @@ mod tests {
             drop(cp);
             let bp = SqliteProvider::open(&bob_db, &bob_key).unwrap();
             let mut bg = load_group(&bp, &gid).unwrap();
-            let change = Change::Put(ArchivedMember {member_id: carol_cred.member_id, name: carol_cred.name, signature_key: carol_pk});
+            let carol = ArchivedMember { member_id: carol_cred.member_id, name: carol_cred.name, signature_key: carol_pk };
+            assert!(process_commit(&bp, &mut bg, &c3, "m-alice", &Change::Put(vec![carol.clone()])).is_err());
+            let mut bg = load_group(&bp, &gid).unwrap();
+            let change = Change::Put(vec![carol, ArchivedMember {
+                member_id: dave.member_id.clone(), name: dave.name.clone(), signature_key: dk.to_public_vec(),
+            }]);
             assert_eq!(process_commit(&bp, &mut bg, &c3, "m-alice", &change).unwrap(), 3);
         }
 
-        // Alice removes Bob; Carol processes commit and matches Alice; Bob cannot join epoch 4
+        // Alice removes Bob and Dave in one epoch; Carol must derive the same exporter.
         let (c4, e4) = {
             let ap = SqliteProvider::open(&alice_db, &alice_key).unwrap();
             let ak = load_signing_keys(&ap, &alice_pk).unwrap();
             let mut ag = load_group(&ap, &gid).unwrap();
             let bob_idx = ag.member_leaf_index(&bob_cred.to_basic_credential().unwrap().into()).unwrap();
-            remove_member(&ap, &mut ag, &ak, bob_idx).unwrap()
+            let dave_idx = ag.member_leaf_index(&dave.to_basic_credential().unwrap().into()).unwrap();
+            remove_members(&ap, &mut ag, &ak, &[dave_idx, bob_idx]).unwrap()
         };
         assert_eq!(e4, 4);
+        let removal = Change::Remove(vec!["m-bob".into(), "m-dave".into()]);
 
         // A restart before identity.toml records eviction must recognize the same removal.
         for _ in 0..2 {
             let bp = SqliteProvider::open(&bob_db, &bob_key).unwrap();
             let mut bg = load_group(&bp, &gid).unwrap();
-            let err = process_commit(&bp, &mut bg, &c4, "m-alice", &Change::Remove("m-bob".into())).unwrap_err();
+            let incomplete = Change::Remove(vec!["m-bob".into()]);
+            let mismatch = process_commit(&bp, &mut bg, &c4, "m-alice", &incomplete).unwrap_err();
+            assert!(mismatch.to_string().contains("disagrees"));
+            let mut bg = load_group(&bp, &gid).unwrap();
+            let err = process_commit(&bp, &mut bg, &c4, "m-alice", &removal).unwrap_err();
             assert_eq!(err.downcast_ref::<EvictedError>().unwrap().0, e4);
             bp.flush().unwrap();
         }
@@ -859,7 +882,7 @@ mod tests {
         };
         let cp = SqliteProvider::open(&carol_db, &carol_key).unwrap();
         let mut cg = load_group(&cp, &gid).unwrap();
-        assert_eq!(process_commit(&cp, &mut cg, &c4, "m-alice", &Change::Remove("m-bob".into())).unwrap(), 4);
+        assert_eq!(process_commit(&cp, &mut cg, &c4, "m-alice", &removal).unwrap(), 4);
         assert_eq!(alice_secret, export_epoch_secret(&cp, &cg).unwrap());
         assert_eq!(roster(&cg).unwrap().len(), 2);
     }

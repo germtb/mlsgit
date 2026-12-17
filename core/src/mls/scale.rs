@@ -94,7 +94,7 @@ fn members() -> Result<()> {
     Ok(())
 }
 
-// Stock OpenMLS only. Format 4 deliberately accepts exactly one membership edit.
+// Stock OpenMLS only, excluding request collection and publication.
 #[test]
 #[ignore = "make bench-mls-batch"]
 fn batches() -> Result<()> {

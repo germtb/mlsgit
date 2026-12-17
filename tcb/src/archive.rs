@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use crate::roster::{Roster, Change};
+use crate::roster::Roster;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine};
 use hkdf::Hkdf;
@@ -70,11 +70,9 @@ pub fn compute_secret_commitment(epoch_secret: &[u8], group_id: &[u8], epoch: u6
 }
 
 impl EpochMeta {
-    pub fn welcome(&self) -> Option<&str> {
-        match &self.roster.change {
-            Change::Put(m) if m.member_id != self.author_id => Some(&m.member_id),
-            _ => None,
-        }
+    pub fn welcomed(&self) -> &[ArchivedMember] {
+        let puts = self.roster.change.puts();
+        if puts.first().is_some_and(|m| m.member_id == self.author_id) { &[] } else { puts }
     }
 
     /// Canonical SHA-256 signing payload binding this `EpochMeta` and every blob in its `refs/mlsgit/epoch` tree.
@@ -86,7 +84,7 @@ impl EpochMeta {
         prev_key_enc: &[u8],
     ) -> [u8; 32] {
         let mut h = Sha256::new();
-        h.update(b"mlsgit-epoch-meta-v12");
+        h.update(b"mlsgit-epoch-meta-v13");
         hash_len_prefixed(&mut h, group_id);
         h.update(self.epoch.to_be_bytes());
         hash_len_prefixed(&mut h, &self.prev_meta_hash);

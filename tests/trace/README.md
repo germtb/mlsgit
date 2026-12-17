@@ -13,6 +13,7 @@ python3 -B tests/trace/run.py --plan rotate rotate edit branch gc --compare
 - JSONL starts with the plan, compaction comparison flag and writer count (2–16, default 2). Replay only these inputs in fresh repos. Keys, object IDs, timing and race winners change. Use separate output paths for parallel jobs. Traces contain synthetic data hashes, group/member IDs, Git IDs, outcomes, timings and costs. Never ship traces as protocol evidence.
 - `edit` writes text and binary on main. `peer` hands main to another member. `branch` publishes and deletes a temporary branch. `gc` prunes the remote.
 - `rotate` advances while peers stay offline. `race` overlaps every writer's rotation. `mixed` races rotations against branch publications. `fanout` races distinct code commits on separate branches, retries each loser by exact OID, then deletes all those branches.
+- `batch` welcomes two devices with ordered fingerprint pins, checks independent joins and a surviving peer, removes both together and publishes new bytes. Invalid pins, duplicates, unknown targets and self-removal must leave the signed log unchanged. Run `python3 -B tests/trace/run.py --plan batch`.
 - `churn` races a peer's push against removal, then enrolls a fresh replacement. Retired devices must read all earlier revisions and fail to read each subsequent edit even when given its ciphertext. Replacements must recover the entire history, including deleted branches.
 - Setup, a final publication/removal race, audit and destructive restore are fixed. The reducer deletes chunks of plan actions and reruns the same invariant before reporting `.min.jsonl`. It cannot force an OS schedule or shrink setup, payloads or arbitrary process errors.
 - `spec.py` reads immutable objects from Git, independently constructs signed epoch and publication payloads, verifies Ed25519 with OpenSSL, independently rebuilds roster roots from full member maps, checks transitions, retention parents, leases and final refs. Each batch has distinct operations. The signed order must fit their observed time intervals; acknowledged writes must appear exactly once, rejected writes never, interrupted writes at most once. This checks observed histories, not every intermediate ref snapshot, MLS internals or split views. For generated repos the checker independently enumerates full positive ancestry at every code publication, verifies first-appearance seal epochs, parents and Ed25519 signatures with OpenSSL. It independently rebuilds mode-bound Merkle roots, checks generated message framing, and compares full block prefixes and epoch numbers. It does not independently decrypt AEAD.
@@ -81,7 +82,7 @@ On the same two-member, 100-rotation fixture as above, single-pass promotion cha
 
 ### Membership batching experiment
 
-One sponsor, 100 fresh KeyPackages generated and validated outside the timed region. Each chunk calls stock OpenMLS, serializes the Commit and any Welcome, merges and flushes the encrypted DB. Check the final invitee's exporter, reload the sponsor after each phase and remove all invitees. Removing everyone except the sponsor is particularly favorable to batching. Format 4 still only accepts one edit per epoch.
+One sponsor, 100 fresh KeyPackages generated and validated outside the timed region. Each chunk calls stock OpenMLS, serializes the Commit and any Welcome, merges and flushes the encrypted DB. Check the final invitee's exporter, reload the sponsor after each phase and remove all invitees. Removing everyone except the sponsor is particularly favorable to batching. Format 5 publishes one homogeneous batch per epoch.
 
 | Batch | Commits per phase | Add CPU ms | Remove CPU ms | Add wire bytes | Remove wire bytes |
 |---:|---:|---:|---:|---:|---:|
@@ -91,15 +92,15 @@ One sponsor, 100 fresh KeyPackages generated and validated outside the timed reg
 
 Wire bytes are serialized once, not multiplied by recipient count. No Git, publication, journal or network costs. Process CPU includes worker threads.
 
-### Roster scaling (format 4)
+### Roster scaling (format 5)
 
 `cargo test --locked -p mlsgit-tcb --lib roster::tests -- --nocapture`. Deterministic fixture: fixed-width IDs, four-byte names, one founder rotation. Counts only the JSON roster field and newly allocated content-addressed roster pages, not the entire MLS Commit, epoch object or SQLite writes.
 
 | Members | Full array bytes | Root, count and edit bytes | New pages |
 |---:|---:|---:|---:|
-| 10 | 1,251 | 277 | 5 |
-| 100 | 12,501 | 279 | 7 |
-| 1,000 | 125,001 | 278 | 12 |
+| 10 | 1,251 | 279 | 5 |
+| 100 | 12,501 | 281 | 7 |
+| 1,000 | 125,001 | 280 | 12 |
 
 ### Isolated OpenMLS costs
 

@@ -1,4 +1,4 @@
-# Authenticated publication — repository format 4
+# Authenticated publication — repository format 5
 
 `refs/mlsgit/publications` replaces `EpochMeta.checkpoints`. There is no fallback to earlier formats. The log starts at the pinned MLS genesis commit. The first code push atomically creates the publication, epoch and destination refs.
 
@@ -18,10 +18,11 @@ The log is a first-parent chain of canonical Git commits with an empty tree and 
 
 ## Roster
 
-- `mlsgit-epoch-meta-v12` signs a length-prefixed canonical JSON `roster` (`root`, `count`, `change`) in place of the full array and separate Welcome ID. All other signed fields retain their order. The predecessor metadata hash commits to the previous root.
-- Genesis puts the founder. A `Put` of the author rotates its key; a `Put` of another ID requires absence and a Welcome. `Remove` deletes one present non-author. Previously retired ID/key pairs cannot return. Check the epoch signature against the predecessor, never the newly supplied key (except genesis).
-- The existing binary Patricia trie routes by SHA-256 of the UTF-8 member ID; its value is SHA-256 of canonical member JSON. Replay recomputes root and count. Only the new path and member record need storing; no public page distribution, second checkpoint or history pruning.
-- After a checked base, compare the OpenMLS sender, single proposal and optional committer path with the signed edit before merging. Preserve the committer's identity and signing key on Add/Remove. Continue checking epoch authenticators and exporter commitments. A join or unbound device image requires independent roster reconstruction from MLS.
+- `mlsgit-epoch-meta-v13` signs a length-prefixed canonical JSON `roster` (`root`, `count`, `change`) in place of the full array and separate Welcome ID. All other signed fields retain their order. The predecessor metadata hash commits to the previous root.
+- `change` contains either `Put` with a nonempty member array or `Remove` with a nonempty ID array. IDs must be strictly increasing. Genesis and signer rotation are singleton puts of the author; a rotation must change the key. Other puts add absent IDs only and share a single standard MLS Welcome. Removal requires present non-author IDs. No returning retired ID/key pairs. Verify against the preceding roster except at genesis.
+- A single batch produces one epoch, one ladder link and one signed publication. Each recipient finds the shared Welcome by its own ID. The CLI pairs fingerprints before sorting. It never splits a rejected batch or silently drops a failed target.
+- The existing binary Patricia trie routes by SHA-256 of the UTF-8 member ID; its value is SHA-256 of canonical member JSON. Replay recomputes root and count. Only changed paths and new member records need storing; no public page distribution, second checkpoint or history pruning.
+- After a checked base, compare the OpenMLS sender, complete proposal set and optional committer path with the signed batch before merging. Preserve the committer's identity and signing key on Add/Remove. Continue checking epoch authenticators and exporter commitments. A join or unbound device image requires independent roster reconstruction from MLS.
 - The public projection does not change MLS: tree growth, Welcome size, lookup of a removal target's MLS leaf, full database writes and listing all members can still scale with membership.
 
 ## Transaction
@@ -38,10 +39,10 @@ This serializes unrelated pushes too. A log advance is not an MLS rotation. Atom
 **The host controls who can submit; MLS controls who can sign and decrypt.** No MLSGit admin or vote. A Git account can control multiple devices. The protocol does not discover this mapping.
 
 1. Pause sensitive uploads. Revoke the person's repository access on the canonical host, including alternate credentials, automation and pending write paths. Resolve in-flight transactions against the signed log; revocation is not retroactive.
-2. From a remaining authorized device with host write access, check `mlsgit ls` against the device inventory. Run `mlsgit remove <member-id>` for each of the person's active devices. Each accepted removal advances the epoch; `update` alone does not remove anyone.
+2. From a remaining authorized device with host write access, check `mlsgit ls` against the device inventory. Run `mlsgit remove <id1> <id2> ...` with every active device of that person. The batch advances one epoch; `update` alone does not remove anyone.
 3. Confirm the final roster and publication. Bring writers through that removal with `mlsgit sync` before creating or uploading sensitive work. Re-encrypt stale unpublished changes first. Aborting a push cannot recall an uploaded pack.
 
-A surviving device can still access the intermediate epochs. The cutoff protects newly encrypted content, not old history, unchanged inherited blocks, caches or metadata. Re-admission deliberately grants history again. If the disruptive writer already removed the only other usable writer, or left a rejected log link, revoking host access cannot repair it. Never rewind an accepted removal.
+Separate removal commands leave intermediate epochs accessible to devices not yet removed. One batch has no intermediate epoch. The cutoff protects newly encrypted content, not old history, unchanged inherited blocks, caches or metadata. Re-admission deliberately grants history again. If the disruptive writer already removed the only other usable writer, or left a rejected log link, revoking host access cannot repair it. Never rewind an accepted removal.
 
 ### Formal boundary
 
@@ -61,7 +62,7 @@ A surviving device can still access the intermediate epochs. The cutoff protects
 
 ## Non-bricking: model only
 
-[NonBricking.lean](../tcb/proofs/lean/MlsgitTcb/Verification/NonBricking.lean) studies a **candidate** recovery rule. Format 4 still rejects an invalid publication chain. No client replaces a suffix.
+[NonBricking.lean](../tcb/proofs/lean/MlsgitTcb/Verification/NonBricking.lean) studies a **candidate** recovery rule. Format 5 still rejects an invalid publication chain. No client replaces a suffix.
 
 - Start at a common trusted pin. `raw` is the ordered suffix on one consistent server. Each validator has a fixed admission predicate over the exact prefix, epoch and entry, in addition to the shared roster, retirement and transition checks. Validity is not the result of one network or storage attempt.
 - `append_only_stuck`: once a link fails admission, no ordinary append repairs that history under the same predicate.
@@ -85,7 +86,7 @@ The checked examples cover a valid removal followed by a signed stale epoch and 
 | Unknown | Incomplete, ambiguous, stale or operational evidence | Retain pins, keys and pending state; acquire evidence or retry |
 | Valid revocation | An admitted transition ends this device's access | Keep the transition and retirement. Do not demand future decryption from that device |
 
-### Decision map (format 4)
+### Decision map (format 5)
 
 These are evidence requirements, **not** a mapping from error strings. The same Rust error can cover several rows. An unparseable object is only attributable to a link if its identity and the predecessor boundary can be independently established. Unsupported versions and local policy differences are unknown, not evidence of invalidity.
 
@@ -162,7 +163,7 @@ The sequence driver is Lean, not an extraction of the Git transport. This is **c
 
 ## Production boundary
 
-- `welcome/*` contains requests only. `git-remote-mlsgit` publishes one code branch or lightweight tag per atomic push. Batches are rejected, never split. `welcome`, `remove` and `update` use the same log lease and do not change any code branch.
+- `welcome/*` contains requests only. `git-remote-mlsgit` publishes one code branch or lightweight tag per atomic push. Multi-ref code pushes are rejected, never split. `welcome`, `remove` and `update` use the same log lease and do not change any code branch.
 - The local log ref is the pin; `refs/mlsgit/observed-epoch` is updated with it in one local Git ref transaction. A fresh checkout needs independent trust pins to resist a replacement repository. Comparing publication heads out of band is necessary to detect isolated valid views.
 - Interrupted sends retain signed proposals under `refs/mlsgit/pending/`. Never infer rejection from an unchanged parent. The CLI retains the sender database for delayed publication; it does not automatically resubmit an ambiguous membership intent. Inspect the remote state before retrying. Competing epochs can require re-encryption of unpublished work.
 - Reading Git objects and parent edges, JSON, key resolution, storage durability and network behavior are not verified by Lean. `PublicationBridge.lean` connects the extracted CAS to both abstract transition types conditional on correct cryptographic and roster inputs and equality reflection for the compared OIDs. The bounded model is not an arbitrary DAG or unbounded liveness proof.

@@ -166,7 +166,7 @@ def label : Domain → String
   | .block => "mlsgit-block-v1"
   | .box => "mlsgit-box-v1"
   | .boxSig => "mlsgit-box-sig-v1"
-  | .epoch => "mlsgit-epoch-meta-v12"
+  | .epoch => "mlsgit-epoch-meta-v13"
   | .commit => "mlsgit-seal-v3"
   | .publication => "mlsgit-publication-v1\x00"
   | .fileKey => "mlsgit-file-key"

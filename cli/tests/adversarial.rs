@@ -599,9 +599,9 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
         let auth0 = mlsgit_core::mls::tree_hash(&rogue);
         let sec0 = mlsgit_core::mls::export_epoch_secret(&mal_p, &rogue).unwrap();
         let member = mlsgit_core::mls::roster(&rogue).unwrap().into_iter().find(|m| m.member_id == mal_id).unwrap();
-        let r0 = Roster::next(None, &mal_id, Change::Put(ArchivedMember {
+        let r0 = Roster::next(None, &mal_id, Change::Put(vec![ArchivedMember {
             member_id: member.member_id, name: member.name, signature_key: member.signature_key,
-        })).unwrap();
+        }])).unwrap();
         let sc0 = mlsgit_tcb::archive::compute_secret_commitment(&sec0, &gid, 0);
         let mut m0 = mlsgit_tcb::archive::EpochMeta {
             v: 1,
@@ -626,9 +626,9 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
         let sc1 = mlsgit_tcb::archive::compute_secret_commitment(&sec1, &gid, 1);
         let pk1 = mlsgit_tcb::archive::wrap_prev_epoch_secret(&gid, 1, &auth0, &sec1, &sec0).unwrap();
         let member = mlsgit_core::mls::roster(&rogue).unwrap().into_iter().find(|m| m.member_id == bob_id).unwrap();
-        let r1 = Roster::next(Some(&m0.roster), &mal_id, Change::Put(ArchivedMember {
+        let r1 = Roster::next(Some(&m0.roster), &mal_id, Change::Put(vec![ArchivedMember {
             member_id: member.member_id, name: member.name, signature_key: member.signature_key,
-        })).unwrap();
+        }])).unwrap();
         let mut m1 = mlsgit_tcb::archive::EpochMeta {
             v: 1,
             group_id: cfg.group_id.clone(),
@@ -652,9 +652,9 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
         let sc2 = mlsgit_tcb::archive::compute_secret_commitment(&sec2, &gid, 2);
         let pk2 = mlsgit_tcb::archive::wrap_prev_epoch_secret(&gid, 2, &auth1, &sec2, &sec1).unwrap();
         let member = mlsgit_core::mls::roster(&rogue).unwrap().into_iter().find(|m| m.member_id == carol_id).unwrap();
-        let r2 = Roster::next(Some(&m1.roster), &mal_id, Change::Put(ArchivedMember {
+        let r2 = Roster::next(Some(&m1.roster), &mal_id, Change::Put(vec![ArchivedMember {
             member_id: member.member_id, name: member.name, signature_key: member.signature_key,
-        })).unwrap();
+        }])).unwrap();
         let mut m2 = mlsgit_tcb::archive::EpochMeta {
             v: 1,
             group_id: cfg.group_id.clone(),
@@ -918,9 +918,9 @@ fn attack_poisoned_prev_key_preserves_live_and_existing_member_history() {
     let new_sec2 = mlsgit_core::mls::export_epoch_secret(&bob_p, &bob_g).unwrap();
     let new_auth2 = mlsgit_core::mls::tree_hash(&bob_g);
     let chain = mlsgit_core::epoch_log::verify_epoch_chain(&bob, &parent_oid, &gid, None).unwrap();
-    let roster2 = Roster::next(Some(&chain.last().unwrap().1.roster), &bob_id, Change::Put(ArchivedMember {
+    let roster2 = Roster::next(Some(&chain.last().unwrap().1.roster), &bob_id, Change::Put(vec![ArchivedMember {
         member_id: bob_id.clone(), name: bob_cred.name, signature_key: new_pk2,
-    })).unwrap();
+    }])).unwrap();
     // Wrap WRONG 32-byte secret [0xDE; 32] instead of real epoch_secret[1]!
     let poisoned_pk2 = mlsgit_tcb::archive::wrap_prev_epoch_secret(
         &gid, new_ep2, &prev_auth, &new_sec2, &[0xDE; 32],
@@ -2052,9 +2052,9 @@ fn hostile_host_malleability_all_six_wire_formats_rejected() {
     )
     .unwrap();
     let chain = mlsgit_core::epoch_log::verify_epoch_chain(&alice, &good_ep_oid, &alice_gid, None).unwrap();
-    let next = Roster::next(Some(&chain.last().unwrap().1.roster), &alice_id_rec.member_id, Change::Put(ArchivedMember {
+    let next = Roster::next(Some(&chain.last().unwrap().1.roster), &alice_id_rec.member_id, Change::Put(vec![ArchivedMember {
         member_id: alice_id_rec.member_id.clone(), name: alice_id_rec.name.clone(), signature_key: vec![42; 32],
-    })).unwrap();
+    }])).unwrap();
     let poisoned_ep_oid = mlsgit_core::epoch_log::build_and_write_epoch_commit(
         &alice,
         Some(&good_ep_oid),

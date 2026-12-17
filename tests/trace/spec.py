@@ -64,19 +64,23 @@ def canonical(value):
 
 
 def roster_step(members, roster):
-    ((action, value),) = roster["change"].items()
+    ((action, values),) = roster["change"].items()
+    ids = [v["member_id"] for v in values] if action == "Put" else values
+    require(ids and ids == sorted(set(ids)), "noncanonical roster batch")
     if action == "Put":
-        members[value["member_id"]] = value
+        require(len(ids) == 1 or members.keys().isdisjoint(ids), "mixed addition and rotation")
+        members.update(zip(ids, values))
     else:
-        require(action == "Remove" and value in members, "invalid removal")
-        del members[value]
+        require(action == "Remove" and members.keys() >= set(ids), "invalid removal")
+        for member in ids:
+            del members[member]
     root, _ = radix([(k.encode(), digest(canonical(m))) for k, m in members.items()])
     require(len(members) == roster["count"] and list(root) == roster["root"], "roster root")
     return {k: v["signature_key"] for k, v in members.items()}
 
 
 def epoch_message(meta, objects):
-    body = b"mlsgit-epoch-meta-v12" + framed(decode(meta["group_id"])) + meta["epoch"].to_bytes(8, "big")
+    body = b"mlsgit-epoch-meta-v13" + framed(decode(meta["group_id"])) + meta["epoch"].to_bytes(8, "big")
     for field in ("prev_meta_hash", "prev_epoch_authenticator", "epoch_authenticator", "secret_commitment"):
         body += framed(decode(meta[field]))
     body += framed(meta["author_id"].encode()) + framed(canonical(meta["roster"]))
@@ -223,6 +227,7 @@ class History:
                 expected.add("welcome.mls")
                 kind = ["welcome", *sorted(roster.keys() - self.keys.keys())]
             elif roster.keys() < self.keys.keys():
+                require(author in roster, "self-removal")
                 kind = ["remove", *sorted(self.keys.keys() - roster.keys())]
             else:
                 kind = ["rotate"]
