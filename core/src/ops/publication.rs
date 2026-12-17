@@ -381,3 +381,6 @@ pub fn push_code(
     }
     Ok(())
 }
+
+#[cfg(all(test, debug_assertions))]
+mod scale;

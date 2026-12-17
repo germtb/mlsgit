@@ -1,3 +1,10 @@
 [workspace]
 members = ["tcb", "publication", "core", "cli", "recovery"]
 resolver = "2"
+
+# Optimized benchmarks with the isolated test keychain, never the release directory.
+[profile.history]
+inherits = "release"
+
+[profile.history.package.mlsgit-core]
+debug-assertions = true
