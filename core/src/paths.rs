@@ -85,7 +85,7 @@ impl MlsGitPaths {
 }
 
 /// Base directory for persistent per-user state (`$MLSGIT_HOME`, or `~/.mlsgit`).
-pub fn mlsgit_home_dir() -> PathBuf {
+pub(crate) fn mlsgit_home_dir() -> PathBuf {
     if let Ok(home) = std::env::var("MLSGIT_HOME") {
         if !home.is_empty() {
             return PathBuf::from(home);

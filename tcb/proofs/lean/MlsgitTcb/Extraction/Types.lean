@@ -139,6 +139,13 @@ structure protocol.PushPlan (R : Type _) (I : Type _) where
   destination : protocol.RefEdit R I
   genesis : core.option.Option (protocol.RefEdit R I)
 
+/-- Trait declaration: [mlsgit_tcb::protocol::EpochStore]
+    Source: 'tcb/src/protocol.rs', lines 755:0-758:1
+    Visibility: public -/
+structure protocol.EpochStore (Self : Type _) (E : Type _) where
+  preserve : Self → Std.U64 → RustM ((core.result.Result Unit E) × Self)
+  advance : Self → Std.U64 → RustM ((core.result.Result Unit E) × Self)
+
 /-- [mlsgit_tcb::seal::LeafKind]
     Source: 'tcb/src/seal.rs', lines 23:0-26:1
     Visibility: public -/
@@ -148,7 +155,7 @@ inductive seal.LeafKind where
 | Meta : seal.LeafKind
 
 /-- [mlsgit_tcb::seal::is_valid_git_oid_bytes::{closure}]
-    Source: 'tcb/src/seal.rs', lines 184:17-184:60 -/
+    Source: 'tcb/src/seal.rs', lines 188:17-188:60 -/
 @[reducible]
 def seal.is_valid_git_oid_bytes.closure := Unit
 

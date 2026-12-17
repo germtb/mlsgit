@@ -709,7 +709,7 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
 }
 
 /// Verify HEAD's embedded `gpgsig` CommitSeal fail-closed against the authenticated OpenMLS roster.
-pub fn verify(root: &Path) -> anyhow::Result<()> {
+pub(super) fn verify(root: &Path) -> anyhow::Result<()> {
     verify_revision(root, "HEAD", true, false)
 }
 
@@ -804,7 +804,7 @@ pub fn verify_revision(root: &Path, rev: &str, verbose: bool, json: bool) -> any
 /// Verify a commit with an explicit `explicit_target_ref` (e.g. `Some("refs/heads/main")` from
 /// `git-remote-mlsgit` / `sync` / `join`) to require an exact published tip
 /// even when verifying staging refs or raw commit SHAs!
-pub fn verify_revision_for_ref(
+pub(super) fn verify_revision_for_ref(
     root: &Path,
     rev: &str,
     explicit_target_ref: Option<&str>,
@@ -1057,7 +1057,7 @@ impl crate::protocol::ImportGraph<String, anyhow::Error> for CodeImport<'_> {
     }
 }
 
-pub fn verify_commit_range(
+pub(super) fn verify_commit_range(
     root: &Path,
     shas: &[String],
     tip: &str,
@@ -1073,11 +1073,6 @@ pub fn verify_commit_range(
         }
     }
     Ok(())
-}
-
-/// Stateless audit for CI / bare Git servers (no private keys needed).
-pub fn audit(root: &Path, rev_or_range: &str, full_history: bool) -> anyhow::Result<usize> {
-    audit_with_pins(root, rev_or_range, full_history, None, None)
 }
 
 /// Stateless audit with optional external CI trust anchors (`--expect-group-id`, `--expect-genesis`).

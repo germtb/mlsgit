@@ -14,7 +14,7 @@ pub fn parse_key_hex(hex: &str) -> anyhow::Result<StorageKey> {
         .map_err(|e| anyhow::anyhow!(e))
 }
 
-pub fn create_and_store_key() -> anyhow::Result<(String, StorageKey)> {
+pub(crate) fn create_and_store_key() -> anyhow::Result<(String, StorageKey)> {
     let account = format!("repo-{}", hex_encode(&random_bytes::<16>()));
     let key = Zeroizing::new(random_bytes::<32>());
     store_in_keychain(&account, &key)?;
@@ -29,7 +29,7 @@ pub fn resolve_storage_key(identity: &LocalIdentity) -> anyhow::Result<StorageKe
     load_from_keychain(&identity.keychain_account)
 }
 
-pub fn load_from_keychain(account: &str) -> anyhow::Result<StorageKey> {
+pub(crate) fn load_from_keychain(account: &str) -> anyhow::Result<StorageKey> {
     #[cfg(any(test, debug_assertions))]
     if let Ok(val) = std::env::var("MLSGIT_TEST_KEY_HEX") {
         if !val.is_empty() {
@@ -70,7 +70,7 @@ pub fn load_from_keychain(account: &str) -> anyhow::Result<StorageKey> {
     parse_key_hex(hex.trim())
 }
 
-pub fn store_in_keychain(account: &str, key: &StorageKey) -> anyhow::Result<()> {
+pub(crate) fn store_in_keychain(account: &str, key: &StorageKey) -> anyhow::Result<()> {
     #[cfg(any(test, debug_assertions))]
     if std::env::var("MLSGIT_TEST_KEY_HEX").is_ok_and(|v| !v.is_empty()) {
         return Ok(());

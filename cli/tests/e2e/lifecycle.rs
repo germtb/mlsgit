@@ -428,7 +428,7 @@ fn lifecycle_traces() {
                     t.iter()
                         .filter(|p| *p == "dir-sync:epoch_secrets.enc")
                         .count(),
-                    2
+                    3 // reaffirm the device cursor, then persist each of two successors
                 );
             }
             "rollback" => {
@@ -504,5 +504,35 @@ fn rollback_requires_owner_and_saved_ref() {
     }
     mlsgit(&alice, &["sync"]);
     assert_eq!(git(&alice, &["rev-parse", EPOCH]), parent);
+    check_member(&bare, &alice);
+}
+
+#[test]
+fn interrupted_peer_catch_up_keeps_keys_and_local_edits() {
+    let (tmp, bare, alice) = fixture();
+    let (bob, _) = onboard_member(&bare, tmp.path(), &alice, "bob", "Bob");
+    git(&bob, &["fetch", "origin"]);
+    std::fs::write(bob.join("local"), b"staged").unwrap();
+    git(&bob, &["add", "local"]);
+    let staged = git(&bob, &["rev-parse", ":local"]);
+    std::fs::write(bob.join("local"), b"unstaged").unwrap();
+    mlsgit(&alice, &["update"]);
+    std::fs::write(alice.join("middle"), b"intermediate").unwrap();
+    git(&alice, &["add", "middle"]);
+    git(&alice, &["commit", "-m", "intermediate"]);
+    git(&alice, &["push", "origin", "main"]);
+    mlsgit(&alice, &["update"]);
+    run(&bob, &["sync"], "full:write:epoch_secrets.enc");
+    run(&bob, &["sync"], "crash:rename:mls.sqlite");
+    std::fs::remove_file(bob.join(".git/mlsgit/verified.sqlite")).unwrap();
+    mlsgit(&alice, &["update"]);
+    mlsgit(&bob, &["sync"]);
+    check_member(&bare, &bob);
+    assert_eq!(git(&bob, &["rev-parse", ":local"]), staged);
+    assert_eq!(std::fs::read(bob.join("local")).unwrap(), b"unstaged");
+    assert_eq!(std::fs::read(bob.join("middle")).unwrap(), b"intermediate");
+    // A recovered reader must still be able to advance the group.
+    mlsgit(&bob, &["update"]);
+    mlsgit(&alice, &["sync"]);
     check_member(&bare, &alice);
 }

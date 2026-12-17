@@ -306,7 +306,7 @@ pub fn load_group(provider: &SqliteProvider, group_id: &[u8]) -> anyhow::Result<
 /// Generate a TLS-encoded KeyPackage for joining (private bundle persisted in SQLite).
 /// Uses `Lifetime::init(0, u64::MAX)` so long-lived Git repos & historical `Add` commit replays
 /// never brick after OpenMLS's default 90-day wall-clock expiry.
-pub fn generate_key_package(
+pub(crate) fn generate_key_package(
     provider: &SqliteProvider,
     keys: &SignatureKeyPair,
     cred: &MemberCredential,
@@ -341,7 +341,7 @@ pub fn parse_key_package(
 }
 
 /// Inspect a KeyPackage without requiring a local SQLite provider (for `review`).
-pub fn inspect_key_package(kp_bytes: &[u8]) -> anyhow::Result<MemberCredential> {
+pub(crate) fn inspect_key_package(kp_bytes: &[u8]) -> anyhow::Result<MemberCredential> {
     let crypto = LibcruxCrypto::new()
         .map_err(|e| anyhow::anyhow!("libcrux crypto init failed: {:?}", e))?;
     let kp_in = KeyPackageIn::tls_deserialize_exact(kp_bytes)
@@ -380,7 +380,7 @@ pub fn add_member(
 }
 
 /// Remove a member by leaf index. Returns (commit_tls_bytes, new_epoch).
-pub fn remove_member(
+pub(crate) fn remove_member(
     provider: &SqliteProvider,
     group: &mut MlsGroup,
     keys: &SignatureKeyPair,
@@ -446,7 +446,7 @@ pub struct WelcomeSender {
 
 /// Join a group from TLS-encoded Welcome bytes, returning both the joined group and the
 /// authenticated `welcome_sender` who actually signed `GroupInfo` (prevents KeyPackage replay).
-pub fn join_from_welcome(
+pub(crate) fn join_from_welcome(
     provider: &SqliteProvider,
     welcome_bytes: &[u8],
 ) -> anyhow::Result<(MlsGroup, WelcomeSender)> {
@@ -477,7 +477,7 @@ pub fn join_from_welcome(
 }
 
 /// Process and merge an incoming TLS-encoded MLS Commit. Returns the new epoch.
-pub fn process_commit(
+pub(crate) fn process_commit(
     provider: &SqliteProvider,
     group: &mut MlsGroup,
     commit_bytes: &[u8],
@@ -566,7 +566,7 @@ pub fn roster(group: &MlsGroup) -> anyhow::Result<Vec<RosterMember>> {
 }
 
 /// Stateless wire check verifying `commit_bytes` is a valid MLS Commit for `(expected_group_id, expected_epoch)`.
-pub fn validate_commit_wire(
+pub(crate) fn validate_commit_wire(
     commit_bytes: &[u8],
     expected_group_id: &[u8],
     expected_epoch: u64,

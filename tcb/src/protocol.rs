@@ -751,3 +751,22 @@ pub fn untouched(current: &[u8], previous: &[u8], parent: &[u8]) -> bool {
     let inherited = same_bytes(current, parent);
     unchanged && inherited
 }
+
+pub trait EpochStore<E> {
+    fn preserve(&mut self, epoch: u64) -> Result<(), E>;
+    fn advance(&mut self, epoch: u64) -> Result<(), E>;
+}
+
+/// No OpenMLS step can erase a key until its checked slot is durable. Start at the device cursor.
+pub fn catch_up<E, S: EpochStore<E>>(store: &mut S, mut live: u64, tip: u64) -> Result<(), E> {
+    while live < tip {
+        if let Err(e) = store.preserve(live) {
+            return Err(e);
+        }
+        live += 1;
+        if let Err(e) = store.advance(live) {
+            return Err(e);
+        }
+    }
+    store.preserve(live)
+}

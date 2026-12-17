@@ -5,7 +5,7 @@
 //!       1. Git-as-DS CAS epoch linearizability, rollback safety, and post-removal lockout.
 //!       2. Git `filter.mlsgit.process` pkt-line v2 handshake & request/response deadlock-freedom.
 //!   - Model 3 (`CrashPartitionRecoveryModel`) directly executes production
-//!     `mlsgit_core::policy::decide_recovery_action` and `mlsgit_core::protocol::merge_decryptable_epochs`
+//!     `mlsgit_core::policy::decide_recovery_action` and `mlsgit_tcb::protocol::merge_decryptable_epochs`
 //!     across `SIGKILL`, lost ACKs, hostile-server push aborts + delayed publish, forged remote refs,
 //!     and poisoned `prev_key.enc` Decryption Monotonicity.
 
@@ -557,7 +557,7 @@ fn apply_decryptable_merge(s: &mut RecoveryState, live_epoch: u8, poisoned_prev_
             newly[e] = true;
         }
     }
-    let merged = mlsgit_core::protocol::merge_decryptable_epochs(&before, &newly);
+    let merged = mlsgit_tcb::protocol::merge_decryptable_epochs(&before, &newly);
     for e in 0..3 {
         let after_e = merged.get(e).copied().unwrap_or(false);
         if before[e] && !after_e {

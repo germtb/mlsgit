@@ -13,6 +13,7 @@ The log is a first-parent chain of canonical Git commits with an empty tree and 
 - Replay into a branch map and epoch tip. Accept advertised tips only for their exact destinations in that state. A server moving a signed topic commit to another branch lacks the required publication. An authorized publisher can deliberately promote it; this is not a review quorum.
 - Walk code parents until reaching an OID already verified in this replay. Do not subtract the publication log with `git rev-list --not`: its fixed timestamps can make Git return old, already published ancestors after several epoch changes.
 - First publication of new content must validate its seals, ancestry and outgoing freshness. Previously accepted history remains authenticated by its original publication, even after key retirement. Republishing existing content requires a new authorized destination change. No blanket endorsement of unseen retired-key ancestors.
+- A missing physical code ref is **not** a signed deletion. Joined fetches warn and keep the signed destination via the retained log, including under `--prune`. Push still requires the physical expected-old ref; missing refs are not recreated implicitly. A present but different OID, or missing publication/epoch ref, still blocks verification.
 - The log must retain Git reachability of historical objects even after branch deletion. OIDs in JSON alone do **not** keep objects alive through Git GC. Use the second parent for retention. Defer pruning, not reachability.
 
 ## Transaction

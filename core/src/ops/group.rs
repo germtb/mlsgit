@@ -458,7 +458,7 @@ fn join_phase2(
     // Step 2: Advance along any subsequent epochs AFTER `welcomed_epoch` BEFORE checking full
     // ladder coverage — so a self-healing repair commit pushed at `welcomed_epoch + 1` heals a
     // poisoned historical `prev_key.enc` for this joiner too!
-    let (full_archive, tip_epoch) = match epoch_log::sync_and_resolve_archive(
+    let resolved = match epoch_log::sync_and_resolve_archive(
         root,
         paths,
         &storage_key,
@@ -476,25 +476,16 @@ fn join_phase2(
         }
     };
     let ladder_check_res = (|| -> anyhow::Result<()> {
-        let tip = epoch_log::latest_epoch_ref(root)
-            .ok_or_else(|| anyhow::anyhow!("missing refs/mlsgit/epoch"))?;
-        let chain = epoch_log::verify_epoch_chain(root, &tip, &config_gid, genesis)?;
-        let live_secret = mls::export_epoch_secret(&provider, &group)?;
-        let (_resolved, accepted_rungs) = epoch_log::unwrap_key_ladder_counted(
-            root,
-            &chain,
-            tip_epoch,
-            live_secret,
-            &config_gid,
-        )?;
+        let (tip, meta) = resolved.chain.last().ok_or_else(|| anyhow::anyhow!("missing MLS epoch"))?;
+        anyhow::ensure!(epoch_log::latest_epoch_ref(root).as_ref() == Some(tip), "epoch advanced during join; retry");
         if let Err(code) = crate::protocol::verify_join_decision(
-            tip_epoch,
+            meta.epoch,
             group.epoch().as_u64(),
             welcome_sender_signed_meta,
             !config.genesis_oid.is_empty(),
             &chain_genesis_hash,
             &config_genesis_hash,
-            accepted_rungs as u64,
+            resolved.public_rungs as u64,
         ) {
             let reason = match code {
                 1 => "Welcome epoch does not match refs/mlsgit/epoch commit",
@@ -512,7 +503,6 @@ fn join_phase2(
         restore_join_bak();
         return Err(err);
     }
-    let _ = &full_archive;
 
     let epoch = group.epoch().as_u64();
     let member_count = mls::roster(&group)?.len();

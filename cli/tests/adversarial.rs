@@ -411,7 +411,7 @@ fn attack_symlink_and_welcome_branch_smuggling() {
             .unwrap();
         let p = user_home(&bob)
             .join("groups")
-            .join(mlsgit_core::crypto::hex_encode(&gid))
+            .join(mlsgit_tcb::aead::hex_encode(&gid))
             .join("identity.toml");
         let s = std::fs::read_to_string(p).unwrap();
         toml::from_str::<toml::Value>(&s).unwrap()["member_id"]
@@ -452,7 +452,7 @@ fn attack_removed_member_forged_commit_rejected_by_roster() {
             .unwrap();
         let p = user_home(&bob)
             .join("groups")
-            .join(mlsgit_core::crypto::hex_encode(&gid))
+            .join(mlsgit_tcb::aead::hex_encode(&gid))
             .join("identity.toml");
         let s = std::fs::read_to_string(p).unwrap();
         toml::from_str::<toml::Value>(&s).unwrap()["member_id"]
@@ -528,7 +528,7 @@ fn read_member_id(dir: &Path) -> String {
         .unwrap();
     let id_path = user_home(dir)
         .join("groups")
-        .join(mlsgit_core::crypto::hex_encode(&gid))
+        .join(mlsgit_tcb::aead::hex_encode(&gid))
         .join("identity.toml");
     mlsgit_core::config::LocalIdentity::read(&id_path).unwrap().member_id
 }
@@ -546,7 +546,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
     mlsgit(&bob, &["join", "--name", "bob"]);
     let bob_id = read_member_id(&bob);
     let bob_kp_bytes = std::fs::read(bob.join(format!(".mlsgit/pending/{bob_id}.kp"))).unwrap();
-    let bob_kp_fp = mlsgit_core::crypto::short_fingerprint(&bob_kp_bytes);
+    let bob_kp_fp = mlsgit_tcb::aead::short_fingerprint(&bob_kp_bytes);
     git(&bob, &["push", "-u", "origin", &format!("welcome/{bob_id}")]);
 
     // --- Break 1.3: review -> welcome TOCTOU KeyPackage substitution blocked by `--expect-fp` ---
@@ -560,7 +560,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
     let bob_id_toml = mlsgit_core::config::LocalIdentity::read(
         &user_home(&bob)
             .join("groups")
-            .join(mlsgit_core::crypto::hex_encode(
+            .join(mlsgit_tcb::aead::hex_encode(
                 &mlsgit_core::config::RepoConfig::read(&bob.join(".mlsgit/config.toml"))
                     .unwrap()
                     .group_id_bytes()
@@ -569,7 +569,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
             .join("identity.toml"),
     )
     .unwrap();
-    let bob_sig_fp = mlsgit_core::crypto::short_fingerprint(&bob_id_toml.public_key_bytes().unwrap());
+    let bob_sig_fp = mlsgit_tcb::aead::short_fingerprint(&bob_id_toml.public_key_bytes().unwrap());
 
     // --- Break 1.2: RFC 9420 KeyPackage replay into rogue group blocked by `welcome_sender` check ---
     {
@@ -586,7 +586,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
         let cfg = mlsgit_core::config::RepoConfig::read(&alice.join(".mlsgit/config.toml")).unwrap();
         let gid = cfg.group_id_bytes().unwrap();
         let mal_db = tmp.path().join("mallory.sqlite");
-        let mal_key = zeroize::Zeroizing::new(mlsgit_core::crypto::random_bytes::<32>());
+        let mal_key = zeroize::Zeroizing::new(mlsgit_tcb::aead::random_bytes::<32>());
         let mal_p = mlsgit_core::mls::SqliteProvider::open(&mal_db, &mal_key).unwrap();
         let mal_keys = mlsgit_core::mls::generate_signing_keys(&mal_p).unwrap();
         let mal_id = "mallory0000000000000000000000000".to_string();
@@ -600,14 +600,14 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
         let r0: Vec<_> = mlsgit_core::mls::roster(&rogue)
             .unwrap()
             .into_iter()
-            .map(|m| mlsgit_core::archive::ArchivedMember {
+            .map(|m| mlsgit_tcb::archive::ArchivedMember {
                 member_id: m.member_id,
                 name: m.name,
                 signature_key: m.signature_key,
             })
             .collect();
-        let sc0 = mlsgit_core::archive::compute_secret_commitment(&sec0, &gid, 0);
-        let mut m0 = mlsgit_core::archive::EpochMeta {
+        let sc0 = mlsgit_tcb::archive::compute_secret_commitment(&sec0, &gid, 0);
+        let mut m0 = mlsgit_tcb::archive::EpochMeta {
             v: 1,
             group_id: cfg.group_id.clone(),
             epoch: 0,
@@ -621,26 +621,26 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
             sig: vec![],
         };
         m0.sig = mlsgit_core::mls::sign_bytes(&mal_keys, &m0.signing_payload_for_blobs(&gid, &[], &[], &[])).unwrap();
-        let m0_hash = mlsgit_core::archive::hash_meta_bytes(&serde_json::to_vec(&m0).unwrap());
+        let m0_hash = mlsgit_tcb::archive::hash_meta_bytes(&serde_json::to_vec(&m0).unwrap());
         let c0 = mlsgit_core::epoch_log::write_epoch_commit(&carol, None, &m0, None, None, None).unwrap();
 
         let (replayed_bob_kp, _) = mlsgit_core::mls::parse_key_package(&mal_p, &bob_kp_bytes).unwrap();
         let (cm1, _, _) = mlsgit_core::mls::add_member(&mal_p, &mut rogue, &mal_keys, replayed_bob_kp).unwrap();
         let auth1 = mlsgit_core::mls::tree_hash(&rogue);
         let sec1 = mlsgit_core::mls::export_epoch_secret(&mal_p, &rogue).unwrap();
-        let sc1 = mlsgit_core::archive::compute_secret_commitment(&sec1, &gid, 1);
-        let pk1 = mlsgit_core::archive::wrap_prev_epoch_secret(&gid, 1, &auth0, &sec1, &sec0).unwrap();
+        let sc1 = mlsgit_tcb::archive::compute_secret_commitment(&sec1, &gid, 1);
+        let pk1 = mlsgit_tcb::archive::wrap_prev_epoch_secret(&gid, 1, &auth0, &sec1, &sec0).unwrap();
         let mut r1: Vec<_> = mlsgit_core::mls::roster(&rogue)
             .unwrap()
             .into_iter()
-            .map(|m| mlsgit_core::archive::ArchivedMember {
+            .map(|m| mlsgit_tcb::archive::ArchivedMember {
                 member_id: m.member_id,
                 name: m.name,
                 signature_key: m.signature_key,
             })
             .collect();
         r1.sort_by(|a, b| a.member_id.cmp(&b.member_id));
-        let mut m1 = mlsgit_core::archive::EpochMeta {
+        let mut m1 = mlsgit_tcb::archive::EpochMeta {
             v: 1,
             group_id: cfg.group_id.clone(),
             epoch: 1,
@@ -654,26 +654,26 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
             sig: vec![],
         };
         m1.sig = mlsgit_core::mls::sign_bytes(&mal_keys, &m1.signing_payload_for_blobs(&gid, &cm1, &[], &pk1)).unwrap();
-        let m1_hash = mlsgit_core::archive::hash_meta_bytes(&serde_json::to_vec(&m1).unwrap());
+        let m1_hash = mlsgit_tcb::archive::hash_meta_bytes(&serde_json::to_vec(&m1).unwrap());
         let c1 = mlsgit_core::epoch_log::write_epoch_commit(&carol, Some(&c0), &m1, Some(&cm1), None, Some(&pk1)).unwrap();
 
         let (carol_kp, _) = mlsgit_core::mls::parse_key_package(&mal_p, &carol_kp_bytes).unwrap();
         let (cm2, rogue_welcome, _) = mlsgit_core::mls::add_member(&mal_p, &mut rogue, &mal_keys, carol_kp).unwrap();
         let auth2 = mlsgit_core::mls::tree_hash(&rogue);
         let sec2 = mlsgit_core::mls::export_epoch_secret(&mal_p, &rogue).unwrap();
-        let sc2 = mlsgit_core::archive::compute_secret_commitment(&sec2, &gid, 2);
-        let pk2 = mlsgit_core::archive::wrap_prev_epoch_secret(&gid, 2, &auth1, &sec2, &sec1).unwrap();
+        let sc2 = mlsgit_tcb::archive::compute_secret_commitment(&sec2, &gid, 2);
+        let pk2 = mlsgit_tcb::archive::wrap_prev_epoch_secret(&gid, 2, &auth1, &sec2, &sec1).unwrap();
         let mut r2: Vec<_> = mlsgit_core::mls::roster(&rogue)
             .unwrap()
             .into_iter()
-            .map(|m| mlsgit_core::archive::ArchivedMember {
+            .map(|m| mlsgit_tcb::archive::ArchivedMember {
                 member_id: m.member_id,
                 name: m.name,
                 signature_key: m.signature_key,
             })
             .collect();
         r2.sort_by(|a, b| a.member_id.cmp(&b.member_id));
-        let mut m2 = mlsgit_core::archive::EpochMeta {
+        let mut m2 = mlsgit_tcb::archive::EpochMeta {
             v: 1,
             group_id: cfg.group_id.clone(),
             epoch: 2,
@@ -731,7 +731,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
         .unwrap();
     let bob_state = user_home(&bob)
         .join("groups")
-        .join(mlsgit_core::crypto::hex_encode(&bob_gid));
+        .join(mlsgit_tcb::aead::hex_encode(&bob_gid));
     let bob_id_rec = mlsgit_core::config::LocalIdentity::read(&bob_state.join("identity.toml")).unwrap();
     let bob_kc_hex = std::fs::read_to_string(
         tmp.path().join(".mock-keychain").join(&bob_id_rec.keychain_account),
@@ -749,7 +749,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
     );
     let sig = mlsgit_core::mls::sign_bytes(
         &bob_keys,
-        &mlsgit_core::crypto::seal_payload_v3(
+        &mlsgit_tcb::seal::seal_payload_v3(
             mlsgit_core::config::PROTOCOL_VERSION,
             &bob_gid,
             1,
@@ -761,7 +761,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
         ),
     )
     .unwrap();
-    let armor = mlsgit_core::crypto::CommitSeal {
+    let armor = mlsgit_tcb::seal::CommitSeal {
         v: mlsgit_core::config::PROTOCOL_VERSION,
         group_id: bob_id_rec.group_id.clone(),
         epoch: 1,
@@ -851,25 +851,25 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
     // 2. Cross-branch SGitChar delta splicing MUST fail closed on delta hash chain!
     let sec = vec![0x42u8; 32];
     let gid = b"0123456789abcdef";
-    let base_a = mlsgit_core::delta::encrypt_full(b"branch A\n", &sec, gid, "f.txt", 0).unwrap();
-    let base_b = mlsgit_core::delta::encrypt_full(b"branch B\n", &sec, gid, "f.txt", 0).unwrap();
-    let chain_a = mlsgit_core::delta::encrypt_delta("branch A\n", "branch A!\n", &base_a, &sec, gid, "f.txt", 0, 1).unwrap();
+    let base_a = mlsgit_tcb::delta::encrypt_full(b"branch A\n", &sec, gid, "f.txt", 0).unwrap();
+    let base_b = mlsgit_tcb::delta::encrypt_full(b"branch B\n", &sec, gid, "f.txt", 0).unwrap();
+    let chain_a = mlsgit_tcb::delta::encrypt_delta("branch A\n", "branch A!\n", &base_a, &sec, gid, "f.txt", 0, 1).unwrap();
     let delta_a = chain_a.split(mlsgit_core::config::DELTA_SEPARATOR).nth(1).unwrap();
     let spliced = format!("{}{}{}", base_b, mlsgit_core::config::DELTA_SEPARATOR, delta_a);
-    let splice_err = mlsgit_core::delta::decrypt_chain(spliced.as_bytes(), &|_| Ok(sec.clone()), gid, "f.txt")
+    let splice_err = mlsgit_tcb::delta::decrypt_chain(spliced.as_bytes(), &|_| Ok(sec.clone()), gid, "f.txt")
         .unwrap_err()
         .to_string();
     assert!(splice_err.contains("hash link mismatch"), "expected delta splice rejection, got: {splice_err}");
 
     // --- Break 1.4: Immutable `prev_key.enc` backward ladder binds `prev_epoch_authenticator` in AAD ---
-    let wrapped = mlsgit_core::archive::wrap_prev_epoch_secret(gid, 1, &[0x11; 32], &[0x22; 32], &[0x01; 32]).unwrap();
+    let wrapped = mlsgit_tcb::archive::wrap_prev_epoch_secret(gid, 1, &[0x11; 32], &[0x22; 32], &[0x01; 32]).unwrap();
     assert_eq!(
-        mlsgit_core::archive::unwrap_prev_epoch_secret(&wrapped, gid, 1, &[0x11; 32], &[0x22; 32]).unwrap(),
+        mlsgit_tcb::archive::unwrap_prev_epoch_secret(&wrapped, gid, 1, &[0x11; 32], &[0x22; 32]).unwrap(),
         vec![0x01; 32]
     );
     // Swapping prev_epoch_authenticator (rewriting epoch-0 roster/history) MUST fail AEAD decryption!
     assert!(
-        mlsgit_core::archive::unwrap_prev_epoch_secret(&wrapped, gid, 1, &[0xFF; 32], &[0x22; 32]).is_err()
+        mlsgit_tcb::archive::unwrap_prev_epoch_secret(&wrapped, gid, 1, &[0xFF; 32], &[0x22; 32]).is_err()
     );
 }
 
@@ -910,7 +910,7 @@ fn attack_poisoned_prev_key_preserves_live_and_existing_member_history() {
     // Alice will catch up across 2 epochs (1 -> 2 -> 3) in a single sync; per-step journal persistence MUST save epoch 2!
     let cfg = mlsgit_core::config::RepoConfig::read(&bob.join(".mlsgit/config.toml")).unwrap();
     let gid = cfg.group_id_bytes().unwrap();
-    let bob_state = user_home(&bob).join("groups").join(mlsgit_core::crypto::hex_encode(&gid));
+    let bob_state = user_home(&bob).join("groups").join(mlsgit_tcb::aead::hex_encode(&gid));
     let bob_id_rec = mlsgit_core::config::LocalIdentity::read(&bob_state.join("identity.toml")).unwrap();
     let bob_kc_hex = std::fs::read_to_string(
         tmp.path().join(".mock-keychain").join(&bob_id_rec.keychain_account),
@@ -939,14 +939,14 @@ fn attack_poisoned_prev_key_preserves_live_and_existing_member_history() {
     let roster2: Vec<_> = mlsgit_core::mls::roster(&bob_g)
         .unwrap()
         .into_iter()
-        .map(|m| mlsgit_core::archive::ArchivedMember {
+        .map(|m| mlsgit_tcb::archive::ArchivedMember {
             member_id: m.member_id,
             name: m.name,
             signature_key: m.signature_key,
         })
         .collect();
     // Wrap WRONG 32-byte secret [0xDE; 32] instead of real epoch_secret[1]!
-    let poisoned_pk2 = mlsgit_core::archive::wrap_prev_epoch_secret(
+    let poisoned_pk2 = mlsgit_tcb::archive::wrap_prev_epoch_secret(
         &gid, new_ep2, &prev_auth, &new_sec2, &[0xDE; 32],
     )
     .unwrap();
@@ -1050,7 +1050,7 @@ fn attack_poisoned_prev_key_preserves_live_and_existing_member_history() {
             .current_dir(&alice)
             .env("MLSGIT_HOME", user_home(&alice))
             .env("MLSGIT_MOCK_KEYCHAIN_DIR", tmp.path().join(".mock-keychain"))
-            .env("MLSGIT_FS_TEST", "sync:crash:dir-sync:epoch_secrets.enc")
+            .env("MLSGIT_FS_TEST", "sync:crash:rename:epoch_secrets.enc")
             .output().unwrap();
         assert_eq!(crash.status.code(), Some(86), "{}", String::from_utf8_lossy(&crash.stderr));
     }
@@ -2007,7 +2007,7 @@ fn hostile_host_malleability_all_six_wire_formats_rejected() {
     let s256_raw = String::from_utf8(mlsgit_core::git::cat_file_commit(&sha256_repo, "HEAD").unwrap()).unwrap();
     assert!(s256_raw.contains("\ngpgsig-sha256 "));
     let wrong_hdr = s256_raw.replacen("\ngpgsig-sha256 ", "\ngpgsig ", 1);
-    assert!(mlsgit_core::seal::parse_git_commit(wrong_hdr.as_bytes()).is_err());
+    assert!(mlsgit_tcb::seal::parse_git_commit(wrong_hdr.as_bytes()).is_err());
 
     // (4h) Tampered/unsigned commit on `origin/main` (rejected by `git-remote-mlsgit`) MUST NOT DoS
     //      `mlsgit update` / `mlsgit remove`!
@@ -2054,7 +2054,7 @@ fn hostile_host_malleability_all_six_wire_formats_rejected() {
     let good_ep_meta = mlsgit_core::epoch_log::read_epoch_meta(&alice, &good_ep_oid).unwrap();
     let cfg_alice = mlsgit_core::config::RepoConfig::read(&alice.join(".mlsgit/config.toml")).unwrap();
     let alice_gid = cfg_alice.group_id_bytes().unwrap();
-    let alice_state = user_home(&alice).join("groups").join(mlsgit_core::crypto::hex_encode(&alice_gid));
+    let alice_state = user_home(&alice).join("groups").join(mlsgit_tcb::aead::hex_encode(&alice_gid));
     let alice_id_rec = mlsgit_core::config::LocalIdentity::read(&alice_state.join("identity.toml")).unwrap();
     let alice_kc = std::fs::read_to_string(
         tmp.path().join(".mock-keychain").join(&alice_id_rec.keychain_account),
@@ -2067,7 +2067,7 @@ fn hostile_host_malleability_all_six_wire_formats_rejected() {
     let mut bad_cm = mlsgit_core::git::show_rev_blob(&alice, &good_ep_oid, "commit.mls").unwrap();
     let last_idx = bad_cm.len() - 1;
     bad_cm[last_idx] ^= 0xFF;
-    let fake_pk = mlsgit_core::archive::wrap_prev_epoch_secret(
+    let fake_pk = mlsgit_tcb::archive::wrap_prev_epoch_secret(
         &alice_gid,
         good_ep_meta.epoch + 1,
         &good_ep_meta.epoch_authenticator,
@@ -2156,15 +2156,15 @@ fn hostile_host_malleability_all_six_wire_formats_rejected() {
         .unwrap();
     assert!(boxed_out.status.success());
     let env_bytes = boxed_out.stdout.strip_suffix(b"\n").unwrap_or(&boxed_out.stdout);
-    assert!(mlsgit_core::box_env::validate_structure(env_bytes, 1, &cfg.group_id, None).is_ok());
+    assert!(mlsgit_tcb::box_env::validate_structure(env_bytes, 1, &cfg.group_id, None).is_ok());
     let env_pretty = serde_json::to_vec_pretty(&serde_json::from_slice::<serde_json::Value>(env_bytes).unwrap()).unwrap();
-    assert!(mlsgit_core::box_env::validate_structure(&env_pretty, 1, &cfg.group_id, None).is_err());
-    assert!(mlsgit_core::box_env::validate_structure(&[env_bytes, b" "].concat(), 1, &cfg.group_id, None).is_err());
+    assert!(mlsgit_tcb::box_env::validate_structure(&env_pretty, 1, &cfg.group_id, None).is_err());
+    assert!(mlsgit_tcb::box_env::validate_structure(&[env_bytes, b" "].concat(), 1, &cfg.group_id, None).is_err());
 
     // (6) `SGitChar` `RecordWire` block JSON malleability (pretty-printed JSON / trailing space) MUST fail!
     let raw_blob = mlsgit_core::git::show_rev_blob(&alice, &main_oid, "secret.txt").unwrap();
     let pretty_wire_json = serde_json::to_vec_pretty(&serde_json::from_slice::<serde_json::Value>(&raw_blob).unwrap()).unwrap();
-    use mlsgit_core::delta::validate_ciphertext_structure;
+    use mlsgit_tcb::delta::validate_ciphertext_structure;
     assert!(validate_ciphertext_structure(&pretty_wire_json, "secret.txt").is_err());
     assert!(validate_ciphertext_structure(&[raw_blob.as_slice(), b" "].concat(), "secret.txt").is_err());
 
@@ -2172,10 +2172,10 @@ fn hostile_host_malleability_all_six_wire_formats_rejected() {
     let big_v0 = "line of lockfile data 0123456789abcdef\n".repeat(8_000); // ~312 KiB > 256 KiB
     let big_v1 = format!("{}one added line at bottom\n", big_v0);
     let big_sec = [0x55u8; 32];
-    let big_base = mlsgit_core::delta::encrypt_full(big_v0.as_bytes(), &big_sec, &gid, "Cargo.lock", 0).unwrap();
-    let big_chain = mlsgit_core::delta::encrypt_delta(&big_v0, &big_v1, &big_base, &big_sec, &gid, "Cargo.lock", 0, 1).unwrap();
-    assert_eq!(mlsgit_core::delta::count_deltas(&big_chain), 1, ">256 KiB text edit must produce a line-level delta, not full copy");
-    let big_dec = mlsgit_core::delta::decrypt_chain(big_chain.as_bytes(), &|_| Ok(big_sec.to_vec()), &gid, "Cargo.lock").unwrap();
+    let big_base = mlsgit_tcb::delta::encrypt_full(big_v0.as_bytes(), &big_sec, &gid, "Cargo.lock", 0).unwrap();
+    let big_chain = mlsgit_tcb::delta::encrypt_delta(&big_v0, &big_v1, &big_base, &big_sec, &gid, "Cargo.lock", 0, 1).unwrap();
+    assert_eq!(mlsgit_tcb::delta::count_deltas(&big_chain), 1, ">256 KiB text edit must produce a line-level delta, not full copy");
+    let big_dec = mlsgit_tcb::delta::decrypt_chain(big_chain.as_bytes(), &|_| Ok(big_sec.to_vec()), &gid, "Cargo.lock").unwrap();
     assert_eq!(big_dec, big_v1.as_bytes());
 }
 

@@ -50,7 +50,7 @@ pub fn read_epoch_meta(root: &Path, rev: &str) -> anyhow::Result<EpochMeta> {
     Ok(serde_json::from_slice(&git::show_rev_blob(root, rev, "epoch_meta.json")?)?)
 }
 
-pub fn latest_epoch_ref(root: &Path) -> Option<String> {
+pub(crate) fn latest_epoch_ref(root: &Path) -> Option<String> {
     match (resolve_ref(root, EPOCH_REF), resolve_ref(root, REMOTE_EPOCH_REF)) {
         (Some(l), Some(r)) => {
             let le = read_epoch_meta(root, &l).map(|m| m.epoch).unwrap_or(0);
@@ -63,7 +63,7 @@ pub fn latest_epoch_ref(root: &Path) -> Option<String> {
     }
 }
 
-pub fn latest_epoch_number(root: &Path) -> u64 {
+pub(crate) fn latest_epoch_number(root: &Path) -> u64 {
     latest_epoch_ref(root)
         .and_then(|r| read_epoch_meta(root, &r).ok())
         .map(|m| m.epoch)
@@ -552,7 +552,7 @@ pub(crate) fn snapshot_roster(group: &MlsGroup) -> anyhow::Result<Vec<ArchivedMe
 }
 
 /// Verify `chain[epoch]` was genuinely signed by `(sender_id, sender_sig_key)` (transitive join anti-hijack).
-pub fn verify_epoch_signed_by_key(
+pub(crate) fn verify_epoch_signed_by_key(
     root: &Path,
     chain: &[(String, EpochMeta)],
     epoch: u64,
@@ -575,7 +575,7 @@ pub fn verify_epoch_signed_by_key(
 
 // --- Self-Healing Verifiable Backward Key Ladder (`prev_key.enc`) ---
 
-pub fn unwrap_key_ladder_counted(
+pub(crate) fn unwrap_key_ladder_counted(
     root: &Path,
     chain: &[(String, EpochMeta)],
     local_epoch: u64,
@@ -660,60 +660,9 @@ pub fn unwrap_key_ladder_counted(
     Ok((archive, accepted))
 }
 
-/// Detect any historical epochs `0..old_epoch` that are currently unreachable on the on-chain
-/// `refs/mlsgit/epoch` ladder (e.g. after a rogue member pushed a poisoned `prev_key.enc`) and
-/// return commitment-verified repair entries `(epoch, secret)` from our local `epoch_secrets.d`
-/// journal in strictly descending order so the next epoch commit self-heals onboarding automatically.
-#[allow(clippy::too_many_arguments)]
-pub fn collect_ladder_repairs(
-    root: &Path,
-    paths: &MlsGitPaths,
-    sk: &StorageKey,
-    parent_oid: &str,
-    old_epoch: u64,
-    old_secret: &[u8],
-    group_id: &[u8],
-    expected_genesis_oid: Option<&str>,
-) -> Vec<(u64, Vec<u8>)> {
-    if old_epoch == 0 {
-        return Vec::new();
-    }
-    let Ok(chain) = verify_epoch_chain(root, parent_oid, group_id, expected_genesis_oid) else {
-        return Vec::new();
-    };
-    let Ok((on_chain, accepted)) =
-        unwrap_key_ladder_counted(root, &chain, old_epoch, old_secret.to_vec(), group_id)
-    else {
-        return Vec::new();
-    };
-    if accepted >= old_epoch as usize {
-        return Vec::new();
-    }
-    let Ok(journal) = load_epoch_secrets_journal(paths, sk) else {
-        return Vec::new();
-    };
-    let mut repairs = Vec::new();
-    for ep in (0..old_epoch).rev() {
-        if on_chain.get(ep).is_some() {
-            continue;
-        }
-        if let Some(sec) = journal.get(&ep) {
-            if let Some((_, m)) = chain.get(ep as usize) {
-                let expected = to_arr_32(&m.secret_commitment);
-                let computed = to_arr_32(&compute_secret_commitment(sec, group_id, ep));
-                if m.secret_commitment.is_empty() || crate::protocol::bytes_eq_32(&computed, &expected)
-                {
-                    repairs.push((ep, sec.clone()));
-                }
-            }
-        }
-    }
-    repairs
-}
-
 mod journal;
-pub use journal::{load_epoch_secrets_journal, persist_epoch_secrets_journal};
-pub(crate) use journal::journal_secret;
+pub use journal::load_epoch_secrets_journal;
+pub(crate) use journal::{journal_secret, persist_epoch_secrets_journal};
 
 /// Merge commitment-verified cached journal secrets with the unwrapped ladder using the Lean-verified
 /// `merge_decryptable_epochs` decision so no poisoned `prev_key.enc` can shrink historical decryption.
@@ -725,7 +674,7 @@ fn merge_archive_with_journal(
     local_epoch: u64,
     archive: &mut EpochKeyArchive,
     persist: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<(u64, Vec<u8>)>> {
     let journal = load_epoch_secrets_journal(paths, sk)?;
     let len = (local_epoch as usize) + 1;
     let mut known_before = vec![false; len];
@@ -743,6 +692,7 @@ fn merge_archive_with_journal(
 
     let merged_mask = crate::protocol::merge_decryptable_epochs(&known_before, &newly_unwrapped);
     let mut to_persist = std::collections::BTreeMap::new();
+    let mut repairs = Vec::new();
     for (e, &keep) in merged_mask.iter().enumerate() {
         if !keep {
             continue;
@@ -753,11 +703,43 @@ fn merge_archive_with_journal(
                 to_persist.insert(ep, secret.to_vec());
             }
         } else if known_before[e] {
+            repairs.push((ep, journal[&ep].clone()));
             archive.insert(ep, journal[&ep].clone());
         }
     }
     if persist { persist_epoch_secrets_journal(paths, sk, &to_persist)?; }
-    Ok(())
+    repairs.reverse();
+    Ok(repairs)
+}
+
+struct CatchUp<'a> {
+    paths: &'a MlsGitPaths,
+    sk: &'a StorageKey,
+    provider: &'a SqliteProvider,
+    group: &'a mut MlsGroup,
+    gid: &'a [u8],
+    chain: &'a mlsgit_publication::Chain,
+}
+
+impl crate::protocol::EpochStore<anyhow::Error> for CatchUp<'_> {
+    fn preserve(&mut self, epoch: u64) -> anyhow::Result<()> {
+        let (_, meta) = mlsgit_publication::at(self.chain, epoch)
+            .ok_or_else(|| anyhow::anyhow!("live MLS epoch outside verified suffix"))?;
+        let secret = mls::export_epoch_secret(self.provider, self.group)?;
+        check_live(self.group, meta, &secret, self.gid)?;
+        persist_epoch_secrets_journal(
+            self.paths,
+            self.sk,
+            &std::collections::BTreeMap::from([(epoch, secret)]),
+        )
+    }
+
+    fn advance(&mut self, epoch: u64) -> anyhow::Result<()> {
+        let (oid, _) = mlsgit_publication::at(self.chain, epoch)
+            .ok_or_else(|| anyhow::anyhow!("missing epoch successor"))?;
+        let bytes = git::show_rev_blob(&self.paths.root, oid, "commit.mls")?;
+        mls::process_commit(self.provider, self.group, &bytes).map(|_| ())
+    }
 }
 
 pub(crate) fn apply_steps(
@@ -765,35 +747,43 @@ pub(crate) fn apply_steps(
     sk: &StorageKey,
     provider: &SqliteProvider,
     group: &mut MlsGroup,
-    group_id: &[u8],
+    gid: &[u8],
     chain: &mlsgit_publication::Chain,
 ) -> anyhow::Result<()> {
-    let root = &paths.root;
-    let cur = group.epoch().as_u64();
-    for (oid, meta) in chain {
-        if meta.epoch <= cur {
-            continue;
-        }
-        let commit_bytes = git::show_rev_blob(root, oid, "commit.mls")?;
-        mls::process_commit(provider, group, &commit_bytes)?;
-        let stepped_sec = mls::export_epoch_secret(provider, group)?;
-        check_live(group, meta, &stepped_sec, group_id)?;
-        // Persist EVERY intermediate epoch secret into `epoch_secrets.d` BEFORE OpenMLS steps
-        // to `meta.epoch + 1` and erases it (defends multi-epoch catch-up against poisoned `prev_key.enc`!).
-        persist_epoch_secrets_journal(
+    // A second checkout or interrupted ref write can leave the device ahead of the index.
+    let live = group.epoch().as_u64();
+    let tip = chain
+        .last()
+        .ok_or_else(|| anyhow::anyhow!("missing MLS epoch"))?
+        .1
+        .epoch;
+    crate::protocol::catch_up(
+        &mut CatchUp {
             paths,
             sk,
-            &std::collections::BTreeMap::from([(meta.epoch, stepped_sec)]),
-        )?;
-    }
-    if group.epoch().as_u64() > cur {
+            provider,
+            group,
+            gid,
+            chain,
+        },
+        live,
+        tip,
+    )?;
+    if live < tip {
         provider.flush()?;
     }
-
     Ok(())
 }
 
-pub fn sync_and_resolve_archive(
+// Keep public ladder coverage distinct from keys recovered only from this device.
+pub(crate) struct Resolved {
+    pub chain: Vec<(String, EpochMeta)>,
+    pub archive: EpochKeyArchive,
+    pub public_rungs: usize,
+    pub repairs: Vec<(u64, Vec<u8>)>,
+}
+
+pub(crate) fn sync_and_resolve_archive(
     root: &Path,
     paths: &MlsGitPaths,
     sk: &StorageKey,
@@ -801,7 +791,7 @@ pub fn sync_and_resolve_archive(
     group: &mut MlsGroup,
     group_id: &[u8],
     expected_genesis_oid: Option<&str>,
-) -> anyhow::Result<(EpochKeyArchive, u64)> {
+) -> anyhow::Result<Resolved> {
     let tip = latest_epoch_ref(root)
         .ok_or_else(|| anyhow::anyhow!("missing control plane ref `{}` (run `mlsgit sync` or `mlsgit init`)", EPOCH_REF))?;
     if let Some(local_oid) = resolve_ref(root, EPOCH_REF) {
@@ -821,6 +811,7 @@ pub fn sync_and_resolve_archive(
     // disk/write error so OpenMLS NEVER destroys a secret that wasn't safely persisted first!).
     if tip_epoch > cur {
         let cur_sec = mls::export_epoch_secret(provider, group)?;
+        check_live(group, &chain[cur as usize].1, &cur_sec, group_id)?;
         let (mut pre_archive, _) =
             unwrap_key_ladder_counted(root, &chain, cur, cur_sec, group_id)?;
         merge_archive_with_journal(paths, sk, &chain, group_id, cur, &mut pre_archive, true)?;
@@ -834,10 +825,10 @@ pub fn sync_and_resolve_archive(
         .ok_or_else(|| anyhow::anyhow!("local MLS epoch {} not found on refs/mlsgit/epoch", local_epoch))?;
     let live_secret = mls::export_epoch_secret(provider, group)?;
     check_live(group, local_meta, &live_secret, group_id)?;
-    let _ = git::git_run(root, &["update-ref", EPOCH_REF, local_oid]);
-    let (mut archive, _) = unwrap_key_ladder_counted(root, &chain, local_epoch, live_secret, group_id)?;
-    merge_archive_with_journal(paths, sk, &chain, group_id, local_epoch, &mut archive, true)?;
-    Ok((archive, tip_epoch))
+    let (mut archive, public_rungs) = unwrap_key_ladder_counted(root, &chain, local_epoch, live_secret, group_id)?;
+    let repairs = merge_archive_with_journal(paths, sk, &chain, group_id, local_epoch, &mut archive, true)?;
+    git::git_run(root, &["update-ref", EPOCH_REF, local_oid])?;
+    Ok(Resolved { chain, archive, public_rungs, repairs })
 }
 
 pub(crate) fn local_archive(
@@ -860,13 +851,13 @@ pub(crate) fn local_archive(
 }
 
 // Re-export isolated crash/partition recovery helpers from `crate::recovery`.
-pub use crate::recovery::{
+pub(crate) use crate::recovery::{
     atomic_copy_0600, recover_crashed_epoch_backup, recover_crashed_epoch_backup_online,
     save_pending_own_commit_db, sync_locked, try_restore_pending_own_commit_db, with_sync_backup,
     EpochTx,
 };
 
-pub fn find_welcome_for_member(
+pub(crate) fn find_welcome_for_member(
     root: &Path,
     group_id: &[u8],
     expected_genesis_oid: Option<&str>,

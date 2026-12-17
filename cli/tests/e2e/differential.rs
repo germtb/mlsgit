@@ -171,7 +171,7 @@ impl Pair {
                     continue;
                 }
                 let raw = bytes(b, &["cat-file", "blob", encrypted]);
-                let embedded = mlsgit_core::delta::peek_path(&raw).expect("unencrypted blob");
+                let embedded = mlsgit_tcb::delta::peek_path(&raw).expect("unencrypted blob");
                 if embedded == path {
                     self.checked.insert(key);
                 } else {

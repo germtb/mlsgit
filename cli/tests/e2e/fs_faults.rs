@@ -89,7 +89,7 @@ fn state_dir(alice: &Path) -> PathBuf {
         .unwrap();
     user_home(alice)
         .join("groups")
-        .join(mlsgit_core::crypto::hex_encode(&gid))
+        .join(mlsgit_tcb::aead::hex_encode(&gid))
 }
 
 pub(super) fn check_member(bare: &Path, alice: &Path) {

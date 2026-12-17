@@ -135,7 +135,7 @@ impl State {
                 ),
                 None => (Some(e.epoch), Some(refs.epoch), Some(e.epoch + 1)),
             };
-            if !mlsgit_core::protocol::publication_step(
+            if !mlsgit_tcb::protocol::publication_step(
                 &oid(Some(e.parent as u8)),
                 &oid(Some(i as u8)),
                 &oid(Some(e.epoch)),

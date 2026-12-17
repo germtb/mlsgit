@@ -116,7 +116,7 @@ fn read_member_id(repo: &Path) -> String {
     let _ = gid_b64;
     let id_path = user_home(repo)
         .join("groups")
-        .join(mlsgit_core::crypto::hex_encode(&gid_bytes))
+        .join(mlsgit_tcb::aead::hex_encode(&gid_bytes))
         .join("identity.toml");
     let toml_str = std::fs::read_to_string(id_path).unwrap();
     let v: toml::Value = toml::from_str(&toml_str).unwrap();
@@ -563,7 +563,7 @@ fn keychain_encrypted_sqlite_fails_closed_without_key() {
         .unwrap();
     let sqlite_path = user_home(&alice)
         .join("groups")
-        .join(mlsgit_core::crypto::hex_encode(&gid_bytes))
+        .join(mlsgit_tcb::aead::hex_encode(&gid_bytes))
         .join("mls.sqlite");
     let raw_sqlite = std::fs::read(&sqlite_path).unwrap();
     assert!(!raw_sqlite.windows(member_id.len()).any(|w| w == member_id.as_bytes()));
@@ -1044,7 +1044,7 @@ fn filter_preserves_trailing_newlines_in_git_paths() {
     git(&alice, &["add", "."]);
     for path in ["notes", "notes\n", "notes\n\n"] {
         let raw = run_cmd(&alice, "git", &["show", &format!(":{path}")]);
-        assert_eq!(mlsgit_core::delta::peek_path(&raw.stdout).as_deref(), Some(path));
+        assert_eq!(mlsgit_tcb::delta::peek_path(&raw.stdout).as_deref(), Some(path));
         std::fs::remove_file(alice.join(path)).unwrap();
         git(&alice, &["checkout", "--", path]);
         assert_eq!(std::fs::read(alice.join(path)).unwrap(), path.as_bytes());
@@ -1187,4 +1187,41 @@ fn superseded_blobs_are_checked_on_use_and_audit() {
     std::fs::rename(saved, tip).unwrap();
     mlsgit(&repo, &["sync"]);
     assert_eq!(std::fs::read(repo.join("nested/file")).unwrap(), b"three");
+}
+
+#[cfg(unix)]
+#[test]
+fn stale_checkout_resumes_from_shared_device_epoch() {
+    let tmp = TempDir::new().unwrap();
+    let (bare, alice) = setup_bare_and_alice(tmp.path());
+    let copy = clone_user(&bare, tmp.path(), "copy");
+    std::os::unix::fs::symlink(user_home(&alice), user_home(&copy)).unwrap();
+    mlsgit(&copy, &["join"]);
+    git(&copy, &["fetch", "origin"]);
+    mlsgit(&alice, &["update"]);
+    mlsgit(&copy, &["sync"]);
+    mlsgit(&copy, &["update"]);
+    mlsgit(&alice, &["sync"]);
+    for repo in [&alice, &copy] {
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/mlsgit/epoch"]),
+            git(&bare, &["rev-parse", "refs/mlsgit/epoch"])
+        );
+        mlsgit(repo, &["verify", "HEAD"]);
+    }
+}
+
+#[test]
+fn deleted_remote_mirror_does_not_block_unrelated_work() {
+    let tmp = TempDir::new().unwrap();
+    let (bare, alice) = setup_bare_and_alice(tmp.path());
+    git(&alice, &["push", "origin", "HEAD:refs/heads/topic"]);
+    let topic = git(&alice, &["rev-parse", "HEAD"]);
+    git(&bare, &["update-ref", "-d", "refs/heads/topic"]);
+    mlsgit(&alice, &["sync"]);
+    assert_eq!(git(&alice, &["rev-parse", "origin/topic"]), topic);
+    git(&alice, &["commit", "--allow-empty", "-m", "continue"]);
+    git(&alice, &["push", "origin", "main"]);
+    assert!(git_try(&bare, &["rev-parse", "--verify", "refs/heads/topic"]).is_err());
+    mlsgit(&bare, &["audit", "main"]);
 }

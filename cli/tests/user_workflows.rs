@@ -102,7 +102,7 @@ fn read_member_id(repo: &Path, home: &Path) -> String {
         .unwrap();
     let p = home
         .join("groups")
-        .join(mlsgit_core::crypto::hex_encode(&gid))
+        .join(mlsgit_tcb::aead::hex_encode(&gid))
         .join("identity.toml");
     let s = std::fs::read_to_string(p).unwrap();
     toml::from_str::<toml::Value>(&s).unwrap()["member_id"]

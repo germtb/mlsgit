@@ -24,13 +24,13 @@ pub mod mls;
 pub mod ops;
 pub mod paths;
 pub mod policy;
-pub mod recovery;
+mod recovery;
 
-/// Re-exported pure Trusted Computing Base (`mlsgit-tcb`).
-pub use mlsgit_tcb::{aead, archive, box_env, delta, protocol, seal};
+// Internal imports, not a second public API for the TCB.
+use mlsgit_tcb::{aead, archive, box_env, delta, protocol, seal};
 
 /// Convenience re-export combining `tcb::aead` and `tcb::seal`.
-pub mod crypto {
+mod crypto {
     pub use mlsgit_tcb::aead::*;
     pub use mlsgit_tcb::seal::*;
 }

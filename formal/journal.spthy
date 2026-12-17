@@ -1,0 +1,65 @@
+theory Journal
+begin
+builtins: symmetric-encryption, hashing
+
+// A device key protects distinct epoch-bound records. The removed user knows an old
+// exporter. An honest successor can wrap any earlier post-removal secret for repair.
+rule Device:
+  [ Fr(~g), Fr(~disk), Fr(~old) ] --> [ !Device(~g,~disk,~old), Out(<~g,~old>) ]
+
+rule Step:
+  [ !Device(g,d,old), Fr(~epoch), Fr(~s) ]
+  --[ Stored(g,~epoch,~s) ]->
+  [ !Key(g,~epoch,~s), !Location(g,~epoch), !Commitment(g,~epoch,h(<g,~epoch,~s>)), Out(<~epoch,h(<g,~epoch,~s>),
+      senc(<'slot',~epoch,~s>,d),senc(old,h(<'prev',g,~epoch,~s>))>) ]
+
+rule Repair:
+  [ !Key(g,e,s), !Key(g,f,t) ]
+  --[ Repair(g,e,f) ]-> [ Out(senc(<e,s>,h(<'prev',g,f,t>))) ]
+
+rule Write:
+  [ !Key(g,e,s), In(p), Fr(~m) ]
+  --[ Written(g,e,p,~m) ]-> [ Out(senc(~m,h(<'file',g,e,p,s>))) ]
+
+// Check origin at the AEAD boundary, even before checking the signed commitment.
+rule OpenSlot:
+  [ !Device(g,d,old), !Location(g,e), In(senc(<'slot',e,s>,d)) ]
+  --[ Opened(g,e,s) ]-> [ !Loaded(g,e,s) ]
+
+// A peer can supply a repair, but it must open under a known successor and match
+// the target's authenticated commitment. A bad repair need not be readable.
+rule Recover:
+  [ !Loaded(g,f,t), In(senc(<e,s>,h(<'prev',g,f,t>))), !Commitment(g,e,h(<g,e,s>)) ]
+  --[ Recovered(g,e,s) ]-> [ !Restored(g,e,s) ]
+
+rule ReadRecovered:
+  [ !Restored(g,e,s), In(<p,senc(m,h(<'file',g,e,p,s>))>) ]
+  --[ Read(g,e,p,m), ViaRepair(g,e,p,m) ]-> []
+
+rule Read:
+  [ !Loaded(g,e,s), In(<p,senc(m,h(<'file',g,e,p,s>))>) ]
+  --[ Read(g,e,p,m) ]-> []
+
+rule Unlock:
+  [ !Device(g,d,old) ] --[ Unlocked(g) ]-> [ Out(d) ]
+
+lemma readable_after_repair:
+  exists-trace
+  "Ex g e f s p m #i #j #k #l. Written(g,e,p,m)@i & Repair(g,e,f)@j & Opened(g,f,s)@k
+    & ViaRepair(g,e,p,m)@l & i<j & j<k & k<l & not(e=f) & not (Ex #u. Unlocked(g)@u)"
+
+lemma slot_origin [reuse]:
+  "All g e s #i. Opened(g,e,s)@i ==> (Ex #j. Stored(g,e,s)@j & j<i) | (Ex #u. Unlocked(g)@u & u<i)"
+
+lemma recovery_binding [reuse]:
+  "All g e s #i. Recovered(g,e,s)@i ==> Ex #j. Stored(g,e,s)@j & j<i"
+
+lemma exporter_secrecy [use_induction,reuse]:
+  "All g e s #i #j. Stored(g,e,s)@i & KU(s)@j ==> Ex #u. Unlocked(g)@u & u<j"
+
+lemma content_origin:
+  "All g e p m #i. Read(g,e,p,m)@i ==> (Ex #j. Written(g,e,p,m)@j & j<i) | (Ex #u. Unlocked(g)@u & u<i)"
+
+lemma content_secrecy:
+  "All g e p m #i #j. Written(g,e,p,m)@i & K(m)@j ==> Ex #u. Unlocked(g)@u & u<j"
+end

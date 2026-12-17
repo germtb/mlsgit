@@ -15,6 +15,7 @@ serde_json = "1"
 anyhow = "1"
 
 [dev-dependencies]
+mlsgit-tcb = { path = "../tcb" }
 base64 = "0.22"
 toml = "0.8"
 zeroize = "1"

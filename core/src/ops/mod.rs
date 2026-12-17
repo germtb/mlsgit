@@ -178,13 +178,13 @@ where
         }
         _ => None,
     };
-    let (old_epoch, parent_oid) = if let Some(h) = &base {
-        (h.epoch_meta.epoch, h.epoch_oid.clone())
+    let (old_epoch, parent_oid, repairs) = if let Some(h) = &base {
+        (h.epoch_meta.epoch, h.epoch_oid.clone(), Vec::new())
     } else {
         epoch_log::with_sync_backup(&paths, || {
             let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
             let mut group = mls::load_group(&provider, &group_id)?;
-            epoch_log::sync_and_resolve_archive(
+            let resolved = epoch_log::sync_and_resolve_archive(
                 root,
                 &paths,
                 &storage_key,
@@ -193,16 +193,15 @@ where
                 &group_id,
                 genesis,
             )?;
-            let parent = epoch_log::resolve_ref(root, EPOCH_REF)
-                .ok_or_else(|| anyhow::anyhow!("missing MLS epoch"))?;
-            let chain = epoch_log::verify_epoch_chain(root, &parent, &group_id, genesis)?;
-            let old_epoch = group.epoch().as_u64();
+            let chain = &resolved.chain;
+            let (parent, meta) = chain.last().ok_or_else(|| anyhow::anyhow!("missing MLS epoch"))?;
             anyhow::ensure!(
-                chain.last().is_some_and(|(_, m)| m.epoch == old_epoch)
-                    && publication::verified(root, &chain, &storage_key)?.view.tip == log_parent,
+                meta.epoch == group.epoch().as_u64()
+                    && epoch_log::resolve_ref(root, EPOCH_REF).as_ref() == Some(parent)
+                    && publication::verified(root, chain, &storage_key)?.view.tip == log_parent,
                 "publication advanced; retry"
             );
-            Ok((old_epoch, parent))
+            Ok((meta.epoch, parent.clone(), resolved.repairs))
         })?
     };
 
@@ -214,24 +213,6 @@ where
         let keys = mls::load_signing_keys(&provider, &identity.public_key_bytes()?)?;
         let old_secret = mls::export_epoch_secret(&provider, &group)?;
         let prev_auth = mls::tree_hash(&group);
-        // Self-healing backward key ladder: detect any earlier epochs unreachable on `refs/mlsgit/epoch`
-        // (e.g. from a rogue member's poisoned `prev_key.enc`) and pack commitment-verified repair
-        // entries from our local `epoch_secrets.d` journal into the new epoch's `prev_key.enc`!
-        let repairs = if base.is_some() {
-            Vec::new()
-        } else {
-            epoch_log::collect_ladder_repairs(
-                root,
-                &paths,
-                &storage_key,
-                &parent_oid,
-                old_epoch,
-                &old_secret,
-                &group_id,
-                genesis,
-            )
-        };
-
         let mut_out = mutate(&provider, &mut group, &keys, &paths, &group_id)?;
         let new_epoch = mut_out.new_epoch;
         let new_secret = mls::export_epoch_secret(&provider, &group)?;

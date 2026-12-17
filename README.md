@@ -113,6 +113,7 @@ echo "LGTM" | mlsgit box --context pr-comment-v1 | mlsgit unbox --context pr-com
 [Guarantees and assumptions](docs/guarantees.md) · [External trace tests](tests/trace/README.md)
 
 ```bash
+python3 tests/budget.py  # review production Rust size and core API growth
 make test     # Rust unit, proptest, 5 Stateright BFS models, real Git clean-filter state matrix, real-binary chaos fuzzer, E2E & adversarial tests
 MLSGIT_DIFF_SEED=4 MLSGIT_DIFF_STEPS=90 cargo test -p mlsgit --test e2e differential::random_worktree -- --nocapture
 MLSGIT_DIFF_SEED=42 MLSGIT_DIFF_ROUNDS=3 cargo test -p mlsgit --test e2e -- differential::history_edits differential::diverged_clones --nocapture
@@ -128,6 +129,6 @@ make trace-mutations # slow: build broken variants in a disposable workspace
 make recovery-test # restore without the original device, server or MLS state
 make faults   # Unix debug binaries: filesystem failures, restarts and crash-prefix model
 make faults-full # slow: fresh rotation and lifecycle fixtures per trace point and fault
-make tamarin  # MLS, publication and post-removal history (separate symbolic models)
-make lean     # hax -> Lean 4 extraction + zero-sorry proofs on 44 extracted Rust entry points in mlsgit-tcb (does not cover core/ Git I/O glue)
+make tamarin  # MLS, publication, history and journal (symbolic models + negative controls)
+make lean     # hax -> Lean 4 extraction + zero-sorry proofs on 45 extracted Rust entry points in mlsgit-tcb (does not cover core/ Git I/O glue)
 ```

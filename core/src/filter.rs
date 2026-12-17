@@ -12,7 +12,7 @@ use crate::mls;
 use crate::paths::MlsGitPaths;
 
 /// State needed by clean, smudge, textconv, merge, and commit verification.
-pub struct FilterContext {
+pub(crate) struct FilterContext {
     pub group_id: Vec<u8>,
     pub epoch: u64,
     pub epoch_secret: Zeroizing<Vec<u8>>,
@@ -28,7 +28,7 @@ pub struct FilterContext {
 
 /// Load MLS & verified backward-ladder archive exclusively from `refs/mlsgit/epoch`
 /// (auto-applying newer authenticated MLS commits under `sync.lock` with SQLite rollback protection).
-pub fn load_context(paths: &MlsGitPaths) -> anyhow::Result<FilterContext> {
+pub(crate) fn load_context(paths: &MlsGitPaths) -> anyhow::Result<FilterContext> {
     if !paths.mls_sqlite().exists() || !paths.identity_toml().exists() {
         anyhow::bail!("not an active mlsgit member (no local MLS state; run `mlsgit join`)");
     }
@@ -91,7 +91,7 @@ pub(crate) fn incoming(
             .write(true)
             .open(p.sync_lock())?;
         lock.lock()?;
-        let (oid, base) = &h.epochs[0];
+        let oid = &h.epochs[0].0;
         if !p.state_dir().join("mls.sqlite.bak").try_exists()?
             && !p.state_dir().join("mls.sqlite.sync.bak").try_exists()?
             && !crate::recovery::has_pending(p)?
@@ -103,30 +103,25 @@ pub(crate) fn incoming(
         {
             let sk = &sess.storage_key;
             let gid = &sess.group_id;
-            if let Some(previous) = epoch_log::journal_secret(p, sk, base.epoch)? {
-                let epoch_secret = epoch_log::with_sync_backup(p, || {
-                    let provider = mls::SqliteProvider::open(&p.mls_sqlite(), sk)?;
-                    let mut group = mls::load_group(&provider, gid)?;
-                    let secret = Zeroizing::new(mls::export_epoch_secret(&provider, &group)?);
-                    epoch_log::check_live(&group, base, &secret, gid)?;
-                    anyhow::ensure!(previous == *secret, "journal disagrees with live epoch");
-                    epoch_log::apply_steps(p, sk, &provider, &mut group, gid, &h.epochs)?;
-                    Ok(Zeroizing::new(mls::export_epoch_secret(&provider, &group)?))
-                })?;
-                git::git_run(
-                    &p.root,
-                    &["update-ref", epoch_log::EPOCH_REF, &h.epoch_oid, oid],
-                )?;
-                return Ok(FilterContext {
-                    group_id: gid.clone(),
-                    epoch: h.epoch_meta.epoch,
-                    epoch_secret,
-                    archive: Default::default(),
-                    indexed: Some((h.index.clone(), p.clone(), sk.clone())),
-                    compaction_threshold: sess.config.compaction_threshold,
-                    evicted_at: None,
-                });
-            }
+            let epoch_secret = epoch_log::with_sync_backup(p, || {
+                let provider = mls::SqliteProvider::open(&p.mls_sqlite(), sk)?;
+                let mut group = mls::load_group(&provider, gid)?;
+                epoch_log::apply_steps(p, sk, &provider, &mut group, gid, &h.epochs)?;
+                Ok(Zeroizing::new(mls::export_epoch_secret(&provider, &group)?))
+            })?;
+            git::git_run(
+                &p.root,
+                &["update-ref", epoch_log::EPOCH_REF, &h.epoch_oid, oid],
+            )?;
+            return Ok(FilterContext {
+                group_id: gid.clone(),
+                epoch: h.epoch_meta.epoch,
+                epoch_secret,
+                archive: Default::default(),
+                indexed: Some((h.index.clone(), p.clone(), sk.clone())),
+                compaction_threshold: sess.config.compaction_threshold,
+                evicted_at: None,
+            });
         }
     }
     load_session(sess)
@@ -372,7 +367,7 @@ pub fn textconv(file_on_disk: &Path, paths: &MlsGitPaths) -> anyhow::Result<Vec<
 }
 
 /// Verify a blob is authentic mlsgit ciphertext bound to `file_path`.
-pub fn validate_ciphertext<'a>(
+pub(crate) fn validate_ciphertext<'a>(
     ctx: &FilterContext,
     file_path: &str,
     blob: &'a [u8],

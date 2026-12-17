@@ -25,7 +25,7 @@ use mlsgit_tcb::archive::EpochKeyArchive;
 /// reconcile against `refs/mlsgit/observed-epoch` (if remote diverged without our local commit,
 /// or if local SQLite is ahead of `refs/mlsgit/epoch`, cleanly restore the pre-advance backup + parent ref;
 /// if remote already contains our local commit, simply clean up the `.bak` files!).
-pub fn recover_crashed_epoch_backup(
+pub(crate) fn recover_crashed_epoch_backup(
     paths: &MlsGitPaths,
     storage_key: &StorageKey,
     group_id: &[u8],
@@ -37,7 +37,7 @@ pub fn recover_crashed_epoch_backup(
 /// Online variant called by `mlsgit sync` right after a fresh `git fetch` succeeded: if `remote_oid`
 /// is STILL strictly behind `local_oid`, our indeterminate push NEVER reached `origin`, so roll back
 /// cleanly to break the liveness deadlock!
-pub fn recover_crashed_epoch_backup_online(
+pub(crate) fn recover_crashed_epoch_backup_online(
     paths: &MlsGitPaths,
     storage_key: &StorageKey,
     group_id: &[u8],
@@ -111,7 +111,7 @@ fn finalize_from_db(
 
 /// Atomically copy `src` to `dst` with `0600` permissions via temp-file + `sync_all` + `rename`
 /// so a mid-copy crash can NEVER leave a partial `.bak` or corrupt `mls.sqlite` on disk.
-pub fn atomic_copy_0600(src: &Path, dst: &Path) -> anyhow::Result<()> {
+pub(crate) fn atomic_copy_0600(src: &Path, dst: &Path) -> anyhow::Result<()> {
     let data = std::fs::read(src)?;
     crate::paths::write_file_0600(dst, &data)
 }
@@ -272,7 +272,7 @@ fn recover_crashed_epoch_backup_inner(
 
 /// Single unified transaction guard for epoch-advancing mutations (`mls.sqlite.bak` +
 /// `identity.toml.bak` + `epoch.parent.bak` + `epoch.owner.bak`). Paired with `recover_crashed_epoch_backup_inner`.
-pub struct EpochTx {
+pub(crate) struct EpochTx {
     root: std::path::PathBuf,
     db_path: std::path::PathBuf,
     bak_path: std::path::PathBuf,
@@ -362,7 +362,7 @@ impl Drop for EpochTx {
 }
 
 /// Run a closure against `mls.sqlite` under a crash-safe `mls.sqlite.sync.bak` snapshot.
-pub fn with_sync_backup<T>(
+pub(crate) fn with_sync_backup<T>(
     paths: &MlsGitPaths,
     f: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
@@ -393,7 +393,7 @@ fn pending_snapshot_key(root: &Path, commit_oid: &str) -> anyhow::Result<String>
 }
 
 /// Persist the sender DB before transport, even if the server publishes only after rollback.
-pub fn save_pending_own_commit_db(
+pub(crate) fn save_pending_own_commit_db(
     paths: &MlsGitPaths,
     epoch: u64,
     commit_oid: &str,
@@ -421,7 +421,7 @@ pub(crate) fn has_pending(paths: &MlsGitPaths) -> anyhow::Result<bool> {
 /// If the verified `refs/mlsgit/epoch` chain contains a stashed `mls.sqlite.pending.<epoch>.<key>`
 /// for our next epoch (`cur + 1`), restore that exact post-commit DB snapshot so our own delayed
 /// commit never triggers OpenMLS `OwnPrivateMessage` bricking.
-pub fn try_restore_pending_own_commit_db(
+pub(crate) fn try_restore_pending_own_commit_db(
     paths: &MlsGitPaths,
     storage_key: &StorageKey,
     group_id: &[u8],
@@ -484,7 +484,7 @@ pub(crate) fn cleanup_pending_own_commit_dbs(paths: &MlsGitPaths, local_epoch: u
 }
 
 /// Lock-protected, crash-safe sync helper shared by `filter`, `sync`, and `advance_epoch`.
-pub fn sync_locked(
+pub(crate) fn sync_locked(
     paths: &MlsGitPaths,
     storage_key: &StorageKey,
     group_id: &[u8],
@@ -513,11 +513,11 @@ pub fn sync_locked(
     let mut group = mls::load_group(&provider, group_id)?;
 
     match sync_and_resolve_archive(&paths.root, paths, storage_key, &provider, &mut group, group_id, genesis) {
-        Ok((archive, _)) => {
+        Ok(resolved) => {
             crate::paths::remove_durable(&sync_bak)?;
             cleanup_pending_own_commit_dbs(paths, group.epoch().as_u64());
             let _ = lock_file.unlock();
-            Ok((provider, group, identity, archive))
+            Ok((provider, group, identity, resolved.archive))
         }
         Err(err) => {
             if let Some(ev) = err.downcast_ref::<mls::EvictedError>() {

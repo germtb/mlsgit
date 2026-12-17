@@ -84,7 +84,7 @@ fn read_member_id(dir: &Path) -> String {
         .unwrap();
     let id_path = user_home(dir)
         .join("groups")
-        .join(mlsgit_core::crypto::hex_encode(&gid))
+        .join(mlsgit_tcb::aead::hex_encode(&gid))
         .join("identity.toml");
     mlsgit_core::config::LocalIdentity::read(&id_path).unwrap().member_id
 }

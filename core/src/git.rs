@@ -1,3 +1,4 @@
+pub use mlsgit_tcb::seal::is_valid_git_oid_bytes;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -29,7 +30,7 @@ pub fn git_run(root: &Path, args: &[&str]) -> anyhow::Result<String> {
 }
 
 /// Run a git command and return raw stdout bytes.
-pub fn git_run_bytes(root: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
+pub(crate) fn git_run_bytes(root: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
     let output = Command::new("git")
         .args(args)
         .current_dir(root)
@@ -43,7 +44,7 @@ pub fn git_run_bytes(root: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
 }
 
 /// List all tracked paths in the git index (`git ls-files -z`).
-pub fn ls_index_all(root: &Path) -> anyhow::Result<Vec<String>> {
+pub(crate) fn ls_index_all(root: &Path) -> anyhow::Result<Vec<String>> {
     let out = git_run(root, &["ls-files", "-z"])?;
     Ok(out
         .split('\0')
@@ -54,7 +55,7 @@ pub fn ls_index_all(root: &Path) -> anyhow::Result<Vec<String>> {
 
 /// List `(mode, blob_oid, path)` entries in a commit or tree using STRICT UTF-8 (`git ls-tree -r -z`).
 /// Rejects any non-UTF-8 path bytes fail-closed (blocks lossy UTF-8 filename aliasing attacks!).
-pub fn ls_tree_entries_with_oid(root: &Path, rev: &str) -> anyhow::Result<Vec<(String, String, String)>> {
+pub(crate) fn ls_tree_entries_with_oid(root: &Path, rev: &str) -> anyhow::Result<Vec<(String, String, String)>> {
     let raw = git_run_bytes(root, &["ls-tree", "-r", "-z", rev])?;
     let mut entries = Vec::new();
     for rec in raw.split(|&b| b == 0).filter(|s| !s.is_empty()) {
@@ -382,27 +383,17 @@ impl Drop for ObjectReader {
 }
 
 /// True for regular Git file modes (`100644` non-executable, `100755` executable).
-pub fn is_regular_file_mode(mode: &str) -> bool {
+pub(crate) fn is_regular_file_mode(mode: &str) -> bool {
     mode == "100644" || mode == "100755"
 }
 
-/// List all tracked paths in a commit tree (`git ls-tree -r -z --name-only <rev>`).
-pub fn ls_tree_all(root: &Path, rev: &str) -> anyhow::Result<Vec<String>> {
-    let out = git_run(root, &["ls-tree", "-r", "-z", "--name-only", rev])?;
-    Ok(out
-        .split('\0')
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .collect())
-}
-
-pub fn is_content_file(path: &str) -> bool {
+pub(crate) fn is_content_file(path: &str) -> bool {
     let file_name = path.rsplit('/').next().unwrap_or(path);
     !path.starts_with(".mlsgit/") && file_name != ".gitattributes" && file_name != ".gitignore"
 }
 
 /// True for metadata paths covered by the Merkle tree (includes `.gitattributes`, `.gitignore`, and `.mlsgit/*`).
-pub fn is_merkle_meta_file(path: &str) -> bool {
+pub(crate) fn is_merkle_meta_file(path: &str) -> bool {
     let file_name = path.rsplit('/').next().unwrap_or(path);
     file_name == ".gitattributes"
         || file_name == ".gitignore"
@@ -434,13 +425,13 @@ pub fn git_run_stdin(root: &Path, args: &[&str], input: &[u8]) -> anyhow::Result
 }
 
 /// Return parent commit OIDs of `rev`.
-pub fn commit_parents(root: &Path, rev: &str) -> anyhow::Result<Vec<String>> {
+pub(crate) fn commit_parents(root: &Path, rev: &str) -> anyhow::Result<Vec<String>> {
     let out = git_run(root, &["rev-list", "--parents", "-n", "1", rev])?;
     Ok(out.split_whitespace().skip(1).map(ToString::to_string).collect())
 }
 
 /// Read raw blob bytes from the git index (`git show :<path>`).
-pub fn show_index_blob(root: &Path, path: &str) -> anyhow::Result<Vec<u8>> {
+pub(crate) fn show_index_blob(root: &Path, path: &str) -> anyhow::Result<Vec<u8>> {
     git_run_bytes(root, &["show", &format!(":{}", path)])
 }
 
@@ -455,26 +446,19 @@ pub fn cat_file_commit(root: &Path, rev: &str) -> anyhow::Result<Vec<u8>> {
 }
 
 /// Return current HEAD commit SHA, or empty string if HEAD is unborn.
-pub fn head_commit(root: &Path) -> String {
+pub(crate) fn head_commit(root: &Path) -> String {
     git_run(root, &["rev-parse", "--verify", "HEAD"])
         .map(|s| s.trim().to_string())
         .unwrap_or_default()
 }
 
-/// Return first parent SHA of HEAD (`HEAD^1`), or empty string if HEAD is a root commit.
-pub fn head_parent_commit(root: &Path) -> String {
-    git_run(root, &["rev-parse", "--verify", "HEAD^1"])
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default()
-}
-
-pub fn get_current_branch(root: &Path) -> anyhow::Result<String> {
+pub(crate) fn get_current_branch(root: &Path) -> anyhow::Result<String> {
     Ok(git_run(root, &["rev-parse", "--abbrev-ref", "HEAD"])?
         .trim()
         .to_string())
 }
 
-pub fn get_main_branch(root: &Path) -> anyhow::Result<String> {
+pub(crate) fn get_main_branch(root: &Path) -> anyhow::Result<String> {
     let target = git_run(root, &["symbolic-ref", "refs/remotes/origin/HEAD"])?;
     let branch = target
         .trim()
@@ -488,7 +472,7 @@ pub fn get_main_branch(root: &Path) -> anyhow::Result<String> {
 }
 
 /// Install clean/smudge filters, textconv diff, encrypted merge driver, and commit signing in `.git/config`.
-pub fn install_git_config(root: &Path, binary: &str) -> anyhow::Result<()> {
+pub(crate) fn install_git_config(root: &Path, binary: &str) -> anyhow::Result<()> {
     let paths = crate::paths::MlsGitPaths::new(root);
     let quoted = shell_quote(binary);
 
@@ -556,7 +540,7 @@ pub fn install_git_config(root: &Path, binary: &str) -> anyhow::Result<()> {
 }
 
 /// Only the publication adapter may advance the log and observed epoch pins.
-pub fn ensure_origin_transport(root: &Path) -> anyhow::Result<()> {
+pub(crate) fn ensure_origin_transport(root: &Path) -> anyhow::Result<()> {
     if let Ok(raw) = git_run(root, &["remote", "get-url", "origin"]) {
         let url = raw.trim();
         if !url.starts_with("mlsgit::") {
@@ -571,7 +555,7 @@ pub fn ensure_origin_transport(root: &Path) -> anyhow::Result<()> {
 
 /// Install pre-commit, commit-msg, pre-push, post-merge, post-checkout, and post-rewrite hooks
 /// (worktree-safe via `paths.git_dir().join("hooks")`).
-pub fn install_hooks(root: &Path, binary: &str) -> anyhow::Result<()> {
+pub(crate) fn install_hooks(root: &Path, binary: &str) -> anyhow::Result<()> {
     if let Ok(hp) = git_run(root, &["config", "--get", "core.hooksPath"]) {
         let hp = hp.trim();
         if !hp.is_empty() {
@@ -646,7 +630,7 @@ pub fn hash_object_write(root: &Path, data: &[u8]) -> anyhow::Result<String> {
 }
 
 /// Get the git file mode (e.g. "100644" or "100755") for a staged path.
-pub fn index_file_mode(root: &Path, path: &str) -> anyhow::Result<String> {
+pub(crate) fn index_file_mode(root: &Path, path: &str) -> anyhow::Result<String> {
     let out = git_run(root, &["ls-files", "-s", "--", path])?;
     let mode = out
         .split_whitespace()
@@ -666,7 +650,7 @@ pub fn resolve_binary() -> anyhow::Result<String> {
 }
 
 /// Delete a remote branch (best-effort).
-pub fn delete_remote_branch(root: &Path, branch: &str) {
+pub(crate) fn delete_remote_branch(root: &Path, branch: &str) {
     if let Err(e) = git_run(root, &["push", "origin", "--delete", branch]) {
         eprintln!("warning: could not delete remote branch '{}': {}", branch, e);
     }

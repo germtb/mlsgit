@@ -258,6 +258,9 @@ Three orthogonal layers enforced in `.github/workflows/verify.yml` (Ubuntu, macO
 
 ### Filesystem fault injection and crash model
 
+- Checkouts share the OpenMLS database, not their publication indexes. Catch-up checks the actual device epoch inside the verified suffix and starts there. It confirms the current key before stepping and each successor key before another step or final flush. Cold resolution uses the same verified chain and ladder result for admission and repairs; journal-only keys never count as public ladder coverage.
+- A combined fault test interrupts two retries (journal write and database replacement), drops the disposable index, advances a peer and checks intermediate plaintext, staged and unstaged edits, then a new rotation from the recovered device.
+
 `make faults` runs on Linux CI and locally on Unix. Only debug builds with `fs-faults` compile the injector. It intercepts the shared atomic writer, durable unlink and the send/accept boundaries. Faults are scoped to a child command and selected by operation plus filename, or by event number. No key bytes or file contents are recorded.
 
 - **Real processes:** exit without destructors or inject `StorageFull` / I/O errors. Check staged vs unstaged bytes during init, request retry, mixed attachment, Welcome and KeyPackage consumption, removal on both sides of acceptance, multi-epoch catch-up (including a damaged backward ladder), interrupted rollback and delayed publication. A second clone shares the same state directory while the writer pauses before send, then the writer dies. Check the owner backup and retry both clones.

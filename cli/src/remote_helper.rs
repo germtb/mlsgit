@@ -163,18 +163,18 @@ fn handle_list(
             head = Some(target);
         } else {
             ensure!(
-                mlsgit_core::seal::is_valid_git_oid_bytes(value.as_bytes()),
+                git::is_valid_git_oid_bytes(value.as_bytes()),
                 "invalid advertised OID"
             );
             ensure!(refs.insert(name, value).is_none(), "duplicate ref");
         }
     }
     if is_active_joined_member(root)? && !(for_push && refs.is_empty()) {
-        let history = if for_push {
+        let history = listed.insert(if for_push {
             publication::refresh(root, url, false)?
         } else {
             publication::for_fetch(root, url)?
-        };
+        });
         ensure!(
             refs.get(publication::LOG) == Some(&history.view.tip.as_str()),
             "publication changed during fetch; retry"
@@ -186,10 +186,16 @@ fn handle_list(
             "epoch changed during fetch; retry"
         );
         for (name, tip) in &history.view.heads {
-            ensure!(
-                refs.get(name.as_str()) == Some(&tip.as_str()),
-                "publication mismatch or rollback on {name}"
-            );
+            match refs.get(name.as_str()) {
+                Some(&id) => ensure!(id == tip, "publication mismatch or rollback on {name}"),
+                None => {
+                    // An unsigned deletion cannot erase a retained destination or block other refs.
+                    eprintln!("mlsgit: remote missing {name}; retaining published tip {tip}");
+                    if !for_push {
+                        refs.insert(name, tip);
+                    }
+                }
+            }
         }
         refs.retain(|name, oid| {
             if name.starts_with(publication::REQUESTS) {
@@ -211,9 +217,6 @@ fn handle_list(
                 || *name == publication::LOG
                 || history.view.heads.contains_key(*name)
         });
-        if for_push {
-            listed = Some(history);
-        }
     }
     if let Some(target) = head.filter(|r| refs.contains_key(*r) && publication::is_code_ref(r)) {
         writeln!(writer, "@{target} HEAD")?;
@@ -228,7 +231,7 @@ fn handle_list(
         refs.into_iter()
             .map(|(r, o)| (r.to_owned(), o.to_owned()))
             .collect(),
-        listed,
+        listed.filter(|_| for_push),
     ))
 }
 
@@ -243,7 +246,7 @@ fn handle_fetch(
     for spec in specs {
         let (oid, name) = spec.split_once(' ').context("invalid fetch request")?;
         ensure!(
-            mlsgit_core::seal::is_valid_git_oid_bytes(oid.as_bytes()),
+            git::is_valid_git_oid_bytes(oid.as_bytes()),
             "invalid fetch OID"
         );
         ensure!(

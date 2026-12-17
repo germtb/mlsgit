@@ -216,7 +216,7 @@ pub(super) fn replay(
     Ok(h)
 }
 
-pub fn origin(root: &Path) -> Result<String> {
+pub(super) fn origin(root: &Path) -> Result<String> {
     let url = git_run(root, &["remote", "get-url", "origin"])?;
     Ok(url
         .trim()

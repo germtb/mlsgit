@@ -1,5 +1,5 @@
 //! Compare the extracted production traversal against full transitive closure, without Git.
-use mlsgit_core::protocol::{walk_import, ImportGraph};
+use mlsgit_tcb::protocol::{walk_import, ImportGraph};
 
 const N: usize = 5;
 const MASKS: u8 = 1 << N;

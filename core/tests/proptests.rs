@@ -1,10 +1,10 @@
 use proptest::prelude::*;
 
 use mlsgit_core::config::DELTA_SEPARATOR;
-use mlsgit_core::crypto::{
+use mlsgit_tcb::seal::{
     compute_leaf, compute_merkle_root, parse_git_commit, seal_payload_v3, CommitSeal, LeafKind,
 };
-use mlsgit_core::delta;
+use mlsgit_tcb::delta;
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
@@ -139,26 +139,26 @@ proptest! {
         cur_secret in proptest::collection::vec(any::<u8>(), 32..=32),
         epoch in 1u64..1000,
     ) {
-        let mut enc = mlsgit_core::archive::wrap_prev_epoch_secret(
+        let mut enc = mlsgit_tcb::archive::wrap_prev_epoch_secret(
             &gid, epoch, &prev_auth, &cur_secret, &prev_secret,
         ).unwrap();
-        let dec = mlsgit_core::archive::unwrap_prev_epoch_secret(
+        let dec = mlsgit_tcb::archive::unwrap_prev_epoch_secret(
             &enc, &gid, epoch, &prev_auth, &cur_secret,
         ).unwrap();
         prop_assert_eq!(dec, prev_secret);
-        prop_assert!(mlsgit_core::archive::unwrap_prev_epoch_secret(
+        prop_assert!(mlsgit_tcb::archive::unwrap_prev_epoch_secret(
             &enc, &gid, epoch + 1, &prev_auth, &cur_secret,
         ).is_err());
 
         let mut bad_auth = prev_auth.clone();
         bad_auth[0] ^= 0xff;
-        prop_assert!(mlsgit_core::archive::unwrap_prev_epoch_secret(
+        prop_assert!(mlsgit_tcb::archive::unwrap_prev_epoch_secret(
             &enc, &gid, epoch, &bad_auth, &cur_secret,
         ).is_err());
 
         let last = enc.len() - 1;
         enc[last] ^= 0x01;
-        prop_assert!(mlsgit_core::archive::unwrap_prev_epoch_secret(
+        prop_assert!(mlsgit_tcb::archive::unwrap_prev_epoch_secret(
             &enc, &gid, epoch, &prev_auth, &cur_secret,
         ).is_err());
     }

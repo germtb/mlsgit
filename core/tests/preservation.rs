@@ -1,5 +1,5 @@
 //! Cross the JSON/AEAD boundary left explicit in the extracted translation theorem.
-use mlsgit_core::{
+use mlsgit_tcb::{
     delta::{self, EditOp},
     protocol::{archive_offset, valid_translation},
 };

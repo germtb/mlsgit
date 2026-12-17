@@ -225,7 +225,7 @@ pub fn status(root: &Path, json: bool) -> anyhow::Result<()> {
 // --- Attach ---
 
 /// Re-attach a fresh clone on this machine to existing local MLS state (~/.mlsgit/groups/<gid>/).
-pub fn attach(root: &Path) -> anyhow::Result<()> {
+pub(super) fn attach(root: &Path) -> anyhow::Result<()> {
     let paths = MlsGitPaths::new(root);
     if !paths.config_toml().exists() {
         anyhow::bail!("this repository is not initialized with mlsgit");

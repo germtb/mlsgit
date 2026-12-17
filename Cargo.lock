@@ -2041,6 +2041,7 @@ dependencies = [
  "clap",
  "mlsgit-core",
  "mlsgit-recovery",
+ "mlsgit-tcb",
  "serde_json",
  "stateright",
  "tempfile",
