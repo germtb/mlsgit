@@ -1,4 +1,4 @@
-.PHONY: history-negative bench bench-history bench-merkle trace trace-stress trace-disk trace-mutations recovery-test faults faults-full history-proof publication-proof mls-proof build install test clean tamarin lean verify-all
+.PHONY: history-negative bench bench-epochs bench-history bench-merkle trace trace-stress trace-disk trace-mutations recovery-test faults faults-full history-proof publication-proof mls-proof build install test clean tamarin lean verify-all
 
 APPLE_TEAM_ID ?= 95A98B2E76
 SIGN_CERT ?= mlsgit-dev
@@ -27,6 +27,10 @@ test:
 bench:
 	cargo build --locked --bins
 	python3 -B tests/trace/bench.py $(ARGS)
+
+bench-epochs:
+	cargo build --profile history --locked --bins
+	python3 -B tests/trace/epochs.py $(or $(ARGS),1 4 12)
 
 FILES ?= 1000
 DEPTH ?= 100

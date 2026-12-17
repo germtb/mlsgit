@@ -32,6 +32,30 @@ make bench ARGS="--binary --size 1048576 --files 8"
 - JSONL: wall and child CPU time, Trace2 Git launches by command, repeated-operation median/p95, HEAD content blob bytes and whole-run child RSS high-water mark. No secrets, file contents or persistent instrumentation.
 - Not release latency, network measurements, per-operation memory or a controlled cold-cache run. Status may rehash racily timestamped entries. Gate process growth, not timing. Large histories are opt-in.
 
+### Epoch depth
+
+```sh
+make bench-epochs ARGS="1 4 12 24"
+make bench-epochs ARGS="1 --files 1024"
+```
+
+Optimized `history` binaries, two members, local remote, forced compaction, 1 KiB files. Each sample starts after both members fetch. Edit one file, push, fetch on the peer, then time its fast-forward separately and check the resulting HEAD and bytes. Rotate once and fetch that rotation on the peer. `epoch` is the server epoch **before** each operation. Setup rotations are untimed. One additional code commit per sampled depth, not per rotation.
+
+Trace2 counts Git starts, reverse walks (`chains`), tree listings, listings of the target code tree (`destination_scans`) and separate `prev_key.enc` reads (`ladder`). These are not byte or CPU counts. Timing is one local sample, not a latency threshold.
+
+Format 3 baseline `a39e6d9`, Git starts with one file:
+
+| Operation | Epoch 1 | 4 | 12 | 24 |
+|---|---:|---:|---:|---:|
+| Warm fetch | 13 | 13 | 13 | 13 |
+| Warm sync | 27 | 27 | 27 | 27 |
+| Add | 25 | 34 | 58 | 94 |
+| Push | 63 | 75 | 107 | 155 |
+| Fetch one edit | 45 | 57 | 89 | 137 |
+| Fast-forward after fetch | 175 | 229 | 373 | 589 |
+
+Fast-forward ran 13 epoch walks and five ladder walks: `13 × (E + 1)` epoch tree listings and `5 × E` ladder reads. At epoch 24 these accounted for 445 of 589 starts. At epoch 1 with both 1 and 1,024 files, three additional listings targeted the exact destination tree (before merge, post-merge hook, final verify). Commit counts varied with Git invoking the filter again. Batching subprocesses alone would not eliminate historical work.
+
 ### No-change fetch
 
 ```
