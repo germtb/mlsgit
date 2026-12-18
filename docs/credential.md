@@ -1,6 +1,6 @@
 # One credential and Git
 
-**Design axiom for recovery, not a format-5 guarantee.** A surviving Keychain secret and a complete, authentic Git history should suffice to read every authorized published file. No local MLS database, journal, checkout, archive refresh, server secret or online peer. Recover bytes, **not** a live sender. Use ordinary enrollment to write again.
+**Deferred design, not a format-5 guarantee.** The [current recovery contract](guarantees.md#device-loss-one-healthy-survivor) uses an ordinary surviving member or enrolled reserve. The stronger goal considered here: A surviving Keychain secret and a complete, authentic Git history should suffice to read every authorized published file. No local MLS database, journal, checkout, archive refresh, server secret or online peer. Recover bytes, **not** a live sender. Use ordinary enrollment to write again.
 
 For one enrollment at `J`, let `L` be the tip while active, or the epoch **before** removal. Recover content keys `0..L`, even if every local file disappeared at `J` and other members kept working. This includes the founder (`J = 0`). A removed reader with the entire later repository must not gain a key above `L`. Re-admission deliberately restores history. Revoke every credential controlled by a departing person.
 

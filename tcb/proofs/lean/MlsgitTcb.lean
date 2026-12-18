@@ -22,3 +22,4 @@ import MlsgitTcb.Verification.Roster
 import MlsgitTcb.Verification.Local
 import MlsgitTcb.Verification.Disaster
 import MlsgitTcb.Verification.Credential
+import MlsgitTcb.Verification.DeviceLoss

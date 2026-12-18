@@ -2,7 +2,7 @@
 
 End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://eprint.iacr.org/2025/1208)) with **MLS (RFC 9420)** via `openmls`.
 
-**Recovery design target, not implemented:** [One credential and Git](credential.md). Format 5 still needs private device state or a covering offline archive.
+**Device loss:** [One healthy enrolled survivor](guarantees.md#device-loss-one-healthy-survivor) can welcome replacements. An offline archive restores covered files only. [One credential and Git](credential.md) is deferred.
 
 ## 1. Core Contributions
 
