@@ -2,6 +2,8 @@
 
 End-to-end encrypted Git combining **`SGitChar`** ([IACR 2025/1208](https://eprint.iacr.org/2025/1208)) with **MLS (RFC 9420)** via `openmls`.
 
+**Recovery design target, not implemented:** [One credential and Git](credential.md). Format 5 still needs private device state or a covering offline archive.
+
 ## 1. Core Contributions
 
 1. **Dynamic group key lifecycle (`sgit` §6 open problem):** Replaces `sgit`'s static owner-managed ACL (`f_acs`) with hybrid RFC 9420 MLS (`0x004D`: X-Wing `ML-KEM-768 + X25519` for post-quantum confidentiality + classical Ed25519 for authenticity) — dynamic member add/remove, post-removal future-epoch confidentiality, and dual-key post-compromise security (PCS) via leaf key updates.
