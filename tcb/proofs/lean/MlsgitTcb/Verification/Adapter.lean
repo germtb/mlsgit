@@ -78,7 +78,7 @@ def Bound (parents : Parents) (source : Sources) (x : Oid) (epoch : Nat) (f : Fr
 variable {sep : Bytes} {ps : Parents} {source : Sources} {x : Oid} {d : Publication.Evidence}
     {leaves : List Integrity.Leaf} {rows : List Row}
 
-private theorem bind_row (trace : Collected sep ps source x d leaves rows) (ok : d.authorized)
+theorem bind_row (trace : Collected sep ps source x d leaves rows) (ok : d.authorized)
     (r : Row) (mem : r ∈ rows) : Bound ps source x d.epoch.val r.file := by
   intro i b atIndex
   obtain ⟨epochs,checked⟩ := read_spec r.file.read

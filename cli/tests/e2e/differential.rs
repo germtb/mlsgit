@@ -147,16 +147,24 @@ impl Pair {
             }
         }
         assert_eq!(plain, encrypted, "worktree");
-        let stashes = git(a, &["stash", "list", "--format=%gd"]);
-        assert_eq!(
-            stashes,
-            git(b, &["stash", "list", "--format=%gd"]),
-            "stash stack"
-        );
-        for tree in ["index", "HEAD", "refs/stash", "refs/stash^2"] {
-            if stashes.is_empty() && tree.starts_with("refs/") {
-                continue;
+        // A failed pop can leave work only in an older stash or its untracked parent.
+        let snapshots = |repo: &Path| {
+            let mut trees = vec!["index".to_owned(), "HEAD".to_owned()];
+            for (i, parents) in git(repo, &["stash", "list", "--format=%P"])
+                .lines()
+                .enumerate()
+            {
+                let name = format!("refs/stash@{{{i}}}");
+                trees.push(name.clone());
+                for n in 1..=parents.split_whitespace().count() {
+                    trees.push(format!("{name}^{n}"));
+                }
             }
+            trees
+        };
+        let trees = snapshots(a);
+        assert_eq!(trees, snapshots(b), "stash stack");
+        for tree in &trees {
             let expected = entries(a, tree);
             let actual = entries(b, tree);
             assert!(
@@ -176,20 +184,23 @@ impl Pair {
                     self.checked.insert(key);
                 } else {
                     // `git mv` keeps the old blob until the pre-commit hook rebinds it.
-                    if tree == "index" {
+                    let base = if tree == "index" {
                         assert_eq!(entry.2, "0");
+                        "HEAD".to_owned()
                     } else {
                         assert!(
                             tree.starts_with("refs/stash"),
                             "{tree}: {path} bound to {embedded}"
                         );
+                        let stash = tree.split('^').next().unwrap();
                         assert_eq!(
-                            git(b, &["rev-parse", &format!("refs/stash^2:{path}")]),
+                            git(b, &["rev-parse", &format!("{stash}^2:{path}")]),
                             *encrypted
                         );
-                    }
+                        format!("{stash}^1")
+                    };
                     assert_eq!(
-                        git(b, &["rev-parse", &format!("HEAD:{embedded}")]),
+                        git(b, &["rev-parse", &format!("{base}:{embedded}")]),
                         *encrypted
                     );
                 }
@@ -607,4 +618,32 @@ fn linked_worktree_uses_its_own_index() {
     }
     pair.checked.clear();
     pair.check();
+}
+
+#[test]
+fn interrupted_index_and_stacked_stashes() {
+    let tmp = TempDir::new().unwrap();
+    let mut pair = Pair::new(tmp.path());
+    pair.write("notes", b"first staged");
+    pair.git(&["add", "notes"]);
+    pair.write("notes", b"first unstaged");
+    pair.write("draft", b"\0private untracked");
+    pair.git(&["stash", "push", "-u"]);
+    pair.write("data.bin", b"\0second staged");
+    pair.git(&["add", "data.bin"]);
+    pair.write("data.bin", b"\0second unstaged");
+    for repo in [&pair.plain, &pair.encrypted] {
+        fs::write(repo.join(".git/index.lock"), b"").unwrap();
+    }
+    assert!(!pair.try_git(&["add", "-A"]));
+    for repo in [&pair.plain, &pair.encrypted] {
+        fs::remove_file(repo.join(".git/index.lock")).unwrap();
+    }
+    pair.git(&["stash", "push"]);
+    pair.write("data.bin", b"\0conflicting edit");
+    assert!(!pair.try_git(&["stash", "pop", "--index"]));
+    pair.git(&["restore", "data.bin"]);
+    pair.git(&["stash", "pop", "--index"]);
+    pair.git(&["commit", "-am", "second"]);
+    pair.git(&["stash", "pop", "--index"]);
 }

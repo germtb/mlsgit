@@ -23,3 +23,5 @@ import MlsgitTcb.Verification.Local
 import MlsgitTcb.Verification.Disaster
 import MlsgitTcb.Verification.Credential
 import MlsgitTcb.Verification.DeviceLoss
+import MlsgitTcb.Verification.Wire
+import MlsgitTcb.Verification.Workflow

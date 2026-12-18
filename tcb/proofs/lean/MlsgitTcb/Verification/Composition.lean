@@ -34,7 +34,7 @@ def Imported (p : List Entry) (e : Entry) : Prop :=
     (∀ x, seen g x = true ↔ Covered parents p x) ∧
     incremental api p g [e] = ok (some out)
 
-private theorem imported_full {p e} (accepted : Imported parents check p e) : Full parents check p [e] := by
+theorem imported_full {p e} (accepted : Imported parents check p e) : Full parents check p [e] := by
   obtain ⟨G,E,api,seen,g,out,contract,finite,initial,result⟩ := accepted
   have spec := incremental_iff_full parents check api seen contract finite p [e] g initial
   rw [result, WP.spec_ok] at spec
