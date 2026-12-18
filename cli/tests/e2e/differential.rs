@@ -111,7 +111,8 @@ impl Pair {
         ];
         let status = |dir: &Path| String::from_utf8(bytes(dir, &args)).unwrap();
         let expected = status(a);
-        assert_eq!(expected, status(b), "status");
+        let actual_status = status(b);
+
         fn worktree(root: &Path, dir: &Path, files: &mut BTreeMap<String, Vec<u8>>) {
             for entry in fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
@@ -147,6 +148,13 @@ impl Pair {
             }
         }
         assert_eq!(plain, encrypted, "worktree");
+        #[cfg(unix)]
+        for path in plain.keys() {
+            use std::os::unix::fs::PermissionsExt;
+            let executable =
+                |repo: &Path| fs::metadata(repo.join(path)).unwrap().permissions().mode() & 0o100;
+            assert_eq!(executable(a), executable(b), "worktree mode: {path}");
+        }
         // A failed pop can leave work only in an older stash or its untracked parent.
         let snapshots = |repo: &Path| {
             let mut trees = vec!["index".to_owned(), "HEAD".to_owned()];
@@ -217,6 +225,7 @@ impl Pair {
                 );
             }
         }
+        assert_eq!(expected, actual_status, "status");
     }
 
     fn git(&mut self, args: &[&str]) {
@@ -646,4 +655,34 @@ fn interrupted_index_and_stacked_stashes() {
     pair.git(&["stash", "pop", "--index"]);
     pair.git(&["commit", "-am", "second"]);
     pair.git(&["stash", "pop", "--index"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn rename_abort_preserves_staged_bytes_and_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let mut pair = Pair::new(tmp.path());
+    for repo in [&pair.plain, &pair.encrypted] {
+        git(repo, &["config", "core.filemode", "true"]);
+        fs::set_permissions(repo.join("notes"), fs::Permissions::from_mode(0o755)).unwrap();
+        // Abort after pre-commit rebinds the staged blob but before HEAD changes.
+        let hook = repo.join(".git/hooks/prepare-commit-msg");
+        fs::write(&hook, "#!/bin/sh\ntouch .git/aborted\nexit 1\n").unwrap();
+        fs::set_permissions(hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    pair.git(&["add", "notes"]);
+    pair.git(&["mv", "notes", "renamed"]);
+    // Disk is non-executable; the staged rename must remain executable.
+    for repo in [&pair.plain, &pair.encrypted] {
+        fs::set_permissions(repo.join("renamed"), fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    pair.write("renamed", b"unstaged after rename\n");
+    assert!(!pair.try_git(&["commit", "-m", "refused"]));
+    for repo in [&pair.plain, &pair.encrypted] {
+        assert!(repo.join(".git/aborted").exists());
+        fs::remove_file(repo.join(".git/hooks/prepare-commit-msg")).unwrap();
+    }
+    pair.git(&["commit", "-m", "retry"]);
+    pair.git(&["restore", "renamed"]);
 }

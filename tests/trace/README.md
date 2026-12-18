@@ -1,6 +1,6 @@
 # External execution traces
 
-Run from the workspace root. Python 3.11+, Git and OpenSSL 3+. Only the explicit `interrupt` action needs the test-only `cryptography` package. Use debug binaries (isolated mock keychain). Never point this harness at real repositories.
+Run from the workspace root. Python 3.11+, Git and OpenSSL 3+. `interrupt`, `restart.py` and the refinement mutations need the test-only `cryptography` package. Use debug binaries (isolated mock keychain). Never point this harness at real repositories.
 
 ```
 make trace
@@ -10,7 +10,9 @@ python3 -B tests/trace/run.py --replay target/42.jsonl --trace target/retry.json
 python3 -B tests/trace/run.py --plan rotate rotate edit branch gc --compare
 ```
 
-- `wire.py` (part of `make trace`, POSIX) tees the client stream **before** local `git receive-pack`, parses ref commands, reconstructs thin packs with `git index-pack` and checks every decoded object against the requested history. Searches both the stream and decoded objects for random plaintext markers. A deliberately rejected plain Git push must expose the markers. The race pauses a third writer in `pre-receive` while removal wins: the rejected pack's old-key blob is still readable by the removed peer; the next fresh blob must fail. Synthetic local pushes only, not arbitrary transports, partial streams or a proof that marker-free bytes are encrypted.
+- `restart.py` (`make trace-recovery`, Python SQLite `deserialize` required) checks five cuts: before and after batch commit, after image rename, before send with a same-height competitor, and after server acceptance before local finalization. Compare the signed reference history to the OpenMLS 0.9 JSON/SQLite image, live signer, epoch-bound slots, refs and pending snapshot before and after restart. Decrypt only in memory with fixture keys. Replay SQLite rollback on a disposable copy. No production keychain, raw secrets or production debug hooks.
+- `mutations.py --refinement` builds three isolated regressions: publish HEAD instead of a requested ancestor, install the device before committing slots, and rebind unstaged bytes during rename. Each must fail with its specific mismatch, not just a nonzero exit. Fetch Cargo dependencies first.
+- `wire.py` (part of `make trace`, POSIX) tees the client stream **before** local `git receive-pack`, parses ref commands, reconstructs thin packs with `git index-pack` and checks every decoded object against the requested history. Compare intent, the pending proposal recorded by Git Trace2, independently verified signed history, and exact transmitted old/new edits even when rejected. Search the stream and decoded objects for random plaintext markers. A deliberately rejected plain Git push must expose the markers. The race pauses a third writer in `pre-receive` while removal wins: the rejected pack's old-key blob is still readable by the removed peer; the next fresh blob must fail. Synthetic local pushes only, not arbitrary transports, partial streams or a proof that marker-free bytes are encrypted.
 - JSONL starts with the plan, compaction comparison flag and writer count (2–16, default 2). Replay only these inputs in fresh repos. Keys, object IDs, timing and race winners change. Use separate output paths for parallel jobs. Traces contain synthetic data hashes, group/member IDs, Git IDs, outcomes, timings and costs. Never ship traces as protocol evidence.
 - `edit` writes text and binary on main. `peer` hands main to another member. `branch` publishes and deletes a temporary branch. `gc` prunes the remote.
 - `rotate` advances while peers stay offline. `race` overlaps every writer's rotation. `mixed` races rotations against branch publications. `fanout` races distinct code commits on separate branches, retries each loser by exact OID, then deletes all those branches.
@@ -28,6 +30,7 @@ python3 -B tests/trace/run.py --plan rotate rotate edit branch gc --compare
 ```sh
 make test-long
 uv run --no-project --with cryptography==51.0.1 make trace-recovery
+uv run --no-project --with cryptography==51.0.1 python3 -B tests/trace/mutations.py --refinement
 # Same setup, extended run with multiple interruptions and writer races:
 uv run --no-project --with cryptography==51.0.1 python3 -B tests/trace/run.py --writers 3 --plan edit branch interrupt fanout churn peer race interrupt edit gc
 ```

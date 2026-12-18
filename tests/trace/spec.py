@@ -201,6 +201,7 @@ class History:
         self.retired = set()
         self.previous = None
         self.number = -1
+        self.commitments = []
         self.published = {}
 
     def epoch(self, git, oid, author):
@@ -253,6 +254,7 @@ class History:
         )
         self.retired.update(self.keys.items() - roster.items())
         require(not self.retired.intersection(roster.items()), "retired key returned")
+        self.commitments.append(decode(meta["secret_commitment"]))
         self.keys, self.previous, self.number = roster, raw, meta["epoch"]
         self.refs[EPOCH] = oid
         return kind
@@ -294,6 +296,39 @@ class History:
                 author_id=author, epoch=self.number, files=seal["file_count"], merkle_root=seal["root_hash"]
             )
 
+    def apply(self, git, oid):
+        headers, body = git("cat-file", "commit", oid).split(b"\n\n", 1)
+        signed = json.loads(body)
+        t = signed["transition"]
+        name, new, author = t["destination"], t["new"], t["signer"]
+        parents = [h[7:].decode() for h in headers.splitlines() if h.startswith(b"parent ")]
+        require(
+            parents == [self.tip] + ([new] if new else []) and t["parent"] == self.tip,
+            "retention parents",
+        )
+        require(t["group"] == self.group and t["epoch"] == self.refs[EPOCH], "publication context")
+        require(author in self.keys, "inactive signer")
+        require(self.refs.get(name) == t["old"] and new != t["old"], "old destination")
+        payload = json.dumps(t, separators=(",", ":"), ensure_ascii=False).encode()
+        verify(
+            self.scratch,
+            self.keys[author],
+            b"mlsgit-publication-v1\0" + payload,
+            bytes(signed["signature"]),
+        )
+        if name == EPOCH:
+            kind = self.epoch(git, new, author)
+            operation = [author, *kind]
+        else:
+            operation = [author, name, new]
+            if new:
+                self.import_code(git, new)
+                self.refs[name] = new
+            else:
+                del self.refs[name]
+        self.tip = oid
+        return operation
+
     def observe(self, git, calls):
         actual = {}
         for row in (
@@ -314,38 +349,7 @@ class History:
             .decode()
             .splitlines()
         )
-        accepted = []
-        for oid in ids:
-            headers, body = git("cat-file", "commit", oid).split(b"\n\n", 1)
-            signed = json.loads(body)
-            t = signed["transition"]
-            name, new, author = t["destination"], t["new"], t["signer"]
-            parents = [h[7:].decode() for h in headers.splitlines() if h.startswith(b"parent ")]
-            require(
-                parents == [self.tip] + ([new] if new else []) and t["parent"] == self.tip,
-                "retention parents",
-            )
-            require(t["group"] == self.group and t["epoch"] == self.refs[EPOCH], "publication context")
-            require(author in self.keys, "inactive signer")
-            require(self.refs.get(name) == t["old"] and new != t["old"], "old destination")
-            payload = json.dumps(t, separators=(",", ":"), ensure_ascii=False).encode()
-            verify(
-                self.scratch,
-                self.keys[author],
-                b"mlsgit-publication-v1\0" + payload,
-                bytes(signed["signature"]),
-            )
-            if name == EPOCH:
-                kind = self.epoch(git, new, author)
-                accepted.append([author, *kind])
-            else:
-                accepted.append([author, name, new])
-                if new:
-                    self.import_code(git, new)
-                    self.refs[name] = new
-                else:
-                    del self.refs[name]
-            self.tip = oid
+        accepted = [self.apply(git, oid) for oid in ids]
         check_intervals(calls, accepted)
         require(actual == {**self.refs, LOG: self.tip}, "remote refs disagree")
         return accepted

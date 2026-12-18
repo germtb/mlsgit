@@ -1,21 +1,55 @@
 """Observe synthetic pushes before receive-pack accepts, rejects or discards objects."""
 
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+import json
 from pathlib import Path
 import secrets
 import tempfile
 import time
 
 from run import command, git, identity, rev, setup
-from spec import require
+from spec import EPOCH, LOG, MAIN, require
 
 
-def inspect(origin, capture, expected, markers):
+def proposal(history, capture, read, edits, intent):
+    # Trace2 observes the client's immutable pending proposal before transport.
+    oid = staged = None
+    ready = False
+    for line in (capture / "events").read_text().splitlines():
+        event = json.loads(line)
+        if event["event"] == "exit" and event["sid"] == staged:
+            ready = event["code"] == 0
+        if event["event"] != "start":
+            continue
+        args = event["argv"][1:]
+        if len(args) == 3 and args[0] == "update-ref" and args[1].startswith("refs/mlsgit/pending/"):
+            require(oid is None and args[1] == "refs/mlsgit/pending/" + args[2], "ambiguous pending proposal")
+            oid, staged = args[2], event["sid"]
+        if args[:2] == ["push", "--atomic"]:
+            require(ready, "proposal not staged before send")
+            break
+    else:
+        require(False, "missing atomic push")
+    bootstrap = history.previous is None
+    if bootstrap:
+        history.epoch(read, history.tip, None)
+    prev = history.tip
+    destination = EPOCH if intent[1] in ("remove", "welcome") else intent[1]
+    old = history.refs.get(destination)
+    require(history.apply(read, oid) == intent, "proposal disagrees with intent")
+    expected = {LOG: (None if bootstrap else prev, oid), destination: (old, history.refs[destination])}
+    if bootstrap:
+        expected[EPOCH] = (None, prev)
+    require(edits == expected, "wire edits disagree with proposal")
+
+
+def inspect(origin, capture, expected, markers, history, intent):
     # Decode the client request independently of what survived quarantine on the server.
     streams = list(capture.glob("wire.*"))
     require(len(streams) == 1, "missing or extra receive-pack stream")
     wire = streams[0].read_bytes()
-    tips = []
+    edits = {}
     pos = 0
     while True:
         size = int(wire[pos : pos + 4], 16)
@@ -23,13 +57,12 @@ def inspect(origin, capture, expected, markers):
             pos += 4
             break
         require(size >= 4, "bad pkt-line")
-        _, tip, ref = wire[pos + 4 : pos + size].split(b"\0", 1)[0].split()
-        require(
-            ref in (b"refs/heads/main", b"refs/mlsgit/epoch", b"refs/mlsgit/publications")
-            or ref.startswith(b"refs/heads/welcome/"),
-            "unexpected destination",
-        )
-        tips.append(tip.decode())
+        line, _, caps = wire[pos + 4 : pos + size].partition(b"\0")
+        if not edits and isinstance(intent, list):
+            require(b"atomic" in caps.split(), "non-atomic publication")
+        old, tip, ref = line.decode().split()
+        require(ref not in edits, "duplicate wire destination")
+        edits[ref] = (None if old == "0" * len(tip) else old, tip)
         pos += size
     require(wire[pos:].startswith(b"PACK"), "missing pack")
     git(capture, "init", "--bare", "-q")
@@ -44,16 +77,24 @@ def inspect(origin, capture, expected, markers):
         data=wire[pos:],
         extra=bases,
     )
+
+    def read(*args):
+        return command(capture, "git", *args, extra=bases).stdout
+
+    if isinstance(intent, list):
+        proposal(history, capture, read, edits, intent)
+    else:
+        require(edits == {intent: (None, expected[0])}, "unsigned transfer mismatch")
     objects = git(capture, "cat-file", "--batch-all-objects", "--batch")
     ids = git(capture, "cat-file", "--batch-all-objects", "--batch-check=%(objectname)").decode().splitlines()
-    require(set(expected) <= set(ids), "missing expected object")
-    closure = command(capture, "git", "rev-list", "--objects", "--no-object-names", *tips, extra=bases)
-    require(set(ids) <= set(closure.stdout.decode().splitlines()), "pack outside requested history")
+    require(set(expected).union(tip for _, tip in edits.values()) <= set(ids), "missing expected object")
+    closure = read("rev-list", "--objects", "--no-object-names", *(tip for _, tip in edits.values()))
+    require(set(ids) <= set(closure.decode().splitlines()), "pack outside requested history")
     return {name for name, value in markers.items() if value in wire or value in objects}
 
 
 def run(root):
-    origin, plain, alice, bob, _ = setup(root, False)
+    origin, plain, alice, bob, history = setup(root, False)
     markers = {
         k: secrets.token_hex(24).encode() for k in ("text", "binary", "message", "delta", "local", "fresh")
     }
@@ -73,22 +114,34 @@ test ! -f refuse
     shim.chmod(0o700)
 
     def observe(repo, args, expected, success=True, leaks=()):
+        nonlocal history
+        candidate = deepcopy(history)
         with tempfile.TemporaryDirectory(dir=root) as tmp:
-            env = {"GIT_EXEC_PATH": str(root), "CAPTURE": tmp}
+            candidate.scratch = Path(tmp)
+            if repo == plain:
+                intent = MAIN
+            elif args[0] == "mlsgit":
+                intent = [identity(repo), *args[1:]]
+            elif args[-1].startswith("welcome/"):
+                intent = "refs/heads/" + args[-1]
+            elif expected:
+                intent = [identity(repo), MAIN, expected[0]]
+            env = {"GIT_EXEC_PATH": str(root), "CAPTURE": tmp, "GIT_TRACE2_EVENT": str(Path(tmp) / "events")}
             result = command(repo, *args, extra=env, check=False)
             require(
                 (result.returncode == 0) == success,
                 result.stderr.decode(errors="replace")[-300:],
             )
-            if expected is None:
-                expected = [rev(origin, name) for name in ("refs/mlsgit/epoch", "refs/mlsgit/publications")]
-            if not expected:
+            if expected == []:
                 require(
                     not list(Path(tmp).glob("wire.*")),
                     "unexpected transport for refused input",
                 )
                 return
-            hits = inspect(origin, Path(tmp), expected, markers)
+            hits = inspect(origin, Path(tmp), expected or [], markers, candidate, intent)
+            if success and isinstance(intent, list):
+                candidate.observe(lambda *args: git(origin, *args), [])
+                history = candidate
             require(hits == set(leaks), f"wire canaries: {hits}")
 
     def commit(repo):
@@ -125,12 +178,15 @@ test ! -f refuse
     sent = [rev(alice, "HEAD"), rev(alice, "HEAD:notes")]
     git(alice, "tag", "-a", "private", "-m", markers["local"].decode())
     git(alice, "gc")
-    before = rev(origin, "main")
+    # A valid descendant contains every requested object, but is not the requested tip.
+    git(alice, "commit", "--allow-empty", "-m", "local only")
+    explicit = ["git", "push", "origin", sent[0] + ":" + MAIN]
     refuse.touch()
-    observe(alice, push, sent, False)
-    require(rev(origin, "main") == before, "refusal advanced main")
+    observe(alice, explicit, sent, False)
+    history.observe(lambda *args: git(origin, *args), [])
     refuse.unlink()
-    observe(alice, push, sent)
+    observe(alice, explicit, sent)
+    git(alice, "reset", "--hard", sent[0])
     # Let removal win AFTER the old-epoch pack is already at the host.
     command(bob, "mlsgit", "sync")
     command(charlie, "mlsgit", "sync")
@@ -153,7 +209,7 @@ test ! -f refuse
         finally:
             race.unlink()
         upload.result()
-    require(rev(origin, "main") == sent[0], "stale transaction accepted")
+    history.observe(lambda *args: git(origin, *args), [])
     observe(bob, ["git", "push", "--no-verify", "origin", "HEAD:refs/heads/late"], [], False)
 
     def disclosed(raw):

@@ -67,6 +67,7 @@ trace:
 # Test-only independent implementation; run with Python cryptography (see tests/trace).
 trace-recovery:
 	cargo build --locked --bins --features fs-faults
+	python3 -B tests/trace/restart.py
 	python3 -B tests/trace/run.py --writers 3 --trace target/recovery.jsonl --plan edit interrupt merge batch churn peer gc
 
 trace-stress:
