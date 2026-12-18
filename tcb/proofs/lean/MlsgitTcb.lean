@@ -20,3 +20,4 @@ import MlsgitTcb.Verification.Adapter
 import MlsgitTcb.Verification.Live
 import MlsgitTcb.Verification.Roster
 import MlsgitTcb.Verification.Local
+import MlsgitTcb.Verification.Disaster

@@ -65,4 +65,8 @@ if git cat-file -e "$epoch"; then exit 1; fi
 mlsgit-recover ../old "$first" notes < ../key | cmp - <(printf 'first\n')
 mlsgit-recover ../current "$second" notes < ../key | cmp - <(printf 'first\nsecond\n')
 mlsgit-recover ../current "$third" notes < ../key | cmp - <(printf 'first\nsecond\nthird\n')
+# These two files belong to the same new revision, but only one needs the new key.
+test "$(git rev-parse main:data)" = "$binary"
+reject ../old "$third" notes < ../key
+mlsgit-recover ../old "$binary" data < ../key | cmp - <(printf '\0\377\1')
 mlsgit-recover ../current "$binary" data < ../key | cmp - <(printf '\0\377\1')

@@ -16,6 +16,8 @@ mlsgit-backup /backups/project-001.mlsr --remember < /vault/project.key
 
 4. Compare the reported group, genesis, epoch tip and coverage with the intended snapshot. Export again on each adopted MLS epoch (including welcome, removal and rotation). More commits in the same epoch need newer Git objects, not newer keys. No automatic refresh. Keep the last tested archive until a new one passes a restore drill.
 
+**Stale archive:** Coverage follows blocks, not commit dates. An unchanged file in a later commit can still open. A single delta under an uncovered epoch makes that version unreadable with this archive alone, even if its base opens. If all devices and newer keys are gone, a Git mirror alone cannot fill that gap.
+
 ## Restore
 
 From an isolated local mirror, with the original repo-relative path and the **trusted full blob ID**, not a branch name:
