@@ -1,10 +1,10 @@
 //! Pure, zero-I/O protocol security decision state machine (`mlsgit-tcb`).
 //!
-//! All critical security decisions operate directly on **real byte hashes and epoch-chain tables**
-//! (NOT pre-computed `*_matches: bool` flags from `core/`) and are extracted via `hax` (`Charon` + `Aeneas`)
-//! directly into Lean 4 (`tcb/proofs/lean/`) where end-to-end security theorems are proved with zero `sorry`.
+//! Selected decisions are extracted via hax into Lean 4. Rust adapters supply
+//! the input bytes and facts such as signature validity and roster membership.
+//! See docs/assumptions.md for the limits of the proofs.
 
-/// Constant-structure byte-for-byte equality over two 32-byte hashes (proved exact iff in Lean 4).
+/// Byte equality over two 32-byte hashes (not a constant-time comparison).
 pub fn bytes_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut i: usize = 0;
     while i < 32 {
@@ -219,8 +219,8 @@ fn has_duplicate_after(member_id_hashes: &[[u8; 32]], i: usize) -> bool {
     false
 }
 
-/// Pure, Lean-verified roster uniqueness check: returns `true` iff ALL 32-byte `member_id` hashes
-/// are pairwise distinct (eliminates RFC 9420 duplicate-BasicCredential signing-key shadowing!).
+/// Full-list specification for pairwise distinct 32-byte member ID hashes.
+/// Production validates incremental roster edits instead of scanning all members.
 pub fn validate_roster_unique(member_id_hashes: &[[u8; 32]]) -> bool {
     let mut i: usize = 0;
     while i < member_id_hashes.len() {

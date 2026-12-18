@@ -1,5 +1,7 @@
 # Verification guarantees and boundaries
 
+[Implementation assumption audit](assumptions.md) maps the remaining proof obligations to Rust call sites and independent checks.
+
 `make lean` extracts Rust with hax and checks the Lean developments. A proof about an extracted function covers the function, not the Git or OS code that supplies its inputs. The sequence drivers below are Lean models. `make tamarin` checks separate symbolic theories.
 
 ## Preservation and recoverability
@@ -16,7 +18,7 @@
 
 ### Local work relative to ordinary Git
 
-[Git.Workflow.no_extra_loss](../tcb/proofs/lean/MlsgitTcb/Verification/Workflow.lean) compares **every prefix** of a finite trace, including cuts between individual file restores and aborted index preparations. Worktree bytes and modes agree. Each logical slot (path and stage/snapshot) agrees on presence, mode and content. If Git keeps the historical object, the final key lookup can still reconstruct its bytes, even after later edits and rotations.
+[Git.Workflow.no_extra_loss](../tcb/proofs/lean/MlsgitTcb/Verification/Workflow.lean) compares **every prefix** of a finite trace, including cuts between individual file restores and aborted index preparations. For each split there exists a compatible intermediate model state with matching worktree bytes and modes. Each logical slot (path and stage/snapshot) agrees on presence, mode and content. If Git keeps the historical object, the final key lookup can still reconstruct its bytes, even after later edits and rotations.
 
 Assumes matching initial state, the same Git effects and lockfile decisions, correct encoding and key retention. A failed command need not be a no-op. This does not prove that Git and the CLI choose those same effects, model torn writes, or recover work discarded by ordinary Git. [Differential tests](../cli/tests/e2e/differential.rs) check that boundary after successes and failures, including older stashes, their parents and untracked payloads.
 

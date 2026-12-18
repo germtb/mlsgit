@@ -24,7 +24,7 @@ pub fn generate_member_id() -> String {
     hex_encode(&random_bytes::<16>())
 }
 
-/// Parse 64 hex chars into a 32-byte key (panic-free, Kani & hax/Lean verified).
+/// Parse a 32-byte hex key. Lean checks wrong-length rejection and loop safety.
 pub fn parse_hex_32(hex: &[u8]) -> Result<[u8; 32], &'static str> {
     if hex.len() != 64 {
         return Err("expected 64 hex chars for 32-byte key");

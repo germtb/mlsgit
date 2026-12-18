@@ -1786,10 +1786,7 @@ private theorem validate_roster_unique_loop_spec
       · exact Ne.symm (hcur_prev b (by omega) a hba hb ha)
   · exact ⟨hi, hprev⟩
 
-/-- HARD THEOREM D (Roster Anti-Shadowing on ACTUAL extracted `protocol::validate_roster_unique`,
-    called by BOTH `epoch_log::verify_epoch_chain` AND `mls::process_commit`):
-    Returns `true` if and only if ALL `member_id` hashes in the roster are pairwise distinct —
-    proving no rogue duplicate RFC 9420 leaf can ever shadow an honest member's Ed25519 signing key! -/
+/-- Full-list specification. Production checks sorted batch edits and trie membership in Roster::next. -/
 theorem validate_roster_unique_soundness
     (ids : Slice (Array Std.U8 32#usize)) :
     protocol.validate_roster_unique ids ⦃ res =>
@@ -2450,10 +2447,7 @@ private theorem verify_outgoing_epochs_loop1_spec
       refine ⟨fun _ k hk => hcur_prev k (by omega) hk, fun _ => rfl⟩
   · exact ⟨hi, hprev⟩
 
-/-- HARD PROTOCOL THEOREM F (Push-Freshness Guard on ACTUAL extracted `protocol::verify_outgoing_epochs_decision`,
-    called by `integrity::verify_commit_range`):
-    Succeeds with `Ok ()` if and only if `seal_epoch >= required_epoch`, any encrypted commit message
-    has `msg_epoch >= required_epoch`, AND EVERY modified/merged content blob has `epoch >= required_epoch`! -/
+/-- Outgoing::check tests the seal, optional message and every supplied block epoch. Collection is separate. -/
 theorem verify_outgoing_epochs_decision_soundness
     (required_epoch seal_epoch : Std.U64) (has_msg_epoch : Bool) (msg_epoch : Std.U64)
     (blobs : Slice Std.U64) :
@@ -2602,14 +2596,7 @@ private theorem merge_decryptable_epochs_loop_spec
       exact ⟨by omega, hcprev⟩
   · exact ⟨hi, hout_len, hprev⟩
 
-/-- HARD PROTOCOL THEOREM G (Decryption Monotonicity on ACTUAL extracted `protocol::merge_decryptable_epochs`,
-    called by `epoch_log::sync_and_resolve_archive` & `local_archive`):
-    Given caller-verified boolean masks `known_before` (from the local append-only `epoch_secrets.enc`
-    journal, verified against `secret_commitment`) and `newly_unwrapped` (from `prev_key.enc` + live MLS):
-      1. `∀ e < known_before.length, known_before[e] = true → res[e] = true`  (`S_before ⊆ S_after`)
-      2. `∀ e < newly_unwrapped.length, newly_unwrapped[e] = true → res[e] = true`  (`S_new ⊆ S_after`)
-    Even if `newly_unwrapped` is all-false on historical rungs due to a poisoned `prev_key.enc`,
-    every previously-decryptable epoch `e ∈ S_before` remains `true` in `res`. -/
+/-- The merged mask preserves both input masks. Key validation and persistence are adapter obligations. -/
 theorem decryption_monotonicity
     (known_before newly_unwrapped : Slice Bool) :
     protocol.merge_decryptable_epochs known_before newly_unwrapped ⦃ res =>

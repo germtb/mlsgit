@@ -256,7 +256,7 @@ fn apply_one_op(
     }
 }
 
-/// Pure bounds-checked op application (Kani & hax/Lean verified panic/overflow-free).
+/// Bounds-checked edit application; see apply_ops_bytes_functional_correctness_and_bounded in Lean.
 pub fn apply_ops_bytes(old_bytes: &[u8], ops: &[EditOp]) -> Result<Vec<u8>, &'static str> {
     let cap = if old_bytes.len() < MAX_RECONSTRUCTED_BYTES {
         old_bytes.len()
