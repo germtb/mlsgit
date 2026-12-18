@@ -17,22 +17,13 @@ use crate::paths::MlsGitPaths;
 use super::{EpochMutation, Roster, Change};
 use crate::archive::ArchivedMember;
 
-/// Initialize mlsgit at epoch 0 on `refs/mlsgit/epoch`, migrating any pre-existing tracked files in the index.
-pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
-    if MlsGitPaths::new(root).mlsgit_dir().try_exists()?
-        || epoch_log::resolve_ref(root, super::publication::LOG).is_some()
-    {
-        anyhow::bail!("mlsgit is already initialized in this repository");
-    }
+fn founder(root: &Path, name: &str) -> anyhow::Result<RepoConfig> {
     let group_id = random_bytes::<16>();
     let paths = MlsGitPaths::with_group_id(root, &group_id);
     paths.ensure_dirs()?;
 
     let member_id = generate_member_id();
-    let cred = MemberCredential {
-        member_id: member_id.clone(),
-        name: name.to_string(),
-    };
+    let cred = MemberCredential { member_id: member_id.clone(), name: name.to_string() };
 
     let (keychain_account, storage_key) = keychain::create_and_store_key()?;
     let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
@@ -41,12 +32,18 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
     let epoch = group.epoch().as_u64();
     let epoch_secret = mls::export_epoch_secret(&provider, &group)?;
     let auth = mls::tree_hash(&group);
-    let roster = Roster::next(None, &member_id, Change::Put(vec![ArchivedMember {
-        member_id: member_id.clone(), name: name.into(), signature_key: keys.to_public_vec(),
-    }]))?;
+    let roster = Roster::next(
+        None,
+        &member_id,
+        Change::Put(vec![ArchivedMember {
+            member_id: member_id.clone(),
+            name: name.into(),
+            signature_key: keys.to_public_vec(),
+        }]),
+    )?;
 
     let mut config = RepoConfig::new(&group_id);
-    // Write genesis control-plane commit C_0 on `refs/mlsgit/epoch` and pin its OID in `.mlsgit/config.toml`!
+    // Build genesis without exposing either ref.
     config.genesis_oid = epoch_log::build_and_write_epoch_commit(
         root,
         None,
@@ -81,158 +78,147 @@ pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
         evicted_at_epoch: None,
     }
     .write(&paths.identity_toml())?;
-    paths.pin_local_group_id(&config.group_id)?;
+    Ok(config)
+}
 
-    // Publish the initialization marker only after all private state is durable.
-    std::fs::create_dir(paths.mlsgit_dir())?;
-    config.write(&paths.config_toml())?;
-    git::git_run(
-        root,
-        &[
-            "update-ref",
-            super::publication::LOG,
-            &config.genesis_oid,
-            "",
-        ],
-    )?;
-
-    // Preserve any existing user `.gitattributes` rules instead of truncating the file.
-    {
-        let existing = std::fs::read_to_string(paths.root_gitattributes()).unwrap_or_default();
-        let mut out = existing;
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        for rule in [
-            "* -text filter=mlsgit diff=mlsgit merge=mlsgit",
-            ".gitattributes -filter !diff !merge",
-            ".gitignore -filter !diff !merge",
-            "**/.gitattributes -filter !diff !merge",
-            "**/.gitignore -filter !diff !merge",
-        ] {
-            if !out.lines().any(|l| l.trim() == rule) {
-                out.push_str(rule);
-                out.push('\n');
-            }
-        }
-        std::fs::write(paths.root_gitattributes(), out)?;
-    }
-    std::fs::write(paths.mlsgit_gitattributes(), "* -filter !diff !merge\n")?;
-    std::fs::write(
-        paths.mlsgit_dir().join("README.md"),
-        "# Encrypted Repository (mlsgit)\n\n\
-         This repository's content files are end-to-end encrypted with `mlsgit` (OpenMLS + SGitChar).\n\
-         To join this repository:\n\n\
-         ```sh\n\
-         mlsgit join --name <your-name>\n\
-         git push -u origin welcome/<your-member-id>\n\
-         # Ask an existing member to approve with: mlsgit welcome <your-member-id> --expect-fp <your-kp-fp>\n\
-         mlsgit join --expect-member-fp <welcomer-fp>\n\
-         ```\n\n\
-         Already joined on this machine? Run `mlsgit join`.\n\
-         Check current state anytime with `mlsgit status`.\n",
-    )?;
-    ensure_gitignore(&paths.gitignore())?;
-
+// The only index mutation is one Git transaction. A retry reuses the durable founder.
+pub fn init(root: &Path, name: &str) -> anyhow::Result<()> {
+    let local = MlsGitPaths::new(root);
+    let marker = local.initializing();
+    let resume = marker.try_exists()?;
+    let log = super::publication::LOG;
+    ensure!(
+        resume
+            || (!local.mlsgit_dir().try_exists()?
+                && !local.local_group_id_pin().try_exists()?
+                && [log, EPOCH_REF].iter().all(|r| epoch_log::resolve_ref(root, r).is_none())),
+        "mlsgit is already initialized in this repository"
+    );
+    git::append_rules(&local.git_dir().join("info/attributes"), git::RULES)?;
+    let attributes = git::append_rules(&local.root_gitattributes(), git::RULES)?;
+    let ignore = git::append_rules(&local.gitignore(), &[".mlsgit/pending/", ".mlsgit/welcome/"])?;
     let binary = git::resolve_binary()?;
+    let staged = || {
+        git::git_run_bytes(
+            root,
+            &["ls-files", "-z", "--format=%(objectmode) %(stage) %(objectsize) %(objectname)%x09%(path)"],
+        )
+    };
+    let snapshot = staged()?;
+    let mut files = Vec::new();
+    for row in std::str::from_utf8(&snapshot)?.split_terminator('\0') {
+        let (info, path) = row.split_once('\t').context("invalid Git index entry")?;
+        let mut parts = info.split_whitespace();
+        let mode = parts.next().context("missing file mode")?;
+        ensure!(git::is_regular_file_mode(mode), "mlsgit init does not support tracked symlinks or submodules: {path}");
+        ensure!(parts.next() == Some("0"), "resolve index conflicts before initialization");
+        if git::is_content_file(path) {
+            let len: usize = parts.next().context("missing blob size")?.parse()?;
+            ensure!(resume || len <= delta::MAX_FULL_BYTES, "{path} exceeds the 100 MiB encrypted Git blob limit");
+            files.push((mode, parts.next().context("missing blob OID")?, path));
+        }
+    }
+    std::fs::create_dir_all(local.local_dir())?;
+    let lock = std::fs::OpenOptions::new().create(true).write(true).open(local.local_dir().join("init.lock"))?;
+    lock.try_lock()?;
+    ensure!(
+        marker.try_exists()? == resume && (resume || !local.mlsgit_dir().try_exists()?),
+        "initialization changed; retry"
+    );
+    let config = if resume {
+        RepoConfig::read(&marker)?
+    } else {
+        let config = founder(root, name)?;
+        crate::paths::write_file_0600(&marker, toml::to_string_pretty(&config)?.as_bytes())?;
+        config
+    };
+    let gid = config.group_id_bytes()?;
+    let paths = MlsGitPaths::with_group_id(root, &gid);
+    let identity = LocalIdentity::read(&paths.identity_toml())?;
+    identity.verify_against_config(&config)?;
+    let sk = keychain::resolve_storage_key(&identity)?;
+    let db = SqliteProvider::open_readonly_memory(&paths.mls_sqlite(), &sk)?;
+    let group = mls::load_group(&db, &gid)?;
+    let key = mls::export_epoch_secret(&db, &group)?;
+    let tip = &config.genesis_oid;
+    ensure!(group.epoch().as_u64() == 0, "initialization epoch changed");
+    let mut updates = Vec::new();
+    let mut objects = git::ObjectReader::open(root)?;
+    for &(mode, oid, path) in &files {
+        let plain = objects.read("blob", oid)?;
+        if resume && delta::decrypt_chain(&plain, &|_| Ok(key.clone()), &gid, path).is_ok() {
+            continue;
+        }
+        let ct = delta::encrypt_full(&plain, &key, &gid, path, 0)?;
+        let encrypted = git::hash_object_write(root, ct.as_bytes())?;
+        updates.extend_from_slice(format!("{mode} {encrypted}\t{path}\0").as_bytes());
+    }
+    objects.finish()?;
+    paths.pin_local_group_id(&config.group_id)?;
+    if epoch_log::resolve_ref(root, log).as_ref() != Some(tip)
+        || epoch_log::resolve_ref(root, EPOCH_REF).as_ref() != Some(tip)
+    {
+        git::git_run_stdin(
+            root,
+            &["update-ref", "--stdin"],
+            format!("create {log} {tip}\ncreate {EPOCH_REF} {tip}\n").as_bytes(),
+        )?;
+    }
+    let write = crate::paths::write_file_0600;
+    write(&paths.config_toml(), &std::fs::read(&marker)?)?;
+    write(&paths.mlsgit_gitattributes(), b"* -filter !diff !merge\n")?;
+    write(&paths.mlsgit_dir().join("README.md"), include_bytes!("join.txt"))?;
+    write(&paths.root_gitattributes(), attributes.as_bytes())?;
+    write(&paths.gitignore(), ignore.as_bytes())?;
     git::install_git_config(root, &binary)?;
     git::install_hooks(root, &binary)?;
-
-    let all_tracked = git::ls_index_all(root)?;
-    // Reject symlinks (`120000`) and submodules (`160000`) UP FRONT before mutating the index!
-    for f in &all_tracked {
-        if git::is_content_file(f) {
-            let mode = git::index_file_mode(root, f)?;
-            if mode != "100644" && mode != "100755" {
-                anyhow::bail!(
-                    "mlsgit init does not support tracked {} '{}' (mode {}); remove or untrack it first",
-                    if mode == "120000" { "symlink" } else { "submodule/special entry" },
-                    f,
-                    mode
-                );
-            }
-        }
+    ensure!(snapshot == staged()?, "index changed during initialization; retry");
+    if !updates.is_empty() {
+        git::git_run_stdin(root, &["update-index", "-z", "--index-info"], &updates)?;
     }
-    let mut migrated = 0usize;
-    let mut plaintext_meta = Vec::new();
-    for f in &all_tracked {
-        if git::is_content_file(f) {
-            // Read the STAGED Git index blob (never unstaged working-tree drafts!) so partial staging is preserved.
-            if let Ok(plaintext) = git::show_index_blob(root, f) {
-                let ct = delta::encrypt_full(&plaintext, &epoch_secret, &group_id, f, epoch)?;
-                let oid = git::hash_object_write(root, ct.as_bytes())?;
-                let mode = git::index_file_mode(root, f)?;
-                git::git_run(
-                    root,
-                    &["update-index", "--cacheinfo", &format!("{},{},{}", mode, oid, f)],
-                )?;
-                migrated += 1;
-            }
-        } else if !f.starts_with(".mlsgit/") {
-            plaintext_meta.push(f.as_str());
-        }
+    crate::paths::remove_durable(&marker)?;
+    println!("Initialized mlsgit for '{}'\n  Member ID:   {}\n  Fingerprint: {}\n  Group ID:    {}\n  Epoch:       0 (control plane: {})",
+        identity.name, identity.member_id, short_fingerprint(&identity.public_key_bytes()?), config.group_id, EPOCH_REF);
+    if !files.is_empty() {
+        println!("  Migrated:    {} existing tracked file(s) encrypted in Git index", files.len());
     }
-
-    println!("Initialized mlsgit for '{}'", name);
-    println!("  Member ID:   {}", member_id);
-    println!("  Fingerprint: {}", short_fingerprint(&pub_key_bytes));
-    println!("  Group ID:    {}", config.group_id);
-    println!("  Epoch:       {} (control plane: {})", epoch, EPOCH_REF);
-    if migrated > 0 {
-        println!("  Migrated:    {} existing tracked file(s) encrypted in Git index", migrated);
-    }
-    if !plaintext_meta.is_empty() {
-        println!(
-            "  Note:        {} metadata file(s) stay plaintext by design ({})",
-            plaintext_meta.len(),
-            plaintext_meta.join(", ")
-        );
-    }
-    println!();
-    println!("Next steps:");
-    println!("  1. git add .mlsgit .gitattributes .gitignore");
-    println!("  2. git commit -m 'init mlsgit'");
-    println!("  3. Standard git add/commit/push now encrypt and sign automatically (use `mlsgit log` for decrypted commit messages).");
+    println!("Next steps: git add .mlsgit .gitattributes .gitignore && git commit -m 'init mlsgit'");
     Ok(())
 }
 
 /// Join an mlsgit repository (Phase 1: publish KeyPackage; Phase 2: join from `refs/mlsgit/epoch`; auto-attaches same-machine re-clones).
 pub fn join(root: &Path, name: Option<&str>, expect_member_fp: Option<&str>) -> anyhow::Result<()> {
     let paths = MlsGitPaths::new(root);
-    if !paths.config_toml().exists() {
-        anyhow::bail!("this repository is not initialized with mlsgit");
-    }
-    if !paths.identity_toml().try_exists()? {
-        let name = name.ok_or_else(|| anyhow::anyhow!("--name is required for initial join"))?;
-        join_phase1(root, &paths, name)
+    ensure!(!paths.initializing().try_exists()?, "initialization incomplete; retry mlsgit init");
+    ensure!(paths.config_toml().exists(), "this repository is not initialized with mlsgit");
+    let paths = if paths.identity_toml().try_exists()?
+        && LocalIdentity::read(&paths.identity_toml())?.evicted_at_epoch.is_some()
+    {
+        LocalIdentity::read(&paths.identity_toml())?.verify_against_config(&RepoConfig::read(&paths.config_toml())?)?;
+        paths.successor()
     } else {
-        let identity = LocalIdentity::read(&paths.identity_toml())?;
-        // Allow previously evicted/removed members to cleanly re-join with `--name`!
-        if identity.evicted_at_epoch.is_some() {
-            let name = name.ok_or_else(|| {
-                anyhow::anyhow!("you were removed from this group; pass `--name <name>` to request re-joining")
-            })?;
-            let _ = std::fs::remove_file(paths.mls_sqlite());
-            let _ = std::fs::remove_file(paths.identity_toml());
-            return join_phase1(root, &paths, name);
-        }
-        if !identity.group_id.is_empty() {
-            if paths.attaching().try_exists()? || !paths.gpg_wrapper().exists() {
-                return super::session::attach(root);
-            }
-            anyhow::bail!("you are already a member of this group");
-        }
-        let request = paths.state_dir().join("enrolling");
-        if request.try_exists()? {
-            let bytes = std::fs::read(&request)?;
-            return commit_request(root, &paths, &identity.member_id, &identity.name, &bytes);
-        }
-        join_phase2(root, &paths, identity, expect_member_fp)
+        paths
+    };
+    if !paths.identity_toml().try_exists()? {
+        return join_phase1(root, &paths, name.context("pass --name to request membership")?);
     }
+    let identity = LocalIdentity::read(&paths.identity_toml())?;
+    if !identity.group_id.is_empty() {
+        ensure!(
+            paths.attaching().try_exists()? || !paths.gpg_wrapper().exists(),
+            "you are already a member of this group"
+        );
+        return super::session::attach(root);
+    }
+    let request = paths.state_dir().join("enrolling");
+    if request.try_exists()? {
+        return commit_request(root, &paths, &identity.member_id, &identity.name, &std::fs::read(request)?);
+    }
+    join_phase2(root, &paths, identity, expect_member_fp)
 }
 
 fn join_phase1(root: &Path, paths: &MlsGitPaths, name: &str) -> anyhow::Result<()> {
-    std::fs::create_dir_all(paths.state_dir())?;
+    paths.ensure_dirs()?;
     let lock = std::fs::OpenOptions::new().create(true).write(true).open(paths.sync_lock())?;
     lock.lock()?;
     anyhow::ensure!(!paths.identity_toml().try_exists()?, "enrollment already started");
@@ -242,15 +228,6 @@ fn join_phase1(root: &Path, paths: &MlsGitPaths, name: &str) -> anyhow::Result<(
         crate::paths::remove_durable(&paths.mls_sqlite())?;
     }
     crate::paths::write_file_0600(&request, &[])?;
-    // Keep the old journal isolated from a replacement identity.
-    for name in ["epoch_secrets.enc", "epoch_secrets.d"] {
-        let path = paths.state_dir().join(name);
-        if path.try_exists()? {
-            std::fs::rename(&path, path.with_extension(generate_member_id()))?;
-            crate::paths::sync_parent(&path)?;
-        }
-    }
-
     let member_id = generate_member_id();
     let cred = MemberCredential {
         member_id: member_id.clone(),
@@ -518,7 +495,6 @@ fn join_phase2(
 
     // Keep `db_bak` and previous `identity` intact until `origin/<main>` verification succeeds
     // so any verification error restores the unconsumed KeyPackage cleanly for retry!
-    let prev_identity = identity.clone();
     identity.group_id = config.group_id.clone();
     identity.genesis_oid = config.genesis_oid.clone();
     provider.flush_live(&group, tip)?;
@@ -527,16 +503,15 @@ fn join_phase2(
     let target = epoch_log::resolve_ref(root, &remote_main)
         .ok_or_else(|| anyhow::anyhow!("missing published default branch"))?;
     super::session::record_attachment(paths, &main_branch, &target)?;
-    paths.pin_local_group_id(&config.group_id)?;
-    identity.write(&paths.identity_toml())?;
     let name = format!("refs/heads/{main_branch}");
-    if let Err(err) = super::session::verify_join_history(root, &target, &name) {
-        prev_identity.write(&paths.identity_toml())?;
+    let candidate = super::RepoSession { paths: paths.clone(), config, group_id: config_gid, identity: identity.clone(), storage_key };
+    if let Err(err) = super::session::verify_join_history(candidate, &target, &name) {
         crate::paths::remove_durable(&paths.attaching())?;
         restore_join_bak();
-        let _ = std::fs::remove_file(paths.local_group_id_pin());
         return Err(err);
     }
+    paths.pin_local_group_id(&identity.group_id)?;
+    identity.write(&paths.identity_toml())?;
     crate::paths::remove_durable(&db_bak)?;
     super::session::materialize(paths, &main_branch, &target)?;
 
@@ -821,27 +796,4 @@ fn collect_pending_requests(
 
 fn fetch_requests(root: &Path) -> anyhow::Result<String> {
     git::git_run(root, &["fetch", "--prune", "origin", "refs/heads/welcome/*:refs/remotes/origin/welcome/*"])
-}
-
-fn ensure_gitignore(path: &Path) -> anyhow::Result<()> {
-    let existing = std::fs::read_to_string(path).unwrap_or_default();
-    let entries = [".mlsgit/pending/", ".mlsgit/welcome/"];
-    let mut additions = Vec::new();
-    for entry in entries {
-        if !existing.lines().any(|l| l.trim() == entry) {
-            additions.push(entry);
-        }
-    }
-    if !additions.is_empty() {
-        let mut content = existing;
-        if !content.is_empty() && !content.ends_with('\n') {
-            content.push('\n');
-        }
-        for a in additions {
-            content.push_str(a);
-            content.push('\n');
-        }
-        std::fs::write(path, content)?;
-    }
-    Ok(())
 }

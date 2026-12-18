@@ -74,14 +74,14 @@ impl Outgoing {
         &self,
         required_epoch: u64,
         seal_epoch: u64,
-        msg_epoch: Option<u64>,
+        msg_epoch: u64,
     ) -> Result<(), OutgoingFreshnessError> {
         use OutgoingFreshnessError::*;
         match crate::protocol::verify_outgoing_epochs_decision(
             required_epoch,
             seal_epoch,
-            msg_epoch.is_some(),
-            msg_epoch.unwrap_or(0),
+            true,
+            msg_epoch,
             &self.epochs,
         ) {
             Ok(()) => Ok(()),
@@ -90,7 +90,7 @@ impl Outgoing {
                 required_epoch,
             }),
             Err(2) => Err(StaleCommitMessage {
-                msg_epoch: msg_epoch.unwrap_or(0),
+                msg_epoch,
                 required_epoch,
             }),
             Err(_) => {
@@ -128,13 +128,13 @@ mod tests {
             .add("old", &["b0", "b1"], &[0, 2], &[vec!["b0"]])
             .unwrap();
         assert_eq!(changes.epochs, [2]);
-        assert!(changes.check(2, 2, Some(2)).is_ok());
+        assert!(changes.check(2, 2, 2).is_ok());
         changes
             .add("secret.txt", &["b0", "b1"], &[1, 2], &[vec!["b0 ", "b1"]])
             .unwrap();
         assert_eq!(changes.epochs, [2, 1, 2]);
         assert_eq!(
-            changes.check(2, 2, Some(2)),
+            changes.check(2, 2, 2),
             Err(OutgoingFreshnessError::StaleBlobBlock {
                 file_path: "secret.txt".into(),
                 block_epoch: 1,
@@ -148,7 +148,7 @@ mod tests {
         fn every_uninherited_epoch_reaches_the_guard(
             req in 0u64..10,
             seal in 0u64..10,
-            msg in proptest::option::of(0u64..10),
+            msg in 0u64..10,
             files in proptest::collection::vec((
                 proptest::collection::vec(0u64..10, 1..6),
                 proptest::collection::vec(proptest::collection::vec(any::<bool>(), 0..7), 0..4),
@@ -168,7 +168,7 @@ mod tests {
                 }
             }
             prop_assert_eq!(&changes.epochs, &expected);
-            let fresh = seal >= req && msg.is_none_or(|m| m >= req) && expected.iter().all(|&e| e >= req);
+            let fresh = seal >= req && msg >= req && expected.iter().all(|&e| e >= req);
             prop_assert_eq!(changes.check(req, seal, msg).is_ok(), fresh);
         }
     }

@@ -619,6 +619,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
         let m0_hash = mlsgit_tcb::archive::hash_meta_bytes(&serde_json::to_vec(&m0).unwrap());
         let c0 = mlsgit_core::epoch_log::write_epoch_commit(&carol, None, &m0, None, None, None).unwrap();
 
+        git(&carol, &["update-ref", "refs/mlsgit/epoch", &c0]);
         let (replayed_bob_kp, _) = mlsgit_core::mls::parse_key_package(&mal_p, &bob_kp_bytes).unwrap();
         let (cm1, w1, _) = mlsgit_core::mls::add_member(&mal_p, &mut rogue, &mal_keys, replayed_bob_kp).unwrap();
         let auth1 = mlsgit_core::mls::tree_hash(&rogue);

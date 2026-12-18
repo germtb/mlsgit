@@ -407,7 +407,7 @@ fn run_chaos_seed(seed: u64, steps: usize) {
                 // Re-join evicted member cleanly via `mlsgit join --name`.
                 env.git(&dirs[rejoiner], &["checkout", "main"]);
                 env.mlsgit(&dirs[rejoiner], &["join", "--name", names[rejoiner]]);
-                let new_mid = env.read_member_id(&dirs[rejoiner]);
+                let new_mid = env.git(&dirs[rejoiner], &["branch", "--show-current"]).strip_prefix("welcome/").unwrap().to_owned();
                 env.git(&dirs[rejoiner], &["push", "-u", "origin", &format!("welcome/{new_mid}")]);
                 env.mlsgit(&dirs[0], &["welcome", &new_mid]);
                 env.mlsgit(&dirs[rejoiner], &["join"]);

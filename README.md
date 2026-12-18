@@ -24,6 +24,10 @@ These are **explicit requirements of the protocol**, not flaws or oversights:
 
 **[Publication](docs/publication.md):** One signed log orders every code branch, lightweight tag and MLS change. Push one destination at a time with `git-remote-mlsgit` on PATH. The host must support atomic pushes and both `refs/mlsgit/{epoch,publications}`. A signed publication proves member authorization, not review or global freshness.
 
+**Local safety:** Retry an interrupted `mlsgit init` in the same checkout. It encrypts staged content, not unstaged edits. Re-enrollment keeps the removed identity and historical keys while the replacement is pending. Keep the entire device directory and its credential-store records.
+
+**File sizes:** New encrypted content blobs must be smaller than 100 MiB. A full replacement supports at most 64 MiB minus four bytes before padding. Oversized delta chains compact automatically. This is not a guarantee that a particular host will accept a push.
+
 **Verification:** Fetch checks signed history, trees and ciphertext structure. It does **not** certify that every file decrypts. File reads authenticate before returning plaintext; an unreadable version need not block unrelated edits. Use `mlsgit verify HEAD` for the current tree and `mlsgit audit main` for independent replay including deleted branches. The [local index](docs/publication.md#verified-prefix) is disposable, not a backup.
 
 **Recovery:** Do not rely on a single device or a clone of `main`. Enroll an independent reserve device and back up both custom refs with all reachable objects, including deleted branches. Test the restore. A stale copy of your writing device cannot replay its own later MLS advances. For file recovery without membership, [export an independent key archive](recovery/README.md) after each epoch change. [Recovery limits and client responsibilities](docs/design.md#recovery-boundary).

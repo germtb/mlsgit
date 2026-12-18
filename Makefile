@@ -83,9 +83,10 @@ trace-mutations:
 recovery-test:
 	cargo build --locked --bins
 	bash recovery/tests/restore.sh
+	PYTHONPATH=tests/trace python3 -B recovery/tests/migrate.py
 
 faults:
-	cargo test -p mlsgit --features fs-faults --test e2e -- fs_faults:: differential::stash_and_conflict_recovery differential::filter_death_mid_add --nocapture
+	cargo test -p mlsgit --features fs-faults --test e2e -- fs_faults:: rejoin_preserves_evicted_history differential::stash_and_conflict_recovery differential::filter_death_mid_add --nocapture
 	cargo test -p mlsgit --features fs-faults --test adversarial attack_poisoned_prev_key
 
 faults-full: faults

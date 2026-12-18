@@ -1383,3 +1383,59 @@ fn host_cutoff_and_last_device_removal_are_distinct() {
     publish("continued");
     mlsgit(&bare, &["audit", "main"]);
 }
+
+#[test]
+fn rejoin_preserves_evicted_history_until_replacement_is_usable() {
+    let tmp = TempDir::new().unwrap();
+    let (bare, a) = setup_bare_and_alice(tmp.path());
+    std::fs::write(a.join("notes"), "previous").unwrap();
+    git(&a, &["add", "notes"]);
+    git(&a, &["commit", "-m", "previous"]);
+    git(&a, &["push", "origin", "main"]);
+    let (b, old) = onboard_member(&bare, tmp.path(), &a, "bob", "bob");
+    let rev = git(&b, &["rev-parse", "HEAD"]) + ":notes";
+    mlsgit(&a, &["remove", &old]);
+    assert!(mlsgit_try(&b, &["sync"]).unwrap_err().contains("removed"));
+    let readable = || assert_eq!(git(&b, &["cat-file", "--filters", &rev]), "previous");
+    readable();
+    mlsgit(&b, &["join", "--name", "bob2"]);
+    let branch = git(&b, &["branch", "--show-current"]);
+    let id = branch.strip_prefix("welcome/").unwrap();
+    assert_ne!(id, old);
+    git(&b, &["push", "origin", &branch]);
+    assert!(mlsgit_try(&b, &["join"]).unwrap_err().contains("no Welcome"));
+    readable();
+    mlsgit(&a, &["welcome", id]);
+    assert!(mlsgit_try(&b, &["join", "--expect-member-fp", "wrong"]).unwrap_err().contains("GroupInfo"));
+    readable();
+    assert_eq!(read_member_id(&b), old);
+    #[cfg(all(feature = "fs-faults", debug_assertions, unix))]
+    {
+        let stopped = fs_faults::injected(&b, "join", "crash:rename:identity.toml");
+        assert_eq!(stopped.status.code(), Some(86));
+        readable();
+    }
+    mlsgit(&b, &["join"]);
+    readable();
+    mlsgit(&b, &["update"]);
+}
+
+#[test]
+fn init_rejects_unsupported_entries_before_creating_state() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    git(&root, &["init", "-b", "main"]);
+    std::fs::write(root.join("draft"), b"staged").unwrap();
+    git(&root, &["add", "draft"]);
+    let oid = git(&root, &["rev-parse", ":draft"]);
+    git(&root, &["update-index", "--add", "--cacheinfo", &format!("120000,{oid},link")]);
+    let rejected = mlsgit_try(&root, &["init", "--name", "Alice"]).unwrap_err();
+    assert!(rejected.contains("symlink"), "{rejected}");
+    assert!(!root.join(".mlsgit").exists() && !root.join(".git/mlsgit").exists());
+    assert!(git(&root, &["for-each-ref", "refs/mlsgit/"]).is_empty());
+    assert_eq!(git(&root, &["rev-parse", ":draft"]), oid);
+    git(&root, &["update-index", "--force-remove", "link"]);
+    mlsgit(&root, &["init", "--name", "Alice"]);
+    assert_eq!(git(&root, &["show", "--textconv", ":draft"]), "staged");
+}

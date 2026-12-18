@@ -86,5 +86,5 @@ fn a_merge_cannot_stitch_inheritance_from_different_parents() {
         vec!["base", "other", "old"],
     ];
     changes.add("x", &blocks, &[0, 1, 1, 2], &parents).unwrap();
-    assert!(changes.check(2, 2, Some(2)).is_err());
+    assert!(changes.check(2, 2, 2).is_err());
 }

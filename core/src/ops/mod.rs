@@ -45,6 +45,10 @@ impl RepoSession {
         Ok(Self { paths, config, group_id, identity, storage_key })
     }
 
+    fn rejoining(&self) -> bool {
+        self.identity.evicted_at_epoch.is_some() && self.paths.successor().identity_toml().exists()
+    }
+
     pub fn genesis(&self) -> Option<&str> {
         (!self.identity.genesis_oid.is_empty()).then_some(self.identity.genesis_oid.as_str())
     }

@@ -7,6 +7,15 @@ use crate::aead::{aead_siv_decrypt, aead_siv_encrypt, derive_file_key, write_len
 use crate::{DELTA_SEPARATOR, PROTOCOL_VERSION};
 
 const MAX_RECONSTRUCTED_BYTES: usize = 64 * 1024 * 1024;
+const WIRE_LIMIT: usize = 100 * 1024 * 1024;
+// One padding bucket larger cannot fit even before Base64 framing. Keep old blobs readable.
+pub const MAX_FULL_BYTES: usize = MAX_RECONSTRUCTED_BYTES - 4;
+
+pub fn check_wire_size(bytes: usize, path: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(bytes < WIRE_LIMIT, "encrypted Git blob for '{path}' must be below 100 MiB");
+    Ok(())
+}
+
 /// Above 256 KiB, char-level Myers diff becomes O(N*D)-slow on lockfiles/JSON; compact to a full block.
 const MAX_CHAR_DELTA_BYTES: usize = 256 * 1024;
 
@@ -411,19 +420,16 @@ pub fn encrypt_full(
     file_path: &str,
     epoch: u64,
 ) -> anyhow::Result<String> {
-    if plaintext.len() > MAX_RECONSTRUCTED_BYTES {
-        anyhow::bail!(
-            "file '{}' exceeds maximum supported size of {} bytes",
-            file_path,
-            MAX_RECONSTRUCTED_BYTES
-        );
-    }
+    anyhow::ensure!(plaintext.len() <= MAX_FULL_BYTES,
+        "file '{file_path}' exceeds maximum supported size for a full encrypted Git blob (100 MiB wire limit)");
     let kind = if std::str::from_utf8(plaintext).is_ok() {
         BlockKind::Base
     } else {
         BlockKind::Binary
     };
-    encode_block(kind, plaintext, epoch_secret, group_id, file_path, epoch, 0, None)
+    let full = encode_block(kind, plaintext, epoch_secret, group_id, file_path, epoch, 0, None)?;
+    check_wire_size(full.len(), file_path)?;
+    Ok(full)
 }
 
 /// Append an exact encrypted delta (char-level <= 256 KiB, line-level > 256 KiB) onto an existing
@@ -447,7 +453,7 @@ pub fn encrypt_delta(
         );
     }
     let delta_bytes = serde_json::to_vec(&compute_ops(old_text, new_text))?;
-    if delta_bytes.len() > new_text.len() && new_text.len() > MAX_CHAR_DELTA_BYTES {
+    if delta_bytes.len() > MAX_FULL_BYTES || (delta_bytes.len() > new_text.len() && new_text.len() > MAX_CHAR_DELTA_BYTES) {
         return encrypt_full(new_text.as_bytes(), epoch_secret, group_id, file_path, epoch);
     }
     let decoded: Vec<EditOp> = serde_json::from_slice(&delta_bytes)?;
@@ -470,7 +476,21 @@ pub fn encrypt_delta(
         seq,
         Some(prev_hash),
     )?;
-    Ok(format!("{}{}{}", prev_ciphertext, DELTA_SEPARATOR, block))
+    append_or_compact(prev_ciphertext, &block, WIRE_LIMIT, || {
+        encrypt_full(new_text.as_bytes(), epoch_secret, group_id, file_path, epoch)
+    })
+}
+
+fn append_or_compact(
+    prev: &str,
+    block: &str,
+    limit: usize,
+    full: impl FnOnce() -> anyhow::Result<String>,
+) -> anyhow::Result<String> {
+    if prev.len().saturating_add(DELTA_SEPARATOR.len() + block.len()) >= limit {
+        return full();
+    }
+    Ok(format!("{prev}{DELTA_SEPARATOR}{block}"))
 }
 
 /// Decrypt a ciphertext chain (base + exact deltas, or single binary block). Fail-closed.
@@ -545,5 +565,25 @@ fn checked_epochs_follow_the_exact_chain() -> anyhow::Result<()> {
             decrypt_chain(invalid.as_bytes(), &|_| Ok(key.to_vec()), b"group", "file").is_err()
         );
     }
+    Ok(())
+}
+
+#[test]
+fn wire_limit_compacts_at_the_first_disallowed_byte() -> anyhow::Result<()> {
+    assert!(check_wire_size(WIRE_LIMIT, "file").is_err());
+    check_wire_size(WIRE_LIMIT - 1, "file")?;
+    let old = encrypt_full(b"a", &[1; 32], b"g", "file", 0)?;
+    let key = [2; 32];
+    let chain = encrypt_delta("a", "ab", &old, &key, b"g", "file", 1, 1)?;
+    let (_, block) = chain.split_once(DELTA_SEPARATOR).unwrap();
+    let bounded = |limit| append_or_compact(&old, block, limit, || encrypt_full(b"ab", &key, b"g", "file", 1));
+    assert_eq!(bounded(chain.len() + 1)?, chain);
+    let compact = bounded(chain.len())?;
+    assert_eq!(count_deltas(&compact), 0);
+    let read = |epoch| {
+        assert_eq!(epoch, 1);
+        Ok(key.to_vec())
+    };
+    assert_eq!(decrypt_chain(compact.as_bytes(), &read, b"g", "file")?, b"ab");
     Ok(())
 }

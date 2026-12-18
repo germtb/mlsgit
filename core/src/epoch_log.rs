@@ -116,10 +116,10 @@ pub fn write_epoch_commit(
     let commit_oid = git::git_run_stdin(root, &["hash-object", "-t", "commit", "-w", "--stdin"], &commit_bytes)?
         .trim()
         .to_string();
-    match parent_oid {
-        Some(old) => git::git_run(root, &["update-ref", EPOCH_REF, &commit_oid, old])?,
-        None => git::git_run(root, &["update-ref", EPOCH_REF, &commit_oid])?,
-    };
+    // Init installs both genesis refs together after the private state is durable.
+    if let Some(old) = parent_oid {
+        git::git_run(root, &["update-ref", EPOCH_REF, &commit_oid, old])?;
+    }
     Ok(commit_oid)
 }
 

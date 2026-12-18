@@ -429,36 +429,39 @@ structure Evidence where
   member : Bool
   liveSig : Bool
   historicalSig : Bool
-  hasMsg : Bool
+  msgMember : Bool
+  msgSig : Bool
   msg : Std.U64
   blocks : Slice Std.U64
 
 def Evidence.guards (d : Evidence) : Prop :=
-  d.otherChecks ∧
+  d.otherChecks ∧ (d.msgMember = true ∧ d.msgSig = true ∧ d.msg.val ≤ d.sealEpoch.val) ∧
   (protocol.verify_commit_decision d.sealEpoch d.epoch d.member d.liveSig d.historicalSig false
     ⦃ r => ∃ a, r = core.result.Result.Ok a ⦄) ∧
-  (protocol.verify_outgoing_epochs_decision d.epoch d.sealEpoch d.hasMsg d.msg d.blocks
+  (protocol.verify_outgoing_epochs_decision d.epoch d.sealEpoch true d.msg d.blocks
     ⦃ r => r = core.result.Result.Ok () ⦄)
 
 -- Independent first-publication rule: a historical signature alone is never sufficient.
 def Evidence.authorized (d : Evidence) : Prop :=
   d.otherChecks ∧ d.sealEpoch.val = d.epoch.val ∧ d.member = true ∧ d.liveSig = true ∧
-    (d.hasMsg = true → d.epoch.val ≤ d.msg.val) ∧
+    (d.msgMember = true ∧ d.msgSig = true ∧ d.msg.val = d.epoch.val) ∧
     ∀ k (hk : k < d.blocks.val.length), d.epoch.val ≤ (d.blocks.val[k]'hk).val
 
 theorem guards_iff_authorized (d : Evidence) : d.guards ↔ d.authorized := by
   have sig := verify_commit_decision_post_removal_and_pcs_unforgeability
     d.sealEpoch d.epoch d.member d.liveSig d.historicalSig false
-  have fresh := verify_outgoing_epochs_decision_soundness d.epoch d.sealEpoch d.hasMsg d.msg d.blocks
+  have fresh := verify_outgoing_epochs_decision_soundness d.epoch d.sealEpoch true d.msg d.blocks
   constructor
-  · rintro ⟨other, signed, epochs⟩
+  · rintro ⟨other, ⟨sender, verified, ceiling⟩, signed, epochs⟩
     obtain ⟨_, ⟨auth,_⟩, a, ha⟩ := WP.spec_exists (WP.spec_and sig signed)
     obtain ⟨le, member, key⟩ := auth a ha
     obtain ⟨_, iff, eq⟩ := WP.spec_exists (WP.spec_and fresh epochs)
     obtain ⟨ge, msg, blocks⟩ := iff.mp eq
-    exact ⟨other, Nat.le_antisymm le ge, member, by simp at key; tauto, msg, blocks⟩
-  · rintro ⟨other, eq, member, live, msg, blocks⟩
-    refine ⟨other, ?_, WP.spec_mono fresh (fun _ h => h.mpr ⟨eq.ge,msg,blocks⟩)⟩
+    exact ⟨other, Nat.le_antisymm le ge, member, by simp at key; tauto,
+      ⟨sender, verified, Nat.le_antisymm (ceiling.trans le) (msg rfl)⟩, blocks⟩
+  · rintro ⟨other, eq, member, live, ⟨sender, verified, msg⟩, blocks⟩
+    refine ⟨other, ⟨sender, verified, msg.le.trans eq.ge⟩, ?_,
+      WP.spec_mono fresh (fun _ h => h.mpr ⟨eq.ge, fun _ => msg.ge, blocks⟩)⟩
     have h : ¬ d.sealEpoch > d.epoch := by scalar_tac
     simp [protocol.verify_commit_decision, h, member, live]
 

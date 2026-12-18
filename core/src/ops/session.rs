@@ -144,7 +144,10 @@ pub fn status(root: &Path, json: bool) -> anyhow::Result<()> {
         if !paths.identity_toml().exists() {
             s.status = "not_member";
         } else {
-            let identity = LocalIdentity::read(&paths.identity_toml())?;
+            let mut identity = LocalIdentity::read(&paths.identity_toml())?;
+            if identity.evicted_at_epoch.is_some() && paths.successor().identity_toml().try_exists()? {
+                identity = LocalIdentity::read(&paths.successor().identity_toml())?;
+            }
             s.member_id = Some(identity.member_id.clone());
             s.name = Some(identity.name.clone());
             s.fingerprint = Some(
@@ -273,12 +276,12 @@ pub(super) fn record_attachment(
     crate::paths::write_file_0600(&paths.attaching(), format!("{oid}\n{branch}").as_bytes())
 }
 
-pub(super) fn verify_join_history(root: &Path, oid: &str, name: &str) -> anyhow::Result<()> {
-    let shas = git::git_run(root, &["rev-list", "--reverse", oid])?
+pub(super) fn verify_join_history(session: super::RepoSession, oid: &str, name: &str) -> anyhow::Result<()> {
+    let shas = git::git_run(&session.paths.root, &["rev-list", "--reverse", oid])?
         .lines()
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    super::integrity::verify_commit_range(root, &shas, oid, name)
+    super::integrity::verify_commit_range(session, &shas, oid, name)
 }
 
 fn resume_attachment(paths: &MlsGitPaths) -> anyhow::Result<()> {
@@ -295,7 +298,7 @@ fn resume_attachment(paths: &MlsGitPaths) -> anyhow::Result<()> {
     let name = format!("refs/heads/{branch}");
     let backup = paths.state_dir().join("mls.sqlite.join.bak");
     if backup.try_exists()? {
-        verify_join_history(root, oid, &name)?;
+        verify_join_history(super::RepoSession::open(root)?, oid, &name)?;
         crate::paths::remove_durable(&backup)?;
     } else {
         super::integrity::verify_revision_for_ref(root, oid, Some(&name), false, false)?;

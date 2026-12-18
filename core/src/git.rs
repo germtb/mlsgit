@@ -43,16 +43,6 @@ pub(crate) fn git_run_bytes(root: &Path, args: &[&str]) -> anyhow::Result<Vec<u8
     Ok(output.stdout)
 }
 
-/// List all tracked paths in the git index (`git ls-files -z`).
-pub(crate) fn ls_index_all(root: &Path) -> anyhow::Result<Vec<String>> {
-    let out = git_run(root, &["ls-files", "-z"])?;
-    Ok(out
-        .split('\0')
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .collect())
-}
-
 /// List `(mode, blob_oid, path)` entries in a commit or tree using STRICT UTF-8 (`git ls-tree -r -z`).
 /// Rejects any non-UTF-8 path bytes fail-closed (blocks lossy UTF-8 filename aliasing attacks!).
 pub(crate) fn ls_tree_entries_with_oid(root: &Path, rev: &str) -> anyhow::Result<Vec<(String, String, String)>> {
@@ -483,6 +473,33 @@ pub(crate) fn get_main_branch(root: &Path) -> anyhow::Result<String> {
     Ok(branch.to_owned())
 }
 
+pub(crate) const RULES: &[&str] = &[
+    "* -text filter=mlsgit diff=mlsgit merge=mlsgit",
+    ".gitattributes -filter !diff !merge",
+    ".gitignore -filter !diff !merge",
+    "**/.gitattributes -filter !diff !merge",
+    "**/.gitignore -filter !diff !merge",
+    ".mlsgit/** -filter !diff !merge",
+];
+
+pub(crate) fn append_rules(path: &Path, rules: &[&str]) -> anyhow::Result<String> {
+    let mut out = match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => std::fs::read_to_string(path)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        _ => anyhow::bail!("expected regular file: {}", path.display()),
+    };
+    for rule in rules {
+        if !out.lines().any(|l| l.trim() == *rule) {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(rule);
+            out.push('\n');
+        }
+    }
+    Ok(out)
+}
+
 /// Install clean/smudge filters, textconv diff, encrypted merge driver, and commit signing in `.git/config`.
 pub(crate) fn install_git_config(root: &Path, binary: &str) -> anyhow::Result<()> {
     let paths = crate::paths::MlsGitPaths::new(root);
@@ -508,12 +525,11 @@ pub(crate) fn install_git_config(root: &Path, binary: &str) -> anyhow::Result<()
     #[cfg(windows)]
     {
         let win_bin = binary.replace('"', "\"\"");
-        std::fs::write(&gpg_script, format!("@echo off\r\n\"{}\" filter gpg %*\r\n", win_bin))?;
+        crate::paths::write_file_0600(&gpg_script, format!("@echo off\r\n\"{}\" filter gpg %*\r\n", win_bin).as_bytes())?;
     }
     #[cfg(not(windows))]
     {
-        std::fs::write(&gpg_script, format!("#!/bin/sh\nexec {} filter gpg \"$@\"\n", quoted))?;
-        set_executable(&gpg_script)?;
+        crate::paths::write_atomic(&gpg_script, format!("#!/bin/sh\nexec {} filter gpg \"$@\"\n", quoted).as_bytes(), true, &paths.local_dir())?;
     }
 
     let gpg_cfg_path = gpg_script.to_string_lossy().replace('\\', "/");
@@ -528,24 +544,7 @@ pub(crate) fn install_git_config(root: &Path, binary: &str) -> anyhow::Result<()
     let info_dir = paths.git_dir().join("info");
     std::fs::create_dir_all(&info_dir)?;
     let info_attr = info_dir.join("attributes");
-    let mut attr_out = std::fs::read_to_string(&info_attr).unwrap_or_default();
-    if !attr_out.is_empty() && !attr_out.ends_with('\n') {
-        attr_out.push('\n');
-    }
-    for rule in [
-        "* -text filter=mlsgit diff=mlsgit merge=mlsgit",
-        ".gitattributes -filter !diff !merge",
-        ".gitignore -filter !diff !merge",
-        "**/.gitattributes -filter !diff !merge",
-        "**/.gitignore -filter !diff !merge",
-        ".mlsgit/** -filter !diff !merge",
-    ] {
-        if !attr_out.lines().any(|l| l.trim() == rule) {
-            attr_out.push_str(rule);
-            attr_out.push('\n');
-        }
-    }
-    std::fs::write(&info_attr, attr_out)?;
+    crate::paths::write_file_0600(&info_attr, append_rules(&info_attr, RULES)?.as_bytes())?;
 
     ensure_origin_transport(root)?;
     Ok(())
@@ -612,8 +611,7 @@ pub(crate) fn install_hooks(root: &Path, binary: &str) -> anyhow::Result<()> {
             } else {
                 format!("#!/bin/sh\nset -e\n{marker}\nexec {cmd}\n")
             };
-            std::fs::write(&path, script)?;
-            set_executable(&path)?;
+            crate::paths::write_atomic(&path, script.as_bytes(), true, &hooks_dir)?;
         }
     }
     Ok(())
@@ -672,18 +670,6 @@ fn hook_has_marker(path: &Path, marker: &str) -> bool {
     std::fs::read_to_string(path)
         .map(|c| c.contains(marker))
         .unwrap_or(false)
-}
-
-#[allow(unused_variables)]
-fn set_executable(path: &Path) -> anyhow::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(path)?.permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(path, perms)?;
-    }
-    Ok(())
 }
 
 fn shell_quote(s: &str) -> String {

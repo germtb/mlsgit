@@ -15,8 +15,17 @@ impl MlsGitPaths {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
         let git_dir = resolve_git_dir(&root);
-        let state_dir = resolve_state_dir(&root, &git_dir, None);
+        let mut state_dir = resolve_state_dir(&root, &git_dir, None);
+        // Only a completed identity write selects a successor. Pending requests never shadow reads.
+        while crate::config::LocalIdentity::read(&state_dir.join("next/identity.toml"))
+            .is_ok_and(|id| !id.group_id.is_empty()) {
+            state_dir.push("next");
+        }
         Self { root, git_dir, state_dir }
+    }
+
+    pub(crate) fn successor(&self) -> Self {
+        Self { state_dir: self.state_dir.join("next"), ..self.clone() }
     }
 
     pub fn with_group_id(root: impl Into<PathBuf>, group_id: &[u8]) -> Self {
@@ -53,11 +62,14 @@ impl MlsGitPaths {
         write_file_0600(&self.local_group_id_pin(), group_id_b64.as_bytes())
     }
 
+    pub(crate) fn initializing(&self) -> PathBuf { self.local_dir().join("initializing") }
+
     pub fn attaching(&self) -> PathBuf {
         self.local_dir().join("attaching")
     }
 
     pub fn require_attached(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.initializing().try_exists()?, "initialization incomplete; retry mlsgit init");
         anyhow::ensure!(
             !self.attaching().try_exists()?,
             "checkout attachment incomplete; run `mlsgit sync` or `mlsgit join` to resume"

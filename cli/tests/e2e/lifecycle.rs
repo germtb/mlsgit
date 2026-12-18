@@ -132,8 +132,12 @@ fn init(fault: &str) -> Vec<String> {
     let args = ["init", "--name", "alice"];
     let trace = run(&repo, &args, fault);
     if fault != "trace" {
-        assert_eq!(git(&repo, &["show", ":draft"]), "staged");
-        mlsgit(&repo, &args);
+        if git(&repo, &["show", ":draft"]) != "staged" {
+            assert_eq!(git(&repo, &["show", "--textconv", ":draft"]), "staged");
+        }
+        if repo.join(".git/mlsgit/initializing").exists() || !repo.join(".mlsgit").exists() {
+            mlsgit(&repo, &args);
+        }
     }
     assert_eq!(std::fs::read(repo.join("draft")).unwrap(), b"unstaged");
     assert_eq!(git(&repo, &["show", "--textconv", ":draft"]), "staged");
@@ -262,6 +266,8 @@ fn catch_up(fault: &str) -> Vec<String> {
 #[test]
 fn enrollment_faults() {
     init("crash:rename:group_id");
+    init("full:write:config.toml");
+    init("crash:unlink:initializing");
     onboard("request", "crash:rename:identity.toml");
     onboard("request", "full:write:identity.toml");
 }

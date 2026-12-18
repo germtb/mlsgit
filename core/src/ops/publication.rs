@@ -278,7 +278,7 @@ pub(super) fn pin(root: &Path, old: Option<&str>, head: &str, epoch: &str) -> Re
 /// Fetch immutable objects first. Do not let a code branch update either trusted ref.
 pub fn refresh(root: &Path, url: &str, joining: bool) -> Result<History> {
     let sess = (!joining).then(|| super::RepoSession::open(root)).transpose()?;
-    refresh_with(root, url, sess.as_ref(), None)
+    refresh_with(root, url, sess.as_ref().filter(|s| !s.rejoining()), None)
 }
 
 pub(super) fn refresh_with(root: &Path, url: &str, session: Option<&super::RepoSession>, listed: Option<History>) -> Result<History> {
@@ -356,7 +356,11 @@ pub(super) fn refresh_with(root: &Path, url: &str, session: Option<&super::RepoS
     } else {
         let paths = MlsGitPaths::new(root);
         let config = RepoConfig::read(&paths.config_toml())?;
-        ensure!(LocalIdentity::read(&paths.identity_toml())?.group_id.is_empty(), "already joined");
+        let id = LocalIdentity::read(&paths.identity_toml())?;
+        if id.evicted_at_epoch.is_some() {
+            id.verify_against_config(&config)?;
+            ensure!(LocalIdentity::read(&paths.successor().identity_toml())?.group_id.is_empty(), "not pending");
+        } else { ensure!(id.group_id.is_empty(), "already joined"); }
         ensure!(!config.genesis_oid.is_empty(), "missing pinned genesis");
         let chain = epoch_log::verify_epoch_chain(root, epoch, &config.group_id_bytes()?, Some(&config.genesis_oid))?;
         replay(root, &chain, head, pin_oid.as_deref(), None)?
@@ -385,6 +389,7 @@ pub(super) fn refresh_with(root: &Path, url: &str, session: Option<&super::RepoS
 /// Admit the signed history and MLS state, never a claim of plaintext readability.
 pub fn for_fetch(root: &Path, url: &str) -> Result<History> {
     let sess = super::RepoSession::open(root)?;
+    if sess.rejoining() { return refresh_with(root, url, None, None); }
     let mut history = refresh_with(root, url, Some(&sess), None)?;
     history.promote(&sess)?;
     Ok(history)

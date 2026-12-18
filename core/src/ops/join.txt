@@ -1,0 +1,8 @@
+# Encrypted repository (mlsgit)
+
+Run `mlsgit join --name <your-name>`, push `welcome/<your-member-id>`,
+and share the KeyPackage fingerprint with an existing member out of band.
+Ask them to run `mlsgit welcome <your-member-id> --expect-fp <your-kp-fp>`.
+Complete with `mlsgit join --expect-member-fp <welcomer-fp>`.
+
+Already joined on this machine? Run `mlsgit join`.

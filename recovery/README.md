@@ -28,7 +28,16 @@ mlsgit-recover /backups/project-001.mlsr "$blob" src/main.rs < /vault/project.ke
 
 Use a fresh output path: the shell truncates it before the reader runs. Check exit status and compare known plaintext bytes. The reader checks the Git hash, SGitChar chain, path and authenticated encryption before emitting bytes. No filters, checkout, or log replay. A missing unrelated object need not prevent reading an intact blob. A supplied ID does **not** establish author, branch, completeness or freshness. Use normal verification for those claims. This does not restore commit messages, membership or signing authority.
 
-## MLSR1 (repository format 3)
+## Long-term content migration
+
+1. While the source works, use its matching binary to audit and pin the source group, genesis, epoch tip and desired revisions. Keep a trusted manifest of revision, original path, mode, blob OID and expected plaintext digest for each selected snapshot. Protect the manifest like the backup.
+2. Retain the mirror, fresh MLSR1 archive, compatible offline reader **and** its source, dependency lockfile and build environment. Store the recovery key independently. Rehearse without the original account before upgrading dependencies or retiring a device.
+3. Recover into an isolated directory using the trusted manifest, never host-supplied paths. Verify bytes and modes. Initialize a fresh group; restage the desired snapshots chronologically as new commits. Never copy an old `.mlsgit` directory or change a repository version by hand.
+4. Audit the destination, compare each new snapshot with the manifest, export a new archive and test it before retiring the source. Retain the old mirror for provenance. This migrates selected file contents, **not** original commit IDs, signatures, messages, DAG topology or MLS membership.
+
+`make recovery-test` includes a frozen format-4 fixture (`tests/legacy.json`, synthetic public test key) with a cross-epoch text delta and binary file. The current reader must restore it without the old MLS store, then a new group must publish, audit and read both revisions. Do not regenerate the fixture when changing codecs.
+
+## MLSR1 (content archive, independent of repository version)
 
 - Authenticated public header: ASCII `MLSR1`, 16 raw group-ID bytes, one byte `N` (40 or 64), then genesis and last covered epoch commit IDs (each `N` lowercase hex bytes).
 - 12-byte random nonce, then AES-256-GCM-SIV ciphertext and 16-byte tag. AAD is the entire header. Plaintext is consecutive 32-byte epoch secrets from 0 through the last covered epoch, inclusive. No MLS private state.

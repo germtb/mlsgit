@@ -164,6 +164,9 @@ fn inspect_tree(
         }
         if git::is_content_file(path) {
             let blob = replay.read("blob", blob_oid)?;
+            if matches!(mode, TreeValidation::Files(_, Some(_)) | TreeValidation::Publication { outgoing: Some(_), .. }) {
+                delta::check_wire_size(blob.len(), path)?;
+            }
             let digest = Sha256::digest(blob.as_slice()).into();
             leaves.push(crate::seal::leaf_from_digest(
                 LeafKind::File,
@@ -417,78 +420,42 @@ fn commit_message_body(unsigned_payload: &[u8]) -> Option<&str> {
         .map(str::trim)
 }
 
-/// Validate that a commit message is either a strict `mlsgit:box:<valid BoxEnvelope JSON>` (returning
-/// `Ok(Some(epoch))`) or Git's exact 2-line `Revert "mlsgit:box:<valid BoxEnvelope JSON>"\n\nThis reverts commit <hex>.`
-/// boilerplate (returning `Ok(None)`). Rejects plaintext, malformed JSON, unknown fields, wrong group_id/context, and trailing plaintext!
+// Git can wrap an existing envelope in revert boilerplate. Only its framing differs.
 fn validate_encrypted_commit_message(
     body: &str,
-    expected_group_id: &str,
-    auth_ctx: Option<(&[u8], u64, &super::index::Index)>,
-) -> Result<Option<u64>, &'static str> {
-    if let Some(raw_env) = body.strip_prefix(super::hooks::COMMIT_MSG_PREFIX) {
-        let env = crate::box_env::validate_structure(
-            raw_env.trim().as_bytes(),
-            PROTOCOL_VERSION,
-            expected_group_id,
-            None,
-        )
+    expected: &str,
+    group: &[u8],
+    seal: u64,
+    index: &super::index::Index,
+) -> Result<u64, &'static str> {
+    let subject = if let Some(rest) = body.strip_prefix("Revert \"") {
+        let (subject, trailer) = rest.split_once("\"\n\nThis reverts commit ").ok_or("malformed revert")?;
+        let oid = trailer.strip_suffix('.').ok_or("malformed revert trailer")?;
+        if !git::is_valid_git_oid_bytes(oid.as_bytes()) {
+            return Err("invalid revert OID");
+        }
+        subject
+    } else {
+        body
+    };
+    let raw = subject.strip_prefix(super::hooks::COMMIT_MSG_PREFIX).ok_or("plaintext commit message")?;
+    let env = crate::box_env::validate_structure(raw.trim().as_bytes(), PROTOCOL_VERSION, expected, None)
         .map_err(|_| "malformed or invalid mlsgit:box commit message envelope")?;
-        if env.context != super::hooks::COMMIT_MSG_CONTEXT {
-            return Err("invalid mlsgit:box commit message context");
-        }
-        if let Some((group_id, seal_epoch, index)) = auth_ctx {
-            if env.epoch > seal_epoch {
-                return Err("commit message box envelope epoch exceeds commit seal epoch");
-            }
-            let ep_meta = index
-                .meta(env.epoch)
-                .map_err(|_| "commit message box envelope epoch not found on refs/mlsgit/epoch")?;
-            let Some(sender) = ep_meta.roster.get(&env.sender_id).map_err(|_| "invalid sender proof")? else {
-                return Err("commit message box sender not in MLS roster at envelope epoch");
-            };
-            if !crate::box_env::verify_envelope_sig(&env, group_id, &sender.signature_key)
-                .unwrap_or(false)
-            {
-                return Err("commit message box Ed25519 signature verification failed");
-            }
-        }
-        return Ok(Some(env.epoch));
+    if env.context != super::hooks::COMMIT_MSG_CONTEXT {
+        return Err("invalid mlsgit:box commit message context");
     }
-    if let Some(rest) = body.strip_prefix("Revert \"mlsgit:box:") {
-        let mut lines = rest.lines();
-        let Some(first) = lines.next().and_then(|l| l.strip_suffix('"')) else {
-            return Err("malformed Revert mlsgit:box subject");
-        };
-        let env = crate::box_env::validate_structure(
-            first.trim().as_bytes(),
-            PROTOCOL_VERSION,
-            expected_group_id,
-            None,
-        )
-        .map_err(|_| "malformed or invalid Revert mlsgit:box envelope")?;
-        if env.context != super::hooks::COMMIT_MSG_CONTEXT {
-            return Err("invalid Revert mlsgit:box context");
-        }
-        // Allow ONLY Git's standard `This reverts commit <sha>.` trailer (zero trailing secret plaintext!).
-        for line in lines {
-            let t = line.trim();
-            if t.is_empty() {
-                continue;
-            }
-            let valid_trailer = t
-                .strip_prefix("This reverts commit ")
-                .and_then(|s| s.strip_suffix('.'))
-                .is_some_and(|hex| {
-                    (hex.len() == 40 || hex.len() == 64)
-                        && hex.bytes().all(|b| b.is_ascii_hexdigit())
-                });
-            if !valid_trailer {
-                return Err("plaintext text after Revert mlsgit:box header is not permitted");
-            }
-        }
-        return Ok(None);
+    if env.epoch > seal {
+        return Err("commit message box envelope epoch exceeds commit seal epoch");
     }
-    Err("plaintext commit message")
+    let sender = index
+        .meta(env.epoch)
+        .and_then(|m| m.roster.get(&env.sender_id))
+        .map_err(|_| "invalid sender proof")?
+        .ok_or("commit message box sender not in MLS roster at envelope epoch")?;
+    if !crate::box_env::verify_envelope_sig(&env, group, &sender.signature_key).unwrap_or(false) {
+        return Err("commit message box Ed25519 signature verification failed");
+    }
+    Ok(env.epoch)
 }
 
 /// Parse a Git commit object and decode its canonical `CommitSeal` `gpgsig` in one shared step.
@@ -526,7 +493,7 @@ fn verify_commit_seal_tree_and_msg(
     live_epoch: u64,
     published: bool,
     tree_mode: TreeValidation<'_>,
-) -> anyhow::Result<(String, crate::protocol::CommitAuth)> {
+) -> anyhow::Result<(String, crate::protocol::CommitAuth, u64)> {
     if seal.v != PROTOCOL_VERSION {
         anyhow::bail!("unsupported mlsgit seal version: {}", seal.v);
     }
@@ -563,14 +530,9 @@ fn verify_commit_seal_tree_and_msg(
         );
     }
     let msg_body = commit_message_body(&parsed.unsigned_payload).unwrap_or("");
-    if let Err(reason) = validate_encrypted_commit_message(
-        msg_body,
-        expected_group_id_b64,
-        Some((group_id, seal.epoch, index)),
-    ) {
-        anyhow::bail!("commit {} failed commit-message check: {}", rev, reason);
-    }
-    Ok((signer_name, auth))
+    let msg_epoch = validate_encrypted_commit_message(msg_body, expected_group_id_b64, group_id, seal.epoch, index)
+        .map_err(|reason| anyhow::anyhow!("commit {} failed commit-message check: {}", rev, reason))?;
+    Ok((signer_name, auth, msg_epoch))
 }
 
 // On a failed open, require byte-for-byte continuity at this path through local
@@ -668,8 +630,7 @@ pub fn sign_commit(root: &Path, commit_payload: &[u8]) -> anyhow::Result<String>
         st.history.epoch_oid == tip,
         "epoch changed while signing; retry"
     );
-    let sign_auth_ctx = Some((group_id.as_slice(), ctx.epoch, &st.history.index));
-    if let Err(reason) = validate_encrypted_commit_message(msg_body, &config.group_id, sign_auth_ctx) {
+    if let Err(reason) = validate_encrypted_commit_message(msg_body, &config.group_id, group_id, ctx.epoch, &st.history.index) {
         anyhow::bail!(
             "refusing to sign commit ({}; did you pass --no-verify or override core.hooksPath?).\nDrop --no-verify so mlsgit's commit-msg hook encrypts it, or if you must skip other hooks:\n  git commit --no-verify -m \"mlsgit:box:$(printf 'your message' | mlsgit box --context mlsgit-commit-msg-v1)\"",
             reason
@@ -869,7 +830,7 @@ fn verify_revision_loaded(
     };
     let exact = explicit_target_ref.is_some() || rev != "HEAD";
     check_tip(root, &st.history, target.as_deref(), &oid, exact)?;
-    let (signer_name, auth) = verify_commit_seal_tree_and_msg(
+    let (signer_name, auth, _) = verify_commit_seal_tree_and_msg(
         &mut replay,
         root,
         rev,
@@ -1005,7 +966,7 @@ impl crate::protocol::ImportGraph<String, anyhow::Error> for CodeImport<'_> {
             parent_trees.push(commit.tree);
             parents_to_verify.push(parent.clone());
         }
-        verify_commit_seal_tree_and_msg(
+        let (_, _, msg_epoch) = verify_commit_seal_tree_and_msg(
             &mut replay,
             root,
             sha,
@@ -1022,15 +983,12 @@ impl crate::protocol::ImportGraph<String, anyhow::Error> for CodeImport<'_> {
                 outgoing: self.outgoing,
             },
         )?;
-        let msg = commit_message_body(&parsed.unsigned_payload).unwrap_or("");
-        let msg_ep_opt = validate_encrypted_commit_message(msg, &meta.group_id, None)
-            .map_err(anyhow::Error::msg)?;
         let req_ep = meta.epoch;
         let seal_ep = seal.epoch;
         let label = "publication";
         let short = &sha[..8];
         anyhow::ensure!(changes.file_count() == seal.file_count, "incomplete freshness inspection");
-        if let Err(err) = changes.check(req_ep, seal_ep, msg_ep_opt) {
+        if let Err(err) = changes.check(req_ep, seal_ep, msg_epoch) {
             match err {
                 crate::policy::OutgoingFreshnessError::StaleSeal {
                     seal_epoch,
@@ -1068,12 +1026,13 @@ impl crate::protocol::ImportGraph<String, anyhow::Error> for CodeImport<'_> {
 }
 
 pub(super) fn verify_commit_range(
-    root: &Path,
+    session: super::RepoSession,
     shas: &[String],
     tip: &str,
     name: &str,
 ) -> anyhow::Result<()> {
-    let st = LoadedVerifyState::load(root)?;
+    let st = LoadedVerifyState::from_session(session)?;
+    let root = &st.session.paths.root;
     verify_revision_loaded(root, &st, tip, Some(name), Purpose::Read, false, false)?;
     for sha in shas {
         if !st.history.contains(sha)? && ever_had_mlsgit_config(root, sha) {
@@ -1225,7 +1184,7 @@ fn replay_hit_is_not_inheritance() -> anyhow::Result<()> {
         )?;
         assert_eq!(count, 1);
         assert_eq!(changes.file_count(), 1);
-        Ok((hash, changes.check(seal, seal, None).is_ok()))
+        Ok((hash, changes.check(seal, seal, seal).is_ok()))
     };
     let (first, fresh) = visit(&a, &[], 2)?;
     assert!(fresh);
@@ -1273,4 +1232,74 @@ pub(super) fn check_edits(
     }
     r.objects.finish()?;
     Ok(true)
+}
+
+#[test]
+fn message_forms_require_the_same_authenticated_epoch() -> anyhow::Result<()> {
+    use crate::archive::{ArchivedMember, EpochMeta};
+    use mlsgit_tcb::roster::{Change, Roster};
+    let tmp = tempfile::tempdir()?;
+    let p = mls::SqliteProvider::open(&tmp.path().join("keys"), &crate::keychain::StorageKey::new([1; 32]))?;
+    let keys = mls::generate_signing_keys(&p)?;
+    let gid = [9; 16];
+    let group = B64.encode(gid);
+    let roster = Roster::next(
+        None,
+        "a",
+        Change::Put(vec![ArchivedMember {
+            member_id: "a".into(),
+            name: "Alice".into(),
+            signature_key: keys.to_public_vec(),
+        }]),
+    )?;
+    let mut index = super::index::Index::default();
+    index.remember(&EpochMeta {
+        v: PROTOCOL_VERSION,
+        group_id: group.clone(),
+        epoch: 1,
+        prev_meta_hash: vec![],
+        prev_epoch_authenticator: vec![],
+        epoch_authenticator: vec![],
+        secret_commitment: vec![],
+        author_id: "a".into(),
+        roster,
+        sig: vec![],
+    })?;
+    let envelope = crate::box_env::seal_envelope(
+        PROTOCOL_VERSION,
+        &gid,
+        &group,
+        1,
+        &[2; 32],
+        super::hooks::COMMIT_MSG_CONTEXT,
+        "a",
+        None,
+        b"message",
+        |p| mls::sign_bytes(&keys, p),
+    )?;
+    let direct = format!("mlsgit:box:{envelope}");
+    let revert = format!("Revert \"{direct}\"\n\nThis reverts commit {}.", "a".repeat(40));
+    let empty = super::index::Index::default();
+    let mut wrong = index.meta(1)?;
+    wrong.roster = Roster::next(
+        None,
+        "a",
+        Change::Put(vec![ArchivedMember {
+            member_id: "a".into(),
+            name: "Alice".into(),
+            signature_key: mls::generate_signing_keys(&p)?.to_public_vec(),
+        }]),
+    )?;
+    let mut rotated = super::index::Index::default();
+    rotated.remember(&wrong)?;
+    for msg in [direct, revert] {
+        let validate = |seal, index| validate_encrypted_commit_message(&msg, &group, &gid, seal, index);
+        assert_eq!(validate(1, &index), Ok(1));
+        assert!(validate(0, &index).is_err());
+        assert!(validate(1, &empty).is_err());
+        assert!(validate(1, &rotated).is_err());
+        let epoch = validate(2, &index).unwrap();
+        assert!(crate::policy::Outgoing::default().check(2, 2, epoch).is_err());
+    }
+    Ok(())
 }
