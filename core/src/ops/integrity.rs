@@ -1033,7 +1033,13 @@ pub(super) fn verify_commit_range(
 ) -> anyhow::Result<()> {
     let st = LoadedVerifyState::from_session(session)?;
     let root = &st.session.paths.root;
-    verify_revision_loaded(root, &st, tip, Some(name), Purpose::Read, false, false)?;
+    // Public replay already verified seals, messages, framing and freshness. Opening files
+    // belongs to checkout, not to acceptance of the Welcome.
+    check_tip(root, &st.history, Some(name), tip, true)?;
+    anyhow::ensure!(
+        st.history.contains(tip)? && st.ctx.evicted_at.is_none() && st.live_epoch == st.history.epoch_meta.epoch,
+        "unverified join target"
+    );
     for sha in shas {
         if !st.history.contains(sha)? && ever_had_mlsgit_config(root, sha) {
             anyhow::bail!("unpublished ancestor {sha}");

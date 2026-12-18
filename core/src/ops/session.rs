@@ -296,13 +296,27 @@ fn resume_attachment(paths: &MlsGitPaths) -> anyhow::Result<()> {
     );
     git::git_run(root, &["check-ref-format", "--branch", branch])?;
     let name = format!("refs/heads/{branch}");
+    // Follow a published repair even if opening the original checkout always fails.
+    let oid = if super::has_origin(root) {
+        let sess = super::RepoSession::open(root)?;
+        let mut history = super::publication::refresh_with(
+            root, &super::publication::origin(root)?, Some(&sess), None,
+        )?;
+        if let Some(epoch) = crate::filter::incoming(&sess, &mut history)?.evicted_at {
+            return Err(mls::EvictedError(epoch).into());
+        }
+        history.view.heads.remove(&name)
+            .ok_or_else(|| anyhow::anyhow!("missing published branch {name}"))?
+    } else {
+        oid.to_owned()
+    };
+    let oid = oid.as_str();
     let backup = paths.state_dir().join("mls.sqlite.join.bak");
     if backup.try_exists()? {
         verify_join_history(super::RepoSession::open(root)?, oid, &name)?;
         crate::paths::remove_durable(&backup)?;
-    } else {
-        super::integrity::verify_revision_for_ref(root, oid, Some(&name), false, false)?;
     }
+    super::integrity::verify_revision_for_ref(root, oid, Some(&name), false, false)?;
     materialize(paths, branch, oid)
 }
 

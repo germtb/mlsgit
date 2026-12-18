@@ -410,3 +410,39 @@ fn atomic_replace() {
 }
 
 mod lifecycle;
+
+#[test]
+fn admission_survives_unreadable_checkout() {
+    let (tmp, bare, alice) = fixture();
+    let bob = clone_user(&bare, tmp.path(), "bob");
+    mlsgit(&bob, &["join", "--name", "Bob"]);
+    let id = read_member_id(&bob);
+    git(&bob, &["push", "origin", &format!("welcome/{id}")]);
+    mlsgit(&alice, &["welcome", &id]);
+    let fault = "error:open-block:data.bin";
+    let out = injected(&bob, "join", fault);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("fs-fault"), "{err}");
+    let member = LocalIdentity::read(&state_dir(&bob).join("identity.toml")).unwrap();
+    assert!(!member.group_id.is_empty(), "{err}");
+    assert!(bob.join(".git/mlsgit/attaching").exists());
+    assert!(mlsgit_try(&bob, &["update"]).is_err());
+    mlsgit(&alice, &["update"]);
+    let retry = injected(&bob, "sync", fault);
+    let err = String::from_utf8_lossy(&retry.stderr);
+    assert!(!retry.status.success() && err.contains("fs-fault"), "{err}");
+    let epoch = ["rev-parse", "refs/mlsgit/epoch"];
+    assert_eq!(git(&bob, &epoch), git(&bare, &epoch));
+    git(&alice, &["rm", "data.bin"]);
+    git(&alice, &["commit", "-m", "remove unreadable input"]);
+    git(&alice, &["push", "origin", "main"]);
+    let path = bob.join("data.bin");
+    let raw = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"save me").unwrap();
+    assert!(mlsgit_try(&bob, &["sync"]).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"save me");
+    std::fs::write(&path, raw).unwrap();
+    mlsgit(&bob, &["sync"]);
+    assert!(!path.exists());
+    mlsgit(&bob, &["verify"]);
+}

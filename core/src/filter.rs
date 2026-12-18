@@ -616,6 +616,8 @@ fn decrypt_with_blocks<'a>(
     file_path: &str,
     ciphertext: &'a [u8],
 ) -> anyhow::Result<(Vec<u8>, delta::CheckedBlocks<'a>)> {
+    #[cfg(all(feature = "fs-faults", debug_assertions))]
+    crate::faults::step(Path::new(file_path), "open-block", || Ok(()))?;
     delta::decrypt_with_blocks(
         ciphertext,
         &|epoch| ctx.secret(epoch),

@@ -513,7 +513,9 @@ fn join_phase2(
     paths.pin_local_group_id(&identity.group_id)?;
     identity.write(&paths.identity_toml())?;
     crate::paths::remove_durable(&db_bak)?;
-    super::session::materialize(paths, &main_branch, &target)?;
+    super::integrity::verify_revision_for_ref(root, &target, Some(&name), false, false)
+        .and_then(|_| super::session::materialize(paths, &main_branch, &target))
+        .context("joined MLS group; checkout incomplete, run `mlsgit sync` to retry")?;
 
     let _ = git::git_run(root, &["branch", "-D", &welcome_branch]);
     if super::has_origin(root) {
