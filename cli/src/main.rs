@@ -236,7 +236,7 @@ fn main() -> anyhow::Result<()> {
                     mlsgit_core::filter::run_process(&paths, &mut r, &mut w)
                 }
                 FilterCommands::Textconv { file_path } => {
-                    let out = mlsgit_core::filter::textconv(&file_path, &paths)?;
+                    let out = mlsgit_core::filter::textconv(&file_path)?;
                     std::io::stdout().write_all(&out)?;
                     Ok(())
                 }

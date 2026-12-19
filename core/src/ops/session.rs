@@ -166,7 +166,7 @@ pub fn status(root: &Path, json: bool) -> anyhow::Result<()> {
             } else {
                 let sk = keychain::resolve_storage_key(&identity)?;
                 let gid = config.group_id_bytes()?;
-                let provider = SqliteProvider::open(&paths.mls_sqlite(), &sk)?;
+                let provider = SqliteProvider::open_readonly_memory(&paths.mls_sqlite(), &sk)?;
                 let group = mls::load_group(&provider, &gid)?;
                 s.status = "active";
                 s.epoch = Some(group.epoch().as_u64());

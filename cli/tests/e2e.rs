@@ -575,6 +575,13 @@ fn keychain_encrypted_sqlite_fails_closed_without_key() {
     git(&alice, &["commit", "-m", "add secret"]);
     mlsgit(&alice, &["verify"]);
 
+    // Status only reads state. A missing store stays missing.
+    let saved = sqlite_path.with_extension("saved");
+    std::fs::rename(&sqlite_path, &saved).unwrap();
+    assert!(mlsgit_try(&alice, &["status"]).is_err());
+    assert!(!sqlite_path.exists());
+    std::fs::rename(&saved, &sqlite_path).unwrap();
+
     // Removing the OS Keychain key must fail closed on verify and git add.
     let mock_kc = tmp.path().join(".mock-keychain");
     std::fs::remove_dir_all(&mock_kc).unwrap();
@@ -1027,6 +1034,32 @@ fn interrupted_attachment_never_publishes_nested_ciphertext() {
     git(&bob, &["pull", "--ff-only"]);
     assert_eq!(std::fs::read(bob.join("a.txt")).unwrap(), text);
     assert_eq!(std::fs::read(bob.join("b.bin")).unwrap(), binary);
+}
+
+#[test]
+fn stored_ciphertext_is_never_new_file_content() {
+    let tmp = TempDir::new().unwrap();
+    let (_, alice) = setup_bare_and_alice(tmp.path());
+    let path = alice.join("config.ini");
+    std::fs::write(&path, "owner=alice\n").unwrap();
+    git(&alice, &["add", "config.ini"]);
+    git(&alice, &["commit", "-m", "v1"]);
+    std::fs::write(&path, "owner=alice\nregion=eu\n").unwrap();
+    git(&alice, &["commit", "-am", "v2"]);
+    // Unlike `git restore`, `git show rev:path` prints the stored blob.
+    let raw = run_cmd(&alice, "git", &["show", "HEAD~1:config.ini"]).stdout;
+    let staged = git(&alice, &["ls-files", "-s"]);
+    for name in ["config.ini", "copy.ini"] {
+        std::fs::write(alice.join(name), &raw).unwrap();
+        let err = git_try(&alice, &["add", name]).unwrap_err();
+        assert!(err.contains("contains MLSGit ciphertext"), "{err}");
+    }
+    assert_eq!(git(&alice, &["ls-files", "-s"]), staged);
+    // Git smudges before textconv. Review must show these bytes, not decode them again.
+    let shown = run_cmd(&alice, MLSGIT_BIN, &["filter", "textconv", "copy.ini"]).stdout;
+    assert_eq!(shown, raw);
+    git(&alice, &["restore", "--source=HEAD~1", "--", "config.ini"]);
+    assert_eq!(std::fs::read(&path).unwrap(), b"owner=alice\n");
 }
 
 #[cfg(all(feature = "fs-faults", debug_assertions, unix))]

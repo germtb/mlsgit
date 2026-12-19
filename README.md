@@ -26,7 +26,7 @@ These are **explicit requirements of the protocol**, not flaws or oversights:
 
 **Local safety:** Retry an interrupted `mlsgit init` in the same checkout. It encrypts staged content, not unstaged edits. Re-enrollment keeps the removed identity and historical keys while the replacement is pending. Keep the entire device directory and its credential-store records.
 
-**File sizes:** New encrypted content blobs must be smaller than 100 MiB. A full replacement supports at most 64 MiB minus four bytes before padding. Oversized delta chains compact automatically. This is not a guarantee that a particular host will accept a push.
+**File sizes:** New encrypted content blobs must be smaller than 100 MiB. Every new file version, including a delta, holds at most 64 MiB minus four bytes, so it can always be rewritten in full. Oversized delta chains compact automatically. This is not a guarantee that a particular host will accept a push.
 
 **Verification:** Fetch checks signed history, trees and ciphertext structure. It does **not** certify that every file decrypts. File reads authenticate before returning plaintext; an unreadable version need not block unrelated edits. Use `mlsgit verify HEAD` for the current tree and `mlsgit audit main` for independent replay including deleted branches. The [local index](docs/publication.md#verified-prefix) is disposable, not a backup.
 

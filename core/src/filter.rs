@@ -255,6 +255,12 @@ fn clean_with_ctx(
             "cannot encrypt edits while a previous epoch push is unresolved (mls.sqlite.bak exists); run `mlsgit sync` once online first"
         );
     }
+    // Re-staging an existing version may reuse it. A new version must not be our own ciphertext.
+    let fresh = || -> anyhow::Result<()> {
+        let nested = delta::peek_path(plaintext).is_some_and(|p| decrypt_with_ctx(ctx, &p, plaintext).is_ok());
+        anyhow::ensure!(!nested, "{file_path} contains MLSGit ciphertext, not file content; use `git restore --source=<rev> -- <path>`");
+        Ok(())
+    };
     // Stateless index-first clean: check Git's own immutable index blob so racy-git stat ties
     // and branch switches return the exact existing ciphertext verbatim (zero on-disk cache state!).
     let index = FilterReader::index(&reader.index_path)?;
@@ -276,16 +282,17 @@ fn clean_with_ctx(
                 Conflict => anyhow::bail!("attachment incomplete; save your edits and run `mlsgit sync`"),
                 Encrypt => {}
             }
-            // Never append a new-path delta to an old-path base.
-            if renamed {
-                return Ok(delta::encrypt_full(plaintext, &ctx.epoch_secret, &ctx.group_id, file_path, ctx.epoch)?.into_bytes());
-            }
             // `reset --refresh` (including `stash pop --index`) compares against HEAD
             // before it writes the new index. Reuse only authenticated, identical bytes.
             if let Some(head) = reader.objects.blob(&paths.root, "HEAD", file_path)? {
                 if head != index_ct && decrypt_with_ctx(ctx, file_path, &head).is_ok_and(|p| p == plaintext) {
                     return Ok(head);
                 }
+            }
+            fresh()?;
+            // Never append a new-path delta to an old-path base.
+            if renamed {
+                return Ok(delta::encrypt_full(plaintext, &ctx.epoch_secret, &ctx.group_id, file_path, ctx.epoch)?.into_bytes());
             }
             // Break-1 defense: if the index blob contains any pre-current-epoch block from an
             // unpushed local commit (not yet on origin/*), compact to a fresh `ctx.epoch` base block
@@ -315,6 +322,7 @@ fn clean_with_ctx(
         }
     }
     paths.require_attached()?;
+    fresh()?;
     Ok(delta::encrypt_full(plaintext, &ctx.epoch_secret, &ctx.group_id, file_path, ctx.epoch)?.into_bytes())
 }
 
@@ -377,15 +385,9 @@ fn moved(root: &Path, old: &str, new: Option<&str>, stash: bool) -> bool {
     false
 }
 
-/// Read-only `git diff` / `git show` textconv driver.
-/// Git passes raw ciphertext on commit-to-commit diffs (`git log -p`), and already-smudged plaintext
-/// on index-to-worktree diffs (`git diff`); ciphertext blobs are authenticated and decrypted here.
-pub fn textconv(file_on_disk: &Path, paths: &MlsGitPaths) -> anyhow::Result<Vec<u8>> {
-    let raw = std::fs::read(file_on_disk)?;
-    let Some(embedded_path) = delta::peek_path(&raw) else {
-        return Ok(raw);
-    };
-    decrypt_with_ctx(&load_context(paths)?, &embedded_path, &raw)
+/// Git smudges a blob before textconv. Decoding again would display content no checkout contains.
+pub fn textconv(file_on_disk: &Path) -> anyhow::Result<Vec<u8>> {
+    Ok(std::fs::read(file_on_disk)?)
 }
 
 /// Verify a blob is authentic mlsgit ciphertext bound to `file_path`.

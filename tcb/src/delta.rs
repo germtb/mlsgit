@@ -445,12 +445,9 @@ pub fn encrypt_delta(
     epoch: u64,
     seq: u64,
 ) -> anyhow::Result<String> {
-    if new_text.len() > MAX_RECONSTRUCTED_BYTES {
-        anyhow::bail!(
-            "file '{}' exceeds maximum supported size of {} bytes",
-            file_path,
-            MAX_RECONSTRUCTED_BYTES
-        );
+    // Every written version must also fit a full replacement. Reads keep the older bound.
+    if new_text.len() > MAX_FULL_BYTES {
+        anyhow::bail!("file '{file_path}' exceeds maximum supported size of {MAX_FULL_BYTES} bytes");
     }
     let delta_bytes = serde_json::to_vec(&compute_ops(old_text, new_text))?;
     if delta_bytes.len() > MAX_FULL_BYTES || (delta_bytes.len() > new_text.len() && new_text.len() > MAX_CHAR_DELTA_BYTES) {
@@ -566,6 +563,14 @@ fn checked_epochs_follow_the_exact_chain() -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+#[test]
+fn deltas_cannot_outgrow_a_full_replacement() {
+    let mut old = "a".repeat(MAX_FULL_BYTES - 1);
+    old.push('\n');
+    let err = encrypt_delta(&old, &format!("{old}b\n"), "", &[1; 32], b"g", "file", 0, 1).unwrap_err();
+    assert!(err.to_string().contains("exceeds maximum supported size"), "{err}");
 }
 
 #[test]
