@@ -26,7 +26,8 @@ fn founder(root: &Path, name: &str) -> anyhow::Result<RepoConfig> {
     let cred = MemberCredential { member_id: member_id.clone(), name: name.to_string() };
 
     let (keychain_account, storage_key) = keychain::create_and_store_key()?;
-    let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
+    let lock = crate::paths::SyncLock::exclusive(&paths.sync_lock())?;
+    let provider = SqliteProvider::open_locked(&paths.mls_sqlite(), &storage_key, &lock)?;
     let keys = mls::generate_signing_keys(&provider)?;
     let group = mls::create_group(&provider, &keys, &group_id, &cred)?;
     let epoch = group.epoch().as_u64();
@@ -219,8 +220,7 @@ pub fn join(root: &Path, name: Option<&str>, expect_member_fp: Option<&str>) -> 
 
 fn join_phase1(root: &Path, paths: &MlsGitPaths, name: &str) -> anyhow::Result<()> {
     paths.ensure_dirs()?;
-    let lock = std::fs::OpenOptions::new().create(true).write(true).open(paths.sync_lock())?;
-    lock.lock()?;
+    let lock = crate::paths::SyncLock::exclusive(&paths.sync_lock())?;
     anyhow::ensure!(!paths.identity_toml().try_exists()?, "enrollment already started");
     let request = paths.state_dir().join("enrolling");
     if paths.mls_sqlite().try_exists()? {
@@ -234,7 +234,7 @@ fn join_phase1(root: &Path, paths: &MlsGitPaths, name: &str) -> anyhow::Result<(
         name: name.to_string(),
     };
     let (keychain_account, storage_key) = keychain::create_and_store_key()?;
-    let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
+    let provider = SqliteProvider::open_locked(&paths.mls_sqlite(), &storage_key, &lock)?;
     let keys = mls::generate_signing_keys(&provider)?;
     let kp_bytes = mls::generate_key_package(&provider, &keys, &cred)?;
     let pub_key_bytes = keys.to_public_vec();
@@ -331,6 +331,7 @@ fn join_phase2(
         epoch_log::find_welcome_for_member(root, &config_gid, genesis, &member_id)?;
     let storage_key = keychain::resolve_storage_key(&identity)?;
 
+    let lock = crate::paths::SyncLock::exclusive(&paths.sync_lock())?;
     let db_bak = paths.state_dir().join("mls.sqlite.join.bak");
     // Preserve an existing `mls.sqlite.join.bak` if a prior `join_phase2` was SIGKILLed after
     // flushing `mls.sqlite` and before writing `identity.toml` (never overwrite with consumed KP DB!).
@@ -347,7 +348,7 @@ fn join_phase2(
             let _ = std::fs::remove_file(&db_bak);
         }
     };
-    let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
+    let provider = SqliteProvider::open_locked(&paths.mls_sqlite(), &storage_key, &lock)?;
     let (mut group, welcome_sender) = match mls::join_from_welcome(&provider, &welcome_bytes) {
         Ok(v) => v,
         Err(e) => {
@@ -500,6 +501,7 @@ fn join_phase2(
     provider.flush_live(&group, tip)?;
     drop(group);
     drop(provider);
+    drop(lock);
     let target = epoch_log::resolve_ref(root, &remote_main)
         .ok_or_else(|| anyhow::anyhow!("missing published default branch"))?;
     super::session::record_attachment(paths, &main_branch, &target)?;

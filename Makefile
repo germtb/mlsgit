@@ -1,4 +1,4 @@
-.PHONY: bench-costs bench-mls-batch bench-mls test-long trace-recovery offboarding-proof offboarding-negative continuation-proof continuation-negative journal-proof journal-negative history-negative bench bench-epochs bench-history bench-merkle trace trace-stress trace-disk trace-mutations recovery-test faults faults-full history-proof publication-proof mls-proof build install test clean tamarin lean verify-all
+.PHONY: floor-proof floor-negative bench-costs bench-mls-batch bench-mls test-long trace-recovery offboarding-proof offboarding-negative floor-proof floor-negative continuation-proof continuation-negative journal-proof journal-negative history-negative bench bench-epochs bench-history bench-merkle trace trace-stress trace-disk trace-mutations recovery-test faults faults-full history-proof publication-proof mls-proof build install test clean tamarin lean verify-all
 
 APPLE_TEAM_ID ?= 95A98B2E76
 SIGN_CERT ?= mlsgit-dev
@@ -101,7 +101,8 @@ mls-proof: formal/mlsgit.spthy
 journal-proof: formal/journal.spthy
 continuation-proof: formal/continuation.spthy
 offboarding-proof: formal/offboarding.spthy
-history-proof publication-proof mls-proof journal-proof continuation-proof offboarding-proof:
+floor-proof: formal/floor.spthy
+history-proof publication-proof mls-proof journal-proof continuation-proof offboarding-proof floor-proof:
 	@set -e; log=$$(mktemp); trap 'rm -f "$$log"' EXIT; \
 	  tamarin-prover +RTS -N2 -RTS --derivcheck-timeout=30 --prove $< > "$$log"; \
 	  tail -18 "$$log"; test "$$(grep -c '): verified (' "$$log")" -eq "$$(grep -c '^lemma ' $<)"
@@ -142,6 +143,14 @@ offboarding-negative: formal/offboarding.spthy
 	  tamarin-prover +RTS -N2 -RTS --derivcheck-timeout=30 --prove "$$dir/broken.spthy" > "$$dir/log"; \
 	  grep 'exporter_exclusion (all-traces): falsified' "$$dir/log"; \
 	  grep 'new_content_exclusion (all-traces): falsified' "$$dir/log"
+
+
+# Relaxing one epoch below the floor (accepting a pre-exclusion key) must falsify secrecy.
+floor-negative: formal/floor.spthy
+	@set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
+	  sed -e 's/!Safe(g,k), Fr(~m)/!Pre(g,k), Fr(~m)/' -e 's/use_induction,reuse/use_induction/' $< > "$$dir/broken.spthy"; \
+	  tamarin-prover +RTS -N2 -RTS --derivcheck-timeout=30 --prove=floor_content_exclusion "$$dir/broken.spthy" > "$$dir/log"; \
+	  grep 'floor_content_exclusion (all-traces): falsified' "$$dir/log"
 
 tamarin: history-proof history-negative publication-proof mls-proof journal-proof journal-negative continuation-proof continuation-negative offboarding-proof offboarding-negative
 

@@ -98,12 +98,7 @@ where
         }
     }
 
-    let lock_file = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .open(paths.sync_lock())?;
-    lock_file.lock()?;
+    let lock_file = crate::paths::SyncLock::exclusive(&paths.sync_lock())?;
     epoch_log::recover_crashed_epoch_backup(&paths, &storage_key, &group_id, genesis);
     epoch_log::try_restore_pending_own_commit_db(&paths, &storage_key, &group_id, genesis)?;
 
@@ -126,7 +121,7 @@ where
         (h, Vec::new())
     } else {
         epoch_log::with_sync_backup(&paths, || {
-            let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
+            let provider = SqliteProvider::open_locked(&paths.mls_sqlite(), &storage_key, &lock_file)?;
             let mut group = mls::load_group(&provider, &group_id)?;
             let resolved = epoch_log::sync_and_resolve_archive(
                 root,
@@ -154,7 +149,7 @@ where
     let guard = EpochTx::begin(root, &paths, &parent_oid)?;
     let identity = LocalIdentity::read(&paths.identity_toml())?;
     let (new_oid, proposal, new_epoch, own_pk, extra) = {
-        let provider = SqliteProvider::open(&paths.mls_sqlite(), &storage_key)?;
+        let provider = SqliteProvider::open_locked(&paths.mls_sqlite(), &storage_key, &lock_file)?;
         let mut group = mls::load_group(&provider, &group_id)?;
         let keys = mls::load_signing_keys(&provider, &identity.public_key_bytes()?)?;
         let old_secret = mls::export_epoch_secret(&provider, &group)?;
@@ -216,7 +211,6 @@ where
                 // (`epoch.parent.bak` + `mls.sqlite.bak`) so the next online `sync` / `advance_epoch`
                 // cleanly commits if our push landed OR rolls back if a peer's sibling commit won!
                 guard.disarm_keep_backups();
-                let _ = lock_file.unlock();
                 anyhow::bail!(
                     "push to origin {} failed and remote state could not be verified ({}); kept local state and rollback backup — run `mlsgit sync` once online",
                     EPOCH_REF,
@@ -234,7 +228,6 @@ where
                 guard.rollback().map_err(|err| anyhow::anyhow!(
                     "push rejected; local rollback failed: {err}; run `mlsgit sync` before retrying"
                 ))?;
-                let _ = lock_file.unlock();
                 anyhow::bail!(
                     "push to origin {} rejected (concurrent update?): {}\nRolled back local state; run `mlsgit sync` and retry.",
                     EPOCH_REF,
@@ -267,6 +260,5 @@ where
             index::save(root, &storage_key, &sess.config.genesis_oid, &mut next)
         })();
     }
-    let _ = lock_file.unlock();
     Ok((new_epoch, own_pk, extra))
 }

@@ -41,7 +41,8 @@ run_cmd do
   let all := reachable env thms
   IO.println s!"Axioms (including generated theorems): {axs.toList}"
   IO.println s!"Roots: {roots.length}; not referenced: {roots.filter (!all.contains ·)}"
-  for n in [``Wire.confidentiality, ``Git.Workflow.no_extra_loss, ``DeviceLoss.replace,
+  for n in [``Wire.confidentiality, ``Floor.wire_confidentiality, ``Fidelity.single_layer_preserved,
+            ``Fidelity.review_equals_checkout, ``Git.Workflow.no_extra_loss, ``DeviceLoss.replace,
             ``Publication.linearizable, ``Transport.transaction, ``CatchUp.Batch.restart,
             ``Recovery.converges, ``Live.transparent, ``Roster.all_epochs, ``Disaster.git_equivalence] do
     let deps := reachable env [n]

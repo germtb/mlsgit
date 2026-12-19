@@ -94,11 +94,7 @@ pub(crate) fn incoming(
         && h.epoch_meta.roster.get(&sess.identity.member_id)?.is_some()
     {
         let p = &sess.paths;
-        let lock = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(p.sync_lock())?;
-        lock.lock()?;
+        let _lock = crate::paths::SyncLock::exclusive(&p.sync_lock())?;
         let (oid, _) = mlsgit_publication::at(&h.epochs, live).ok_or_else(|| anyhow::anyhow!("missing batch base"))?;
         if !p.state_dir().join("mls.sqlite.bak").try_exists()?
             && !p.state_dir().join("mls.sqlite.sync.bak").try_exists()?

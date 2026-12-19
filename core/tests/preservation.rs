@@ -88,3 +88,38 @@ fn a_merge_cannot_stitch_inheritance_from_different_parents() {
     changes.add("x", &blocks, &[0, 1, 1, 2], &parents).unwrap();
     assert!(changes.check(2, 2, 2).is_err());
 }
+
+#[test]
+fn write_paths_agree_on_size_limit() -> anyhow::Result<()> {
+    let key = [9u8; 32];
+    let gid = [3u8; 16];
+    let read = |_: u64| Ok(key.to_vec());
+    // Boundary text sizes including char/line-diff cutoff and exact 64 MiB - 4 write cap.
+    for len in [0usize, 1, 255, 256, 257, 256 * 1024, 256 * 1024 + 1] {
+        let text = "a".repeat(len);
+        let full = delta::encrypt_full(text.as_bytes(), &key, &gid, "f", 0)?;
+        delta::check_wire_size(full.len(), "f")?;
+        assert_eq!(
+            delta::decrypt_chain(full.as_bytes(), &read, &gid, "f")?,
+            text.as_bytes()
+        );
+        let next = format!("{text}b");
+        let d = delta::encrypt_delta(&text, &next, &full, &key, &gid, "f", 0, 1)?;
+        delta::check_wire_size(d.len(), "f")?;
+        assert_eq!(
+            delta::decrypt_chain(d.as_bytes(), &read, &gid, "f")?,
+            next.as_bytes()
+        );
+    }
+    let mut at_limit = "a".repeat(delta::MAX_FULL_BYTES - 1);
+    at_limit.push('\n');
+    let full = delta::encrypt_full(at_limit.as_bytes(), &key, &gid, "f", 0)?;
+    delta::check_wire_size(full.len(), "f")?;
+    let prev = "a".repeat(delta::MAX_FULL_BYTES - 3) + "\n";
+    let d = delta::encrypt_delta(&prev, &at_limit, &full, &key, &gid, "f", 0, 1)?;
+    delta::check_wire_size(d.len(), "f")?;
+    let over = format!("{at_limit}x");
+    assert!(delta::encrypt_full(over.as_bytes(), &key, &gid, "f", 0).is_err());
+    assert!(delta::encrypt_delta(&at_limit, &over, &full, &key, &gid, "f", 0, 1).is_err());
+    Ok(())
+}

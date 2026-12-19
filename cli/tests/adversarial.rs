@@ -588,7 +588,8 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
         let gid = cfg.group_id_bytes().unwrap();
         let mal_db = tmp.path().join("mallory.sqlite");
         let mal_key = zeroize::Zeroizing::new(mlsgit_tcb::aead::random_bytes::<32>());
-        let mal_p = mlsgit_core::mls::SqliteProvider::open(&mal_db, &mal_key).unwrap();
+        let mal_lock = mlsgit_core::paths::SyncLock::exclusive(&mal_db.with_extension("lock")).unwrap();
+        let mal_p = mlsgit_core::mls::SqliteProvider::open_locked(&mal_db, &mal_key, &mal_lock).unwrap();
         let mal_keys = mlsgit_core::mls::generate_signing_keys(&mal_p).unwrap();
         let mal_id = "mallory0000000000000000000000000".to_string();
         let mal_cred = mlsgit_core::mls::MemberCredential {
@@ -720,7 +721,8 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
     )
     .unwrap();
     let bob_sk = mlsgit_core::keychain::parse_key_hex(bob_kc_hex.trim()).unwrap();
-    let bob_provider = mlsgit_core::mls::SqliteProvider::open(&bob_state.join("mls.sqlite"), &bob_sk).unwrap();
+    let bob_lock = mlsgit_core::paths::SyncLock::exclusive(&bob_state.join("sync.lock")).unwrap();
+    let bob_provider = mlsgit_core::mls::SqliteProvider::open_locked(&bob_state.join("mls.sqlite"), &bob_sk, &bob_lock).unwrap();
     let bob_keys = mlsgit_core::mls::load_signing_keys(
         &bob_provider,
         &bob_id_rec.public_key_bytes().unwrap(),
@@ -899,7 +901,8 @@ fn attack_poisoned_prev_key_preserves_live_and_existing_member_history() {
     )
     .unwrap();
     let bob_sk = mlsgit_core::keychain::parse_key_hex(bob_kc_hex.trim()).unwrap();
-    let bob_p = mlsgit_core::mls::SqliteProvider::open(&bob_state.join("mls.sqlite"), &bob_sk).unwrap();
+    let bob_lock = mlsgit_core::paths::SyncLock::exclusive(&bob_state.join("sync.lock")).unwrap();
+    let bob_p = mlsgit_core::mls::SqliteProvider::open_locked(&bob_state.join("mls.sqlite"), &bob_sk, &bob_lock).unwrap();
     let mut bob_g = mlsgit_core::mls::load_group(&bob_p, &gid).unwrap();
     let bob_keys = mlsgit_core::mls::load_signing_keys(
         &bob_p,

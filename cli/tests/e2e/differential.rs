@@ -65,6 +65,27 @@ fn normalize_conflict_labels(plain: &mut Vec<u8>) {
         .into_bytes();
 }
 
+// Strip only Git's object-hash header (`index a..b`) and preserve modes, paths and every diff line.
+fn normalized_diff(repo: &Path, args: &[&str]) -> Vec<u8> {
+    // textconv output is always diffed as text by Git; --text aligns binary comparison.
+    let mut full = vec!["diff", "--text", "--no-renames", "--no-ext-diff"];
+    full.extend_from_slice(args);
+    full.extend_from_slice(&["--", ".", ":!.mlsgit", ":!.gitattributes", ":!.gitignore"]);
+    let raw = bytes(repo, &full);
+    let mut out = Vec::with_capacity(raw.len());
+    for line in raw.split_inclusive(|&b| b == b'\n') {
+        if line.starts_with(b"index ") {
+            if let Some(mode) = line.split(|&b| b == b' ').nth(2) {
+                out.extend_from_slice(b"index ");
+                out.extend_from_slice(mode);
+            }
+            continue;
+        }
+        out.extend_from_slice(line);
+    }
+    out
+}
+
 struct Pair {
     plain: PathBuf,
     encrypted: PathBuf,
@@ -226,6 +247,28 @@ impl Pair {
             }
         }
         assert_eq!(expected, actual_status, "status");
+        if !expected
+            .split_terminator('\0')
+            .any(|l| l.starts_with("UU ") || l.starts_with("AA "))
+        {
+            assert_eq!(
+                normalized_diff(a, &[]),
+                normalized_diff(b, &[]),
+                "worktree diff"
+            );
+            assert_eq!(
+                normalized_diff(a, &["--cached"]),
+                normalized_diff(b, &["--cached"]),
+                "staged diff"
+            );
+            if git_try(a, &["rev-parse", "--verify", "HEAD~1"]).is_ok() {
+                assert_eq!(
+                    normalized_diff(a, &["HEAD~1", "HEAD"]),
+                    normalized_diff(b, &["HEAD~1", "HEAD"]),
+                    "commit diff"
+                );
+            }
+        }
     }
 
     fn git(&mut self, args: &[&str]) {
@@ -685,4 +728,330 @@ fn rename_abort_preserves_staged_bytes_and_mode() {
     }
     pair.git(&["commit", "-m", "retry"]);
     pair.git(&["restore", "renamed"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn git_hook_contracts_hold_on_host_git() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("toy");
+    fs::create_dir(&repo).unwrap();
+    let log = tmp.path().join("textconv.log");
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.name", "Contract"]);
+    git(&repo, &["config", "user.email", "c@test.local"]);
+    git(&repo, &["config", "filter.toy.clean", "sed 's/^/X/'"]);
+    git(&repo, &["config", "filter.toy.smudge", "sed 's/^X//'"]);
+    git(&repo, &["config", "filter.toy.required", "true"]);
+
+    // Contract 1: without diff.<driver>.textconv, Git diffs raw clean-filtered blobs.
+    fs::write(
+        repo.join(".git/info/attributes"),
+        "* filter=toy
+",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("f"),
+        "one
+",
+    )
+    .unwrap();
+    git(&repo, &["add", "f"]);
+    git(&repo, &["commit", "-m", "1"]);
+    fs::write(
+        repo.join("f"),
+        "two
+",
+    )
+    .unwrap();
+    git(&repo, &["commit", "-am", "2"]);
+    let raw_diff = git(&repo, &["diff", "HEAD~1", "HEAD"]);
+    assert!(
+        raw_diff.contains("-Xone") && raw_diff.contains("+Xtwo"),
+        "{raw_diff}"
+    );
+
+    // Contract 2: `git show` emits raw stored bytes while `git restore` smudges.
+    assert_eq!(git(&repo, &["show", "HEAD:f"]), "Xtwo");
+    fs::write(
+        repo.join("f"),
+        "dirty
+",
+    )
+    .unwrap();
+    git(&repo, &["restore", "--source=HEAD", "--", "f"]);
+    assert_eq!(
+        fs::read_to_string(repo.join("f")).unwrap(),
+        "two
+"
+    );
+
+    // Contract 3: with diff.<driver>.textconv, Git runs smudge BEFORE textconv across all review paths.
+    fs::write(
+        repo.join(".git/info/attributes"),
+        "* filter=toy diff=toy
+",
+    )
+    .unwrap();
+    git(
+        &repo,
+        &[
+            "config",
+            "diff.toy.textconv",
+            &format!("sh -c 'cat \"$0\" >> {}; cat \"$0\"'", log.display()),
+        ],
+    );
+    let check_inputs = |args: &[&str], expected: &str| {
+        fs::write(&log, "").unwrap();
+        let _ = git(&repo, args);
+        assert_eq!(fs::read_to_string(&log).unwrap(), expected, "{args:?}");
+    };
+    check_inputs(
+        &["diff", "HEAD~1", "HEAD"],
+        "one
+two
+",
+    );
+    check_inputs(
+        &["log", "-p", "-1"],
+        "one
+two
+",
+    );
+    check_inputs(
+        &["show", "--textconv", "HEAD:f"],
+        "two
+",
+    );
+    fs::write(
+        repo.join("f"),
+        "three
+",
+    )
+    .unwrap();
+    check_inputs(
+        &["diff"],
+        "two
+three
+",
+    );
+    git(&repo, &["add", "f"]);
+    check_inputs(
+        &["diff", "--cached"],
+        "two
+three
+",
+    );
+
+    // Contract 4: a failing clean filter leaves the index untouched (atomic lockfile rollback).
+    let index_before = fs::read(repo.join(".git/index")).unwrap();
+    fs::write(
+        repo.join("f"),
+        "four
+",
+    )
+    .unwrap();
+    assert!(git_try(&repo, &["-c", "filter.toy.clean=false", "add", "f"]).is_err());
+    assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index_before);
+}
+
+#[test]
+fn review_matches_peer_checkout_even_on_nested_blob() {
+    let tmp = TempDir::new().unwrap();
+    let (bare, alice) = setup_bare_and_alice(tmp.path());
+    let (bob, _) = onboard_member(&bare, tmp.path(), &alice, "bob", "Bob");
+    fs::write(
+        alice.join("config.ini"),
+        "owner=alice
+",
+    )
+    .unwrap();
+    git(&alice, &["add", "config.ini"]);
+    git(&alice, &["commit", "-m", "v1"]);
+    let v1_raw = bytes(&alice, &["show", "HEAD:config.ini"]);
+    fs::write(
+        alice.join("config.ini"),
+        "owner=alice
+region=eu
+",
+    )
+    .unwrap();
+    git(&alice, &["commit", "-am", "v2"]);
+    git(&alice, &["push", "origin", "main"]);
+
+    // Bypass clean to simulate a legacy or rogue client committing ciphertext-as-plaintext.
+    let paths = mlsgit_core::paths::MlsGitPaths::new(&alice);
+    let cfg = mlsgit_core::config::RepoConfig::read(&paths.config_toml()).unwrap();
+    let gid = cfg.group_id_bytes().unwrap();
+    let state = user_home(&alice)
+        .join("groups")
+        .join(mlsgit_tcb::aead::hex_encode(&gid));
+    let id = mlsgit_core::config::LocalIdentity::read(&state.join("identity.toml")).unwrap();
+    let sk = mlsgit_core::keychain::parse_key_hex(
+        fs::read_to_string(tmp.path().join(".mock-keychain").join(&id.keychain_account))
+            .unwrap()
+            .trim(),
+    )
+    .unwrap();
+    let p = mlsgit_core::mls::SqliteProvider::open_readonly_memory(&state.join("mls.sqlite"), &sk)
+        .unwrap();
+    let g = mlsgit_core::mls::load_group(&p, &gid).unwrap();
+    let secret = mlsgit_core::mls::export_epoch_secret(&p, &g).unwrap();
+    let nested =
+        mlsgit_tcb::delta::encrypt_full(&v1_raw, &secret, &gid, "config.ini", g.epoch().as_u64())
+            .unwrap();
+    let oid = run_cmd(&alice, "git", &["hash-object", "-w", "--stdin"]);
+    let _ = oid;
+    let nested_oid = {
+        use std::io::Write;
+        let mut child = std::process::Command::new("git")
+            .args(["hash-object", "-w", "--stdin"])
+            .current_dir(&alice)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(nested.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(
+        &alice,
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("100644,{nested_oid},config.ini"),
+        ],
+    );
+    git(&alice, &["commit", "-m", "nested"]);
+    git(&alice, &["push", "origin", "main"]);
+    mlsgit(&bob, &["sync"]);
+
+    // Bob's checked-out file is the raw inner ciphertext; review MUST expose those exact bytes.
+    assert_eq!(fs::read(bob.join("config.ini")).unwrap(), v1_raw);
+    let marker = std::str::from_utf8(&v1_raw[..40]).unwrap();
+    for repo in [&alice, &bob] {
+        let diff = git(repo, &["diff", "HEAD~1", "HEAD", "--", "config.ini"]);
+        assert!(
+            diff.contains(marker),
+            "diff concealed nested ciphertext:
+{diff}"
+        );
+        let log = git(repo, &["log", "-p", "-1", "--", "config.ini"]);
+        assert!(
+            log.contains(marker),
+            "log -p concealed nested ciphertext:
+{log}"
+        );
+        assert_eq!(
+            bytes(repo, &["show", "--textconv", "HEAD:config.ini"]),
+            v1_raw
+        );
+    }
+}
+
+#[test]
+fn readonly_commands_never_mutate_private_state() {
+    fn snapshot(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            if path.is_dir() {
+                snapshot(root, &path, out);
+            } else {
+                out.insert(rel, fs::read(path).unwrap());
+            }
+        }
+    }
+    let tmp = TempDir::new().unwrap();
+    let (_, alice) = setup_bare_and_alice(tmp.path());
+    fs::write(
+        alice.join("notes"),
+        "v1
+",
+    )
+    .unwrap();
+    git(&alice, &["add", "notes"]);
+    git(&alice, &["commit", "-m", "v1"]);
+    fs::write(
+        alice.join("notes"),
+        "v2
+",
+    )
+    .unwrap();
+    git(&alice, &["commit", "-am", "v2"]);
+    git(&alice, &["push", "origin", "main"]);
+
+    let home = user_home(&alice);
+    let mut before = BTreeMap::new();
+    snapshot(&home, &home, &mut before);
+    for args in [
+        &["status"][..],
+        &["status", "--json"],
+        &["ls"],
+        &["ls", "--json"],
+        &["verify"],
+        &["verify", "HEAD"],
+        &["audit", "--history", "main"],
+        &["log", "-n", "5"],
+    ] {
+        mlsgit(&alice, args);
+        let mut after = BTreeMap::new();
+        snapshot(&home, &home, &mut after);
+        assert_eq!(before, after, "mlsgit {args:?} mutated private state");
+    }
+    for args in [
+        &["diff", "HEAD~1", "HEAD"][..],
+        &["log", "-p", "-n", "2"],
+        &["show", "--textconv", "HEAD:notes"],
+    ] {
+        git(&alice, args);
+        let mut after = BTreeMap::new();
+        snapshot(&home, &home, &mut after);
+        assert_eq!(before, after, "git {args:?} mutated private state");
+    }
+
+    // With mls.sqlite absent, read-only commands must fail closed without creating any files.
+    let db = fs::read_dir(home.join("groups"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("mls.sqlite");
+    fs::remove_file(&db).unwrap();
+    let mut missing = BTreeMap::new();
+    snapshot(&home, &home, &mut missing);
+    for args in [&["status"][..], &["ls"], &["verify"]] {
+        assert!(
+            mlsgit_try(&alice, args).is_err(),
+            "mlsgit {args:?} succeeded without mls.sqlite"
+        );
+        let mut after = BTreeMap::new();
+        snapshot(&home, &home, &mut after);
+        assert_eq!(
+            missing, after,
+            "mlsgit {args:?} wrote files when mls.sqlite was missing"
+        );
+    }
+    let degraded = mlsgit(&alice, &["log", "-n", "1"]);
+    assert!(degraded.contains("unable to decrypt"), "{degraded}");
+    let mut after = BTreeMap::new();
+    snapshot(&home, &home, &mut after);
+    assert_eq!(
+        missing, after,
+        "mlsgit log wrote files when mls.sqlite was missing"
+    );
 }

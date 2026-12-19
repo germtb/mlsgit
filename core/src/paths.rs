@@ -4,6 +4,27 @@ use crate::config::RepoConfig;
 use crate::crypto::hex_encode;
 
 /// All tracked (.mlsgit/), per-checkout (.git/mlsgit/), and persistent per-group (~/.mlsgit/groups/<gid>/) paths.
+/// Exclusive lock proof required to open `mls.sqlite` read-write.
+pub struct SyncLock(std::fs::File);
+
+impl SyncLock {
+    pub fn exclusive(path: &Path) -> anyhow::Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(path)?;
+        file.lock()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for SyncLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MlsGitPaths {
     pub root: PathBuf,

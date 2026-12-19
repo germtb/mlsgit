@@ -162,4 +162,211 @@ theorem signer_persists (roster : Nat → Nat → Option Nat)
       simpa [floor, exFalse] using above
     exact addOnly n isAdd m k (ih below (by omega))
 
+
+-- Exact optimality (negative control): if any exclusion happened at or before `E`,
+-- relaxing even 1 epoch below `floor E` lets an excluded principal read that epoch.
+theorem optimal (E t : Nat) (excluded : 0 < floor kind E) (below : t < floor kind E) :
+    ∃ c, 0 < c ∧ c ≤ E ∧ excludes (kind c) = true ∧ Knows c t :=
+  ⟨floor kind E, excluded, bounded kind E, real kind E excluded, knows_iff.mpr below⟩
+
+open Publication Freshness
+open Preservation (Bytes Buffer)
+
+-- Floor-parameterized first-publication evidence: identical to `Publication.Evidence`
+-- except `verify_outgoing_epochs_decision` takes `lowest` instead of `epoch`.
+structure Evidence where
+  otherChecks : Prop
+  lowest : Std.U64
+  epoch : Std.U64
+  sealEpoch : Std.U64
+  member : Bool
+  liveSig : Bool
+  historicalSig : Bool
+  msgMember : Bool
+  msgSig : Bool
+  msg : Std.U64
+  blocks : Slice Std.U64
+
+def Evidence.guards (d : Evidence) : Prop :=
+  d.otherChecks ∧ (d.msgMember = true ∧ d.msgSig = true ∧ d.msg.val ≤ d.sealEpoch.val) ∧
+  (protocol.verify_commit_decision d.sealEpoch d.epoch d.member d.liveSig d.historicalSig false
+    ⦃ r => ∃ a, r = core.result.Result.Ok a ⦄) ∧
+  (protocol.verify_outgoing_epochs_decision d.lowest d.sealEpoch true d.msg d.blocks
+    ⦃ r => r = core.result.Result.Ok () ⦄)
+
+def Evidence.authorized (d : Evidence) : Prop :=
+  d.otherChecks ∧ d.lowest.val ≤ d.sealEpoch.val ∧ d.sealEpoch.val ≤ d.epoch.val ∧
+    d.member = true ∧ d.liveSig = true ∧
+    (d.msgMember = true ∧ d.msgSig = true ∧ d.lowest.val ≤ d.msg.val ∧ d.msg.val ≤ d.sealEpoch.val) ∧
+    ∀ k (hk : k < d.blocks.val.length), d.lowest.val ≤ (d.blocks.val[k]'hk).val
+
+theorem guards_iff_authorized (d : Evidence) : d.guards ↔ d.authorized := by
+  have sig := verify_commit_decision_post_removal_and_pcs_unforgeability
+    d.sealEpoch d.epoch d.member d.liveSig d.historicalSig false
+  have fresh := verify_outgoing_epochs_decision_soundness d.lowest d.sealEpoch true d.msg d.blocks
+  constructor
+  · rintro ⟨other, ⟨sender, verified, ceiling⟩, signed, epochs⟩
+    obtain ⟨_, ⟨auth, _⟩, a, ha⟩ := WP.spec_exists (WP.spec_and sig signed)
+    obtain ⟨le, mem, key⟩ := auth a ha
+    obtain ⟨_, iff, eq⟩ := WP.spec_exists (WP.spec_and fresh epochs)
+    obtain ⟨ge, msg, blocks⟩ := iff.mp eq
+    exact ⟨other, ge, le, mem, by simp at key; tauto, ⟨sender, verified, msg rfl, ceiling⟩, blocks⟩
+  · rintro ⟨other, ge, le, mem, live, ⟨sender, verified, mge, mle⟩, blocks⟩
+    refine ⟨other, ⟨sender, verified, mle⟩, ?_,
+      WP.spec_mono fresh (fun _ h => h.mpr ⟨ge, fun _ => mge, blocks⟩)⟩
+    have h : ¬ d.sealEpoch > d.epoch := by scalar_tac
+    simp [protocol.verify_commit_decision, h, mem, live]
+
+def Evidence.toPub (d : Evidence) : Publication.Evidence :=
+  ⟨d.otherChecks, d.epoch, d.sealEpoch, d.member, d.liveSig, d.historicalSig,
+   d.msgMember, d.msgSig, d.msg, d.blocks⟩
+
+-- Every block of every content leaf either meets `lowest` (newly introduced) or inherits
+-- an exact contiguous prefix from ONE actual commit parent, with exact AAD framing.
+def Bound (parents : Adapter.Parents) (source : Adapter.Sources) (x : Oid)
+    (lowest ceiling : Nat) (f : Freshness.File) :=
+  ∀ i b, f.current[i]? = some b →
+    (f.decode b).path.val = f.path.val ∧ (f.decode b).seq.val = i ∧
+    Adapter.Framed f i b ∧ (f.epoch b).val ≤ ceiling ∧
+    (lowest ≤ (f.epoch b).val ∨ ∃ y ∈ parents x, ∃ blocks, source y f.path.val = some blocks ∧
+      ∀ j ≤ i, ∃ a z, f.current[j]? = some a ∧ blocks[j]? = some z ∧ a.val = z.val)
+
+theorem bind_row {sep : Bytes} {ps : Adapter.Parents} {source : Adapter.Sources} {x : Oid}
+    {d : Evidence} {leaves : List Integrity.Leaf} {rows : List Adapter.Row}
+    (trace : Adapter.Collected sep ps source x d.toPub leaves rows) (ok : d.authorized)
+    (r : Adapter.Row) (mem : r ∈ rows) :
+    Bound ps source x d.lowest.val d.epoch.val r.file := by
+  intro i b atIndex
+  obtain ⟨epochs, checked⟩ := read_spec r.file.read
+  obtain ⟨path, seq, _⟩ := checked i b atIndex
+  obtain ⟨top, maximum, cap⟩ := trace.ceiling r mem
+  obtain ⟨_, _, sealLe, _, _, _, guard⟩ := ok
+  have le : (r.file.epoch b).val ≤ d.epoch.val := by
+    have member : (r.file.epoch b).val ∈ r.file.epochs.val.map (·.val) := by
+      rw [epochs]
+      exact List.mem_map.mpr ⟨_, List.mem_map.mpr ⟨b, List.mem_of_getElem? atIndex, rfl⟩, rfl⟩
+    exact ((List.max?_eq_some_iff.mp maximum).2 _ member).trans (cap.trans sealLe)
+  have hlink : (r.file.decode b).link.val =
+      ((r.file.current.take i).foldl (fun _ x => r.file.digest x) r.file.empty).val := by
+    have aux : ∀ {i0 prev floor bs es} (run : Read r.file.decode r.file.digest r.file.path i0 prev floor bs es)
+        (j : Nat) (x : Buffer), bs[j]? = some x →
+        (r.file.decode x).link.val = ((bs.take j).foldl (fun _ y => r.file.digest y) prev).val := by
+      intro i0 prev floor bs es run
+      induction run with
+      | stop => intro _ _ h; simp at h
+      | @visit n prev floor y ys e tail chk _ ih =>
+        intro j x hx
+        cases j with
+        | zero =>
+          simp at hx; subst x
+          have sp := binding (r.file.decode y) r.file.path prev n floor ys.isEmpty
+          rw [chk, WP.spec_ok] at sp
+          exact ((sp e).mp rfl).2.1
+        | succ j => simpa using ih j x (by simpa using hx)
+    exact aux r.file.read i b atIndex
+  refine ⟨path, by simpa using seq, ?_, le, ?_⟩
+  · intro v knd group hk hg hp hl room
+    let w := r.file.decode b
+    apply WP.spec_mono (block_aad_bytes_spec v knd group w.path w.epoch w.seq _ w.link hk hg hp hl room)
+    intro encoded frame
+    have pos : w.seq.val = i := by simpa using seq
+    dsimp only [w] at frame pos
+    rw [frame, pos, path, hlink]
+  by_cases inherited : Inherited r.file.current r.file.parents i
+  · obtain ⟨c, member, matched⟩ := inherited
+    obtain ⟨y, old, eq⟩ := trace.parentsBound r mem c member
+    exact Or.inr ⟨y, old, c.parent, eq, matched⟩
+  obtain ⟨out, acc, eq⟩ := trace.accumulated
+  have cut := Nat.le_of_not_gt (mt (inherited_iff r.file.current r.file.parents i).mp inherited)
+  have emitted : r.file.epoch b ∈ d.blocks.val := by
+    change r.file.epoch b ∈ d.toPub.blocks.val
+    rw [← eq, flattened acc]
+    refine List.mem_flatMap.mpr ⟨r.file, List.mem_map.mpr ⟨r, mem, rfl⟩, List.mem_map.mpr ⟨b, ?_, rfl⟩⟩
+    refine List.mem_iff_getElem?.mpr ⟨i - firstNew r.file.parents, ?_⟩
+    rw [List.getElem?_drop, Nat.add_sub_of_le cut, atIndex]
+  obtain ⟨k, hk, atK⟩ := List.mem_iff_getElem.mp emitted
+  exact Or.inl (by rw [← atK]; exact guard k hk)
+
+-- Outgoing attempt under the floor rule (accepted OR rejected by the host).
+structure Attempt where
+  parents : Adapter.Parents
+  facts : List Entry → Entry → Oid → Evidence
+  past : List Entry
+  proposal : Entry
+  checked : Imported parents (fun p e x => (facts p e x).guards) past proposal
+
+abbrev Attempt.atCommit (a : Attempt) := a.facts a.past a.proposal
+
+def New (a : Attempt) (x : Oid) :=
+  Covered a.parents (a.past ++ [a.proposal]) x ∧ ¬ Covered a.parents a.past x
+
+private theorem attempt_authorized {a : Attempt} {x} (fresh : New a x) : (a.atCommit x).authorized := by
+  have full := imported_full _ _ a.checked
+  exact (guards_iff_authorized _).mp (((full_cons _ _ _ _ []).mp full).1 x fresh.1 fresh.2)
+
+inductive Sent (cut : Nat) : Wire.Item → Wire.Item → Prop where
+  | fixed (v : Wire.Item) : Sent cut v v
+  | message {a : Attempt} {x} {l r : Bytes} (fresh : New a x)
+      (floorSet : (a.atCommit x).lowest.val = floor kind (a.atCommit x).epoch.val)
+      (adopted : cut ≤ (a.atCommit x).epoch.val) (size : l.length = r.length) :
+      Sent cut (.message, (a.atCommit x).msg.val, l) (.message, (a.atCommit x).msg.val, r)
+  | block {a : Attempt} {x sep source leaves rows} {i : Nat} {b : Buffer} {l r : Bytes}
+      (fresh : New a x)
+      (floorSet : (a.atCommit x).lowest.val = floor kind (a.atCommit x).epoch.val)
+      (adopted : cut ≤ (a.atCommit x).epoch.val)
+      (trace : Adapter.Collected sep a.parents source x (a.atCommit x).toPub leaves rows)
+      (row : Adapter.Row) (mem : row ∈ rows) (position : row.file.current[i]? = some b)
+      (size : l.length = r.length)
+      (same : ∀ y ∈ a.parents x, ∀ blocks, source y row.file.path.val = some blocks →
+        (∀ j ≤ i, ∃ p q : Buffer, row.file.current[j]? = some p ∧ blocks[j]? = some q ∧ p.val = q.val) → l = r) :
+      Sent cut (.block, (row.file.epoch b).val, l) (.block, (row.file.epoch b).val, r)
+
+theorem protected_site {cut : Nat} (pos : 0 < cut) (ex : excludes (kind cut) = true)
+    {l r : Wire.Item} (sent : Sent kind cut l r) :
+    l = r ∨ (l.1 = r.1 ∧ l.2.1 = r.2.1 ∧ l.2.2.length = r.2.2.length ∧ ¬ Knows cut l.2.1) := by
+  cases sent with
+  | fixed => exact .inl rfl
+  | message fresh floorSet adopted size =>
+    have mge := (attempt_authorized fresh).2.2.2.2.2.1.2.2.1
+    rw [floorSet] at mge
+    exact .inr ⟨rfl, rfl, size, (threshold_iff kind _ _).mpr mge cut pos adopted ex⟩
+  | block fresh floorSet adopted trace row mem position size same =>
+    have bnd := bind_row trace (attempt_authorized fresh) row mem _ _ position
+    rcases bnd.2.2.2.2 with ge | ⟨y, edge, blocks, src, matched⟩
+    · rw [floorSet] at ge
+      exact .inr ⟨rfl, rfl, size, (threshold_iff kind _ _).mpr ge cut pos adopted ex⟩
+    · exact .inl (by rw [same y edge blocks src matched])
+
+-- End-to-end wire confidentiality for addition-relaxed pushes (including rejected packs):
+-- for EVERY real removal or rotation `cut`, the distinguishing bound is identical to `Wire.confidentiality`.
+theorem wire_confidentiality {cut : Nat} (pos : 0 < cut) (ex : excludes (kind cut) = true)
+    (real ideal : List Wire.Item → Nat) (keyCost siteCost : Nat)
+    {left right : List Wire.Item} (sent : List.Forall₂ (Sent kind cut) left right)
+    (keysL : Close (real left) (ideal left) keyCost)
+    (keysR : Close (real right) (ideal right) keyCost)
+    (single : ∀ before after (k : Wire.Kind) e (a b : Bytes), ¬ Knows cut e → a.length = b.length →
+      Close (ideal (before ++ (k, e, a) :: after)) (ideal (before ++ (k, e, b) :: after)) siteCost) :
+    Close (real left) (real right) (2 * keyCost + left.length * siteCost) := by
+  have chain : ∀ xs ys, List.Forall₂ (Sent kind cut) xs ys → ∀ pre,
+      Close (ideal (pre ++ xs)) (ideal (pre ++ ys)) (xs.length * siteCost) := by
+    intro xs ys h
+    induction h with
+    | nil => simp [Close]
+    | @cons x y xs ys first _ ih =>
+      intro pre
+      have one : Close (ideal (pre ++ x :: xs)) (ideal (pre ++ y :: xs)) siteCost := by
+        rcases protected_site kind pos ex first with eq | ⟨knd, ep, size, unknown⟩
+        · simp [eq, Close]
+        obtain ⟨k, e, a⟩ := x
+        obtain ⟨j, f, b⟩ := y
+        simp only at knd ep
+        subst j f
+        exact single pre xs k e a b unknown size
+      have rest := ih (pre ++ [y])
+      simp only [Close, List.length_cons, Nat.succ_mul, List.append_assoc, List.singleton_append] at rest one ⊢
+      omega
+  have middle := chain left right sent []
+  simp only [Close, List.nil_append] at middle keysL keysR ⊢
+  omega
+
 end Floor

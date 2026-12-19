@@ -129,7 +129,7 @@ fn recover_crashed_epoch_backup_inner(
     }
     let join_bak = paths.state_dir().join("mls.sqlite.join.bak");
     if join_bak.exists() {
-        let already_joined = SqliteProvider::open(&paths.mls_sqlite(), storage_key)
+        let already_joined = SqliteProvider::open_readonly_memory(&paths.mls_sqlite(), storage_key)
             .and_then(|p| mls::load_group(&p, group_id))
             .is_ok();
         if !already_joined && atomic_copy_0600(&join_bak, &paths.mls_sqlite()).is_ok() {
@@ -487,8 +487,7 @@ pub(crate) fn sync_locked(
     genesis: Option<&str>,
     allow_evicted_fallback: bool,
 ) -> anyhow::Result<(SqliteProvider, MlsGroup, LocalIdentity, EpochKeyArchive)> {
-    let lock_file = OpenOptions::new().create(true).read(true).write(true).open(paths.sync_lock())?;
-    lock_file.lock()?;
+    let lock_file = crate::paths::SyncLock::exclusive(&paths.sync_lock())?;
     recover_crashed_epoch_backup(paths, storage_key, group_id, genesis);
     // Read-only verification must not advance shared state while a writer is unresolved.
     if allow_evicted_fallback && (paths.state_dir().join("mls.sqlite.bak").try_exists()?
@@ -505,14 +504,13 @@ pub(crate) fn sync_locked(
     let mut identity = LocalIdentity::read(&paths.identity_toml())?;
     let sync_bak = paths.state_dir().join("mls.sqlite.sync.bak");
     atomic_copy_0600(&paths.mls_sqlite(), &sync_bak)?;
-    let provider = SqliteProvider::open(&paths.mls_sqlite(), storage_key)?;
+    let provider = SqliteProvider::open_locked(&paths.mls_sqlite(), storage_key, &lock_file)?;
     let mut group = mls::load_group(&provider, group_id)?;
 
     match sync_and_resolve_archive(&paths.root, paths, storage_key, &provider, &mut group, group_id, genesis) {
         Ok(resolved) => {
             crate::paths::remove_durable(&sync_bak)?;
             cleanup_pending_own_commit_dbs(paths, group.epoch().as_u64());
-            let _ = lock_file.unlock();
             Ok((provider, group, identity, resolved.archive))
         }
         Err(err) => {
@@ -525,8 +523,7 @@ pub(crate) fn sync_locked(
                 if allow_evicted_fallback {
                     group = mls::load_group(&provider, group_id)?;
                     let archive = local_archive(paths, storage_key, &provider, &group, group_id, genesis)?;
-                    let _ = lock_file.unlock();
-                    return Ok((provider, group, identity, archive));
+                            return Ok((provider, group, identity, archive));
                 }
             } else {
                 drop(group);
@@ -535,7 +532,6 @@ pub(crate) fn sync_locked(
                     let _ = crate::paths::remove_durable(&sync_bak);
                 }
             }
-            let _ = lock_file.unlock();
             Err(err)
         }
     }

@@ -1245,7 +1245,8 @@ fn message_forms_require_the_same_authenticated_epoch() -> anyhow::Result<()> {
     use crate::archive::{ArchivedMember, EpochMeta};
     use mlsgit_tcb::roster::{Change, Roster};
     let tmp = tempfile::tempdir()?;
-    let p = mls::SqliteProvider::open(&tmp.path().join("keys"), &crate::keychain::StorageKey::new([1; 32]))?;
+    let lock = crate::paths::SyncLock::exclusive(&tmp.path().join("keys.lock"))?;
+    let p = mls::SqliteProvider::open_locked(&tmp.path().join("keys"), &crate::keychain::StorageKey::new([1; 32]), &lock)?;
     let keys = mls::generate_signing_keys(&p)?;
     let gid = [9; 16];
     let group = B64.encode(gid);

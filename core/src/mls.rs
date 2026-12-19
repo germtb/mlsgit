@@ -125,8 +125,12 @@ pub struct SqliteProvider {
 }
 
 impl SqliteProvider {
-    /// Open (or create) the encrypted SQLite MLS store with `storage_key` and run schema migrations.
-    pub fn open(db_path: &Path, storage_key: &StorageKey) -> anyhow::Result<Self> {
+    /// Open (or create) the encrypted SQLite MLS store; caller must prove exclusive `SyncLock`.
+    pub fn open_locked(
+        db_path: &Path,
+        storage_key: &StorageKey,
+        _lock: &crate::paths::SyncLock,
+    ) -> anyhow::Result<Self> {
         Self::open_inner(db_path, storage_key, false)
     }
 
@@ -681,12 +685,17 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    fn open_test(db: &Path, sk: &StorageKey) -> anyhow::Result<SqliteProvider> {
+        let lock = crate::paths::SyncLock::exclusive(&db.with_extension("lock"))?;
+        SqliteProvider::open_locked(db, sk, &lock)
+    }
+
     #[test]
     fn live_signer_is_bound_to_the_exact_epoch_and_atomic_image() -> anyhow::Result<()> {
         let tmp = TempDir::new()?;
         let db = tmp.path().join("mls.sqlite");
         let sk = Zeroizing::new([1; 32]);
-        let p = SqliteProvider::open(&db, &sk)?;
+        let p = open_test(&db, &sk)?;
         let k = generate_signing_keys(&p)?;
         let cred = MemberCredential { member_id: "a".into(), name: "a".into() };
         let g = create_group(&p, &k, b"group", &cred)?;
@@ -726,7 +735,7 @@ mod tests {
 
         // Alice creates group and reloads from encrypted SQLite
         let alice_pk = {
-            let p = SqliteProvider::open(&alice_db, &alice_key).unwrap();
+            let p = open_test(&alice_db, &alice_key).unwrap();
             let k = generate_signing_keys(&p).unwrap();
             let g = create_group(&p, &k, &gid, &alice_cred).unwrap();
             assert_eq!(g.epoch().as_u64(), 0);
@@ -740,7 +749,7 @@ mod tests {
         assert!(!raw_db.windows(7).any(|w| w == b"m-alice"));
         {
             let wrong_key = Zeroizing::new([0xffu8; 32]);
-            assert!(SqliteProvider::open(&alice_db, &wrong_key).is_err());
+            assert!(open_test(&alice_db, &wrong_key).is_err());
         }
 
         // Verify two independent SqliteProviders with DIFFERENT keys open concurrently on the SAME
@@ -750,23 +759,23 @@ mod tests {
             let repo_b = tmp.path().join("repo_b.sqlite");
             let key_a = Zeroizing::new([0x31u8; 32]);
             let key_b = Zeroizing::new([0x42u8; 32]);
-            let pa = SqliteProvider::open(&repo_a, &key_a).unwrap();
-            let pb = SqliteProvider::open(&repo_b, &key_b).unwrap();
+            let pa = open_test(&repo_a, &key_a).unwrap();
+            let pb = open_test(&repo_b, &key_b).unwrap();
             let ka = generate_signing_keys(&pa).unwrap();
             let kb = generate_signing_keys(&pb).unwrap();
             create_group(&pa, &ka, b"group-a", &alice_cred).unwrap();
             create_group(&pb, &kb, b"group-b", &bob_cred).unwrap();
             drop(pa);
             drop(pb);
-            let pa2 = SqliteProvider::open(&repo_a, &key_a).unwrap();
-            let pb2 = SqliteProvider::open(&repo_b, &key_b).unwrap();
+            let pa2 = open_test(&repo_a, &key_a).unwrap();
+            let pb2 = open_test(&repo_b, &key_b).unwrap();
             assert_eq!(load_group(&pa2, b"group-a").unwrap().epoch().as_u64(), 0);
             assert_eq!(load_group(&pb2, b"group-b").unwrap().epoch().as_u64(), 0);
         }
 
         // Bob generates KeyPackage
         let (bob_kp_bytes, bob_pk) = {
-            let p = SqliteProvider::open(&bob_db, &bob_key).unwrap();
+            let p = open_test(&bob_db, &bob_key).unwrap();
             let k = generate_signing_keys(&p).unwrap();
             let kp = generate_key_package(&p, &k, &bob_cred).unwrap();
             (kp, k.to_public_vec())
@@ -774,7 +783,7 @@ mod tests {
 
         // Alice adds Bob (epoch 0 -> 1)
         let (_c1, w1, e1) = {
-            let p = SqliteProvider::open(&alice_db, &alice_key).unwrap();
+            let p = open_test(&alice_db, &alice_key).unwrap();
             let k = load_signing_keys(&p, &alice_pk).unwrap();
             let mut g = load_group(&p, &gid).unwrap();
             let (kp, cred) = parse_key_package(&p, &bob_kp_bytes).unwrap();
@@ -785,12 +794,12 @@ mod tests {
 
         // Bob joins from Welcome and exports matching epoch secret
         {
-            let bp = SqliteProvider::open(&bob_db, &bob_key).unwrap();
+            let bp = open_test(&bob_db, &bob_key).unwrap();
             let (bg, sender) = join_from_welcome(&bp, &w1).unwrap();
             assert_eq!(sender.member_id, "m-alice");
             let bob_secret = export_epoch_secret(&bp, &bg).unwrap();
             drop(bp);
-            let ap = SqliteProvider::open(&alice_db, &alice_key).unwrap();
+            let ap = open_test(&alice_db, &alice_key).unwrap();
             let ag = load_group(&ap, &gid).unwrap();
             let alice_secret = export_epoch_secret(&ap, &ag).unwrap();
             assert_eq!(alice_secret, bob_secret);
@@ -798,7 +807,7 @@ mod tests {
 
         // Bob performs self_update (epoch 1 -> 2), Alice processes commit
         let (c2, e2, pk) = {
-            let bp = SqliteProvider::open(&bob_db, &bob_key).unwrap();
+            let bp = open_test(&bob_db, &bob_key).unwrap();
             let bk = load_signing_keys(&bp, &bob_pk).unwrap();
             let mut bg = load_group(&bp, &gid).unwrap();
             let (c, ep, new_pk) =
@@ -807,7 +816,7 @@ mod tests {
         };
         assert_eq!(e2, 2);
         {
-            let ap = SqliteProvider::open(&alice_db, &alice_key).unwrap();
+            let ap = open_test(&alice_db, &alice_key).unwrap();
             let mut ag = load_group(&ap, &gid).unwrap();
             let change = Change::Put(vec![ArchivedMember {member_id: bob_cred.member_id.clone(), name: bob_cred.name.clone(), signature_key: pk}]);
             assert!(process_commit(&ap, &mut ag, &c2, "m-bob", &Change::Remove(vec!["m-alice".into()])).is_err());
@@ -817,16 +826,16 @@ mod tests {
 
         // Reject a subset of either batch before applying any edit, including self-removal.
         let dave = MemberCredential { member_id: "m-dave".into(), name: "dave".into() };
-        let dp = SqliteProvider::open(&tmp.path().join("dave.sqlite"), &Zeroizing::new([4; 32])).unwrap();
+        let dp = open_test(&tmp.path().join("dave.sqlite"), &Zeroizing::new([4; 32])).unwrap();
         let dk = generate_signing_keys(&dp).unwrap();
         let dave_kp = generate_key_package(&dp, &dk, &dave).unwrap();
         let (carol_kp_bytes, carol_pk) = {
-            let p = SqliteProvider::open(&carol_db, &carol_key).unwrap();
+            let p = open_test(&carol_db, &carol_key).unwrap();
             let k = generate_signing_keys(&p).unwrap();
             (generate_key_package(&p, &k, &carol_cred).unwrap(), k.to_public_vec())
         };
         let (c3, w3, _) = {
-            let ap = SqliteProvider::open(&alice_db, &alice_key).unwrap();
+            let ap = open_test(&alice_db, &alice_key).unwrap();
             let ak = load_signing_keys(&ap, &alice_pk).unwrap();
             let mut ag = load_group(&ap, &gid).unwrap();
             let (kp, _) = parse_key_package(&ap, &carol_kp_bytes).unwrap();
@@ -834,12 +843,12 @@ mod tests {
             add_checked(&ap, &mut ag, &ak, &[other, kp]).unwrap()
         };
         {
-            let cp = SqliteProvider::open(&carol_db, &carol_key).unwrap();
+            let cp = open_test(&carol_db, &carol_key).unwrap();
             let (cg, sender) = join_from_welcome(&cp, &w3).unwrap();
             assert_eq!(sender.member_id, "m-alice");
             assert_eq!(cg.epoch().as_u64(), 3);
             drop(cp);
-            let bp = SqliteProvider::open(&bob_db, &bob_key).unwrap();
+            let bp = open_test(&bob_db, &bob_key).unwrap();
             let mut bg = load_group(&bp, &gid).unwrap();
             let carol = ArchivedMember { member_id: carol_cred.member_id, name: carol_cred.name, signature_key: carol_pk };
             assert!(process_commit(&bp, &mut bg, &c3, "m-alice", &Change::Put(vec![carol.clone()])).is_err());
@@ -852,7 +861,7 @@ mod tests {
 
         // Alice removes Bob and Dave in one epoch; Carol must derive the same exporter.
         let (c4, e4) = {
-            let ap = SqliteProvider::open(&alice_db, &alice_key).unwrap();
+            let ap = open_test(&alice_db, &alice_key).unwrap();
             let ak = load_signing_keys(&ap, &alice_pk).unwrap();
             let mut ag = load_group(&ap, &gid).unwrap();
             let bob_idx = ag.member_leaf_index(&bob_cred.to_basic_credential().unwrap().into()).unwrap();
@@ -864,7 +873,7 @@ mod tests {
 
         // A restart before identity.toml records eviction must recognize the same removal.
         for _ in 0..2 {
-            let bp = SqliteProvider::open(&bob_db, &bob_key).unwrap();
+            let bp = open_test(&bob_db, &bob_key).unwrap();
             let mut bg = load_group(&bp, &gid).unwrap();
             let incomplete = Change::Remove(vec!["m-bob".into()]);
             let mismatch = process_commit(&bp, &mut bg, &c4, "m-alice", &incomplete).unwrap_err();
@@ -876,11 +885,11 @@ mod tests {
         }
 
         let alice_secret = {
-            let ap = SqliteProvider::open(&alice_db, &alice_key).unwrap();
+            let ap = open_test(&alice_db, &alice_key).unwrap();
             let ag = load_group(&ap, &gid).unwrap();
             export_epoch_secret(&ap, &ag).unwrap()
         };
-        let cp = SqliteProvider::open(&carol_db, &carol_key).unwrap();
+        let cp = open_test(&carol_db, &carol_key).unwrap();
         let mut cg = load_group(&cp, &gid).unwrap();
         assert_eq!(process_commit(&cp, &mut cg, &c4, "m-alice", &removal).unwrap(), 4);
         assert_eq!(alice_secret, export_epoch_secret(&cp, &cg).unwrap());

@@ -26,3 +26,5 @@ import MlsgitTcb.Verification.DeviceLoss
 import MlsgitTcb.Verification.Wire
 import MlsgitTcb.Verification.Workflow
 import MlsgitTcb.Verification.Floor
+import MlsgitTcb.Verification.Fidelity
+import MlsgitTcb.Verification.Primitives

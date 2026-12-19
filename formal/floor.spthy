@@ -1,0 +1,55 @@
+theory Floor
+begin
+builtins: symmetric-encryption, hashing
+
+// Design analysis (not format 5): writers who adopted the latest removal/rotation
+// (`floor`) need not re-encrypt when subsequent epochs are pure additions (`welcome`).
+rule Setup:
+  [ Fr(~g), Fr(~old) ] --> [ !Pre(~g,~old), Out(<~g,~old>) ]
+
+rule Exclude:
+  [ !Pre(g,old), Fr(~floor) ]
+  --[ Floor(g,~floor), SafeKey(g,~floor) ]->
+  [ !Anchor(g,~floor), !Safe(g,~floor), Out(senc(old,h(<'prev',g,~floor>))) ]
+
+// Pure welcome after exclusion; overapproximate welcome ladders via arbitrary wraps
+// between post-exclusion keys so Tamarin searches without unbounded recursion.
+rule Welcome:
+  [ !Anchor(g,fl), Fr(~w) ]
+  --[ Welcomed(g,~w), SafeKey(g,~w) ]->
+  [ !Safe(g,~w), !Joiner(g,~w) ]
+
+rule Wrap:
+  [ !Safe(g,s), !Safe(g,t) ]
+  --[ Wrapped(g,s,t) ]->
+  [ Out(senc(s,h(<'prev',g,t>))) ]
+
+// Witness rule: a joiner welcomed at `w` unwraps `prev` from the public backward ladder.
+rule JoinerRead:
+  [ !Joiner(g,w), In(senc(prev,h(<'prev',g,w>))) ]
+  --[ Unwrapped(g,w,prev) ]->
+  [ ]
+
+// Writer publishes fresh content under any epoch >= floor, even after later welcomes.
+rule FloorWrite:
+  [ !Safe(g,k), Fr(~m) ]
+  --[ Written(g,k,~m) ]->
+  [ Out(senc(~m,h(<'file',g,k>))) ]
+
+rule CompromiseJoiner:
+  [ !Joiner(g,k) ] --[ Exposed(g) ]-> [ Out(k) ]
+
+// Witness: a welcome advances past `floor`, then a writer still publishes under `floor`,
+// and the new joiner unwraps `floor` from the welcome key.
+lemma floor_write_across_welcomes:
+  exists-trace
+  "Ex g fl w m #a #b #c #d #e.
+    Floor(g,fl)@a & Welcomed(g,w)@b & Wrapped(g,fl,w)@c & Written(g,fl,m)@d & Unwrapped(g,w,fl)@e
+    & a<b & b<d & not (fl=w) & not (Ex #x. Exposed(g)@x)"
+
+lemma floor_key_exclusion [use_induction,reuse]:
+  "All g k #i #j. SafeKey(g,k)@i & KU(k)@j ==> Ex #e. Exposed(g)@e & e<j"
+
+lemma floor_content_exclusion:
+  "All g k m #i #j. Written(g,k,m)@i & K(m)@j ==> Ex #e. Exposed(g)@e & e<j"
+end

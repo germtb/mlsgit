@@ -1,5 +1,9 @@
 //! Isolate the OpenMLS provider from Git, replay, and join transport.
 use super::*;
+fn open_bench(db: &Path, sk: &StorageKey) -> anyhow::Result<SqliteProvider> {
+    let lock = crate::paths::SyncLock::exclusive(&db.with_extension("lock"))?;
+    SqliteProvider::open_locked(db, sk, &lock)
+}
 use anyhow::{ensure, Result};
 use std::{
     fs,
@@ -50,8 +54,8 @@ fn members() -> Result<()> {
         member_id: format!("{n:032x}"),
         name: format!("user{n}"),
     };
-    let requests = SqliteProvider::open(&tmp.path().join("requests"), &Zeroizing::new([2; 32]))?;
-    let p = SqliteProvider::open(&db, &sk)?;
+    let requests = open_bench(&tmp.path().join("requests"), &Zeroizing::new([2; 32]))?;
+    let p = open_bench(&db, &sk)?;
     let mut k = generate_signing_keys(&p)?;
     let mut g = create_group(&p, &k, &gid, &credential(1))?;
     for n in 2..=1000 {
@@ -104,7 +108,7 @@ fn batches() -> Result<()> {
         let db = tmp.path().join("sponsor");
         let sk = Zeroizing::new([1; 32]);
         let gid = crate::crypto::random_bytes::<16>();
-        let p = SqliteProvider::open(&db, &sk)?;
+        let p = open_bench(&db, &sk)?;
         let k = generate_signing_keys(&p)?;
         let cred = |i| MemberCredential {
             member_id: format!("{i:032x}"),
@@ -112,8 +116,8 @@ fn batches() -> Result<()> {
         };
         let mut g = create_group(&p, &k, &gid, &cred(0))?;
         let requests =
-            SqliteProvider::open(&tmp.path().join("requests"), &Zeroizing::new([2; 32]))?;
-        let peer = SqliteProvider::open(&tmp.path().join("peer"), &Zeroizing::new([3; 32]))?;
+            open_bench(&tmp.path().join("requests"), &Zeroizing::new([2; 32]))?;
+        let peer = open_bench(&tmp.path().join("peer"), &Zeroizing::new([3; 32]))?;
         let mut packages = Vec::new();
         for i in 1..=N {
             let device = if i == N { &peer } else { &requests };

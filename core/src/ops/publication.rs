@@ -507,11 +507,7 @@ pub fn push_code(
             super::integrity::verify_revision(root, id, false, false)?;
         }
     }
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(sess.paths.sync_lock())?;
-    lock.lock()?;
+    let _lock = crate::paths::SyncLock::exclusive(&sess.paths.sync_lock())?;
     ensure!(
         !sess.paths.state_dir().join("mls.sqlite.bak").try_exists()?,
         "unresolved MLS update"
