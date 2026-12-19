@@ -215,6 +215,51 @@ theorem retry (observed current proposed : Log) :
   classical
   by_cases h : observed = current <;> simp [cas,h]
 
+-- Host restoration: each device keeps the log it accepted (its pin). A continuation
+-- serves every device iff it extends each held log and every reader admits it.
+def Serves (check : R → Evidence) (pin : Log) (s : State) (held : List Log) (next : Log) :=
+  (∀ r, Valid check pin s r next) ∧ ∀ h ∈ held, h <+: next
+
+-- The longest held log suffices: republish existing signed entries, never new history.
+-- Every tip any device accepted, including a later-deleted branch, stays retained.
+theorem republish {held : List Log} (nonempty : held ≠ [])
+    (chain : ∀ a ∈ held, ∀ b ∈ held, a <+: b ∨ b <+: a)
+    (admitted : ∀ h ∈ held, ∀ r, Valid check pin s r h) :
+    ∃ top ∈ held, Serves check pin s held top ∧
+      ∀ h ∈ held, ∀ r u branch id, Run (check r) pin s h u → u.heads branch = some id →
+        s.heads branch = some id ∨ id ∈ roots top := by
+  obtain ⟨top,hm⟩ : ∃ top, top ∈ held.argmax List.length := by
+    cases eq : held.argmax List.length with
+    | none => exact absurd (List.argmax_eq_none.mp eq) nonempty
+    | some t => exact ⟨t,Option.mem_def.mpr rfl⟩
+  have mem := List.argmax_mem hm
+  have below : ∀ h ∈ held, h <+: top := by
+    intro h hh
+    rcases chain h hh top mem with p | p
+    · exact p
+    · have eq := p.eq_of_length (Nat.le_antisymm p.length_le (List.le_of_mem_argmax hh hm))
+      subst eq
+      exact List.prefix_refl _
+  refine ⟨top,mem,⟨admitted top mem,below⟩,?_⟩
+  intro h hh r u branch id run tip
+  obtain ⟨tail,eq⟩ := below h hh
+  rw [← eq]
+  exact retains_historical_tip run tip
+
+-- Exact condition for continuing without any device abandoning accepted state: no two
+-- held logs diverge (a fork) and every reader admits every held entry (no device holds
+-- an entry another cannot process). Otherwise some device must re-enroll.
+theorem restore_iff {held : List Log} (nonempty : held ≠ []) :
+    (∃ next, Serves check pin s held next) ↔
+      (∀ a ∈ held, ∀ b ∈ held, a <+: b ∨ b <+: a) ∧ ∀ h ∈ held, ∀ r, Valid check pin s r h := by
+  constructor
+  · rintro ⟨next,ok,ext⟩
+    exact ⟨fun a ha b hb => List.prefix_or_prefix_of_prefix (ext a ha) (ext b hb),
+      fun h hh r => prefix_valid (ok r) (ext h hh)⟩
+  · rintro ⟨chain,admitted⟩
+    obtain ⟨top,_,serves,_⟩ := republish nonempty chain admitted
+    exact ⟨top,serves⟩
+
 namespace Example
 -- One reader admits a removal of key 1, the other permanently rejects the link.
 -- This models divergent admission, not proof that any concrete MLS message does this.

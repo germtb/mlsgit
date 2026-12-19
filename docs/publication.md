@@ -73,6 +73,15 @@ Separate removal commands leave intermediate epochs accessible to devices not ye
 
 The checked examples cover a valid removal followed by a signed stale epoch and arbitrary junk, disagreement over a removal, a blind decision with missing evidence, and a stale overwrite race. They do not establish that concrete OpenMLS clients always agree. The classification below separates global evidence from device outcomes. Never turn unknown into authorization to rewind.
 
+### Host restoration and unprocessable successors
+
+An honest backup restore of the Git host produces the same rollback signal as a hostile host. No client rewinds `refs/mlsgit/*` automatically.
+
+- `republish` and `restore_iff` ([NonBricking.lean](../tcb/proofs/lean/MlsgitTcb/Verification/NonBricking.lean)): a continuation serves every surviving device without anyone abandoning accepted state **iff** no two held logs diverge (no fork) and every reader admits every held log. When that holds, republishing the longest held log restores every accepted tip (including deleted branches) with zero new signatures or MLS epochs.
+- **Restore before any write:** Pause writes. Compare `refs/mlsgit/publications` across surviving devices, verify the longest pin, and atomically push its exact signed objects and implied refs (`refs/mlsgit/{publications,epoch}` and code destinations) with `--force-with-lease` against the host's current refs. Every device then resumes `mlsgit sync`.
+- **Restore followed by an offline write (fork):** MLS states cannot be merged, so `restore_iff` excludes a single common continuation. Pick one canonical history and republish it. Devices on the losing fork must move `~/.mlsgit/groups/<gid>/` aside (reusing forked local state on a fresh clone fails closed without overwriting it; keep the old directory under a separate `MLSGIT_HOME` to decrypt pre-fork and forked work), enroll a fresh device via `mlsgit join` / `welcome`, remove the old forked leaf, and re-publish salvaged plaintext.
+- **Unprocessable MLS successor:** If a peer publishes an epoch no honest device accepts, honest pins all precede the bad link. By `certified_cut`, `no_resurrection` and `republish`, host administration can restore the verified cut before that link from an honest replica, then run `mlsgit remove`. Never rewind past an entry an honest peer could have accepted without comparing pins out of band, or you risk resurrecting a removed key or splitting the group. [Host-loss drill](../tests/trace/hostloss.py) exercises restore-without-writes and fork recovery against real binaries.
+
 ## What can justify rejecting a log link?
 
 [Admission.lean](../tcb/proofs/lean/MlsgitTcb/Verification/Admission.lean) extends the non-bricking model. **No suffix replacement is implemented.** A reason to refuse a command is not necessarily evidence against a publication.

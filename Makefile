@@ -60,6 +60,7 @@ trace:
 	cargo build --locked --bins
 	python3 -B -m unittest discover -s tests/trace
 	python3 -B tests/trace/wire.py
+	python3 -B tests/trace/hostloss.py
 	python3 -B tests/trace/run.py --compare
 	python3 -B tests/trace/run.py --writers 3 --trace target/churn.jsonl --plan churn mixed rotate peer
 	python3 -B tests/trace/scale.py

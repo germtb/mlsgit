@@ -33,14 +33,16 @@ inductive Knows (cut : Nat) : Nat → Prop where
   | prior {e} : e < cut → Knows cut e
   | unwrap {e j} : Knows cut e → j < e → Knows cut j
 
-private theorem excluded {cut e} (fresh : cut ≤ e) : ¬ Knows cut e := by
-  intro h
-  have lt : ∀ i, Knows cut i → i < cut := by
-    intro i hi
-    induction hi with
+theorem knows_iff {cut e : Nat} : Knows cut e ↔ e < cut := by
+  constructor
+  · intro h
+    induction h with
     | prior h => exact h
     | unwrap _ edge ih => exact edge.trans ih
-  exact Nat.not_lt_of_ge fresh (lt _ h)
+  · exact Knows.prior
+
+private theorem excluded {cut e} (fresh : cut ≤ e) : ¬ Knows cut e :=
+  fun h => Nat.not_lt_of_ge fresh (knows_iff.mp h)
 
 inductive Kind where | block | message
 abbrev Item := Kind × Nat × Bytes
