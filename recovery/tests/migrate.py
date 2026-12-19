@@ -1,4 +1,4 @@
-"""Read a frozen format-4 MLSR1 fixture and republish its content in a new group."""
+"""Read a frozen MLSR1 fixture and republish its content in a new group."""
 
 import base64
 import json

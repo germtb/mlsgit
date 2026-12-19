@@ -1,4 +1,4 @@
-# Authenticated publication — repository format 5
+# Authenticated publication
 
 `refs/mlsgit/publications` replaces `EpochMeta.checkpoints`. There is no fallback to earlier formats. The log starts at the pinned MLS genesis commit. The first code push atomically creates the publication, epoch and destination refs.
 
@@ -62,7 +62,7 @@ Separate removal commands leave intermediate epochs accessible to devices not ye
 
 ## Non-bricking: model only
 
-[NonBricking.lean](../tcb/proofs/lean/MlsgitTcb/Verification/NonBricking.lean) studies a **candidate** recovery rule. Format 5 still rejects an invalid publication chain. No client replaces a suffix.
+[NonBricking.lean](../tcb/proofs/lean/MlsgitTcb/Verification/NonBricking.lean) studies a **candidate** recovery rule. The client still rejects an invalid publication chain. No client replaces a suffix.
 
 - Start at a common trusted pin. `raw` is the ordered suffix on one consistent server. Each validator has a fixed admission predicate over the exact prefix, epoch and entry, in addition to the shared roster, retirement and transition checks. Validity is not the result of one network or storage attempt.
 - `append_only_stuck`: once a link fails admission, no ordinary append repairs that history under the same predicate.
@@ -95,7 +95,7 @@ An honest backup restore of the Git host produces the same rollback signal as a 
 | Unknown | Incomplete, ambiguous, stale or operational evidence | Retain pins, keys and pending state; acquire evidence or retry |
 | Valid revocation | An admitted transition ends this device's access | Keep the transition and retirement. Do not demand future decryption from that device |
 
-### Decision map (format 5)
+### Decision map
 
 These are evidence requirements, **not** a mapping from error strings. The same Rust error can cover several rows. An unparseable object is only attributable to a link if its identity and the predecessor boundary can be independently established. Unsupported versions and local policy differences are unknown, not evidence of invalidity.
 

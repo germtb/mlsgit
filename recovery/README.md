@@ -37,7 +37,7 @@ Use a fresh output path: the shell truncates it before the reader runs. Check ex
 3. Recover into an isolated directory using the trusted manifest, never host-supplied paths. Verify bytes and modes. Initialize a fresh group; restage the desired snapshots chronologically as new commits. Never copy an old `.mlsgit` directory or change a repository version by hand.
 4. Audit the destination, compare each new snapshot with the manifest, export a new archive and test it before retiring the source. Retain the old mirror for provenance. This migrates selected file contents, **not** original commit IDs, signatures, messages, DAG topology or MLS membership.
 
-`make recovery-test` includes a frozen format-4 fixture (`tests/legacy.json`, synthetic public test key) with a cross-epoch text delta and binary file. The current reader must restore it without the old MLS store, then a new group must publish, audit and read both revisions. Do not regenerate the fixture when changing codecs.
+`make recovery-test` includes a frozen MLSR1 fixture (`tests/legacy.json`, synthetic public test key) with a cross-epoch text delta and binary file. The current reader must restore it without the old MLS store, then a new group must publish, audit and read both revisions. Do not regenerate the fixture when changing codecs.
 
 ## MLSR1 (content archive, independent of repository version)
 

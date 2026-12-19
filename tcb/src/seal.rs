@@ -102,7 +102,7 @@ pub fn compute_leaf(kind: LeafKind, path: &str, blob: &[u8]) -> MerkleLeaf {
     }
 }
 
-/// Format 3: one path-keyed trie. Duplicates and path-hash collisions are invalid.
+/// One path-keyed trie. Duplicates and path-hash collisions are invalid.
 pub fn compute_merkle_root(leaves: Vec<MerkleLeaf>) -> String {
     let mut tree = crate::radix::Trie::default();
     for leaf in leaves {

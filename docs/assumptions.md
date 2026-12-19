@@ -1,6 +1,6 @@
 # Implementation assumption audit
 
-Format 5, [baseline `6dbcba4`](https://github.com/germtb/mlsgit/commit/6dbcba4). Internal source and proof review, not an external security audit. See [guarantees](guarantees.md) for theorem statements. **No proof currently starts at the CLI and ends at the actual pack, disk or checkout.**
+Pre-release prototype (`version = 1`). Internal source and proof review, not an external security audit. See [guarantees](guarantees.md) for theorem statements. **No proof currently starts at the CLI and ends at the actual pack, disk or checkout.**
 
 ## What was checked
 
@@ -58,5 +58,5 @@ cd tcb/proofs/lean && lake env lean Audit.lean
 
 - All 47 extracted roots are now referenced (`Primitives.lean` proves full iff correctness for `seal::is_valid_git_oid_bytes` and `aead::parse_hex_32`). `validate_roster_unique` remains a proved full-list specification rather than the incremental production trie check. Writable `SqliteProvider::open_locked` now requires an exclusive `SyncLock` token at compile time; read-only commands use `open_readonly_memory` and are checked for zero `MLSGIT_HOME` mutations.
 - Signature validity, authenticated roster lookup, correct epoch pins and callback effects often enter as parameters. Soundness on success is not always an iff. AAD injectivity assumes size bounds and binds optional previous bytes only when present. The domain label table is handwritten. Canonical framing of a signed commit does not prove signature verification; [seal parsing and Ed25519](../tcb/src/seal.rs) must bind the bytes to the expected author.
-- The [seven Tamarin theories](../formal) are separate symbolic models. `mlsgit.spthy` combines removal and Welcome in one abstract step and models an encrypted database, not the two format-5 batches or MLSE4 prefix. `offboarding`, `journal` and `history` assume fresh independent protected exporters. No theory discharges the Lean computational bounds or proves the provider binaries. `continuation` and the Lean recovery-policy alternatives are not shipping repair protocols.
+- The [seven Tamarin theories](../formal) are separate symbolic models. `mlsgit.spthy` combines removal and Welcome in one abstract step and models an encrypted database, not separate membership batches or the MLSE4 prefix. `offboarding`, `journal` and `history` assume fresh independent protected exporters. No theory discharges the Lean computational bounds or proves the provider binaries. `continuation` and the Lean recovery-policy alternatives are not shipping repair protocols.
 - [Existing source mutations](../tests/trace/mutations.py) cover delta generation, staging, offline output and a missing acknowledged send. `--refinement` separately checks all three priority substitutions above and requires the intended diagnostic. These adapter-only mutations are outside the extracted proofs.
