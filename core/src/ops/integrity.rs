@@ -983,7 +983,7 @@ impl crate::protocol::ImportGraph<String, anyhow::Error> for CodeImport<'_> {
                 outgoing: self.outgoing,
             },
         )?;
-        let req_ep = meta.epoch;
+        let req_ep = self.index.floor(meta.epoch)?;
         let seal_ep = seal.epoch;
         let label = "publication";
         let short = &sha[..8];
@@ -995,7 +995,7 @@ impl crate::protocol::ImportGraph<String, anyhow::Error> for CodeImport<'_> {
                     required_epoch,
                 } => {
                     anyhow::bail!(
-                        "{} blocked commit {}: encrypted at stale epoch {} < current epoch {} (removed members could read it); re-encrypt/rebase after `mlsgit sync` before pushing",
+                        "{} blocked commit {}: encrypted at stale epoch {} < required epoch {} (removed members could read it); re-encrypt/rebase after `mlsgit sync` before pushing",
                         label, short, seal_epoch, required_epoch
                     );
                 }
@@ -1004,7 +1004,7 @@ impl crate::protocol::ImportGraph<String, anyhow::Error> for CodeImport<'_> {
                     required_epoch,
                 } => {
                     anyhow::bail!(
-                        "{} blocked commit {}: encrypted commit message is still at stale epoch {} < current epoch {} (rebased message reuse — removed members could read it!); re-encrypt via `git commit --amend` before pushing",
+                        "{} blocked commit {}: encrypted commit message is still at stale epoch {} < required epoch {} (rebased message reuse — removed members could read it!); re-encrypt via `git commit --amend` before pushing",
                         label, short, msg_epoch, required_epoch
                     );
                 }
@@ -1014,7 +1014,7 @@ impl crate::protocol::ImportGraph<String, anyhow::Error> for CodeImport<'_> {
                     required_epoch,
                 } => {
                     anyhow::bail!(
-                        "{} blocked commit {}: modified file '{}' contains block encrypted at stale epoch {} < current epoch {} (unpushed base or rebased/amended/merged blob reuse — removed members could read it!)\n\
+                        "{} blocked commit {}: modified file '{}' contains block encrypted at stale epoch {} < required epoch {} (unpushed base or rebased/amended/merged blob reuse — removed members could read it!)\n\
                          Re-encrypt before pushing: git rm --cached -f -- '{}' && git add -- '{}' && git commit --amend --no-edit",
                         label, short, file_path, block_epoch, required_epoch, file_path, file_path
                     );

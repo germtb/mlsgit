@@ -253,9 +253,8 @@ fn clean_with_ctx(
     }
     // Re-staging an existing version may reuse it. Refuse any new input whose first block authenticates here.
     let fresh = || -> anyhow::Result<()> {
-        let rest = plaintext.strip_prefix(b"\xef\xbb\xbf").unwrap_or(plaintext);
-        let rest = rest.trim_ascii_start();
-        let line = rest.split(|&b| b == b'\n' || b == b'\r').next().unwrap_or(b"").trim_ascii_end();
+        let (start, end) = crate::protocol::first_line_span(plaintext);
+        let line = &plaintext[start..end];
         let nested = line.starts_with(b"{\"v\":")
             && delta::peek_path(line).is_some_and(|p| decrypt_with_ctx(ctx, &p, line).is_ok());
         anyhow::ensure!(!nested, "{file_path} contains MLSGit ciphertext, not file content; use `git restore --source=<rev> -- <path>`");

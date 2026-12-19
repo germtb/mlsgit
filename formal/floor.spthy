@@ -2,7 +2,7 @@ theory Floor
 begin
 builtins: symmetric-encryption, hashing
 
-// Design analysis (not format 5): writers who adopted the latest removal/rotation
+// Freshness floor: writers who adopted the latest removal/rotation
 // (`floor`) need not re-encrypt when subsequent epochs are pure additions (`welcome`).
 rule Setup:
   [ Fr(~g), Fr(~old) ] --> [ !Pre(~g,~old), Out(<~g,~old>) ]

@@ -18,6 +18,7 @@ const DOMAIN: &[u8] = b"mlsgit-verified-v3-structure\0";
 struct Header {
     tip: String,
     epoch: usize,
+    floor: u64,
     epoch_oid: String,
     epoch_meta: crate::archive::EpochMeta,
     covered: bool,
@@ -109,6 +110,7 @@ pub(crate) struct Index {
     store: Option<Rc<Store>>,
     metadata: BTreeMap<Hash, Vec<u8>>,
     pages: Rc<Pages>,
+    floor: u64,
     pub(crate) genesis: String,
 }
 
@@ -134,13 +136,21 @@ impl Index {
         let raw = serde_json::to_vec(meta)?;
         let digest = Sha256::digest(&raw).into();
         self.metadata.insert(digest, raw);
-        self.facts
-            .set(fact(3, &meta.epoch.to_string(), ""), Some(digest))?;
+        self.floor = crate::protocol::next_freshness_floor(self.floor, meta.epoch, !meta.welcomed().is_empty());
+        let mut floor_leaf = [0u8; 32];
+        floor_leaf[..8].copy_from_slice(&self.floor.to_be_bytes());
+        self.facts.set(fact(3, &meta.epoch.to_string(), ""), Some(digest))?;
+        self.facts.set(fact(5, &meta.epoch.to_string(), ""), Some(floor_leaf))?;
         self.pages = meta.roster.pages.clone();
         for m in meta.roster.change.puts() {
             self.facts.set(pair(&m.member_id, &m.signature_key), Some([0; 32]))?;
         }
         Ok(())
+    }
+
+    pub(crate) fn floor(&self, epoch: u64) -> Result<u64> {
+        let leaf = self.facts.get(fact(5, &epoch.to_string(), ""))?.context("unknown epoch floor")?;
+        Ok(u64::from_be_bytes(leaf[..8].try_into()?))
     }
 
     pub(crate) fn meta(&self, epoch: u64) -> Result<crate::archive::EpochMeta> {
@@ -196,6 +206,7 @@ pub(crate) fn load(root: &Path, sk: &StorageKey, genesis: &str) -> Result<Histor
         pages: header.epoch_meta.roster.pages.clone(),
         facts: Trie::open(header.facts, db.clone()),
         store: Some(db.clone()),
+        floor: header.floor,
         genesis: genesis.to_owned(),
         metadata: Default::default(),
     };
@@ -307,6 +318,7 @@ pub(super) fn save(root: &Path, sk: &StorageKey, genesis: &str, h: &mut History)
     let header = Header {
         tip: h.view.tip.clone(),
         epoch: h.view.epoch,
+        floor: h.index.floor,
         epoch_oid: h.epoch_oid.clone(),
         epoch_meta: h.epoch_meta.clone(),
         covered: ladder(root, sk, h)?,

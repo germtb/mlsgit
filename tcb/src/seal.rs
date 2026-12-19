@@ -182,32 +182,18 @@ impl CommitSeal {
 }
 
 fn is_lower_hex_byte(b: u8) -> bool {
-    if b >= b'0' && b <= b'9' {
-        return true;
-    }
-    if b >= b'a' && b <= b'f' {
-        return true;
-    }
+    if b >= b'0' && b <= b'9' { return true; }
+    if b >= b'a' && b <= b'f' { return true; }
     false
 }
 
 pub fn is_valid_git_oid_bytes(oid: &[u8]) -> bool {
     let n = oid.len();
-    let valid_len = if n == 40 {
-        true
-    } else if n == 64 {
-        true
-    } else {
-        false
-    };
-    if !valid_len {
-        return false;
-    }
+    let valid_len = if n == 40 { true } else if n == 64 { true } else { false };
+    if !valid_len { return false; }
     let mut i: usize = 0;
     while i < n {
-        if !is_lower_hex_byte(oid[i]) {
-            return false;
-        }
+        if !is_lower_hex_byte(oid[i]) { return false; }
         i += 1;
     }
     true

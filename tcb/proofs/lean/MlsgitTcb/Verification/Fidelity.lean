@@ -244,4 +244,323 @@ theorem single_layer_preserved
     | stop => exact single
     | more st _ ih => exact ih (guarded_step_single_layer pack unpack limit secret lookup both decodeWire codec single st)
 
+
+-- Extracted Rust `protocol::first_line_span`: exact bounds and perturbation invariance
+-- over optional UTF-8 BOM, leading/trailing ASCII whitespace, trailing LF/CRLF, delta
+-- chains and appended lines (the exact theorem that rejects whole-blob-only checks).
+def IsWs (b : Std.U8) : Prop :=
+  b.val = 32 ∨ b.val = 9 ∨ b.val = 10 ∨ b.val = 13 ∨ b.val = 12
+
+def IsEol (b : Std.U8) : Prop := b.val = 10 ∨ b.val = 13
+
+def IsBom (bs : Bytes) : Prop :=
+  bs = [] ∨ bs = [239#u8, 187#u8, 191#u8]
+
+def TrailingLines (suf : Bytes) : Prop :=
+  (∀ b ∈ suf, IsWs b) ∨
+  ∃ ws rest, suf = ws ++ rest ∧ (∀ b ∈ ws, IsWs b ∧ ¬IsEol b) ∧
+    ∃ c tl, rest = c :: tl ∧ IsEol c
+
+private theorem list_take_three {α : Type} (l : List α) (h : 3 ≤ l.length) :
+    l.take 3 = [l[0]'(by omega), l[1]'(by omega), l[2]'(by omega)] := by
+  cases l with
+  | nil => simp at h
+  | cons a l1 =>
+    cases l1 with
+    | nil => simp at h
+    | cons b l2 =>
+      cases l2 with
+      | nil => simp at h
+      | cons c l3 => rfl
+
+private theorem is_ascii_ws_iff (b : Std.U8) :
+    protocol.is_ascii_ws b ⦃ r => r = true ↔ IsWs b ⦄ := by
+  unfold protocol.is_ascii_ws IsWs
+  split_ifs <;> apply (WP.spec_ok _).mpr <;> constructor <;> intro h <;> scalar_tac
+
+private theorem loop0_spec (raw : Slice Std.U8) (n start : Std.Usize)
+    (hn : n.val = raw.length) (hs : start.val ≤ raw.length) :
+    protocol.first_line_span_loop0 raw n start ⦃ s =>
+      start.val ≤ s.val ∧ s.val ≤ raw.length ∧
+      (∀ k, start.val ≤ k → k < s.val → ∀ b, raw.val[k]? = some b → IsWs b) ∧
+      (∀ b, raw.val[s.val]? = some b → ¬IsWs b) ⦄ := by
+  unfold protocol.first_line_span_loop0
+  apply loop.spec_decr_nat
+    (measure := fun cur => raw.length - cur.val)
+    (inv := fun cur => start.val ≤ cur.val ∧ cur.val ≤ raw.length ∧
+      ∀ k, start.val ≤ k → k < cur.val → ∀ b, raw.val[k]? = some b → IsWs b)
+  · intro cur ⟨hlo, hhi, hall⟩
+    unfold protocol.first_line_span_loop0.body
+    by_cases hlt : cur < n
+    · simp only [hlt, ↓reduceIte]
+      have hcur : cur.val < raw.val.length := by simp [Slice.length] at *; scalar_tac
+      step as ⟨b, _, hb⟩
+      apply WP.spec_bind (is_ascii_ws_iff b)
+      intro okb hokb
+      cases okb with
+      | true =>
+        simp only [↓reduceIte]
+        step as ⟨next, hnext⟩
+        refine ⟨by scalar_tac, by scalar_tac, fun k hk1 hk2 x hx => ?_, by scalar_tac⟩
+        by_cases eq : k = cur.val
+        · subst k
+          rw [List.getElem?_eq_getElem hcur, ← hb] at hx
+          cases hx
+          exact hokb.mp rfl
+        · exact hall k hk1 (by scalar_tac) x hx
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+        refine ⟨hlo, hhi, hall, fun x hx => ?_⟩
+        rw [List.getElem?_eq_getElem hcur, ← hb] at hx
+        cases hx
+        exact fun w => Bool.false_ne_true (hokb.mpr w)
+    · simp only [hlt, ↓reduceIte, WP.spec_ok]
+      have hge : raw.val.length ≤ cur.val := by simp [Slice.length] at *; scalar_tac
+      exact ⟨hlo, hhi, hall, fun x hx => by rw [List.getElem?_eq_none hge] at hx; cases hx⟩
+  · exact ⟨le_rfl, hs, fun _ h1 h2 => by omega⟩
+
+private theorem loop1_spec (raw : Slice Std.U8) (n start : Std.Usize)
+    (hn : n.val = raw.length) (hs : start.val ≤ raw.length) :
+    protocol.first_line_span_loop1 raw n start ⦃ e =>
+      start.val ≤ e.val ∧ e.val ≤ raw.length ∧
+      (∀ k, start.val ≤ k → k < e.val → ∀ b, raw.val[k]? = some b → ¬IsEol b) ∧
+      (∀ b, raw.val[e.val]? = some b → IsEol b) ⦄ := by
+  unfold protocol.first_line_span_loop1
+  apply loop.spec_decr_nat
+    (measure := fun cur => raw.length - cur.val)
+    (inv := fun cur => start.val ≤ cur.val ∧ cur.val ≤ raw.length ∧
+      ∀ k, start.val ≤ k → k < cur.val → ∀ b, raw.val[k]? = some b → ¬IsEol b)
+  · intro cur ⟨hlo, hhi, hall⟩
+    unfold protocol.first_line_span_loop1.body
+    by_cases hlt : cur < n
+    · simp only [hlt, ↓reduceIte]
+      have hcur : cur.val < raw.val.length := by simp [Slice.length] at *; scalar_tac
+      step as ⟨b, _, hb⟩
+      by_cases h10 : (b != 10#u8) = true
+      · simp only [h10, ↓reduceIte]
+        by_cases h13 : (b != 13#u8) = true
+        · simp only [h13, ↓reduceIte]
+          step as ⟨next, hnext⟩
+          refine ⟨by scalar_tac, by scalar_tac, fun k hk1 hk2 x hx => ?_, by scalar_tac⟩
+          by_cases eq : k = cur.val
+          · subst k
+            rw [List.getElem?_eq_getElem hcur, ← hb] at hx
+            cases hx
+            rintro (e10 | e13)
+            · simp only [bne_iff_ne] at h10; apply h10; exact UScalar.eq_of_val_eq e10
+            · simp only [bne_iff_ne] at h13; apply h13; exact UScalar.eq_of_val_eq e13
+          · exact hall k hk1 (by scalar_tac) x hx
+        · simp only [h13, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+          refine ⟨hlo, hhi, hall, fun x hx => ?_⟩
+          rw [List.getElem?_eq_getElem hcur, ← hb] at hx
+          cases hx
+          right; simp only [bne_iff_ne] at h13; scalar_tac
+      · simp only [h10, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+        refine ⟨hlo, hhi, hall, fun x hx => ?_⟩
+        rw [List.getElem?_eq_getElem hcur, ← hb] at hx
+        cases hx
+        left; simp only [bne_iff_ne] at h10; scalar_tac
+    · simp only [hlt, ↓reduceIte, WP.spec_ok]
+      have hge : raw.val.length ≤ cur.val := by simp [Slice.length] at *; scalar_tac
+      exact ⟨hlo, hhi, hall, fun x hx => by rw [List.getElem?_eq_none hge] at hx; cases hx⟩
+  · exact ⟨le_rfl, hs, fun _ h1 h2 => by omega⟩
+
+private theorem loop2_spec (raw : Slice Std.U8) (start init : Std.Usize)
+    (hle : start.val ≤ init.val) (hi : init.val ≤ raw.length) :
+    protocol.first_line_span_loop2 raw start init ⦃ e =>
+      start.val ≤ e.val ∧ e.val ≤ init.val ∧
+      (∀ k, e.val ≤ k → k < init.val → ∀ b, raw.val[k]? = some b → IsWs b) ∧
+      (start.val < e.val → ∀ b, raw.val[e.val - 1]? = some b → ¬IsWs b) ⦄ := by
+  unfold protocol.first_line_span_loop2
+  apply loop.spec_decr_nat
+    (measure := fun cur => cur.val)
+    (inv := fun cur => start.val ≤ cur.val ∧ cur.val ≤ init.val ∧
+      ∀ k, cur.val ≤ k → k < init.val → ∀ b, raw.val[k]? = some b → IsWs b)
+  · intro cur ⟨hlo, hhi, hall⟩
+    unfold protocol.first_line_span_loop2.body
+    by_cases hgt : cur > start
+    · simp only [hgt, ↓reduceIte]
+      have hpos : 0 < cur.val := by scalar_tac
+      step as ⟨prev, hprev⟩
+      have hidx : prev.val < raw.val.length := by simp [Slice.length] at *; scalar_tac
+      step as ⟨b, _, hb⟩
+      apply WP.spec_bind (is_ascii_ws_iff b)
+      intro okb hokb
+      cases okb with
+      | true =>
+        simp only [↓reduceIte, WP.spec_ok]
+        refine ⟨by scalar_tac, by scalar_tac, fun k hk1 hk2 x hx => ?_, by scalar_tac⟩
+        by_cases eq : k = prev.val
+        · subst k
+          rw [List.getElem?_eq_getElem hidx, ← hb] at hx
+          cases hx
+          exact hokb.mp rfl
+        · exact hall k (by scalar_tac) hk2 x hx
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+        refine ⟨hlo, hhi, hall, fun _ x hx => ?_⟩
+        have heq : cur.val - 1 = prev.val := by scalar_tac
+        rw [heq, List.getElem?_eq_getElem hidx, ← hb] at hx
+        cases hx
+        exact fun w => Bool.false_ne_true (hokb.mpr w)
+    · simp only [hgt, ↓reduceIte, WP.spec_ok]
+      exact ⟨hlo, hhi, hall, fun h => by exfalso; scalar_tac⟩
+  · exact ⟨hle, le_rfl, fun _ h1 h2 => by omega⟩
+
+-- Perturbation invariance on the ACTUAL extracted Rust `protocol::first_line_span`:
+-- adding a UTF-8 BOM, leading whitespace/blank lines, trailing spaces, trailing LF/CRLF,
+-- CRLF delta blocks or appended lines ALWAYS recovers the exact canonical first block.
+theorem first_line_span_invariant (raw : Slice Std.U8) (bom ws block suf : Bytes)
+    (shape : raw.val = bom ++ ws ++ block ++ suf)
+    (hbom : IsBom bom) (hws : ∀ b ∈ ws, IsWs b)
+    (hnonempty : block ≠ [])
+    (hnoEol : ∀ b ∈ block, ¬IsEol b)
+    (hfirst : ∀ b, block.head? = some b → ¬IsWs b)
+    (hlast : ∀ b, block.getLast? = some b → ¬IsWs b)
+    (hnoBomInBlock : bom = [] → raw.val.take 3 ≠ [239#u8, 187#u8, 191#u8])
+    (hsuf : TrailingLines suf) :
+    protocol.first_line_span raw ⦃ p =>
+      p.1.val = bom.length + ws.length ∧
+      p.2.val = bom.length + ws.length + block.length ∧
+      (raw.val.drop p.1.val).take (p.2.val - p.1.val) = block ⦄ := by
+  have hlen : raw.length = raw.val.length := rfl
+  unfold protocol.first_line_span
+  step as ⟨n, hn⟩
+  -- Step 1: BOM skip reaches exact position `bom.length`
+  have hbom_step : (if n >= 3#usize then do
+      let i ← Slice.index_usize raw 0#usize
+      if i = 239#u8 then do
+        let i1 ← Slice.index_usize raw 1#usize
+        if i1 = 187#u8 then do
+          let i2 ← Slice.index_usize raw 2#usize
+          if i2 = 191#u8 then ok 3#usize else ok 0#usize
+        else ok 0#usize
+      else ok 0#usize
+    else ok 0#usize) ⦃ s0 => s0.val = bom.length ⦄ := by
+    rcases hbom with rfl | rfl
+    · by_cases h3 : n >= 3#usize
+      · simp only [h3, ↓reduceIte]
+        have hlt3 : 3 ≤ raw.val.length := by scalar_tac
+        step as ⟨b0, _, hb0⟩
+        by_cases e0 : b0 = 239#u8
+        · simp only [e0, ↓reduceIte]
+          step as ⟨b1, _, hb1⟩
+          by_cases e1 : b1 = 187#u8
+          · simp only [e1, ↓reduceIte]
+            step as ⟨b2, _, hb2⟩
+            by_cases e2 : b2 = 191#u8
+            · exfalso
+              apply hnoBomInBlock rfl
+              have htake := list_take_three raw.val hlt3
+              rw [htake, ← hb0, ← hb1, ← hb2, e0, e1, e2]
+            · simp only [e2, ↓reduceIte, WP.spec_ok]; rfl
+          · simp only [e1, ↓reduceIte, WP.spec_ok]; rfl
+        · simp only [e0, ↓reduceIte, WP.spec_ok]; rfl
+      · simp only [h3, ↓reduceIte, WP.spec_ok]; rfl
+    · have hge3 : 3 ≤ raw.val.length := by rw [shape]; simp
+      have h3 : n >= 3#usize := by scalar_tac
+      simp only [h3, ↓reduceIte]
+      step as ⟨b0, _, hb0⟩
+      have e0 : b0 = 239#u8 := by rw [hb0]; simp [shape]
+      simp only [e0, ↓reduceIte]
+      step as ⟨b1, _, hb1⟩
+      have e1 : b1 = 187#u8 := by rw [hb1]; simp [shape]
+      simp only [e1, ↓reduceIte]
+      step as ⟨b2, _, hb2⟩
+      have e2 : b2 = 191#u8 := by rw [hb2]; simp [shape]
+      simp only [e2, ↓reduceIte, WP.spec_ok]; rfl
+  apply WP.spec_bind hbom_step
+  intro s0 hs0
+  have hs0le : s0.val ≤ raw.length := by rw [hs0, hlen, shape]; simp
+  apply WP.spec_bind (loop0_spec raw n s0 hn hs0le)
+  intro s1 ⟨h01, hs1le, hws01, hnotws1⟩
+  have hblk_pos : 0 < block.length := List.length_pos_of_ne_nil hnonempty
+  have hraw_eq : raw.val = (bom ++ ws) ++ (block ++ suf) := by simp [shape, List.append_assoc]
+  have hfirst_at : raw.val[bom.length + ws.length]? = block.head? := by
+    rw [hraw_eq, List.getElem?_append_right (by simp),
+      show bom.length + ws.length - (bom ++ ws).length = 0 by simp,
+      List.getElem?_append_left hblk_pos]
+    cases block with
+    | nil => contradiction
+    | cons x xs => rfl
+  have hs1eq : s1.val = bom.length + ws.length := by
+    apply Nat.le_antisymm
+    · by_contra hgt
+      have hlt : bom.length + ws.length < s1.val := by omega
+      cases hb : block.head? with
+      | none => cases block <;> simp at hb hnonempty
+      | some b =>
+        rw [← hfirst_at] at hb
+        exact hfirst b (by rwa [← hfirst_at]) (hws01 _ (by omega) hlt b hb)
+    · by_contra hlt
+      have hk : s1.val < bom.length + ws.length := by omega
+      have hws_idx : s1.val - bom.length < ws.length := by omega
+      have hget : raw.val[s1.val]? = some (ws[s1.val - bom.length]'hws_idx) := by
+        rw [hraw_eq, List.getElem?_append_left (by simp; omega),
+          List.getElem?_append_right (by omega), List.getElem?_eq_getElem hws_idx]
+      exact hnotws1 _ hget (hws _ (List.getElem_mem hws_idx))
+  apply WP.spec_bind (loop1_spec raw n s1 hn hs1le)
+  intro e0 ⟨h1e0, he0le, hnoe0, heol0⟩
+  have hblock_le_e0 : bom.length + ws.length + block.length ≤ e0.val := by
+    by_contra hlt
+    have hk : e0.val < bom.length + ws.length + block.length := by omega
+    have hbi : e0.val - (bom.length + ws.length) < block.length := by omega
+    have hget : raw.val[e0.val]? = some (block[e0.val - (bom.length + ws.length)]'hbi) := by
+      rw [hraw_eq, List.getElem?_append_right (by simp; omega),
+        show e0.val - (bom ++ ws).length = e0.val - (bom.length + ws.length) by simp,
+        List.getElem?_append_left hbi, List.getElem?_eq_getElem hbi]
+    exact hnoEol _ (List.getElem_mem hbi) (heol0 _ hget)
+  apply WP.spec_bind (loop2_spec raw s1 e0 h1e0 he0le)
+  intro e1 ⟨h1e1, he1e0, hws_tail, hnotws_last⟩
+  have he1eq : e1.val = bom.length + ws.length + block.length := by
+    apply Nat.le_antisymm
+    · by_contra hgt
+      have hlt : bom.length + ws.length + block.length < e1.val := by omega
+      have hsi : e1.val - 1 - (bom.length + ws.length + block.length) < suf.length := by
+        have : e1.val ≤ raw.val.length := he1e0.trans he0le
+        rw [shape] at this; simp at this; omega
+      have hget : raw.val[e1.val - 1]? =
+          some (suf[e1.val - 1 - (bom.length + ws.length + block.length)]'hsi) := by
+        rw [hraw_eq, List.getElem?_append_right (by simp; omega),
+          show e1.val - 1 - (bom ++ ws).length = e1.val - 1 - (bom.length + ws.length) by simp,
+          List.getElem?_append_right (by omega),
+          show e1.val - 1 - (bom.length + ws.length) - block.length =
+            e1.val - 1 - (bom.length + ws.length + block.length) by omega,
+          List.getElem?_eq_getElem hsi]
+      have hnotw := hnotws_last (by omega) _ hget
+      rcases hsuf with hallws | ⟨tws, rest, rfl, htws, c, tl, rfl, hc⟩
+      · exact hnotw (hallws _ (List.getElem_mem hsi))
+      · have he0_bound : e0.val ≤ bom.length + ws.length + block.length + tws.length := by
+          by_contra hbig
+          have hpos_c : bom.length + ws.length + block.length + tws.length < e0.val := by omega
+          have hgetc : raw.val[bom.length + ws.length + block.length + tws.length]? = some c := by
+            rw [hraw_eq, List.getElem?_append_right (by simp; omega),
+              show bom.length + ws.length + block.length + tws.length - (bom ++ ws).length =
+                block.length + tws.length by simp; omega,
+              List.getElem?_append_right (by omega),
+              show block.length + tws.length - block.length = tws.length by omega,
+              List.getElem?_append_right (le_rfl), Nat.sub_self]; rfl
+          exact hnoe0 _ (by omega) hpos_c c hgetc hc
+        have hlt_tws : e1.val - 1 - (bom.length + ws.length + block.length) < tws.length := by omega
+        rw [List.getElem_append_left hlt_tws] at hnotw
+        exact hnotw (htws _ (List.getElem_mem hlt_tws)).1
+    · by_contra hlt
+      have hk : e1.val ≤ bom.length + ws.length + block.length - 1 := by omega
+      have hlast_idx : block.length - 1 < block.length := by omega
+      have hget : raw.val[bom.length + ws.length + block.length - 1]? =
+          some (block[block.length - 1]'hlast_idx) := by
+        rw [hraw_eq, List.getElem?_append_right (by simp; omega),
+          show bom.length + ws.length + block.length - 1 - (bom ++ ws).length = block.length - 1 by simp; omega,
+          List.getElem?_append_left hlast_idx, List.getElem?_eq_getElem hlast_idx]
+      have hlast_eq : block.getLast? = some (block[block.length - 1]'hlast_idx) := by
+        rw [List.getLast?_eq_getElem?, List.getElem?_eq_getElem hlast_idx]
+      exact hlast _ hlast_eq (hws_tail _ hk (by omega) _ hget)
+  simp only [WP.spec_ok]
+  refine ⟨hs1eq, he1eq, ?_⟩
+  rw [hs1eq, he1eq, hraw_eq,
+    show bom.length + ws.length = (bom ++ ws).length by simp,
+    List.drop_left,
+    show (bom ++ ws).length + block.length - (bom ++ ws).length = block.length by omega,
+    List.take_left]
+
 end Fidelity

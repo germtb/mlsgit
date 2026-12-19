@@ -5,7 +5,7 @@ open CoreModels Aeneas
 open Aeneas.Std hiding namespace core alloc
 open RustM mlsgit_tcb MlsgitTcb.Verification Wire
 
--- Design analysis, not format 5: first publication currently requires the live epoch.
+-- Freshness floor: pure additions preserve the prior floor; removals and rotations advance it.
 namespace Floor
 
 -- The signed kind of the transition into each epoch, public in `epoch_meta.json`.
@@ -368,5 +368,26 @@ theorem wire_confidentiality {cut : Nat} (pos : 0 < cut) (ex : excludes (kind cu
   have middle := chain left right sent []
   simp only [Close, List.nil_append] at middle keysL keysR ⊢
   omega
+
+
+-- Exact equivalence between extracted Rust `protocol::next_freshness_floor` and `Floor.floor`.
+theorem next_freshness_floor_spec (prev epoch : Std.U64) (additionOnly : Bool) :
+    protocol.next_freshness_floor prev epoch additionOnly ⦃ r =>
+      r.val = if epoch.val = 0 then 0 else if additionOnly then prev.val else epoch.val ⦄ := by
+  unfold protocol.next_freshness_floor
+  by_cases h0 : epoch = 0#u64
+  · simp only [h0, ↓reduceIte, WP.spec_ok]; rfl
+  · have hne : epoch.val ≠ 0 := by intro h; apply h0; exact UScalar.eq_of_val_eq h
+    simp only [h0, hne, ↓reduceIte]
+    cases additionOnly <;> simp [WP.spec_ok]
+
+theorem extracted_floor_step (prev epoch : Std.U64) (k : Change) (n : Nat)
+    (he : epoch.val = n + 1) (hp : prev.val = floor kind n) (hk : k = kind (n + 1)) :
+    protocol.next_freshness_floor prev epoch (!excludes k) ⦃ r =>
+      r.val = floor kind (n + 1) ⦄ := by
+  apply WP.spec_mono (next_freshness_floor_spec prev epoch (!excludes k))
+  intro r hr
+  simp only [hr, show ¬(epoch.val = 0) by omega, ↓reduceIte, floor, ← hk]
+  cases excludes k <;> simp [hp, he]
 
 end Floor

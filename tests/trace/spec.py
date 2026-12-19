@@ -136,7 +136,7 @@ def radix(leaves, target=None):
     return build(0, len(rows)), proof
 
 
-def verify_tree(git, oid, seal, parents):
+def verify_tree(git, oid, seal, parents, min_epoch):
     # Independent tree, mode and block checks for generated histories, not pre-init migration.
     leaves = []
     content = 0
@@ -182,7 +182,7 @@ def verify_tree(git, oid, seal, parents):
                 require(block["kind"] == "delta", "delta block")
                 require(decode(block["prev"]) == digest(blocks[i - 1]), "block link")
             if not any(p[: i + 1] == blocks[: i + 1] for p in prior):
-                require(block["epoch"] == seal["epoch"], "new block epoch")
+                require(min_epoch <= block["epoch"] <= seal["epoch"], "new block epoch")
     root, _ = radix(leaves)
     require(
         root.hex() == seal["root_hash"] and content == seal["file_count"],
@@ -201,6 +201,8 @@ class History:
         self.retired = set()
         self.previous = None
         self.number = -1
+        self.floor = 0
+        self.rosters = {}
         self.commitments = []
         self.published = {}
 
@@ -255,6 +257,8 @@ class History:
         self.retired.update(self.keys.items() - roster.items())
         require(not self.retired.intersection(roster.items()), "retired key returned")
         self.commitments.append(decode(meta["secret_commitment"]))
+        self.rosters[meta["epoch"]] = dict(roster)
+        self.floor = 0 if meta["epoch"] == 0 else (self.floor if kind[0] == "welcome" else meta["epoch"])
         self.keys, self.previous, self.number = roster, raw, meta["epoch"]
         self.refs[EPOCH] = oid
         return kind
@@ -270,20 +274,22 @@ class History:
             seal = json.loads(base64.b64decode(b"".join(armor.splitlines()[1:-1])))
             parents = [line[7:] for line in unsigned.splitlines() if line.startswith(b"parent ")]
             require([p.decode() for p in parents] == seal["parents"], "code parents")
-            require(seal["group_id"] == self.group and seal["epoch"] == self.number, "first import epoch")
-            verify_tree(git, oid, seal, parents)
+            seal_epoch = seal["epoch"]
+            require(seal["group_id"] == self.group and self.floor <= seal_epoch <= self.number, "first import epoch")
+            verify_tree(git, oid, seal, parents, self.floor)
             require(body.startswith(b"mlsgit:box:"), "plaintext generated message")
             message = json.loads(body.removeprefix(b"mlsgit:box:"))
             require(
-                message["epoch"] == self.number and message["group_id"] == self.group, "message epoch/group"
+                self.floor <= message["epoch"] <= seal_epoch and message["group_id"] == self.group,
+                "message epoch/group",
             )
             author = seal["author_id"]
-            require(author in self.keys, "inactive code author")
+            require(author in self.keys and author in self.rosters[seal_epoch], "inactive code author")
             payload = (
                 b"mlsgit-seal-v3"
                 + seal["v"].to_bytes(4, "big")
                 + framed(decode(self.group))
-                + self.number.to_bytes(8, "big")
+                + seal_epoch.to_bytes(8, "big")
                 + framed(author.encode())
                 + len(parents).to_bytes(8, "big")
                 + b"".join(map(framed, parents))
@@ -293,7 +299,7 @@ class History:
             )
             verify(self.scratch, self.keys[author], digest(payload), base64.b64decode(seal["sig"]))
             self.published[oid] = dict(
-                author_id=author, epoch=self.number, files=seal["file_count"], merkle_root=seal["root_hash"]
+                author_id=author, epoch=seal_epoch, files=seal["file_count"], merkle_root=seal["root_hash"]
             )
 
     def apply(self, git, oid):

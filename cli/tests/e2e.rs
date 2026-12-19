@@ -7,7 +7,9 @@ const MLSGIT_BIN: &str = env!("CARGO_BIN_EXE_mlsgit");
 
 fn user_home(dir: &Path) -> PathBuf {
     let name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("user");
-    dir.parent().unwrap_or(dir).join(format!(".mlsgit-home-{}", name))
+    dir.parent()
+        .unwrap_or(dir)
+        .join(format!(".mlsgit-home-{}", name))
 }
 
 fn run_cmd(dir: &Path, bin: &str, args: &[&str]) -> std::process::Output {
@@ -88,7 +90,10 @@ fn setup_bare_and_alice(tmp: &Path) -> (PathBuf, PathBuf) {
     git(&alice, &["init", "-b", "main"]);
     git(&alice, &["config", "user.name", "Alice"]);
     git(&alice, &["config", "user.email", "alice@test.local"]);
-    git(&alice, &["remote", "add", "origin", &bare.to_string_lossy()]);
+    git(
+        &alice,
+        &["remote", "add", "origin", &bare.to_string_lossy()],
+    );
 
     mlsgit(&alice, &["init", "--name", "alice"]);
     git(&alice, &["add", "."]);
@@ -101,7 +106,10 @@ fn clone_user(bare: &Path, tmp: &Path, dir_name: &str) -> PathBuf {
     let dir = tmp.join(dir_name);
     git(tmp, &["clone", &bare.to_string_lossy(), dir_name]);
     git(&dir, &["config", "user.name", dir_name]);
-    git(&dir, &["config", "user.email", &format!("{}@test.local", dir_name)]);
+    git(
+        &dir,
+        &["config", "user.email", &format!("{}@test.local", dir_name)],
+    );
     dir
 }
 
@@ -133,7 +141,10 @@ fn onboard_member(
     let user = clone_user(bare, tmp, dir_name);
     mlsgit(&user, &["join", "--name", display_name]);
     let member_id = read_member_id(&user);
-    git(&user, &["push", "-u", "origin", &format!("welcome/{}", member_id)]);
+    git(
+        &user,
+        &["push", "-u", "origin", &format!("welcome/{}", member_id)],
+    );
 
     let ls_out = mlsgit(alice, &["ls"]);
     assert!(ls_out.contains(&member_id));
@@ -210,17 +221,26 @@ fn agent_silent_git_workflow_pull_merge_rebase_cherry_pick_no_verify() {
     git(&alice, &["add", "doc.txt"]);
     git(&alice, &["commit", "-m", "TOP_SECRET_COMMIT_SUBJECT"]);
     let raw_msg = git(&alice, &["log", "-1", "--format=%B"]);
-    assert!(raw_msg.starts_with("mlsgit:box:"), "raw commit message must be boxed: {raw_msg}");
+    assert!(
+        raw_msg.starts_with("mlsgit:box:"),
+        "raw commit message must be boxed: {raw_msg}"
+    );
     assert!(!raw_msg.contains("TOP_SECRET_COMMIT_SUBJECT"));
     let dec_log = mlsgit(&alice, &["log", "--oneline", "-n", "1"]);
-    assert!(dec_log.contains("TOP_SECRET_COMMIT_SUBJECT"), "mlsgit log must decrypt: {dec_log}");
+    assert!(
+        dec_log.contains("TOP_SECRET_COMMIT_SUBJECT"),
+        "mlsgit log must decrypt: {dec_log}"
+    );
     // Verify `mlsgit rebase -i` decrypts todo subjects and completes cleanly (no interactive TTY).
     let rebase_out = Command::new(MLSGIT_BIN)
         .args(["rebase", "-i", "HEAD~1"])
         .current_dir(&alice)
         .env("MLSGIT_BIN", MLSGIT_BIN)
         .env("MLSGIT_HOME", user_home(&alice))
-        .env("MLSGIT_MOCK_KEYCHAIN_DIR", tmp.path().join(".mock-keychain"))
+        .env(
+            "MLSGIT_MOCK_KEYCHAIN_DIR",
+            tmp.path().join(".mock-keychain"),
+        )
         .env("MLSGIT_REBASE_EDITOR", "true")
         .output()
         .unwrap();
@@ -249,12 +269,20 @@ fn agent_silent_git_workflow_pull_merge_rebase_cherry_pick_no_verify() {
 
     // 3. Plain `git merge --no-edit` on feature branch (no `mlsgit merge`, no merkle conflicts!).
     git(&alice, &["checkout", "-b", "feat-a"]);
-    std::fs::write(alice.join("doc.txt"), "LINE1-A\nline2\nline3\nline4\nline5\n").unwrap();
+    std::fs::write(
+        alice.join("doc.txt"),
+        "LINE1-A\nline2\nline3\nline4\nline5\n",
+    )
+    .unwrap();
     git(&alice, &["add", "doc.txt"]);
     git(&alice, &["commit", "-m", "feat-a edit"]);
 
     git(&alice, &["checkout", "main"]);
-    std::fs::write(alice.join("doc.txt"), "line1\nline2\nline3\nline4\nLINE5-MAIN\n").unwrap();
+    std::fs::write(
+        alice.join("doc.txt"),
+        "line1\nline2\nline3\nline4\nLINE5-MAIN\n",
+    )
+    .unwrap();
     git(&alice, &["add", "doc.txt"]);
     git(&alice, &["commit", "-m", "main edit"]);
 
@@ -285,12 +313,20 @@ fn agent_silent_git_workflow_pull_merge_rebase_cherry_pick_no_verify() {
 
     // 6. Conflicting `git merge` produces readable plaintext markers; resolve -> commit -> verify.
     git(&alice, &["checkout", "-b", "feat-conflict"]);
-    std::fs::write(alice.join("doc.txt"), "LINE1-A\nline2\nCONFLICT-BRANCH\nline4\nLINE5-MAIN\n").unwrap();
+    std::fs::write(
+        alice.join("doc.txt"),
+        "LINE1-A\nline2\nCONFLICT-BRANCH\nline4\nLINE5-MAIN\n",
+    )
+    .unwrap();
     git(&alice, &["add", "doc.txt"]);
     git(&alice, &["commit", "-m", "branch conflict"]);
 
     git(&alice, &["checkout", "main"]);
-    std::fs::write(alice.join("doc.txt"), "LINE1-A\nline2\nCONFLICT-MAIN\nline4\nLINE5-MAIN\n").unwrap();
+    std::fs::write(
+        alice.join("doc.txt"),
+        "LINE1-A\nline2\nCONFLICT-MAIN\nline4\nLINE5-MAIN\n",
+    )
+    .unwrap();
     git(&alice, &["add", "doc.txt"]);
     git(&alice, &["commit", "-m", "main conflict"]);
 
@@ -300,7 +336,11 @@ fn agent_silent_git_workflow_pull_merge_rebase_cherry_pick_no_verify() {
     assert!(conflict_text.contains("CONFLICT-MAIN"));
     assert!(conflict_text.contains("CONFLICT-BRANCH"));
 
-    std::fs::write(alice.join("doc.txt"), "LINE1-A\nline2\nRESOLVED\nline4\nLINE5-MAIN\n").unwrap();
+    std::fs::write(
+        alice.join("doc.txt"),
+        "LINE1-A\nline2\nRESOLVED\nline4\nLINE5-MAIN\n",
+    )
+    .unwrap();
     git(&alice, &["add", "doc.txt"]);
     git(&alice, &["commit", "-m", "resolve conflict"]);
     git(&alice, &["push", "origin", "main"]);
@@ -315,7 +355,19 @@ fn agent_plaintext_leak_airlocks() {
     // 1. Agent bypasses clean filter (or edits .gitattributes) and runs `git commit --no-verify`.
     //    gpg.program plaintext guardrail MUST abort the commit!
     std::fs::write(alice.join("leaked.txt"), "SECRET_API_KEY=sk-live-12345\n").unwrap();
-    git(&alice, &["-c", "filter.mlsgit.required=false", "-c", "filter.mlsgit.process=", "-c", "filter.mlsgit.clean=cat", "add", "leaked.txt"]);
+    git(
+        &alice,
+        &[
+            "-c",
+            "filter.mlsgit.required=false",
+            "-c",
+            "filter.mlsgit.process=",
+            "-c",
+            "filter.mlsgit.clean=cat",
+            "add",
+            "leaked.txt",
+        ],
+    );
     let commit_res = git_try(&alice, &["commit", "--no-verify", "-m", "accidental leak"]);
     assert!(
         commit_res.is_err(),
@@ -324,9 +376,21 @@ fn agent_plaintext_leak_airlocks() {
 
     // 2. Agent explicitly passes BOTH `--no-verify` and `--no-gpg-sign` to force plaintext locally.
     //    `pre-push` airlock MUST block pushing to bare remote!
-    git(&alice, &["commit", "--no-verify", "--no-gpg-sign", "-m", "forced plaintext"]);
+    git(
+        &alice,
+        &[
+            "commit",
+            "--no-verify",
+            "--no-gpg-sign",
+            "-m",
+            "forced plaintext",
+        ],
+    );
     let push_res = git_try(&alice, &["push", "origin", "main"]);
-    assert!(push_res.is_err(), "pre-push must block plaintext commit from leaving machine");
+    assert!(
+        push_res.is_err(),
+        "pre-push must block plaintext commit from leaving machine"
+    );
     assert!(
         git_try(&bare, &["show", "main:leaked.txt"]).is_err(),
         "plaintext must never reach bare remote"
@@ -335,7 +399,10 @@ fn agent_plaintext_leak_airlocks() {
     // 3. `verify` catches the unsigned/plaintext commit and `smudge` fails closed on plaintext.
     assert!(mlsgit_try(&alice, &["verify"]).is_err());
     std::env::set_var("MLSGIT_HOME", user_home(&alice));
-    std::env::set_var("MLSGIT_MOCK_KEYCHAIN_DIR", tmp.path().join(".mock-keychain"));
+    std::env::set_var(
+        "MLSGIT_MOCK_KEYCHAIN_DIR",
+        tmp.path().join(".mock-keychain"),
+    );
     let paths = mlsgit_core::paths::MlsGitPaths::new(&alice);
     assert!(mlsgit_core::filter::smudge("leaked.txt", b"SECRET_API_KEY", &paths).is_err());
 
@@ -345,13 +412,19 @@ fn agent_plaintext_leak_airlocks() {
     git(&alice, &["reset", "--hard", "HEAD~1"]);
     std::fs::write(alice.join("good.txt"), "properly encrypted\n").unwrap();
     git(&alice, &["add", "good.txt"]);
-    let msg_leak = git_try(&alice, &["commit", "--no-verify", "-m", "PLAINTEXT_SECRET_MSG"]);
+    let msg_leak = git_try(
+        &alice,
+        &["commit", "--no-verify", "-m", "PLAINTEXT_SECRET_MSG"],
+    );
     assert!(
         msg_leak.is_err(),
         "gpg.program must block plaintext commit message on --no-verify"
     );
     git(&alice, &["add", "good.txt"]);
-    git(&alice, &["commit", "--no-gpg-sign", "-m", "unsigned valid ciphertext"]);
+    git(
+        &alice,
+        &["commit", "--no-gpg-sign", "-m", "unsigned valid ciphertext"],
+    );
     assert!(
         git_try(&alice, &["push", "origin", "main"]).is_err(),
         "pre-push must block unsigned commits even if blobs are encrypted"
@@ -397,7 +470,10 @@ fn full_join_welcome_local_clone_and_history_decryption() {
     // Bob requests join -> Alice welcomes -> Bob completes join with mutual-auth fingerprint check.
     mlsgit(&bob, &["join", "--name", "bob"]);
     let bob_id = read_member_id(&bob);
-    git(&bob, &["push", "-u", "origin", &format!("welcome/{}", bob_id)]);
+    git(
+        &bob,
+        &["push", "-u", "origin", &format!("welcome/{}", bob_id)],
+    );
 
     let welcome_out = mlsgit(&alice, &["welcome", &bob_id]);
     let alice_fp = welcome_out
@@ -408,8 +484,18 @@ fn full_join_welcome_local_clone_and_history_decryption() {
         .to_string();
 
     // Wrong welcomer fingerprint MUST be rejected and roll back joiner's SQLite state cleanly.
-    let bad_join = mlsgit_try(&bob, &["join", "--expect-member-fp", "0000:0000:0000:0000:0000:0000:0000:0000"]);
-    assert!(bad_join.is_err(), "rogue welcomer fingerprint must be rejected");
+    let bad_join = mlsgit_try(
+        &bob,
+        &[
+            "join",
+            "--expect-member-fp",
+            "0000:0000:0000:0000:0000:0000:0000:0000",
+        ],
+    );
+    assert!(
+        bad_join.is_err(),
+        "rogue welcomer fingerprint must be rejected"
+    );
 
     // Real Alice fingerprint succeeds cleanly on retry.
     mlsgit(&bob, &["join", "--expect-member-fp", &alice_fp]);
@@ -423,7 +509,11 @@ fn full_join_welcome_local_clone_and_history_decryption() {
     assert!(!git(&bare, &["branch"]).contains(&format!("welcome/{}", bob_id)));
 
     // Bob edits & pushes -> Alice runs plain `git pull` and decrypts it.
-    std::fs::write(bob.join("epoch0.txt"), "created at epoch zero\nedited by bob\n").unwrap();
+    std::fs::write(
+        bob.join("epoch0.txt"),
+        "created at epoch zero\nedited by bob\n",
+    )
+    .unwrap();
     git(&bob, &["add", "epoch0.txt"]);
     git(&bob, &["commit", "-m", "bob edit"]);
     git(&bob, &["push", "origin", "main"]);
@@ -470,7 +560,11 @@ fn remove_forward_secrecy_duplicate_names_and_pcs_update() {
     // Bob cannot pull or sync past his own removal (even on repeated pulls),
     // and the suggested recovery command cleanly restores his last accessible working tree.
     let pull_err1 = git_try(&bob, &["pull", "--ff-only"]).unwrap_err();
-    assert!(pull_err1.contains("removed from this mlsgit group"), "got: {}", pull_err1);
+    assert!(
+        pull_err1.contains("removed from this mlsgit group"),
+        "got: {}",
+        pull_err1
+    );
     git(&bob, &["reset", "--hard", "HEAD"]);
     git(&bob, &["clean", "-fd", ".mlsgit/commits"]);
     assert_eq!(
@@ -478,11 +572,19 @@ fn remove_forward_secrecy_duplicate_names_and_pcs_update() {
         "before removal\n"
     );
     let pull_err2 = git_try(&bob, &["pull", "--ff-only"]).unwrap_err();
-    assert!(pull_err2.contains("removed from this mlsgit group"), "got: {}", pull_err2);
+    assert!(
+        pull_err2.contains("removed from this mlsgit group"),
+        "got: {}",
+        pull_err2
+    );
     git(&bob, &["reset", "--hard", "HEAD"]);
     git(&bob, &["clean", "-fd", ".mlsgit/commits"]);
     let sync_err = mlsgit_try(&bob, &["sync"]).unwrap_err();
-    assert!(sync_err.contains("removed from this mlsgit group"), "got: {}", sync_err);
+    assert!(
+        sync_err.contains("removed from this mlsgit group"),
+        "got: {}",
+        sync_err
+    );
 
     // Carol rotates leaf keypair (PCS); Alice runs plain `git pull` and stays in sync.
     mlsgit(&carol, &["update"]);
@@ -566,7 +668,9 @@ fn keychain_encrypted_sqlite_fails_closed_without_key() {
         .join(mlsgit_tcb::aead::hex_encode(&gid_bytes))
         .join("mls.sqlite");
     let raw_sqlite = std::fs::read(&sqlite_path).unwrap();
-    assert!(!raw_sqlite.windows(member_id.len()).any(|w| w == member_id.as_bytes()));
+    assert!(!raw_sqlite
+        .windows(member_id.len())
+        .any(|w| w == member_id.as_bytes()));
 
     git(&alice, &["add", "."]);
     git(&alice, &["commit", "-m", "init keychain"]);
@@ -613,14 +717,20 @@ fn mlsgit_stdin(dir: &Path, args: &[&str], stdin_bytes: &[u8]) -> std::process::
 fn box_unbox_authenticated_envelopes_and_json_cli() {
     let tmp = TempDir::new().unwrap();
     let bare = tmp.path().join("bare.git");
-    git(tmp.path(), &["init", "--bare", "-b", "main", &bare.to_string_lossy()]);
+    git(
+        tmp.path(),
+        &["init", "--bare", "-b", "main", &bare.to_string_lossy()],
+    );
 
     let alice = tmp.path().join("alice");
     std::fs::create_dir_all(&alice).unwrap();
     git(&alice, &["init", "-b", "main"]);
     git(&alice, &["config", "user.name", "Alice"]);
     git(&alice, &["config", "user.email", "alice@test"]);
-    git(&alice, &["remote", "add", "origin", &bare.to_string_lossy()]);
+    git(
+        &alice,
+        &["remote", "add", "origin", &bare.to_string_lossy()],
+    );
     mlsgit(&alice, &["init", "--name", "alice"]);
     let alice_id = read_member_id(&alice);
     git(&alice, &["add", "."]);
@@ -634,11 +744,21 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
     git(&bob, &["config", "user.email", "bob@test"]);
     mlsgit(&bob, &["join", "--name", "bob"]);
     let bob_id = read_member_id(&bob);
-    git(&bob, &["push", "-u", "origin", &format!("welcome/{bob_id}")]);
+    git(
+        &bob,
+        &["push", "-u", "origin", &format!("welcome/{bob_id}")],
+    );
 
-    let ls_pending: serde_json::Value = serde_json::from_str(&mlsgit(&alice, &["ls", "--json"])).unwrap();
-    assert_eq!(ls_pending["pending"].as_array().unwrap()[0]["member_id"], bob_id);
-    assert_eq!(ls_pending["pending"].as_array().unwrap()[0]["status"], "pending");
+    let ls_pending: serde_json::Value =
+        serde_json::from_str(&mlsgit(&alice, &["ls", "--json"])).unwrap();
+    assert_eq!(
+        ls_pending["pending"].as_array().unwrap()[0]["member_id"],
+        bob_id
+    );
+    assert_eq!(
+        ls_pending["pending"].as_array().unwrap()[0]["status"],
+        "pending"
+    );
 
     mlsgit(&alice, &["welcome", &bob_id]);
     mlsgit(&bob, &["join"]);
@@ -653,27 +773,48 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
     assert_eq!(vr["ok"], true);
 
     // Alice boxes a PR comment; Bob unboxes raw and --json.
-    let env_out = mlsgit_stdin(&alice, &["box", "--context", "pr-comment-v1"], b"LGTM ship it!");
+    let env_out = mlsgit_stdin(
+        &alice,
+        &["box", "--context", "pr-comment-v1"],
+        b"LGTM ship it!",
+    );
     assert!(env_out.status.success());
     let envelope = env_out.stdout;
 
     // Bucket padding hides exact length: 13-byte and 180-byte comments produce identical ct lengths.
     let long_comment = "Please tighten the bounds check on line 42 before merging; ".repeat(3);
-    let long_out = mlsgit_stdin(&alice, &["box", "--context", "pr-comment-v1"], long_comment.as_bytes());
+    let long_out = mlsgit_stdin(
+        &alice,
+        &["box", "--context", "pr-comment-v1"],
+        long_comment.as_bytes(),
+    );
     assert!(long_out.status.success());
     let env_short: serde_json::Value = serde_json::from_slice(&envelope).unwrap();
     let env_long: serde_json::Value = serde_json::from_slice(&long_out.stdout).unwrap();
     assert_eq!(env_short["pad"], true);
-    assert_eq!(env_short["ct"].as_str().unwrap().len(), env_long["ct"].as_str().unwrap().len());
+    assert_eq!(
+        env_short["ct"].as_str().unwrap().len(),
+        env_long["ct"].as_str().unwrap().len()
+    );
     let mut stripped_pad = env_short.clone();
     stripped_pad["pad"] = serde_json::json!(false);
-    assert!(!mlsgit_stdin(&bob, &["unbox", "--context", "pr-comment-v1"], &serde_json::to_vec(&stripped_pad).unwrap()).status.success());
+    assert!(!mlsgit_stdin(
+        &bob,
+        &["unbox", "--context", "pr-comment-v1"],
+        &serde_json::to_vec(&stripped_pad).unwrap()
+    )
+    .status
+    .success());
 
     let raw_out = mlsgit_stdin(&bob, &["unbox", "--context", "pr-comment-v1"], &envelope);
     assert!(raw_out.status.success());
     assert_eq!(raw_out.stdout, b"LGTM ship it!");
 
-    let json_out = mlsgit_stdin(&bob, &["unbox", "--context", "pr-comment-v1", "--json"], &envelope);
+    let json_out = mlsgit_stdin(
+        &bob,
+        &["unbox", "--context", "pr-comment-v1", "--json"],
+        &envelope,
+    );
     assert!(json_out.status.success());
     let unboxed: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
     assert_eq!(unboxed["sender_id"], alice_id);
@@ -681,12 +822,20 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
     assert_eq!(unboxed["plaintext"], "LGTM ship it!");
 
     // Cross-context replay MUST fail closed.
-    assert!(!mlsgit_stdin(&bob, &["unbox", "--context", "pr-approval-v1"], &envelope).status.success());
+    assert!(
+        !mlsgit_stdin(&bob, &["unbox", "--context", "pr-approval-v1"], &envelope)
+            .status
+            .success()
+    );
 
     // Tampered sender_id or ciphertext MUST fail closed.
     let mut forged: serde_json::Value = serde_json::from_slice(&envelope).unwrap();
     forged["sender_id"] = serde_json::json!(bob_id);
-    assert!(!mlsgit_stdin(&bob, &["unbox"], &serde_json::to_vec(&forged).unwrap()).status.success());
+    assert!(
+        !mlsgit_stdin(&bob, &["unbox"], &serde_json::to_vec(&forged).unwrap())
+            .status
+            .success()
+    );
 
     // Older-epoch envelope stays decryptable after Bob rotates keys (via EpochKeyArchive).
     mlsgit(&bob, &["update"]);
@@ -710,12 +859,30 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
                 .unwrap();
             c.stdin.take().unwrap().write_all(input).unwrap();
             let o = c.wait_with_output().unwrap();
-            assert!(o.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&o.stderr));
+            assert!(
+                o.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&o.stderr)
+            );
             String::from_utf8_lossy(&o.stdout).trim().to_string()
         };
         let blob = run_git_in(&["hash-object", "-w", "--stdin"], content);
-        let tree = run_git_in(&["mktree"], format!("100644 blob {blob}\tevents.jsonl\n").as_bytes());
-        let commit = run_git_in(&["-c", "commit.gpgsign=false", "commit-tree", &tree, "-m", "orphan"], b"");
+        let tree = run_git_in(
+            &["mktree"],
+            format!("100644 blob {blob}\tevents.jsonl\n").as_bytes(),
+        );
+        let commit = run_git_in(
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit-tree",
+                &tree,
+                "-m",
+                "orphan",
+            ],
+            b"",
+        );
         git(repo, &["update-ref", ref_name, &commit]);
     };
     let rogue_ref = format!("refs/mlsgit/collab/{alice_id}");
@@ -757,7 +924,10 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
     git(&carol, &["config", "user.email", "carol@test"]);
     mlsgit(&carol, &["join", "--name", "carol"]);
     let carol_id = read_member_id(&carol);
-    git(&carol, &["push", "-u", "origin", &format!("welcome/{carol_id}")]);
+    git(
+        &carol,
+        &["push", "-u", "origin", &format!("welcome/{carol_id}")],
+    );
     mlsgit(&alice, &["welcome", &carol_id]);
     mlsgit(&carol, &["join"]);
 
@@ -766,14 +936,22 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
 
     // Removed member Bob's historical envelope is REJECTED by default, and succeeds with
     // sender_active == false when `--allow-removed` is passed (stateless Layer 4!).
-    assert!(
-        !mlsgit_stdin(&carol, &["unbox", "--context", "pr-comment-v1"], &bob_pr_env.stdout)
-            .status
-            .success()
-    );
+    assert!(!mlsgit_stdin(
+        &carol,
+        &["unbox", "--context", "pr-comment-v1"],
+        &bob_pr_env.stdout
+    )
+    .status
+    .success());
     let carol_unbox = mlsgit_stdin(
         &carol,
-        &["unbox", "--context", "pr-comment-v1", "--allow-removed", "--json"],
+        &[
+            "unbox",
+            "--context",
+            "pr-comment-v1",
+            "--allow-removed",
+            "--json",
+        ],
         &bob_pr_env.stdout,
     );
     assert!(
@@ -791,21 +969,20 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
     mlsgit(&carol, &["verify", &bob_commit_sha]);
 
     // Bob forging an envelope claiming Carol's post-removal epoch MUST be rejected!
-    let mut forged_post_rem: serde_json::Value = serde_json::from_slice(&bob_pr_env.stdout).unwrap();
+    let mut forged_post_rem: serde_json::Value =
+        serde_json::from_slice(&bob_pr_env.stdout).unwrap();
     let cur_ep = serde_json::from_str::<serde_json::Value>(&mlsgit(&carol, &["status", "--json"]))
         .unwrap()["epoch"]
         .as_u64()
         .unwrap();
     forged_post_rem["epoch"] = serde_json::json!(cur_ep);
-    assert!(
-        !mlsgit_stdin(
-            &carol,
-            &["unbox", "--context", "mlsgit-collab-v1", "--allow-removed"],
-            &serde_json::to_vec(&forged_post_rem).unwrap(),
-        )
-        .status
-        .success()
-    );
+    assert!(!mlsgit_stdin(
+        &carol,
+        &["unbox", "--context", "mlsgit-collab-v1", "--allow-removed"],
+        &serde_json::to_vec(&forged_post_rem).unwrap(),
+    )
+    .status
+    .success());
 
     // Feature-branch `mlsgit sync` must keep past-epoch `unbox` working when working-tree
     // `.mlsgit/epoch_keys.enc` is behind `origin/main`.
@@ -814,7 +991,13 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
     mlsgit(&carol, &["sync"]);
     let feat_unbox = mlsgit_stdin(
         &carol,
-        &["unbox", "--context", "pr-comment-v1", "--allow-removed", "--json"],
+        &[
+            "unbox",
+            "--context",
+            "pr-comment-v1",
+            "--allow-removed",
+            "--json",
+        ],
         &bob_pr_env.stdout,
     );
     assert!(
@@ -1049,8 +1232,13 @@ fn stored_ciphertext_is_never_new_file_content() {
     // Unlike `git restore`, `git show rev:path` prints the stored blob (single or delta chain).
     let raw = run_cmd(&alice, "git", &["show", "HEAD~1:config.ini"]).stdout;
     let delta_raw = run_cmd(&alice, "git", &["show", "HEAD:config.ini"]).stdout;
-    assert!(std::str::from_utf8(&delta_raw).unwrap().contains("---MLSGIT-DELTA---"));
-    let crlf = std::str::from_utf8(&delta_raw).unwrap().replace('\n', "\r\n").into_bytes();
+    assert!(std::str::from_utf8(&delta_raw)
+        .unwrap()
+        .contains("---MLSGIT-DELTA---"));
+    let crlf = std::str::from_utf8(&delta_raw)
+        .unwrap()
+        .replace('\n', "\r\n")
+        .into_bytes();
     let variants = [
         raw.clone(),
         [raw.as_slice(), b"\n"].concat(),
@@ -1079,6 +1267,114 @@ fn stored_ciphertext_is_never_new_file_content() {
     assert_eq!(std::fs::read(&path).unwrap(), b"owner=alice\n");
 }
 
+#[test]
+fn unpushed_commits_push_across_welcome_but_block_after_removal_or_rotation() {
+    let tmp = TempDir::new().unwrap();
+    let (bare, alice) = setup_bare_and_alice(tmp.path());
+    let (bob, _) = onboard_member(&bare, tmp.path(), &alice, "bob", "Bob");
+
+    // Bob creates unpushed commits (text, binary, delta, encrypted messages) at epoch 1.
+    git(&bob, &["checkout", "-b", "feature"]);
+    std::fs::write(bob.join("notes.txt"), "line 1\n").unwrap();
+    std::fs::write(bob.join("blob.bin"), b"\0\xffv1").unwrap();
+    git(&bob, &["add", "notes.txt", "blob.bin"]);
+    git(&bob, &["commit", "-m", "bob commit 1"]);
+    std::fs::write(bob.join("notes.txt"), "line 1\nline 2\n").unwrap();
+    git(&bob, &["commit", "-am", "bob commit 2"]);
+
+    // Alice welcomes Carol (epoch 2, pure addition): Bob pushes without rebasing or re-encrypting.
+    let (carol, carol_id) = onboard_member(&bare, tmp.path(), &alice, "carol", "Carol");
+    git(&bob, &["push", "-u", "origin", "feature"]);
+    git(&carol, &["fetch", "origin"]);
+    assert_eq!(
+        git(
+            &carol,
+            &["cat-file", "--filters", "origin/feature:notes.txt"]
+        ),
+        "line 1\nline 2"
+    );
+    assert_eq!(
+        run_cmd(
+            &carol,
+            "git",
+            &["cat-file", "--filters", "origin/feature:blob.bin"]
+        )
+        .stdout,
+        b"\0\xffv1"
+    );
+    mlsgit(&carol, &["verify", "origin/feature"]);
+    mlsgit(&carol, &["audit", "--history", "origin/feature"]);
+    // Cached warm verify and cold rebuild must both agree on the relaxed floor.
+    std::fs::remove_file(carol.join(".git/mlsgit/verified.sqlite")).unwrap();
+    mlsgit(&carol, &["verify", "origin/feature"]);
+
+    // Negative control A: a rotation (epoch 3) advances floor = 3 and blocks Bob's epoch-2 work.
+    std::fs::write(bob.join("rot.txt"), "before rotation\n").unwrap();
+    git(&bob, &["add", "rot.txt"]);
+    git(&bob, &["commit", "-m", "before rotation"]);
+    mlsgit(&alice, &["update"]);
+    let rot_err = git_try(&bob, &["push", "origin", "feature"]).unwrap_err();
+    assert!(
+        rot_err.contains("stale epoch 2 < required epoch 3"),
+        "{rot_err}"
+    );
+
+    // Negative control B: removal (epoch 4) advances floor = 4 even when followed by a welcome (epoch 5).
+    git(&bob, &["reset", "--hard", "HEAD~1"]);
+    mlsgit(&bob, &["sync"]);
+    std::fs::write(bob.join("pre_rm.txt"), "before carol removal\n").unwrap();
+    git(&bob, &["add", "pre_rm.txt"]);
+    git(&bob, &["commit", "-m", "before removal"]);
+    mlsgit(&alice, &["remove", &carol_id]);
+    let (dave, _) = onboard_member(&bare, tmp.path(), &alice, "dave", "Dave");
+    let rm_err = git_try(&bob, &["push", "origin", "feature"]).unwrap_err();
+    assert!(
+        rm_err.contains("stale epoch 3 < required epoch 4"),
+        "{rm_err}"
+    );
+
+    // Positive control after removal + welcome: work created at epoch 5 pushes across a welcome at epoch 6.
+    git(&bob, &["reset", "--hard", "HEAD~1"]);
+    mlsgit(&bob, &["sync"]);
+    std::fs::write(bob.join("post_rm.txt"), "secret after carol removed\n").unwrap();
+    git(&bob, &["add", "post_rm.txt"]);
+    git(&bob, &["commit", "-m", "after removal"]);
+    let (eve, _) = onboard_member(&bare, tmp.path(), &alice, "eve", "Eve");
+    git(&bob, &["push", "origin", "feature"]);
+    for peer in [&dave, &eve] {
+        git(peer, &["fetch", "origin"]);
+        assert_eq!(
+            git(
+                peer,
+                &["cat-file", "--filters", "origin/feature:post_rm.txt"]
+            ),
+            "secret after carol removed"
+        );
+    }
+    // Carol (removed at epoch 4) still cannot decrypt Bob's post-removal file.
+    let raw = run_cmd(&bare, "git", &["cat-file", "blob", "feature:post_rm.txt"]).stdout;
+    let obj = {
+        use std::io::Write;
+        let mut child = std::process::Command::new("git")
+            .args(["hash-object", "-w", "--stdin"])
+            .current_dir(&carol)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.as_mut().unwrap().write_all(&raw).unwrap();
+        String::from_utf8(child.wait_with_output().unwrap().stdout)
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    assert!(git_try(
+        &carol,
+        &["cat-file", "--filters", "--path=post_rm.txt", &obj]
+    )
+    .is_err());
+}
+
 #[cfg(all(feature = "fs-faults", debug_assertions, unix))]
 #[path = "e2e/fs_faults.rs"]
 mod fs_faults;
@@ -1094,17 +1390,20 @@ fn filter_preserves_trailing_newlines_in_git_paths() {
     git(&alice, &["add", "."]);
     for path in ["notes", "notes\n", "notes\n\n"] {
         let raw = run_cmd(&alice, "git", &["show", &format!(":{path}")]);
-        assert_eq!(mlsgit_tcb::delta::peek_path(&raw.stdout).as_deref(), Some(path));
+        assert_eq!(
+            mlsgit_tcb::delta::peek_path(&raw.stdout).as_deref(),
+            Some(path)
+        );
         std::fs::remove_file(alice.join(path)).unwrap();
         git(&alice, &["checkout", "--", path]);
         assert_eq!(std::fs::read(alice.join(path)).unwrap(), path.as_bytes());
     }
 }
 
-#[path = "common/rng.rs"]
-mod rng;
 #[path = "e2e/differential.rs"]
 mod differential;
+#[path = "common/rng.rs"]
+mod rng;
 
 #[test]
 fn first_publication_survives_many_rotations() {
@@ -1453,10 +1752,14 @@ fn rejoin_preserves_evicted_history_until_replacement_is_usable() {
     let id = branch.strip_prefix("welcome/").unwrap();
     assert_ne!(id, old);
     git(&b, &["push", "origin", &branch]);
-    assert!(mlsgit_try(&b, &["join"]).unwrap_err().contains("no Welcome"));
+    assert!(mlsgit_try(&b, &["join"])
+        .unwrap_err()
+        .contains("no Welcome"));
     readable();
     mlsgit(&a, &["welcome", id]);
-    assert!(mlsgit_try(&b, &["join", "--expect-member-fp", "wrong"]).unwrap_err().contains("GroupInfo"));
+    assert!(mlsgit_try(&b, &["join", "--expect-member-fp", "wrong"])
+        .unwrap_err()
+        .contains("GroupInfo"));
     readable();
     assert_eq!(read_member_id(&b), old);
     #[cfg(all(feature = "fs-faults", debug_assertions, unix))]
@@ -1479,7 +1782,15 @@ fn init_rejects_unsupported_entries_before_creating_state() {
     std::fs::write(root.join("draft"), b"staged").unwrap();
     git(&root, &["add", "draft"]);
     let oid = git(&root, &["rev-parse", ":draft"]);
-    git(&root, &["update-index", "--add", "--cacheinfo", &format!("120000,{oid},link")]);
+    git(
+        &root,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("120000,{oid},link"),
+        ],
+    );
     let rejected = mlsgit_try(&root, &["init", "--name", "Alice"]).unwrap_err();
     assert!(rejected.contains("symlink"), "{rejected}");
     assert!(!root.join(".mlsgit").exists() && !root.join(".git/mlsgit").exists());

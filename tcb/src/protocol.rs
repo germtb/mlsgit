@@ -770,3 +770,25 @@ pub fn catch_up<E, S: EpochStore<E>>(store: &mut S, mut live: u64, tip: u64) -> 
     }
     store.preserve(live)
 }
+
+/// Advance the freshness floor: 0 at genesis, unchanged on pure additions, `epoch` on removals/rotations.
+pub fn next_freshness_floor(prev: u64, epoch: u64, addition_only: bool) -> u64 {
+    if epoch == 0 { 0 } else if addition_only { prev } else { epoch }
+}
+
+fn is_ascii_ws(b: u8) -> bool {
+    if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == 0x0c { return true; }
+    false
+}
+
+/// Byte span `(start, end)` of the first nonempty trimmed line, ignoring an optional UTF-8 BOM.
+pub fn first_line_span(raw: &[u8]) -> (usize, usize) {
+    let n = raw.len();
+    let mut start: usize = 0;
+    if n >= 3 && raw[0] == 0xef && raw[1] == 0xbb && raw[2] == 0xbf { start = 3; }
+    while start < n && is_ascii_ws(raw[start]) { start += 1; }
+    let mut end: usize = start;
+    while end < n && raw[end] != b'\n' && raw[end] != b'\r' { end += 1; }
+    while end > start && is_ascii_ws(raw[end - 1]) { end -= 1; }
+    (start, end)
+}
