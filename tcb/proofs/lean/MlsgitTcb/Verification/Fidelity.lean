@@ -150,26 +150,32 @@ inductive GuardedBatch : Git.Tree (Chain W) → List Git.Change → Git.Tree (Ch
       GuardedBatch (Function.update s k out) rest t →
       GuardedBatch s ((k, a) :: rest) t
 
--- Feeding ANY historical authenticated blob from ANY path (e.g. `git show rev:q > p`)
--- is rejected as a fresh write, and matching raw bytes classify as `.Hydrate` not `.Reuse`.
+-- Feeding ANY historical authenticated blob from ANY path (exact, or with trailing
+-- newline, CRLF, BOM or appended lines — wherever `decodeWire` extracts its authentic
+-- first block) is rejected as a fresh write; exact raw bytes classify as `.Hydrate`.
 theorem nested_input_rejected
     (codec : ∀ path e payload, unpack path (secret e) e (pack path e payload) = some payload)
     (wire : ∀ path c, c ≠ [] → decodeWire (encodeWire path c) = some (path, c))
     {q : String} {oldChain : Chain W} {plain : Buffer}
     (written : Written (pack q) limit oldChain plain)
     (covered : ∀ i w, (i, w) ∈ oldChain → lookup i ⦃ k => k = some (secret i) ⦄) :
-    GroupCiphertext unpack lookup decodeWire (encodeWire q oldChain) ∧
+    (∀ candidate : Bytes,
+      (candidate = encodeWire q oldChain ∨ decodeWire candidate = some (q, oldChain)) →
+      GroupCiphertext unpack lookup decodeWire candidate) ∧
     ∀ (pending : Bool) (rawBuf : Buffer),
       rawBuf.val = encodeWire q oldChain → rawBuf.val ≠ plain.val →
       protocol.worktree_action pending rawBuf rawBuf plain ⦃ a => a = .Hydrate ⦄ := by
   have nonempty : oldChain ≠ [] := by cases written <;> simp
   have spec := (preservation (pack q) (unpack q) secret (codec q) lookup covered written).2.2
   obtain ⟨res, hrun, out, rfl, _⟩ := WP.spec_imp_exists spec
-  refine ⟨⟨q, oldChain, out, wire q oldChain nonempty, hrun⟩, ?_⟩
-  intro pending rawBuf _ hne
-  apply WP.spec_mono (Preservation.checkout pending rawBuf rawBuf plain)
-  intro a ha
-  cases a <;> simp_all
+  refine ⟨fun candidate h => ?_, ?_⟩
+  · rcases h with rfl | hdec
+    · exact ⟨q, oldChain, out, wire q oldChain nonempty, hrun⟩
+    · exact ⟨q, oldChain, out, hdec, hrun⟩
+  · intro pending rawBuf _ hne
+    apply WP.spec_mono (Preservation.checkout pending rawBuf rawBuf plain)
+    intro a ha
+    cases a <;> simp_all
 
 private theorem guarded_to_plain {s k a out}
     (h : GuardedPrepare pack unpack limit secret lookup both decodeWire s k a out) :

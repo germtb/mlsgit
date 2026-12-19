@@ -1046,18 +1046,35 @@ fn stored_ciphertext_is_never_new_file_content() {
     git(&alice, &["commit", "-m", "v1"]);
     std::fs::write(&path, "owner=alice\nregion=eu\n").unwrap();
     git(&alice, &["commit", "-am", "v2"]);
-    // Unlike `git restore`, `git show rev:path` prints the stored blob.
+    // Unlike `git restore`, `git show rev:path` prints the stored blob (single or delta chain).
     let raw = run_cmd(&alice, "git", &["show", "HEAD~1:config.ini"]).stdout;
+    let delta_raw = run_cmd(&alice, "git", &["show", "HEAD:config.ini"]).stdout;
+    assert!(std::str::from_utf8(&delta_raw).unwrap().contains("---MLSGIT-DELTA---"));
+    let crlf = std::str::from_utf8(&delta_raw).unwrap().replace('\n', "\r\n").into_bytes();
+    let variants = [
+        raw.clone(),
+        [raw.as_slice(), b"\n"].concat(),
+        [raw.as_slice(), b"\r\n"].concat(),
+        [b"\xef\xbb\xbf\n".as_slice(), raw.as_slice(), b"\nextra=1\n"].concat(),
+        crlf,
+    ];
     let staged = git(&alice, &["ls-files", "-s"]);
-    for name in ["config.ini", "copy.ini"] {
-        std::fs::write(alice.join(name), &raw).unwrap();
-        let err = git_try(&alice, &["add", name]).unwrap_err();
-        assert!(err.contains("contains MLSGit ciphertext"), "{err}");
+    for bytes in &variants {
+        for name in ["config.ini", "copy.ini"] {
+            std::fs::write(alice.join(name), bytes).unwrap();
+            let err = git_try(&alice, &["add", name]).unwrap_err();
+            assert!(err.contains("contains MLSGit ciphertext"), "{err}");
+        }
     }
     assert_eq!(git(&alice, &["ls-files", "-s"]), staged);
+    // Unrelated JSON with the same prefix (wrong key/group) must still be allowed.
+    let unrelated = br#"{"v":1,"kind":"base","epoch":0,"seq":0,"path":"other","iv":"AAAAAAAAAAAAAAAA","ct":"AAAAAAAAAAAAAAAAAAAAAA"}"#;
+    std::fs::write(alice.join("doc.json"), unrelated).unwrap();
+    git(&alice, &["add", "doc.json"]);
+    git(&alice, &["rm", "-f", "doc.json"]);
     // Git smudges before textconv. Review must show these bytes, not decode them again.
     let shown = run_cmd(&alice, MLSGIT_BIN, &["filter", "textconv", "copy.ini"]).stdout;
-    assert_eq!(shown, raw);
+    assert_eq!(shown, variants[variants.len() - 1]);
     git(&alice, &["restore", "--source=HEAD~1", "--", "config.ini"]);
     assert_eq!(std::fs::read(&path).unwrap(), b"owner=alice\n");
 }

@@ -255,92 +255,55 @@ theorem parse_hex_32_correct (hex : Slice Std.U8) :
       · cases e
         exact hvals rfl
 
-private theorem oid_closure_spec (b : Std.U8) :
-    seal.is_valid_git_oid_bytes.closure.Insts.CoreOpsFunctionFnMutTupleShared0U8Bool.call_mut () b
-      ⦃ r => r.1 = true ↔ IsLowerHex b ⦄ := by
-  unfold seal.is_valid_git_oid_bytes.closure.Insts.CoreOpsFunctionFnMutTupleShared0U8Bool.call_mut IsLowerHex
+private theorem is_lower_hex_byte_iff (b : Std.U8) :
+    seal.is_lower_hex_byte b ⦃ r => r = true ↔ IsLowerHex b ⦄ := by
+  unfold seal.is_lower_hex_byte IsLowerHex
   split_ifs <;> apply (WP.spec_ok _).mpr <;> constructor <;> intro h <;> scalar_tac
 
-private theorem list_cons_zero_drop {α : Type} (l : List α) (h : 0 < l.length) :
-    l = (l[0]'h) :: l.drop 1 := by
-  cases l with
-  | nil => simp at h
-  | cons x xs => rfl
-
-private theorem oid_iter_all_spec (it : Slice Std.U8) :
-    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.all
-      seal.is_valid_git_oid_bytes.closure.Insts.CoreOpsFunctionFnMutTupleShared0U8Bool it ()
-      ⦃ r => r.1 = true ↔ ∀ b ∈ it.val, IsLowerHex b ⦄ := by
-  change core.iter.traits.iterator.iter_all
-    (core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT Std.U8)
-    seal.is_valid_git_oid_bytes.closure.Insts.CoreOpsFunctionFnMutTupleShared0U8Bool it () ⦃ _ => _ ⦄
-  unfold core.iter.traits.iterator.iter_all core.iter.traits.iterator.iter_all_loop
+private theorem is_valid_git_oid_bytes_loop_spec (oid : Slice Std.U8) (n i : Std.Usize)
+    (hn : n.val = oid.length) (hi : i.val ≤ oid.length)
+    (hprev : ∀ j < i.val, ∀ x, oid.val[j]? = some x → IsLowerHex x) :
+    seal.is_valid_git_oid_bytes_loop oid n i ⦃ r =>
+      r = true ↔ ∀ b ∈ oid.val, IsLowerHex b ⦄ := by
+  unfold seal.is_valid_git_oid_bytes_loop
   apply loop.spec_decr_nat
-    (measure := fun (cur, _) => (cur : Slice Std.U8).val.length)
-    (inv := fun (cur, _) => (∀ b ∈ it.val, IsLowerHex b) ↔ (∀ b ∈ (cur : Slice Std.U8).val, IsLowerHex b))
-  · rintro ⟨cur, ⟨⟩⟩ hinv
-    dsimp only at hinv ⊢
-    unfold core.iter.traits.iterator.iter_all_loop.body
-      core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT
-      seal.is_valid_git_oid_bytes.closure.Insts.CoreOpsFunctionFnMutTupleShared0U8Bool
-      core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next
-      rust_primitives.sequence.seq_len
-    dsimp only
-    simp only [bind_ok]
-    split_ifs with empty
-    · have hnil : (cur : Slice Std.U8).val = [] := List.eq_nil_of_length_eq_zero (by scalar_tac)
-      rw [bind_ok]
-      exact (WP.spec_ok _).mpr (by simp [hinv, hnil])
-    · have hpos : 0 < (cur : Slice Std.U8).val.length := by scalar_tac
-      have hrem : rust_primitives.sequence.seq_remove cur 0#usize =
-          ok ((cur : Slice Std.U8).val[0]'hpos,
-            (Slice.from ((cur : Slice Std.U8).val.take 0 ++ (cur : Slice Std.U8).val.drop 1)
-              (by simp; scalar_tac) : core.slice.iter.Iter Std.U8)) := by
-        unfold rust_primitives.sequence.seq_remove
-        exact dite_eq_left_of_eq_true (eq_true hpos)
-      erw [hrem, bind_ok, bind_ok]
-      apply WP.spec_bind (oid_closure_spec _)
-      rintro ⟨okb, ⟨⟩⟩ hokb
-      dsimp only at hokb ⊢
-      have hsplit := list_cons_zero_drop (cur : Slice Std.U8).val hpos
+    (measure := fun idx => oid.length - idx.val)
+    (inv := fun idx => idx.val ≤ oid.length ∧
+      ∀ j < idx.val, ∀ x, oid.val[j]? = some x → IsLowerHex x)
+  · intro idx ⟨hle, hsoFar⟩
+    unfold seal.is_valid_git_oid_bytes_loop.body
+    by_cases hlt : idx < n
+    · simp only [hlt, ↓reduceIte]
+      have hidx : idx.val < oid.val.length := by simp [Slice.length] at *; scalar_tac
+      step as ⟨b, _, hb⟩
+      have hget : oid.val[idx.val]'hidx = b := hb.symm
+      apply WP.spec_bind (is_lower_hex_byte_iff b)
+      intro okb hokb
       cases okb with
       | true =>
-        change ok (ControlFlow.cont _) ⦃ _ => _ ⦄
-        apply (WP.spec_ok _).mpr
-        have hhead : IsLowerHex ((cur : Slice Std.U8).val[0]'hpos) := hokb.mp rfl
-        have hbound : ((cur : Slice Std.U8).val.take 0 ++ (cur : Slice Std.U8).val.drop 1).length ≤ Std.Usize.max := by
-          simp only [List.take_zero, List.nil_append, List.length_drop]
-          exact Nat.le_trans (Nat.sub_le _ 1) (cur : Slice Std.U8).property
-        have htail : (Slice.from ((cur : Slice Std.U8).val.take 0 ++ (cur : Slice Std.U8).val.drop 1)
-            hbound).val = (cur : Slice Std.U8).val.drop 1 := by
-          rw [Slice.from_val]; simp only [List.take_zero, List.nil_append]
-        refine ⟨?_, ?_⟩
-        · change (∀ b ∈ it.val, IsLowerHex b) ↔ (∀ b ∈ (Slice.from _ _).val, IsLowerHex b)
-          rw [hinv, htail]
-          constructor
-          · intro all b hb; exact all b (List.mem_of_mem_drop hb)
-          · intro rest b hb
-            rw [hsplit] at hb
-            rcases List.mem_cons.mp hb with rfl | hmem
-            · exact hhead
-            · exact rest b hmem
-        · change (Slice.from _ _).val.length < (cur : Slice Std.U8).val.length
-          rw [htail, List.length_drop]; omega
+        simp only [↓reduceIte]
+        step as ⟨next, hnext⟩
+        refine ⟨by scalar_tac, fun j hj x hx => ?_, by scalar_tac⟩
+        by_cases eq : j = idx.val
+        · subst j
+          rw [List.getElem?_eq_getElem hidx, hget] at hx
+          cases hx
+          exact hokb.mp rfl
+        · exact hsoFar j (by scalar_tac) x hx
       | false =>
-        change ok (ControlFlow.done _) ⦃ _ => _ ⦄
-        apply (WP.spec_ok _).mpr
+        simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
         constructor
         · intro h; cases h
         · intro all
-          have hmem : (cur : Slice Std.U8).val[0]'hpos ∈ (cur : Slice Std.U8).val := List.getElem_mem hpos
-          exact False.elim (Bool.false_ne_true (hokb.mpr (hinv.mp all _ hmem)))
-  · exact Iff.rfl
-
-private theorem slice_iter_ok (oid : Slice Std.U8) :
-    core.slice.Slice.iter oid ⦃ it => (it : Slice Std.U8) = oid ⦄ := by
-  change (do let s1 ← ok (oid : core.slice.iter.Iter Std.U8); ok s1) ⦃ _ => _ ⦄
-  rw [bind_ok]
-  exact (WP.spec_ok (oid : core.slice.iter.Iter Std.U8)).mpr rfl
+          exact False.elim (Bool.false_ne_true (hokb.mpr (all b (hget ▸ List.getElem_mem hidx))))
+    · simp only [hlt, ↓reduceIte, WP.spec_ok]
+      have heq : idx.val = oid.val.length := by simp [Slice.length] at *; scalar_tac
+      constructor
+      · intro _ b hb
+        obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.mp hb
+        exact hsoFar j (by omega) _ (List.getElem?_eq_getElem hj)
+      · intro _; trivial
+  · exact ⟨hi, hprev⟩
 
 -- Exact iff soundness of extracted `seal::is_valid_git_oid_bytes` (SHA-1 and SHA-256).
 theorem is_valid_git_oid_bytes_iff (oid : Slice Std.U8) :
@@ -349,25 +312,21 @@ theorem is_valid_git_oid_bytes_iff (oid : Slice Std.U8) :
   unfold seal.is_valid_git_oid_bytes
   step as ⟨len, hlen⟩
   by_cases h40 : len = 40#usize
-  · simp only [h40, ↓reduceIte]
+  · simp only [h40, ↓reduceIte, bind_ok]
     have eq40 : oid.length = 40 := by scalar_tac
-    apply WP.spec_bind (slice_iter_ok oid)
-    intro it hit
-    apply WP.spec_bind (oid_iter_all_spec it)
-    rintro ⟨b, _⟩ hb
-    rw [hit] at hb
-    simp [eq40, hb]
+    apply WP.spec_mono (is_valid_git_oid_bytes_loop_spec oid 40#usize 0#usize (by scalar_tac) (by scalar_tac)
+      (fun _ hj => by have : (0#usize : Std.Usize).val = 0 := rfl; omega))
+    intro r hr
+    simp [eq40, hr]
   · simp only [h40, ↓reduceIte]
     by_cases h64 : len = 64#usize
-    · simp only [h64, ↓reduceIte]
+    · simp only [h64, ↓reduceIte, bind_ok]
       have eq64 : oid.length = 64 := by scalar_tac
-      apply WP.spec_bind (slice_iter_ok oid)
-      intro it hit
-      apply WP.spec_bind (oid_iter_all_spec it)
-      rintro ⟨b, _⟩ hb
-      rw [hit] at hb
-      simp [eq64, hb]
-    · simp only [h64, ↓reduceIte, WP.spec_ok]
+      apply WP.spec_mono (is_valid_git_oid_bytes_loop_spec oid 64#usize 0#usize (by scalar_tac) (by scalar_tac)
+        (fun _ hj => by have : (0#usize : Std.Usize).val = 0 := rfl; omega))
+      intro r hr
+      simp [eq64, hr]
+    · simp only [h64, ↓reduceIte, bind_ok, Bool.false_eq_true, WP.spec_ok]
       have ne40 : oid.length ≠ 40 := by intro h; apply h40; apply UScalar.eq_of_val_eq; scalar_tac
       have ne64 : oid.length ≠ 64 := by intro h; apply h64; apply UScalar.eq_of_val_eq; scalar_tac
       simp [ne40, ne64]

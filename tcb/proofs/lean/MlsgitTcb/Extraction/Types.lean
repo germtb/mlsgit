@@ -26,7 +26,7 @@ set_option maxRecDepth 2048
 namespace mlsgit_tcb
 
 /-- [mlsgit_tcb::delta::EditOp]
-    Source: 'tcb/src/delta.rs', lines 33:0-40:1
+    Source: 'tcb/src/delta.rs', lines 42:0-49:1
     Visibility: public -/
 @[discriminant isize]
 inductive delta.EditOp where
@@ -153,10 +153,5 @@ structure protocol.EpochStore (Self : Type _) (E : Type _) where
 inductive seal.LeafKind where
 | File : seal.LeafKind
 | Meta : seal.LeafKind
-
-/-- [mlsgit_tcb::seal::is_valid_git_oid_bytes::{closure}]
-    Source: 'tcb/src/seal.rs', lines 188:17-188:60 -/
-@[reducible]
-def seal.is_valid_git_oid_bytes.closure := Unit
 
 end mlsgit_tcb
