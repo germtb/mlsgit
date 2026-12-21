@@ -42,7 +42,8 @@ run_cmd do
   IO.println s!"Axioms (including generated theorems): {axs.toList}"
   IO.println s!"Roots: {roots.length}; not referenced: {roots.filter (!all.contains ·)}"
   for n in [``Wire.confidentiality, ``Floor.wire_confidentiality, ``Fidelity.single_layer_preserved,
-            ``Fidelity.review_equals_checkout, ``Fidelity.first_line_span_invariant, ``Floor.extracted_floor_step, ``Git.Workflow.no_extra_loss, ``DeviceLoss.replace,
+            ``Fidelity.review_equals_checkout, ``Fidelity.first_line_span_invariant, ``Floor.extracted_floor_step,
+            ``MlsgitTcb.Verification.verify_box_chain_retired_anchored_to_live_tip, ``Git.Workflow.no_extra_loss, ``DeviceLoss.replace,
             ``Publication.linearizable, ``Transport.transaction, ``CatchUp.Batch.restart,
             ``Recovery.converges, ``Live.transparent, ``Roster.all_epochs, ``Disaster.git_equivalence] do
     let deps := reachable env [n]

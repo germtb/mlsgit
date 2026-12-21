@@ -2,6 +2,7 @@ use std::path::Path;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::box_env;
 use crate::config::{LocalIdentity, RepoConfig, PROTOCOL_VERSION};
@@ -250,50 +251,29 @@ pub(super) fn attach(root: &Path) -> anyhow::Result<()> {
     }
     let branch = git::get_current_branch(root)?;
     let head = git::head_commit(root);
-    super::integrity::verify_revision_for_ref(
-        root,
-        &head,
-        Some(&format!("refs/heads/{branch}")),
-        false,
-        false,
-    )?;
+    super::integrity::verify_revision_for_ref(root, &head, Some(&format!("refs/heads/{branch}")), false, false)?;
     record_attachment(&paths, &branch, &head)?;
     materialize(&paths, &branch, &head)?;
-    println!(
-        "Attached checkout to existing MLS identity '{}' ({})",
-        identity.name, identity.member_id
-    );
+    println!("Attached checkout to existing MLS identity '{}' ({})", identity.name, identity.member_id);
     Ok(())
 }
 
 /// Record the verified destination before enabling filters or changing any worktree bytes.
-pub(super) fn record_attachment(
-    paths: &MlsGitPaths,
-    branch: &str,
-    oid: &str,
-) -> anyhow::Result<()> {
+pub(super) fn record_attachment(paths: &MlsGitPaths, branch: &str, oid: &str) -> anyhow::Result<()> {
     paths.require_attached()?;
     crate::paths::write_file_0600(&paths.attaching(), format!("{oid}\n{branch}").as_bytes())
 }
 
 pub(super) fn verify_join_history(session: super::RepoSession, oid: &str, name: &str) -> anyhow::Result<()> {
-    let shas = git::git_run(&session.paths.root, &["rev-list", "--reverse", oid])?
-        .lines()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
+    let shas = git::git_run(&session.paths.root, &["rev-list", "--reverse", oid])?.lines().map(str::to_owned).collect::<Vec<_>>();
     super::integrity::verify_commit_range(session, &shas, oid, name)
 }
 
 fn resume_attachment(paths: &MlsGitPaths) -> anyhow::Result<()> {
     let root = &paths.root;
     let marker = std::fs::read_to_string(paths.attaching())?;
-    let (oid, branch) = marker
-        .split_once('\n')
-        .ok_or_else(|| anyhow::anyhow!("invalid attachment marker"))?;
-    anyhow::ensure!(
-        crate::seal::is_valid_git_oid_bytes(oid.as_bytes()),
-        "invalid attachment target"
-    );
+    let (oid, branch) = marker.split_once('\n').ok_or_else(|| anyhow::anyhow!("invalid attachment marker"))?;
+    anyhow::ensure!(crate::seal::is_valid_git_oid_bytes(oid.as_bytes()), "invalid attachment target");
     git::git_run(root, &["check-ref-format", "--branch", branch])?;
     let name = format!("refs/heads/{branch}");
     // Follow a published repair even if opening the original checkout always fails.
@@ -417,57 +397,70 @@ pub struct UnboxedMessage {
     pub raw_plaintext: Vec<u8>,
 }
 
-pub fn box_message(root: &Path, context: &str, plaintext: &[u8]) -> anyhow::Result<String> {
-    box_message_chained(root, context, None, plaintext)
-}
-
 pub fn box_message_chained(
-    root: &Path,
-    context: &str,
-    prev: Option<&str>,
-    plaintext: &[u8],
+    root: &Path, context: &str, prev: Option<&str>, plaintext: &[u8],
 ) -> anyhow::Result<String> {
     let st = super::RepoSession::open(root)?;
     let (ctx, history) = crate::filter::verified(&st)?;
-    if st.paths.state_dir().join("mls.sqlite.bak").exists() {
-        anyhow::bail!(
-            "cannot box message while a previous epoch push is unresolved (mls.sqlite.bak exists); run `mlsgit sync` once online first"
-        );
-    }
-    if let Some(ev_ep) = ctx.evicted_at {
-        return Err(mls::EvictedError(ev_ep).into());
-    }
+    anyhow::ensure!(
+        !st.paths.state_dir().join("mls.sqlite.bak").exists(),
+        "cannot box message while a previous epoch push is unresolved (mls.sqlite.bak exists); run `mlsgit sync` once online first"
+    );
+    if let Some(ev_ep) = ctx.evicted_at { return Err(mls::EvictedError(ev_ep).into()); }
     let keys = history.signer(&st, &ctx)?;
     box_env::seal_envelope(
-        PROTOCOL_VERSION,
-        &ctx.group_id,
-        &st.config.group_id,
-        ctx.epoch,
-        &ctx.epoch_secret,
-        context,
-        &st.identity.member_id,
-        prev,
-        plaintext,
-        |payload| mls::sign_bytes(&keys, payload),
+        PROTOCOL_VERSION, &ctx.group_id, &st.config.group_id, ctx.epoch, &ctx.epoch_secret,
+        context, &st.identity.member_id, prev, plaintext, |payload| mls::sign_bytes(&keys, payload),
     )
 }
 
-/// Verify Ed25519 sender signature against the MLS roster (live or historical) and decrypt a
-/// stateless Layer-4 `box` envelope (requires `--allow-removed` for retired/removed keys).
-pub fn unbox_message(
-    root: &Path,
-    expected_context: Option<&str>,
-    allow_removed: bool,
-    envelope_bytes: &[u8],
-) -> anyhow::Result<UnboxedMessage> {
-    let ctx = crate::filter::load_context(&MlsGitPaths::new(root))?;
-    unbox_with_loaded_state(&ctx, expected_context, allow_removed, envelope_bytes)
+/// Verify and decrypt a single live-key `box` envelope (rejects retired/removed keys).
+pub fn unbox_message(root: &Path, expected_context: Option<&str>, envelope_bytes: &[u8]) -> anyhow::Result<UnboxedMessage> {
+    Ok(unbox_chain(root, expected_context, &[envelope_bytes])?.remove(0))
 }
 
-/// Decrypt an `mlsgit:box:` commit message (called by Layer-5 `mlsgit log` / `rebase_todo`, which
-/// verify the commit's Ed25519 `CommitSeal` + publication history).
-pub fn unbox_commit_message(root: &Path, envelope_bytes: &[u8]) -> anyhow::Result<UnboxedMessage> {
-    unbox_message(root, Some(super::hooks::COMMIT_MSG_CONTEXT), true, envelope_bytes)
+/// Verify and decrypt a SHA-256 `prev`-linked chain of `box` envelopes (oldest first, live tip last).
+/// Retired-key envelopes are accepted only as hash-chained ancestors of a live-key tip.
+pub fn unbox_chain(root: &Path, expected_context: Option<&str>, envelopes: &[&[u8]]) -> anyhow::Result<Vec<UnboxedMessage>> {
+    let ctx = crate::filter::load_context(&MlsGitPaths::new(root))?;
+    let gid_b64 = B64.encode(&ctx.group_id);
+    let (mut parsed, mut links) = (Vec::with_capacity(envelopes.len()), Vec::with_capacity(envelopes.len()));
+    let mut chain_ctx = expected_context.map(ToString::to_string);
+    for &raw in envelopes {
+        let env = box_env::validate_structure(raw, PROTOCOL_VERSION, &gid_b64, None)?;
+        let expected = chain_ctx.get_or_insert_with(|| env.context.clone());
+        let context_matches = env.context == *expected;
+        let (sender_name, key_is_live, sig_valid) = match ctx.member(env.epoch, &env.sender_id)? {
+            Some(s) => {
+                let live = env.epoch == ctx.epoch
+                    || ctx.member(ctx.epoch, &env.sender_id)?.is_some_and(|m| m.signature_key == s.signature_key);
+                (s.name, live, box_env::verify_envelope_sig(&env, &ctx.group_id, &s.signature_key)?)
+            }
+            None => (String::new(), false, false),
+        };
+        let (has_prev, prev_hash) = env.prev.as_deref()
+            .and_then(|s| crate::aead::parse_hex_32(s.as_bytes()).ok())
+            .map_or((false, [0u8; 32]), |h| (true, h));
+        links.push(crate::protocol::BoxChainLink {
+            epoch: env.epoch, key_is_live, sig_valid, context_matches, has_prev, prev_hash,
+            self_hash: Sha256::digest(raw).into(),
+        });
+        parsed.push((env, sender_name, key_is_live));
+    }
+    crate::protocol::verify_box_chain_decision(
+        &links, ctx.epoch, ctx.evicted_at.is_some(), ctx.evicted_at.unwrap_or(0),
+    )
+    .map_err(|code| match code {
+        1 => anyhow::anyhow!("empty box envelope chain"),
+        2 => anyhow::Error::from(mls::EvictedError(ctx.evicted_at.unwrap_or(0))),
+        3 => anyhow::anyhow!("envelope claims future epoch"),
+        4 => anyhow::anyhow!("envelope context mismatch"),
+        5 => anyhow::anyhow!("envelope Ed25519 signature verification FAILED"),
+        6 => anyhow::anyhow!("box chain epochs must be non-decreasing"),
+        7 => anyhow::anyhow!("box chain broken: prev hash does not match SHA-256 of previous envelope"),
+        _ => anyhow::anyhow!("box envelope key was removed or rotated; retired-key envelopes require an anchored --chain ending at a live-key envelope"),
+    })?;
+    parsed.into_iter().map(|(env, name, active)| decrypt_verified(&ctx, env, name, active)).collect()
 }
 
 /// Reusable O(1)-loaded session for Layer-5 commit log decryption & seal badge checking.
@@ -484,12 +477,7 @@ impl CommitLogSession {
     }
 
     pub fn unbox_commit_msg(&self, _root: &Path, env_bytes: &[u8]) -> anyhow::Result<UnboxedMessage> {
-        unbox_with_loaded_state(
-            &self.ctx,
-            Some(super::hooks::COMMIT_MSG_CONTEXT),
-            true,
-            env_bytes,
-        )
+        unbox_with_loaded_state(&self.ctx, Some(super::hooks::COMMIT_MSG_CONTEXT), true, env_bytes)
     }
 
     pub fn verify_seal_only(&self, root: &Path, sha: &str, expected_sender_epoch: Option<(&str, u64)>) -> bool {
@@ -502,14 +490,8 @@ impl CommitLogSession {
                     }
                 }
                 super::integrity::verify_commit_seal_sig(
-                    root,
-                    sha,
-                    &self.ctx.group_id,
-                    &s,
-                    &p.unsigned_payload,
-                    &self.history.index,
-                    self.ctx.epoch,
-                    self.history.contains(sha).ok()?,
+                    root, sha, &self.ctx.group_id, &s, &p.unsigned_payload,
+                    &self.history.index, self.ctx.epoch, self.history.contains(sha).ok()?,
                 )
                 .ok()
             })
@@ -517,61 +499,48 @@ impl CommitLogSession {
     }
 }
 
+fn decrypt_verified(
+    ctx: &crate::filter::FilterContext,
+    env: box_env::BoxEnvelope,
+    sender_name: String,
+    sender_active: bool,
+) -> anyhow::Result<UnboxedMessage> {
+    let secret = zeroize::Zeroizing::new(ctx.secret(env.epoch)?);
+    let raw = box_env::decrypt_envelope(&env, &ctx.group_id, &secret)?;
+    let plaintext = std::str::from_utf8(&raw).ok().map(ToString::to_string);
+    Ok(UnboxedMessage {
+        sender_id: env.sender_id, sender_name, sender_active, epoch: env.epoch,
+        context: env.context, prev: env.prev, plaintext_b64: B64.encode(&raw),
+        plaintext, raw_plaintext: raw,
+    })
+}
+
 fn unbox_with_loaded_state(
     ctx: &crate::filter::FilterContext,
     expected_context: Option<&str>,
-    allow_removed: bool,
+    anchored: bool,
     envelope_bytes: &[u8],
 ) -> anyhow::Result<UnboxedMessage> {
     let env = box_env::validate_structure(envelope_bytes, PROTOCOL_VERSION, &B64.encode(&ctx.group_id), None)?;
     if let Some(expected) = expected_context {
-        if env.context != expected {
-            anyhow::bail!("envelope context mismatch: expected '{}', got '{}'", expected, env.context);
-        }
+        anyhow::ensure!(env.context == expected, "envelope context mismatch: expected '{expected}', got '{}'", env.context);
     }
     let sender = ctx.member(env.epoch, &env.sender_id)?.ok_or_else(|| anyhow::anyhow!(
         "sender '{}' was not an authenticated member in MLS roster at epoch {}", env.sender_id, env.epoch
     ))?;
     let key_is_live = env.epoch == ctx.epoch || ctx.member(ctx.epoch, &env.sender_id)?
         .is_some_and(|m| m.signature_key == sender.signature_key);
-    let sender_name = sender.name;
-    let sender_sig_key = sender.signature_key;
-    let sig_valid = box_env::verify_envelope_sig(&env, &ctx.group_id, &sender_sig_key)?;
-    // Stateless Layer-4 `unbox` decision via Lean-verified `verify_unbox_decision`.
+    let sig_valid = box_env::verify_envelope_sig(&env, &ctx.group_id, &sender.signature_key)?;
     let auth = crate::protocol::verify_unbox_decision(
-        env.epoch,
-        ctx.epoch,
-        ctx.evicted_at.is_some(),
-        ctx.evicted_at.unwrap_or(0),
-        key_is_live,
-        sig_valid,
-        allow_removed,
+        env.epoch, ctx.epoch, ctx.evicted_at.is_some(), ctx.evicted_at.unwrap_or(0),
+        key_is_live, sig_valid, anchored,
     )
     .map_err(|code| match code {
         1 => anyhow::Error::from(mls::EvictedError(ctx.evicted_at.unwrap_or(0))),
         2 => anyhow::anyhow!("envelope claims future epoch {}", env.epoch),
         3 => anyhow::anyhow!("envelope Ed25519 signature verification FAILED"),
-        _ => anyhow::anyhow!(
-            "envelope key for '{}' ({}) was removed or rotated via `mlsgit update`; pass --allow-removed to accept historical envelopes",
-            sender_name,
-            env.sender_id
-        ),
+        _ => anyhow::anyhow!("envelope key for '{}' ({}) was removed or rotated", sender.name, env.sender_id),
     })?;
-    let sender_active = auth == crate::protocol::UnboxAuth::ActiveLiveKey;
-
-    let secret = zeroize::Zeroizing::new(ctx.secret(env.epoch)?);
-    let raw = box_env::decrypt_envelope(&env, &ctx.group_id, &secret)?;
-    let plaintext = std::str::from_utf8(&raw).ok().map(ToString::to_string);
-    Ok(UnboxedMessage {
-        sender_id: env.sender_id,
-        sender_name,
-        sender_active,
-        epoch: env.epoch,
-        context: env.context,
-        prev: env.prev,
-        plaintext_b64: B64.encode(&raw),
-        plaintext,
-        raw_plaintext: raw,
-    })
+    decrypt_verified(ctx, env, sender.name, auth == crate::protocol::UnboxAuth::ActiveLiveKey)
 }
 

@@ -44,14 +44,14 @@ enum Commands {
         #[arg(long)]
         prev: Option<String>,
     },
-    /// Verify sender signature against the MLS roster and decrypt a `box` envelope from stdin
+    /// Verify sender signature against the MLS roster and decrypt `box` envelope(s) from stdin
     Unbox {
         /// Require the envelope's context to match this exact domain
         #[arg(long)]
         context: Option<String>,
-        /// Accept historical envelopes signed by a removed or rotated key at `env.epoch` (stateless — no anti-backdating; anchor in CommitSeal-signed commits if anti-backdating is required)
+        /// Verify a newline-delimited SHA-256 `prev` hash chain ending at a live-key envelope (oldest first)
         #[arg(long)]
-        allow_removed: bool,
+        chain: bool,
         /// Output verified metadata and plaintext as JSON instead of raw plaintext bytes
         #[arg(long)]
         json: bool,
@@ -175,27 +175,24 @@ fn main() -> anyhow::Result<()> {
             );
             Ok(())
         }
-        Commands::Unbox {
-            context,
-            allow_removed,
-            json,
-        } => {
+        Commands::Unbox { context, chain, json } => {
             let mut buf = Vec::new();
             std::io::stdin().read_to_end(&mut buf)?;
-            let trimmed = buf
-                .strip_suffix(b"\r\n")
-                .or_else(|| buf.strip_suffix(b"\n"))
-                .unwrap_or(&buf);
-            let msg = mlsgit_core::ops::session::unbox_message(
-                &root,
-                context.as_deref(),
-                allow_removed,
-                trimmed,
-            )?;
-            if json {
-                println!("{}", serde_json::to_string(&msg)?);
+            if chain {
+                let lines: Vec<&[u8]> = buf.split(|&b| b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l)).filter(|l| !l.is_empty()).collect();
+                let msgs = mlsgit_core::ops::session::unbox_chain(&root, context.as_deref(), &lines)?;
+                if json {
+                    println!("{}", serde_json::to_string(&msgs)?);
+                } else {
+                    for (i, m) in msgs.iter().enumerate() {
+                        if i > 0 { std::io::stdout().write_all(b"\n")?; }
+                        std::io::stdout().write_all(&m.raw_plaintext)?;
+                    }
+                }
             } else {
-                std::io::stdout().write_all(&msg.raw_plaintext)?;
+                let trimmed = buf.strip_suffix(b"\r\n").or_else(|| buf.strip_suffix(b"\n")).unwrap_or(&buf);
+                let msg = mlsgit_core::ops::session::unbox_message(&root, context.as_deref(), trimmed)?;
+                if json { println!("{}", serde_json::to_string(&msg)?); } else { std::io::stdout().write_all(&msg.raw_plaintext)?; }
             }
             Ok(())
         }

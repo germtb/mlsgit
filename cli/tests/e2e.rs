@@ -902,14 +902,20 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
     std::fs::write(alice.join("app.txt"), "v1 on main\n").unwrap();
     assert_eq!(git(&alice, &["status", "--porcelain"]), "");
 
-    // Historical unbox & verify after removal (5-epoch test):
-    // Bob authors a standalone Layer-4 `box` envelope + commit while active, then Carol joins and Alice removes Bob.
-    // Carol MUST reject Bob's retired envelope by default, unbox it with `--allow-removed` (sender_active=false),
-    // and verify Bob's historical commit, while Bob CANNOT forge an envelope at the post-removal epoch.
+    // Anchored hash-chain `unbox --chain` after removal & rotation (5-epoch test):
+    // Bob authors a Layer-4 `box` envelope + commit while active, Carol joins, and Alice removes Bob
+    // while appending a live-key anchor node (`--prev SHA-256(bob_pr_env)`).
+    // Standalone `unbox` MUST reject Bob's retired envelope (`--allow-removed` no longer exists);
+    // `unbox --chain` accepts retired ancestors ONLY when SHA-256 `prev`-linked under a live tip.
+    let sha256_hex = |raw: &[u8]| {
+        let trimmed = raw.strip_suffix(b"\r\n").or_else(|| raw.strip_suffix(b"\n")).unwrap_or(raw);
+        mlsgit_tcb::aead::hex_encode(&mlsgit_tcb::archive::hash_meta_bytes(trimmed))
+    };
     git(&alice, &["push", "origin", "main"]);
     git(&bob, &["pull", "--ff-only"]);
     let bob_pr_env = mlsgit_stdin(&bob, &["box", "--context", "pr-comment-v1"], b"Bob's PR #2");
     assert!(bob_pr_env.status.success());
+    let bob_pr_hash = sha256_hex(&bob_pr_env.stdout);
     std::fs::write(bob.join("bob.txt"), "authored by bob before removal\n").unwrap();
     git(&bob, &["add", "bob.txt"]);
     git(&bob, &["commit", "-m", "bob commit"]);
@@ -917,7 +923,7 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
     git(&bob, &["push", "origin", "main"]);
     git(&alice, &["pull", "--ff-only"]);
 
-    // Carol joins, Alice removes Bob (advancing epochs further).
+    // Carol joins, Alice removes Bob and anchors Bob's tip under her live post-removal key.
     let carol = tmp.path().join("carol");
     git(tmp.path(), &["clone", &bare.to_string_lossy(), "carol"]);
     git(&carol, &["config", "user.name", "Carol"]);
@@ -932,38 +938,94 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
     mlsgit(&carol, &["join"]);
 
     mlsgit(&alice, &["remove", &bob_id]);
+    let alice_anchor = mlsgit_stdin(
+        &alice,
+        &["box", "--context", "pr-comment-v1", "--prev", &bob_pr_hash],
+        b"anchor after removing bob",
+    );
+    assert!(alice_anchor.status.success());
+    let alice_anchor_hash = sha256_hex(&alice_anchor.stdout);
+    let alice_other_ctx = mlsgit_stdin(
+        &alice,
+        &["box", "--context", "other-v1", "--prev", &bob_pr_hash],
+        b"wrong context anchor",
+    );
+    assert!(alice_other_ctx.status.success());
     git(&carol, &["pull", "--ff-only"]);
 
-    // Removed member Bob's historical envelope is REJECTED by default, and succeeds with
-    // sender_active == false when `--allow-removed` is passed (stateless Layer 4!).
+    // `--allow-removed` flag is gone, standalone `unbox` rejects retired keys, and unanchored `--chain` rejects too.
     assert!(!mlsgit_stdin(
         &carol,
-        &["unbox", "--context", "pr-comment-v1"],
-        &bob_pr_env.stdout
+        &["unbox", "--context", "pr-comment-v1", "--allow-removed"],
+        &bob_pr_env.stdout,
     )
     .status
     .success());
+    assert!(!mlsgit_stdin(&carol, &["unbox", "--context", "pr-comment-v1"], &bob_pr_env.stdout)
+        .status
+        .success());
+    assert!(!mlsgit_stdin(
+        &carol,
+        &["unbox", "--chain", "--context", "pr-comment-v1"],
+        &bob_pr_env.stdout,
+    )
+    .status
+    .success());
+
+    // Anchored chain `[bob_pr_env, alice_anchor]` succeeds with sender_active = [false, true].
+    let mut chain_1 = Vec::new();
+    chain_1.extend_from_slice(&bob_pr_env.stdout);
+    chain_1.extend_from_slice(&alice_anchor.stdout);
     let carol_unbox = mlsgit_stdin(
         &carol,
-        &[
-            "unbox",
-            "--context",
-            "pr-comment-v1",
-            "--allow-removed",
-            "--json",
-        ],
-        &bob_pr_env.stdout,
+        &["unbox", "--chain", "--context", "pr-comment-v1", "--json"],
+        &chain_1,
     );
     assert!(
         carol_unbox.status.success(),
-        "Carol must unbox removed member Bob's historical PR with --allow-removed: {}",
+        "Carol must unbox anchored chain containing Bob's historical PR: {}",
         String::from_utf8_lossy(&carol_unbox.stderr)
     );
     let cu: serde_json::Value = serde_json::from_slice(&carol_unbox.stdout).unwrap();
-    assert_eq!(cu["sender_id"], bob_id);
-    assert_eq!(cu["sender_name"], "bob");
-    assert_eq!(cu["sender_active"], false);
-    assert_eq!(cu["plaintext"], "Bob's PR #2");
+    let arr = cu.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["sender_id"], bob_id);
+    assert_eq!(arr[0]["sender_name"], "bob");
+    assert_eq!(arr[0]["sender_active"], false);
+    assert_eq!(arr[0]["plaintext"], "Bob's PR #2");
+    assert_eq!(arr[1]["sender_active"], true);
+    assert_eq!(arr[1]["plaintext"], "anchor after removing bob");
+
+    // Cross-context anchor MUST be rejected even with matching `prev` hash.
+    let mut cross_ctx = Vec::new();
+    cross_ctx.extend_from_slice(&bob_pr_env.stdout);
+    cross_ctx.extend_from_slice(&alice_other_ctx.stdout);
+    assert!(!mlsgit_stdin(&carol, &["unbox", "--chain"], &cross_ctx).status.success());
+
+    // Post-removal backdating attack: Bob still holds his old epoch-1 keys locally and forges a new
+    // epoch-1 envelope after removal. Every attempt (standalone, swapped into chain, or appended as tail) fails!
+    let bob_forged = mlsgit_stdin(&bob, &["box", "--context", "pr-comment-v1"], b"Bob's FORGED comment");
+    assert!(bob_forged.status.success());
+    assert!(!mlsgit_stdin(&carol, &["unbox", "--context", "pr-comment-v1"], &bob_forged.stdout)
+        .status
+        .success());
+    let mut swapped_chain = Vec::new();
+    swapped_chain.extend_from_slice(&bob_forged.stdout);
+    swapped_chain.extend_from_slice(&alice_anchor.stdout);
+    assert!(!mlsgit_stdin(&carol, &["unbox", "--chain", "--context", "pr-comment-v1"], &swapped_chain)
+        .status
+        .success());
+    let bob_forged_tail = mlsgit_stdin(
+        &bob,
+        &["box", "--context", "pr-comment-v1", "--prev", &alice_anchor_hash],
+        b"Bob's FORGED tail",
+    );
+    assert!(bob_forged_tail.status.success());
+    let mut tailed_chain = chain_1.clone();
+    tailed_chain.extend_from_slice(&bob_forged_tail.stdout);
+    assert!(!mlsgit_stdin(&carol, &["unbox", "--chain", "--context", "pr-comment-v1"], &tailed_chain)
+        .status
+        .success());
 
     // Carol verifies Bob's historical commit -> succeeds!
     mlsgit(&carol, &["verify", &bob_commit_sha]);
@@ -978,35 +1040,50 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
     forged_post_rem["epoch"] = serde_json::json!(cur_ep);
     assert!(!mlsgit_stdin(
         &carol,
-        &["unbox", "--context", "mlsgit-collab-v1", "--allow-removed"],
+        &["unbox", "--context", "pr-comment-v1"],
         &serde_json::to_vec(&forged_post_rem).unwrap(),
     )
     .status
     .success());
 
-    // Feature-branch `mlsgit sync` must keep past-epoch `unbox` working when working-tree
-    // `.mlsgit/epoch_keys.enc` is behind `origin/main`.
+    // Feature-branch `mlsgit sync` + transitive key rotation:
+    // Alice rotates her key (`mlsgit update`), retiring `alice_anchor` too!
+    // `[bob_pr_env, alice_anchor]` MUST now fail until re-anchored by a live key (`alice_anchor_2`).
     git(&carol, &["checkout", "-b", "feat/c"]);
     mlsgit(&alice, &["update"]);
+    let alice_anchor_2 = mlsgit_stdin(
+        &alice,
+        &["box", "--context", "pr-comment-v1", "--prev", &alice_anchor_hash],
+        b"re-anchored after alice update",
+    );
+    assert!(alice_anchor_2.status.success());
     mlsgit(&carol, &["sync"]);
+    assert!(!mlsgit_stdin(
+        &carol,
+        &["unbox", "--chain", "--context", "pr-comment-v1", "--json"],
+        &chain_1,
+    )
+    .status
+    .success());
+    let mut chain_2 = chain_1;
+    chain_2.extend_from_slice(&alice_anchor_2.stdout);
     let feat_unbox = mlsgit_stdin(
         &carol,
-        &[
-            "unbox",
-            "--context",
-            "pr-comment-v1",
-            "--allow-removed",
-            "--json",
-        ],
-        &bob_pr_env.stdout,
+        &["unbox", "--chain", "--context", "pr-comment-v1", "--json"],
+        &chain_2,
     );
     assert!(
         feat_unbox.status.success(),
-        "unbox on feature branch after sync must load archive from origin/main: {}",
+        "unbox --chain on feature branch after sync must load archive from origin/main: {}",
         String::from_utf8_lossy(&feat_unbox.stderr)
     );
     let fu: serde_json::Value = serde_json::from_slice(&feat_unbox.stdout).unwrap();
-    assert_eq!(fu["plaintext"], "Bob's PR #2");
+    let farr = fu.as_array().unwrap();
+    assert_eq!(farr.len(), 3);
+    assert_eq!(farr[0]["plaintext"], "Bob's PR #2");
+    assert_eq!(farr[0]["sender_active"], false);
+    assert_eq!(farr[1]["sender_active"], false);
+    assert_eq!(farr[2]["sender_active"], true);
 }
 
 #[test]

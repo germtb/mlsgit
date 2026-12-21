@@ -61,15 +61,27 @@ structure protocol.EpochStepData where
   tree_whitelist_ok : Bool
 
 /-- [mlsgit_tcb::protocol::UnboxAuth]
-    Source: 'tcb/src/protocol.rs', lines 124:0-130:1
+    Source: 'tcb/src/protocol.rs', lines 124:0-129:1
     Visibility: public -/
 @[discriminant isize]
 inductive protocol.UnboxAuth where
 | ActiveLiveKey : protocol.UnboxAuth
 | HistoricalRetiredKey : protocol.UnboxAuth
 
+/-- [mlsgit_tcb::protocol::BoxChainLink]
+    Source: 'tcb/src/protocol.rs', lines 146:0-154:1
+    Visibility: public -/
+structure protocol.BoxChainLink where
+  epoch : Std.U64
+  key_is_live : Bool
+  sig_valid : Bool
+  context_matches : Bool
+  has_prev : Bool
+  prev_hash : Array Std.U8 32#usize
+  self_hash : Array Std.U8 32#usize
+
 /-- [mlsgit_tcb::protocol::LadderRungData]
-    Source: 'tcb/src/protocol.rs', lines 163:0-168:1
+    Source: 'tcb/src/protocol.rs', lines 183:0-188:1
     Visibility: public -/
 structure protocol.LadderRungData where
   decrypt_ok : Bool
@@ -78,7 +90,7 @@ structure protocol.LadderRungData where
   expected_commitment : Array Std.U8 32#usize
 
 /-- [mlsgit_tcb::protocol::RecoveryDecision]
-    Source: 'tcb/src/protocol.rs', lines 276:0-283:1
+    Source: 'tcb/src/protocol.rs', lines 296:0-303:1
     Visibility: public -/
 @[discriminant isize]
 inductive protocol.RecoveryDecision where
@@ -87,7 +99,7 @@ inductive protocol.RecoveryDecision where
 | KeepIndeterminate : protocol.RecoveryDecision
 
 /-- Trait declaration: [mlsgit_tcb::protocol::ImportGraph]
-    Source: 'tcb/src/protocol.rs', lines 462:0-466:1
+    Source: 'tcb/src/protocol.rs', lines 482:0-486:1
     Visibility: public -/
 structure protocol.ImportGraph (Self : Type _) (Id : Type _) (Error : Type _)
   where
@@ -96,7 +108,7 @@ structure protocol.ImportGraph (Self : Type _) (Id : Type _) (Error : Type _)
   mark : Self → Id → RustM Self
 
 /-- [mlsgit_tcb::protocol::WorktreeAction]
-    Source: 'tcb/src/protocol.rs', lines 531:0-536:1
+    Source: 'tcb/src/protocol.rs', lines 551:0-556:1
     Visibility: public -/
 @[discriminant isize]
 inductive protocol.WorktreeAction where
@@ -106,7 +118,7 @@ inductive protocol.WorktreeAction where
 | Conflict : protocol.WorktreeAction
 
 /-- Trait declaration: [mlsgit_tcb::protocol::Finalize]
-    Source: 'tcb/src/protocol.rs', lines 640:0-645:1
+    Source: 'tcb/src/protocol.rs', lines 660:0-665:1
     Visibility: public -/
 structure protocol.Finalize (Self : Type _) (E : Type _) where
   identity : Self → RustM ((core.result.Result Unit E) × Self)
@@ -115,7 +127,7 @@ structure protocol.Finalize (Self : Type _) (E : Type _) where
   clear : Self → RustM ((core.result.Result Unit E) × Self)
 
 /-- [mlsgit_tcb::protocol::MergeChoice]
-    Source: 'tcb/src/protocol.rs', lines 661:0-665:1
+    Source: 'tcb/src/protocol.rs', lines 681:0-685:1
     Visibility: public -/
 @[discriminant isize]
 inductive protocol.MergeChoice where
@@ -124,7 +136,7 @@ inductive protocol.MergeChoice where
 | Both : protocol.MergeChoice
 
 /-- [mlsgit_tcb::protocol::RefEdit]
-    Source: 'tcb/src/protocol.rs', lines 678:0-682:1
+    Source: 'tcb/src/protocol.rs', lines 698:0-702:1
     Visibility: public -/
 structure protocol.RefEdit (R : Type _) (I : Type _) where
   «name» : R
@@ -132,7 +144,7 @@ structure protocol.RefEdit (R : Type _) (I : Type _) where
   new : core.option.Option I
 
 /-- [mlsgit_tcb::protocol::PushPlan]
-    Source: 'tcb/src/protocol.rs', lines 684:0-688:1
+    Source: 'tcb/src/protocol.rs', lines 704:0-708:1
     Visibility: public -/
 structure protocol.PushPlan (R : Type _) (I : Type _) where
   log : protocol.RefEdit R I
@@ -140,7 +152,7 @@ structure protocol.PushPlan (R : Type _) (I : Type _) where
   genesis : core.option.Option (protocol.RefEdit R I)
 
 /-- Trait declaration: [mlsgit_tcb::protocol::EpochStore]
-    Source: 'tcb/src/protocol.rs', lines 755:0-758:1
+    Source: 'tcb/src/protocol.rs', lines 775:0-778:1
     Visibility: public -/
 structure protocol.EpochStore (Self : Type _) (E : Type _) where
   preserve : Self → Std.U64 → RustM ((core.result.Result Unit E) × Self)

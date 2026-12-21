@@ -111,7 +111,7 @@ echo "LGTM" | mlsgit box --context pr-comment-v1 | mlsgit unbox --context pr-com
 | `mlsgit join [--expect-member-fp <fp>]` | Complete join from `refs/mlsgit/epoch` (phase 2), or re-attach a fresh clone on the same machine |
 | `mlsgit status [--json]` | Show local membership, epoch, keychain status, and next steps |
 | `mlsgit box [--context <domain>] [--prev <hash>]` | Pad (`>=256B`), encrypt, and Ed25519-sign stdin bytes into an authenticated envelope |
-| `mlsgit unbox [--context <domain>] [--allow-removed] [--json]` | Verify sender against MLS roster and decrypt a stateless Layer-4 `box` envelope |
+| `mlsgit unbox [--context <domain>] [--chain] [--json]` | Verify sender against MLS roster and decrypt a live-key `box` envelope (or SHA-256 `prev` `--chain` anchored at a live-key tip) |
 | `mlsgit welcome <member-id>... [--expect-fp <fp>]...` | Publish one Commit and one shared Welcome on `refs/mlsgit/epoch` |
 | `mlsgit remove <member-id>...` | Remove all listed devices atomically in one epoch |
 | `mlsgit update` | Rotate own MLS HPKE leaf key and Ed25519 signing keypair (full PCS) |

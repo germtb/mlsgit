@@ -37,9 +37,9 @@ pub fn commit_msg(root: &Path, msg_file: &Path) -> anyhow::Result<()> {
                 && integrity::verify_revision(root, r, false, false).is_ok()
         });
         let unboxed = if verified_source {
-            session::unbox_commit_message(root, env_bytes)
+            CommitLogSession::open(root)?.unbox_commit_msg(root, env_bytes)
         } else {
-            session::unbox_message(root, Some(COMMIT_MSG_CONTEXT), false, env_bytes)
+            session::unbox_message(root, Some(COMMIT_MSG_CONTEXT), env_bytes)
         };
         match unboxed {
             Ok(m) => m.raw_plaintext,
@@ -48,7 +48,7 @@ pub fn commit_msg(root: &Path, msg_file: &Path) -> anyhow::Result<()> {
     } else {
         trimmed.as_bytes().to_vec()
     };
-    let envelope = session::box_message(root, COMMIT_MSG_CONTEXT, &plaintext_bytes)?;
+    let envelope = session::box_message_chained(root, COMMIT_MSG_CONTEXT, None, &plaintext_bytes)?;
     std::fs::write(msg_file, format!("{}{}\n", COMMIT_MSG_PREFIX, envelope))?;
     Ok(())
 }
@@ -57,6 +57,7 @@ pub fn commit_msg(root: &Path, msg_file: &Path) -> anyhow::Result<()> {
 /// flagging commits whose `CommitSeal` fails verification.
 pub fn rebase_todo(root: &Path, todo_file: &Path) -> anyhow::Result<()> {
     let content = std::fs::read_to_string(todo_file)?;
+    let log_sess = CommitLogSession::open(root).ok();
     let mut rewritten = String::with_capacity(content.len());
     for line in content.lines() {
         if let Some(pos) = line.find(COMMIT_MSG_PREFIX) {
@@ -65,8 +66,9 @@ pub fn rebase_todo(root: &Path, todo_file: &Path) -> anyhow::Result<()> {
             let sha_opt = prefix.split_whitespace().nth(1);
             let seal_ok = sha_opt
                 .is_some_and(|sha| integrity::verify_revision(root, sha, false, false).is_ok());
-            let decoded = session::unbox_commit_message(root, env_str.as_bytes())
-                .ok()
+            let decoded = log_sess
+                .as_ref()
+                .and_then(|s| s.unbox_commit_msg(root, env_str.as_bytes()).ok())
                 .and_then(|m| m.plaintext)
                 .map(|p| p.lines().next().unwrap_or("").to_string());
             if let Some(subj) = decoded {

@@ -124,37 +124,57 @@ pub fn verify_epoch_chain_decision(
 pub enum UnboxAuth {
     /// Sender is active AND envelope was verified by sender's CURRENT live Ed25519 signing key.
     ActiveLiveKey,
-    /// Sender was removed OR rotated their Ed25519 key; accepted only with `allow_removed = true`
-    /// and a valid Ed25519 signature against the authenticated historical roster at `env_epoch`.
+    /// Sender was removed OR rotated; accepted only when anchored (CommitSeal/publication or live chain tip).
     HistoricalRetiredKey,
 }
 
-/// Pure `unbox` authorization decision.
+/// Pure anchored `unbox` authorization decision (used by CommitLogSession for published commit messages).
 pub fn verify_unbox_decision(
-    env_epoch: u64,
-    live_epoch: u64,
-    has_evicted_at: bool,
-    evicted_at: u64,
-    key_is_live: bool,
-    sig_valid: bool,
-    allow_removed: bool,
+    env_epoch: u64, live_epoch: u64, has_evicted_at: bool, evicted_at: u64,
+    key_is_live: bool, sig_valid: bool, anchored: bool,
 ) -> Result<UnboxAuth, u8> {
-    if has_evicted_at && env_epoch >= evicted_at {
-        return Err(1);
-    }
-    if env_epoch > live_epoch {
-        return Err(2);
-    }
-    if !sig_valid {
-        return Err(3);
-    }
-    if key_is_live {
-        return Ok(UnboxAuth::ActiveLiveKey);
-    }
-    if !allow_removed {
-        return Err(4);
-    }
+    if has_evicted_at && env_epoch >= evicted_at { return Err(1); }
+    if env_epoch > live_epoch { return Err(2); }
+    if !sig_valid { return Err(3); }
+    if key_is_live { return Ok(UnboxAuth::ActiveLiveKey); }
+    if !anchored { return Err(4); }
     Ok(UnboxAuth::HistoricalRetiredKey)
+}
+
+/// Inputs for one link in an anchored SHA-256 hash-chained `box` stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoxChainLink {
+    pub epoch: u64,
+    pub key_is_live: bool,
+    pub sig_valid: bool,
+    pub context_matches: bool,
+    pub has_prev: bool,
+    pub prev_hash: [u8; 32],
+    pub self_hash: [u8; 32],
+}
+
+/// Pure anchored hash-chain `unbox` decision: retired-key envelopes are accepted ONLY as
+/// SHA-256 `prev`-linked ancestors of a live-key tip with non-decreasing epochs.
+pub fn verify_box_chain_decision(
+    links: &[BoxChainLink], live_epoch: u64, has_evicted_at: bool, evicted_at: u64,
+) -> Result<usize, u8> {
+    if links.is_empty() { return Err(1); }
+    let mut i: usize = 0;
+    while i < links.len() {
+        let cur = &links[i];
+        if has_evicted_at && cur.epoch >= evicted_at { return Err(2); }
+        if cur.epoch > live_epoch { return Err(3); }
+        if !cur.context_matches { return Err(4); }
+        if !cur.sig_valid { return Err(5); }
+        if i > 0 {
+            let prev = &links[i - 1];
+            if cur.epoch < prev.epoch { return Err(6); }
+            if !cur.has_prev || !bytes_eq_32(&cur.prev_hash, &prev.self_hash) { return Err(7); }
+        }
+        i += 1;
+    }
+    if !links[links.len() - 1].key_is_live { return Err(8); }
+    Ok(links.len())
 }
 
 /// Outcome of attempting to unwrap a single backward `prev_key.enc` rung `E -> E-1`,

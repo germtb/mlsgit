@@ -193,19 +193,33 @@ fn detached_head_and_late_joiner_full_history_verification_across_removal() {
     let tmp = TempDir::new().unwrap();
     let (bare, alice, bob, bob_id) = setup_alice_and_bob(tmp.path());
 
-    // Epoch 1 standalone Layer-4 box by Alice, Epoch 1 commit + box by Bob.
+    // Epoch 1 hash-chained Layer-4 boxes by Alice -> Bob, anchored by Alice's post-rotation live key.
+    let sha256_hex = |raw: &[u8]| {
+        let trimmed = raw.strip_suffix(b"\r\n").or_else(|| raw.strip_suffix(b"\n")).unwrap_or(raw);
+        mlsgit_tcb::aead::hex_encode(&mlsgit_tcb::archive::hash_meta_bytes(trimmed))
+    };
     let alice_ep1_env = mlsgit_stdin(&alice, &["box", "--context", "pr-v1"], b"alice ep1").stdout;
     std::fs::write(bob.join("bob_work.txt"), "bob's epoch 1 file\n").unwrap();
     git(&bob, &["add", "bob_work.txt"]);
     git(&bob, &["commit", "-m", "bob ep1 commit"]);
     let bob_sha = git(&bob, &["rev-parse", "HEAD"]);
     git(&bob, &["push", "origin", "main"]);
-    let bob_ep1_env = mlsgit_stdin(&bob, &["box", "--context", "pr-v1"], b"bob ep1 PR").stdout;
+    let bob_ep1_env = mlsgit_stdin(
+        &bob,
+        &["box", "--context", "pr-v1", "--prev", &sha256_hex(&alice_ep1_env)],
+        b"bob ep1 PR",
+    )
+    .stdout;
 
-    // Alice pulls, rotates keys (epoch 2), boxes, then removes Bob (epoch 3).
+    // Alice pulls, rotates keys (epoch 2), anchors the chain with her new live key, then removes Bob (epoch 3).
     git(&alice, &["pull", "--ff-only"]);
     mlsgit(&alice, &["update"]);
-    let alice_ep2_env = mlsgit_stdin(&alice, &["box", "--context", "pr-v1"], b"alice ep2").stdout;
+    let alice_ep2_env = mlsgit_stdin(
+        &alice,
+        &["box", "--context", "pr-v1", "--prev", &sha256_hex(&bob_ep1_env)],
+        b"alice ep2",
+    )
+    .stdout;
     mlsgit(&alice, &["remove", &bob_id]);
 
     // Dave joins at epoch 4 (AFTER Bob was already removed!).
@@ -224,33 +238,36 @@ fn detached_head_and_late_joiner_full_history_verification_across_removal() {
         mlsgit(&dave, &["verify", sha]);
     }
 
-    // 2. Late joiner Dave unboxes ALL historical envelopes across epochs 1 and 2.
-    // Alice rotated her Ed25519 key at epoch 2 (`mlsgit update`), so her retired epoch-1 key
-    // MUST be rejected without `--allow-removed` (true signing-key PCS!) and accepted with `--allow-removed`.
-    assert!(
-        !mlsgit_stdin(&dave, &["unbox", "--context", "pr-v1", "--json"], &alice_ep1_env)
-            .status
-            .success()
-    );
-    let u_a1: serde_json::Value = serde_json::from_slice(
-        &mlsgit_stdin(&dave, &["unbox", "--context", "pr-v1", "--allow-removed", "--json"], &alice_ep1_env).stdout,
-    )
-    .unwrap();
-    assert_eq!(u_a1["plaintext"], "alice ep1");
-    assert_eq!(u_a1["sender_active"], false);
+    // 2. Late joiner Dave rejects standalone retired/rotated envelopes (no `--allow-removed` bypass),
+    //    rejects unanchored or broken chains, and accepts the full SHA-256 chain anchored by Alice's live key.
+    assert!(!mlsgit_stdin(&dave, &["unbox", "--context", "pr-v1", "--json"], &alice_ep1_env).status.success());
+    assert!(!mlsgit_stdin(&dave, &["unbox", "--context", "pr-v1", "--json"], &bob_ep1_env).status.success());
 
-    assert!(
-        !mlsgit_stdin(&dave, &["unbox", "--context", "pr-v1", "--json"], &bob_ep1_env)
-            .status
-            .success()
-    );
-    let u_b1: serde_json::Value = serde_json::from_slice(
-        &mlsgit_stdin(&dave, &["unbox", "--context", "pr-v1", "--allow-removed", "--json"], &bob_ep1_env).stdout,
+    let mut unanchored = Vec::new();
+    unanchored.extend_from_slice(&alice_ep1_env);
+    unanchored.extend_from_slice(&bob_ep1_env);
+    assert!(!mlsgit_stdin(&dave, &["unbox", "--chain", "--context", "pr-v1"], &unanchored).status.success());
+
+    let mut missing_middle = Vec::new();
+    missing_middle.extend_from_slice(&alice_ep1_env);
+    missing_middle.extend_from_slice(&alice_ep2_env);
+    assert!(!mlsgit_stdin(&dave, &["unbox", "--chain", "--context", "pr-v1"], &missing_middle).status.success());
+
+    let mut full_chain = unanchored;
+    full_chain.extend_from_slice(&alice_ep2_env);
+    let u_chain: serde_json::Value = serde_json::from_slice(
+        &mlsgit_stdin(&dave, &["unbox", "--chain", "--context", "pr-v1", "--json"], &full_chain).stdout,
     )
     .unwrap();
-    assert_eq!(u_b1["plaintext"], "bob ep1 PR");
-    assert_eq!(u_b1["sender_name"], "bob");
-    assert_eq!(u_b1["sender_active"], false);
+    let arr = u_chain.as_array().unwrap();
+    assert_eq!(arr.len(), 3);
+    assert_eq!(arr[0]["plaintext"], "alice ep1");
+    assert_eq!(arr[0]["sender_active"], false);
+    assert_eq!(arr[1]["plaintext"], "bob ep1 PR");
+    assert_eq!(arr[1]["sender_name"], "bob");
+    assert_eq!(arr[1]["sender_active"], false);
+    assert_eq!(arr[2]["plaintext"], "alice ep2");
+    assert_eq!(arr[2]["sender_active"], true);
 
     let u_a2: serde_json::Value = serde_json::from_slice(
         &mlsgit_stdin(&dave, &["unbox", "--context", "pr-v1", "--json"], &alice_ep2_env).stdout,
