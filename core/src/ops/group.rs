@@ -219,6 +219,9 @@ pub fn join(root: &Path, name: Option<&str>, expect_member_fp: Option<&str>) -> 
 }
 
 fn join_phase1(root: &Path, paths: &MlsGitPaths, name: &str) -> anyhow::Result<()> {
+    let member_id = generate_member_id();
+    let cred = MemberCredential { member_id: member_id.clone(), name: name.to_string() };
+    cred.validate()?;
     paths.ensure_dirs()?;
     let lock = crate::paths::SyncLock::exclusive(&paths.sync_lock())?;
     anyhow::ensure!(!paths.identity_toml().try_exists()?, "enrollment already started");
@@ -228,11 +231,6 @@ fn join_phase1(root: &Path, paths: &MlsGitPaths, name: &str) -> anyhow::Result<(
         crate::paths::remove_durable(&paths.mls_sqlite())?;
     }
     crate::paths::write_file_0600(&request, &[])?;
-    let member_id = generate_member_id();
-    let cred = MemberCredential {
-        member_id: member_id.clone(),
-        name: name.to_string(),
-    };
     let (keychain_account, storage_key) = keychain::create_and_store_key()?;
     let provider = SqliteProvider::open_locked(&paths.mls_sqlite(), &storage_key, &lock)?;
     let keys = mls::generate_signing_keys(&provider)?;
@@ -241,57 +239,27 @@ fn join_phase1(root: &Path, paths: &MlsGitPaths, name: &str) -> anyhow::Result<(
     provider.flush()?;
     drop(provider);
     crate::paths::write_file_0600(&request, &kp_bytes)?;
-
     LocalIdentity {
-        member_id: member_id.clone(),
-        name: name.to_string(),
-        group_id: String::new(),
-        genesis_oid: String::new(),
-        public_key: B64.encode(&pub_key_bytes),
-        keychain_account,
-        evicted_at_epoch: None,
-    }
-    .write(&paths.identity_toml())?;
-
+        member_id: member_id.clone(), name: name.to_string(), group_id: String::new(),
+        genesis_oid: String::new(), public_key: B64.encode(&pub_key_bytes),
+        keychain_account, evicted_at_epoch: None,
+    }.write(&paths.identity_toml())?;
     commit_request(root, paths, &member_id, name, &kp_bytes)
 }
 
-fn commit_request(
-    root: &Path,
-    paths: &MlsGitPaths,
-    member_id: &str,
-    name: &str,
-    kp_bytes: &[u8],
-) -> anyhow::Result<()> {
+fn commit_request(root: &Path, paths: &MlsGitPaths, member_id: &str, name: &str, kp_bytes: &[u8]) -> anyhow::Result<()> {
     let branch = format!("welcome/{member_id}");
-    if git::get_current_branch(root)? != branch {
-        git::git_run(root, &["checkout", "-b", &branch])?;
-    }
+    if git::get_current_branch(root)? != branch { git::git_run(root, &["checkout", "-b", &branch])?; }
     let file = format!(".mlsgit/pending/{member_id}.kp");
     if git::show_rev_blob(root, "HEAD", &file).as_deref().ok() != Some(kp_bytes) {
         std::fs::create_dir_all(paths.pending_dir())?;
         crate::paths::write_file_0600(&paths.pending_kp(member_id), kp_bytes)?;
         git::git_run(root, &["add", "-f", &file])?;
-        git::git_run(
-            root,
-            &[
-                "commit",
-                "--no-verify",
-                "--no-gpg-sign",
-                "-m",
-                &format!("mlsgit: join request for {name}"),
-                "--",
-                &file,
-            ],
-        )?;
+        git::git_run(root, &["commit", "--no-verify", "--no-gpg-sign", "-m", &format!("mlsgit: join request for {name}"), "--", &file])?;
     }
     crate::paths::remove_durable(&paths.state_dir().join("enrolling"))?;
     let fp = short_fingerprint(kp_bytes);
-    println!("Join request created for '{}'", name);
-    println!("  Member ID:   {}", member_id);
-    println!("  Branch:      {}", branch);
-    println!("  Fingerprint: {}", fp);
-    println!();
+    println!("Join request created for '{name}'\n  Member ID:   {member_id}\n  Branch:      {branch}\n  Fingerprint: {fp}\n");
     println!("Next steps:");
     println!("  1. git push -u origin {}", branch);
     println!("  2. Share your fingerprint with an existing member and ask them to run:");
@@ -539,7 +507,7 @@ pub fn welcome(root: &Path, ids: &[String], pins: &[String]) -> anyhow::Result<(
     let paths = MlsGitPaths::new(root);
     let mut requests = BTreeMap::new();
     for (i, id) in ids.iter().enumerate() {
-        ensure!(!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'), "invalid member ID");
+        ensure!(crate::protocol::is_valid_member_id_bytes(id.as_bytes()), "invalid member ID");
         ensure!(requests.insert(id, i).is_none(), "duplicate member ID");
     }
     let remote = super::has_origin(root) && ids.iter().any(|id| !paths.pending_kp(id).exists());
@@ -547,12 +515,20 @@ pub fn welcome(root: &Path, ids: &[String], pins: &[String]) -> anyhow::Result<(
     let mut objects = git::ObjectReader::open(root)?;
     let mut pending = Vec::new();
     for (id, i) in requests {
-        let bytes = if paths.pending_kp(id).try_exists()? {
-            std::fs::read(paths.pending_kp(id))?
+        let kp_path = paths.pending_kp(id);
+        let bytes = if kp_path.try_exists()? {
+            let meta = std::fs::metadata(&kp_path)?;
+            ensure!(meta.is_file() && meta.len() <= crate::protocol::MAX_KEY_PACKAGE_BYTES as u64, "KeyPackage for '{id}' exceeds size limit");
+            std::fs::read(&kp_path)?
         } else {
             let branch = if remote { "refs/remotes/origin" } else { "refs/heads" };
-            objects.blob(root, &format!("{branch}/welcome/{id}"), &format!(".mlsgit/pending/{id}.kp"))?
+            let rev = format!("{branch}/welcome/{id}");
+            let rel = format!(".mlsgit/pending/{id}.kp");
+            let size: u64 = git::git_run(root, &["cat-file", "-s", &format!("{rev}:{rel}")])
                 .with_context(|| format!("no pending KeyPackage found for '{id}'"))?
+                .trim().parse().context("invalid KeyPackage object size")?;
+            ensure!(size <= crate::protocol::MAX_KEY_PACKAGE_BYTES as u64, "KeyPackage for '{id}' exceeds size limit");
+            objects.blob(root, &rev, &rel)?.with_context(|| format!("no pending KeyPackage found for '{id}'"))?
         };
         let fp = short_fingerprint(&bytes);
         if let Some(pin) = pins.get(i) {
@@ -685,39 +661,21 @@ pub fn ls(root: &Path, json: bool) -> anyhow::Result<()> {
     let pending = collect_pending_requests(root, &st.paths, &active_ids)?;
     let awaiting: HashSet<&str> = pending.iter().map(|p| p.member_id.as_str()).collect();
 
-    let members: Vec<LsMemberJson> = roster
-        .into_iter()
-        .map(|m| LsMemberJson {
-            is_self: m.member_id == st.identity.member_id,
-            awaiting_join: awaiting.contains(m.member_id.as_str()),
-            fingerprint: short_fingerprint(&m.signature_key),
-            member_id: m.member_id,
-            name: m.name,
-        })
-        .collect();
-
+    let members: Vec<LsMemberJson> = roster.into_iter().map(|m| LsMemberJson {
+        is_self: m.member_id == st.identity.member_id,
+        awaiting_join: awaiting.contains(m.member_id.as_str()),
+        fingerprint: short_fingerprint(&m.signature_key),
+        member_id: m.member_id, name: m.name,
+    }).collect();
     if json {
-        println!(
-            "{}",
-            serde_json::to_string(&LsJson {
-                group_id: st.config.group_id,
-                epoch,
-                members,
-                pending,
-            })?
-        );
+        println!("{}", serde_json::to_string(&LsJson { group_id: st.config.group_id, epoch, members, pending })?);
         return Ok(());
     }
-
     println!("Group {} (epoch {}):", st.config.group_id, epoch);
     for m in &members {
         let mut tags = Vec::new();
-        if m.is_self {
-            tags.push("you");
-        }
-        if m.awaiting_join {
-            tags.push("awaiting join");
-        }
+        if m.is_self { tags.push("you"); }
+        if m.awaiting_join { tags.push("awaiting join"); }
         if tags.is_empty() {
             println!("  {} - {} [{}]", m.member_id, m.name, m.fingerprint);
         } else {
@@ -727,21 +685,9 @@ pub fn ls(root: &Path, json: bool) -> anyhow::Result<()> {
     if !pending.is_empty() {
         println!("Pending join requests:");
         for e in &pending {
-            let status_label = if e.status == "welcomed" {
-                "welcomed — awaiting join"
-            } else {
-                "pending"
-            };
-            match &e.branch {
-                Some(b) => println!(
-                    "  {} - {} ({}, branch {})\n    fingerprint: {}",
-                    e.member_id, e.name, status_label, b, e.fingerprint
-                ),
-                None => println!(
-                    "  {} - {} ({}, local)\n    fingerprint: {}",
-                    e.member_id, e.name, status_label, e.fingerprint
-                ),
-            }
+            let status_label = if e.status == "welcomed" { "welcomed — awaiting join" } else { "pending" };
+            let loc = e.branch.as_deref().map_or_else(|| "local".to_string(), |b| format!("branch {b}"));
+            println!("  {} - {} ({status_label}, {loc})\n    fingerprint: {}", e.member_id, e.name, e.fingerprint);
         }
     }
     Ok(())
@@ -749,49 +695,51 @@ pub fn ls(root: &Path, json: bool) -> anyhow::Result<()> {
 
 // --- Helpers ---
 
+fn parse_pending_entry(
+    kp: &[u8], expected_id: &str, active_ids: &HashSet<String>, source: &'static str, branch: Option<String>,
+) -> Option<PendingEntryJson> {
+    let cred = mls::inspect_key_package(kp).ok()?;
+    if cred.member_id != expected_id { return None; }
+    Some(PendingEntryJson {
+        status: if active_ids.contains(&cred.member_id) { "welcomed" } else { "pending" },
+        member_id: cred.member_id, name: cred.name, fingerprint: short_fingerprint(kp), source, branch,
+    })
+}
+
 fn collect_pending_requests(
-    root: &Path,
-    paths: &MlsGitPaths,
-    active_ids: &HashSet<String>,
+    root: &Path, paths: &MlsGitPaths, active_ids: &HashSet<String>,
 ) -> anyhow::Result<Vec<PendingEntryJson>> {
+    let max_kp = crate::protocol::MAX_KEY_PACKAGE_BYTES as u64;
     let mut entries = Vec::new();
     if paths.pending_dir().exists() {
         for entry in std::fs::read_dir(paths.pending_dir())? {
             let p = entry?.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("kp") {
-                let kp = std::fs::read(&p)?;
-                let cred = mls::inspect_key_package(&kp)?;
-                entries.push(PendingEntryJson {
-                    status: if active_ids.contains(&cred.member_id) { "welcomed" } else { "pending" },
-                    member_id: cred.member_id,
-                    name: cred.name,
-                    fingerprint: short_fingerprint(&kp),
-                    source: "local",
-                    branch: None,
-                });
+            if p.extension().and_then(|s| s.to_str()) != Some("kp") { continue; }
+            let ok = p.file_stem().and_then(|s| s.to_str())
+                .filter(|id| crate::protocol::is_valid_member_id_bytes(id.as_bytes()))
+                .filter(|_| std::fs::metadata(&p).ok().is_some_and(|m| m.is_file() && m.len() <= max_kp))
+                .and_then(|id| std::fs::read(&p).ok().and_then(|kp| parse_pending_entry(&kp, id, active_ids, "local", None)));
+            match ok {
+                Some(e) => entries.push(e),
+                None => eprintln!("mlsgit warning: skipping invalid pending KeyPackage '{}'", p.display()),
             }
         }
     }
-    if super::has_origin(root) {
-        let _ = fetch_requests(root);
-    }
-    if let Ok(refs) = git::git_run(
-        root,
-        &["for-each-ref", "--format=%(refname:short)", "refs/remotes/origin/welcome/"],
-    ) {
+    if super::has_origin(root) { let _ = fetch_requests(root); }
+    if let Ok(refs) = git::git_run(root, &["for-each-ref", "--format=%(refname:short)", "refs/remotes/origin/welcome/"]) {
         for r in refs.lines().map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(id) = r.strip_prefix("origin/welcome/") {
-                if let Ok(kp) = git::show_rev_blob(root, r, &format!(".mlsgit/pending/{}.kp", id)) {
-                    let cred = mls::inspect_key_package(&kp)?;
-                    entries.push(PendingEntryJson {
-                        status: if active_ids.contains(&cred.member_id) { "welcomed" } else { "pending" },
-                        member_id: cred.member_id,
-                        name: cred.name,
-                        fingerprint: short_fingerprint(&kp),
-                        source: "remote",
-                        branch: Some(format!("welcome/{}", id)),
-                    });
-                }
+            let Some(id) = r.strip_prefix("origin/welcome/") else { continue };
+            let rel = format!(".mlsgit/pending/{id}.kp");
+            let ok = crate::protocol::is_valid_member_id_bytes(id.as_bytes())
+                .then(|| git::git_run(root, &["cat-file", "-s", &format!("{r}:{rel}")]).ok())
+                .flatten()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .filter(|&sz| sz > 0 && sz <= max_kp)
+                .and_then(|_| git::show_rev_blob(root, r, &rel).ok())
+                .and_then(|kp| parse_pending_entry(&kp, id, active_ids, "remote", Some(format!("welcome/{id}"))));
+            match ok {
+                Some(e) => entries.push(e),
+                None => eprintln!("mlsgit warning: skipping invalid remote pending request 'welcome/{id}'"),
             }
         }
     }

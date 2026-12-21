@@ -812,3 +812,56 @@ pub fn first_line_span(raw: &[u8]) -> (usize, usize) {
     while end > start && is_ascii_ws(raw[end - 1]) { end -= 1; }
     (start, end)
 }
+
+pub const MAX_MEMBER_ID_BYTES: usize = 64;
+pub const MAX_MEMBER_NAME_BYTES: usize = 128;
+pub const MAX_KEY_PACKAGE_BYTES: usize = 16_384;
+
+fn is_member_id_byte(b: u8) -> bool {
+    if b >= b'a' && b <= b'z' { return true; }
+    if b >= b'A' && b <= b'Z' { return true; }
+    if b >= b'0' && b <= b'9' { return true; }
+    if b == b'-' || b == b'_' { return true; }
+    false
+}
+
+fn is_bad_name_pair(b0: u8, b1: u8) -> bool {
+    if b0 == 0xc2 && b1 >= 0x80 && b1 <= 0x9f { return true; }
+    if b0 == 0xd8 && b1 == 0x9c { return true; }
+    false
+}
+
+fn is_bad_name_triple(b0: u8, b1: u8, b2: u8) -> bool {
+    if b0 != 0xe2 { return false; }
+    if b1 == 0x80 && (b2 == 0x8e || b2 == 0x8f || (b2 >= 0xa8 && b2 <= 0xae)) { return true; }
+    if b1 == 0x81 && b2 >= 0xa6 && b2 <= 0xa9 { return true; }
+    false
+}
+
+/// Pure member-ID validator: 1..=64 bytes of `[A-Za-z0-9_-]`.
+pub fn is_valid_member_id_bytes(id: &[u8]) -> bool {
+    if id.is_empty() || id.len() > MAX_MEMBER_ID_BYTES { return false; }
+    let mut i: usize = 0;
+    while i < id.len() {
+        if !is_member_id_byte(id[i]) { return false; }
+        i += 1;
+    }
+    true
+}
+
+/// Pure UTF-8 display-name validator: 1..=128 bytes, non-blank, no ASCII C0/DEL, no UTF-8 C1
+/// controls (including 8-bit CSI), and no Unicode Bidi or line-separator spoofing sequences.
+pub fn is_valid_member_name_bytes(name: &[u8]) -> bool {
+    if name.is_empty() || name.len() > MAX_MEMBER_NAME_BYTES { return false; }
+    let mut i: usize = 0;
+    let mut has_non_space = false;
+    while i < name.len() {
+        let b = name[i];
+        if b < 0x20 || b == 0x7f { return false; }
+        if b != b' ' { has_non_space = true; }
+        if i + 1 < name.len() && is_bad_name_pair(b, name[i + 1]) { return false; }
+        if i + 2 < name.len() && is_bad_name_triple(b, name[i + 1], name[i + 2]) { return false; }
+        i += 1;
+    }
+    has_non_space
+}

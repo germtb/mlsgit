@@ -277,14 +277,23 @@ pub struct MemberCredential {
 }
 
 impl MemberCredential {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(crate::protocol::is_valid_member_id_bytes(self.member_id.as_bytes()), "invalid member_id");
+        anyhow::ensure!(crate::protocol::is_valid_member_name_bytes(self.name.as_bytes()), "invalid member name (must be 1..=128 printable UTF-8 bytes without control or Bidi characters)");
+        Ok(())
+    }
+
     pub fn to_basic_credential(&self) -> anyhow::Result<BasicCredential> {
+        self.validate()?;
         Ok(BasicCredential::new(serde_json::to_vec(self)?))
     }
 
     pub fn from_credential(cred: &Credential) -> anyhow::Result<Self> {
         let basic = BasicCredential::try_from(cred.clone())
             .map_err(|e| anyhow::anyhow!("not a BasicCredential: {:?}", e))?;
-        Ok(serde_json::from_slice(basic.identity())?)
+        let parsed: Self = serde_json::from_slice(basic.identity())?;
+        parsed.validate()?;
+        Ok(parsed)
     }
 }
 
@@ -382,30 +391,29 @@ pub(crate) fn generate_key_package(
     Ok(kp_bytes)
 }
 
-/// Parse and validate a TLS-encoded KeyPackage, returning its validated KeyPackage and credential.
-pub fn parse_key_package(
-    provider: &SqliteProvider,
-    kp_bytes: &[u8],
-) -> anyhow::Result<(KeyPackage, MemberCredential)> {
+fn parse_key_package_with(crypto: &impl OpenMlsCrypto, kp_bytes: &[u8]) -> anyhow::Result<(KeyPackage, MemberCredential)> {
+    anyhow::ensure!(
+        !kp_bytes.is_empty() && kp_bytes.len() <= crate::protocol::MAX_KEY_PACKAGE_BYTES,
+        "KeyPackage size {} exceeds limit ({} bytes)", kp_bytes.len(), crate::protocol::MAX_KEY_PACKAGE_BYTES
+    );
     let kp_in = KeyPackageIn::tls_deserialize_exact(kp_bytes)
         .map_err(|e| anyhow::anyhow!("invalid KeyPackage encoding: {}", e))?;
     let kp = kp_in
-        .validate(provider.crypto(), ProtocolVersion::Mls10)
+        .validate(crypto, ProtocolVersion::Mls10)
         .map_err(|e| anyhow::anyhow!("KeyPackage validation failed: {}", e))?;
     let cred = MemberCredential::from_credential(kp.leaf_node().credential())?;
     Ok((kp, cred))
 }
 
-/// Inspect a KeyPackage without requiring a local SQLite provider (for `review`).
+/// Parse and validate a TLS-encoded KeyPackage, returning its validated KeyPackage and credential.
+pub fn parse_key_package(provider: &SqliteProvider, kp_bytes: &[u8]) -> anyhow::Result<(KeyPackage, MemberCredential)> {
+    parse_key_package_with(provider.crypto(), kp_bytes)
+}
+
+/// Inspect a KeyPackage without requiring a local SQLite provider (for `ls` / hooks).
 pub(crate) fn inspect_key_package(kp_bytes: &[u8]) -> anyhow::Result<MemberCredential> {
-    let crypto = LibcruxCrypto::new()
-        .map_err(|e| anyhow::anyhow!("libcrux crypto init failed: {:?}", e))?;
-    let kp_in = KeyPackageIn::tls_deserialize_exact(kp_bytes)
-        .map_err(|e| anyhow::anyhow!("invalid KeyPackage encoding: {}", e))?;
-    let kp = kp_in
-        .validate(&crypto, ProtocolVersion::Mls10)
-        .map_err(|e| anyhow::anyhow!("KeyPackage validation failed: {}", e))?;
-    MemberCredential::from_credential(kp.leaf_node().credential())
+    let crypto = LibcruxCrypto::new().map_err(|e| anyhow::anyhow!("libcrux crypto init failed: {:?}", e))?;
+    Ok(parse_key_package_with(&crypto, kp_bytes)?.1)
 }
 
 /// Add a member to the group (rejects duplicate member_ids). Returns (commit_tls_bytes, welcome_tls_bytes, new_epoch).

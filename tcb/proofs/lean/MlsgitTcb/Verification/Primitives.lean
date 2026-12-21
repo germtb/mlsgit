@@ -331,4 +331,330 @@ theorem is_valid_git_oid_bytes_iff (oid : Slice Std.U8) :
       have ne64 : oid.length ≠ 64 := by intro h; apply h64; apply UScalar.eq_of_val_eq; scalar_tac
       simp [ne40, ne64]
 
+def IsMemberIdByte (b : Std.U8) : Prop :=
+  (97 ≤ b.val ∧ b.val ≤ 122) ∨ (65 ≤ b.val ∧ b.val ≤ 90) ∨
+  (48 ≤ b.val ∧ b.val ≤ 57) ∨ b.val = 45 ∨ b.val = 95
+
+def IsBadNamePair (b0 b1 : Std.U8) : Prop :=
+  (b0.val = 0xc2 ∧ 0x80 ≤ b1.val ∧ b1.val ≤ 0x9f) ∨ (b0.val = 0xd8 ∧ b1.val = 0x9c)
+
+def IsBadNameTriple (b0 b1 b2 : Std.U8) : Prop :=
+  b0.val = 0xe2 ∧
+  ((b1.val = 0x80 ∧ (b2.val = 0x8e ∨ b2.val = 0x8f ∨ (0xa8 ≤ b2.val ∧ b2.val ≤ 0xae))) ∨
+   (b1.val = 0x81 ∧ 0xa6 ≤ b2.val ∧ b2.val ≤ 0xa9))
+
+def SafeNameBytes (xs : List Std.U8) : Prop :=
+  (∃ b ∈ xs, b.val ≠ 0x20) ∧
+  (∀ b ∈ xs, 0x20 ≤ b.val ∧ b.val ≠ 0x7f) ∧
+  (∀ j, (h1 : j + 1 < xs.length) → ¬IsBadNamePair (xs[j]'(by omega)) (xs[j + 1]'h1)) ∧
+  (∀ j, (h2 : j + 2 < xs.length) → ¬IsBadNameTriple (xs[j]'(by omega)) (xs[j + 1]'(by omega)) (xs[j + 2]'h2))
+
+private theorem is_member_id_byte_iff (b : Std.U8) :
+    protocol.is_member_id_byte b ⦃ r => r = true ↔ IsMemberIdByte b ⦄ := by
+  unfold protocol.is_member_id_byte IsMemberIdByte
+  split_ifs <;> apply (WP.spec_ok _).mpr <;> constructor <;> intro h <;> scalar_tac
+
+private theorem is_bad_name_pair_iff (b0 b1 : Std.U8) :
+    protocol.is_bad_name_pair b0 b1 ⦃ r => r = true ↔ IsBadNamePair b0 b1 ⦄ := by
+  unfold protocol.is_bad_name_pair IsBadNamePair
+  split_ifs <;> apply (WP.spec_ok _).mpr <;> constructor <;> intro h <;> scalar_tac
+
+private theorem is_bad_name_triple_iff (b0 b1 b2 : Std.U8) :
+    protocol.is_bad_name_triple b0 b1 b2 ⦃ r => r = true ↔ IsBadNameTriple b0 b1 b2 ⦄ := by
+  unfold protocol.is_bad_name_triple IsBadNameTriple
+  split_ifs <;> apply (WP.spec_ok _).mpr <;> constructor <;> intro h
+  all_goals
+    simp only [bne_iff_ne] at *
+    try scalar_tac
+    try (rcases h with ⟨_, ⟨_, _ | _ | ⟨_, _⟩⟩ | ⟨_, _, _⟩⟩ <;> scalar_tac)
+
+private theorem is_valid_member_id_bytes_loop_spec (id : Slice Std.U8) (i : Std.Usize)
+    (hi : i.val ≤ id.length)
+    (hprev : ∀ j < i.val, ∀ x, id.val[j]? = some x → IsMemberIdByte x) :
+    protocol.is_valid_member_id_bytes_loop id i ⦃ r =>
+      r = true ↔ ∀ b ∈ id.val, IsMemberIdByte b ⦄ := by
+  unfold protocol.is_valid_member_id_bytes_loop
+  apply loop.spec_decr_nat
+    (measure := fun idx => id.length - idx.val)
+    (inv := fun idx => idx.val ≤ id.length ∧
+      ∀ j < idx.val, ∀ x, id.val[j]? = some x → IsMemberIdByte x)
+  · intro idx ⟨hle, hsoFar⟩
+    unfold protocol.is_valid_member_id_bytes_loop.body
+    step as ⟨n, hn⟩
+    by_cases hlt : idx < n
+    · simp only [hlt, ↓reduceIte]
+      have hidx : idx.val < id.val.length := by simp [Slice.length] at *; scalar_tac
+      step as ⟨b, _, hb⟩
+      have hget : id.val[idx.val]'hidx = b := hb.symm
+      apply WP.spec_bind (is_member_id_byte_iff b)
+      intro okb hokb
+      cases okb with
+      | true =>
+        simp only [↓reduceIte]
+        step as ⟨next, hnext⟩
+        refine ⟨by scalar_tac, fun j hj x hx => ?_, by scalar_tac⟩
+        by_cases eq : j = idx.val
+        · subst j; rw [List.getElem?_eq_getElem hidx, hget] at hx; cases hx; exact hokb.mp rfl
+        · exact hsoFar j (by scalar_tac) x hx
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+        constructor
+        · intro h; cases h
+        · intro all; exact False.elim (Bool.false_ne_true (hokb.mpr (all b (hget ▸ List.getElem_mem hidx))))
+    · simp only [hlt, ↓reduceIte, WP.spec_ok]
+      have heq : idx.val = id.val.length := by simp [Slice.length] at *; scalar_tac
+      constructor
+      · intro _ b hb
+        obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.mp hb
+        exact hsoFar j (by omega) _ (List.getElem?_eq_getElem hj)
+      · intro _; trivial
+  · exact ⟨hi, hprev⟩
+
+-- Exact iff soundness of extracted `protocol::is_valid_member_id_bytes`.
+theorem is_valid_member_id_bytes_iff (id : Slice Std.U8) :
+    protocol.is_valid_member_id_bytes id ⦃ r =>
+      r = true ↔ (0 < id.length ∧ id.length ≤ 64 ∧ ∀ b ∈ id.val, IsMemberIdByte b) ⦄ := by
+  unfold protocol.is_valid_member_id_bytes core.slice.Slice.is_empty
+  step as ⟨n, hn⟩
+  by_cases he : n = 0#usize
+  · simp only [he, decide_true, ↓reduceIte, WP.spec_ok]
+    have hz : id.length = 0 := by
+      have : n.val = 0 := by rw [he]; rfl
+      scalar_tac
+    simp [hz]
+  · simp only [he, decide_false, Bool.false_eq_true, ↓reduceIte]
+    have hpos : 0 < id.length := by
+      have hne0 : n.val ≠ 0 := by
+        intro hz; apply he; cases n; congr; apply BitVec.eq_of_toNat_eq; exact hz
+      scalar_tac
+    step as ⟨n2, hn2⟩
+    by_cases hgt : n2 > protocol.MAX_MEMBER_ID_BYTES
+    · simp only [hgt, ↓reduceIte, WP.spec_ok]
+      have hmax : protocol.MAX_MEMBER_ID_BYTES.val = 64 := by simp [protocol.MAX_MEMBER_ID_BYTES]
+      have hng : ¬(id.length ≤ 64) := by scalar_tac
+      simp [hng]
+    · simp only [hgt, ↓reduceIte]
+      have hmax : protocol.MAX_MEMBER_ID_BYTES.val = 64 := by simp [protocol.MAX_MEMBER_ID_BYTES]
+      have hle64 : id.length ≤ 64 := by scalar_tac
+      apply WP.spec_mono (is_valid_member_id_bytes_loop_spec id 0#usize (by scalar_tac)
+        (fun _ hj => by have : (0#usize : Std.Usize).val = 0 := rfl; omega))
+      intro r hr
+      simp [hpos, hle64, hr]
+
+private theorem is_valid_member_name_bytes_loop_spec (s : Slice Std.U8) (i : Std.Usize) (hns : Bool)
+    (hlen_le : s.length ≤ 128) (hi : i.val ≤ s.length)
+    (hinv :
+      (hns = true ↔ ∃ j, ∃ (hj : j < s.val.length), j < i.val ∧ (s.val[j]'hj).val ≠ 0x20) ∧
+      (∀ j, (hj : j < s.val.length) → j < i.val →
+        0x20 ≤ (s.val[j]'hj).val ∧ (s.val[j]'hj).val ≠ 0x7f) ∧
+      (∀ j, (h1 : j + 1 < s.val.length) → j < i.val →
+        ¬IsBadNamePair (s.val[j]'(by omega)) (s.val[j + 1]'h1)) ∧
+      (∀ j, (h2 : j + 2 < s.val.length) → j < i.val →
+        ¬IsBadNameTriple (s.val[j]'(by omega)) (s.val[j + 1]'(by omega)) (s.val[j + 2]'h2))) :
+    protocol.is_valid_member_name_bytes_loop s i hns ⦃ r =>
+      r = true ↔ SafeNameBytes s.val ⦄ := by
+  have hslen : s.val.length = s.length := rfl
+  unfold protocol.is_valid_member_name_bytes_loop
+  apply loop.spec_decr_nat
+    (measure := fun st => s.length - st.1.val)
+    (inv := fun st =>
+      st.1.val ≤ s.length ∧
+      (st.2 = true ↔ ∃ j, ∃ (hj : j < s.val.length), j < st.1.val ∧ (s.val[j]'hj).val ≠ 0x20) ∧
+      (∀ j, (hj : j < s.val.length) → j < st.1.val →
+        0x20 ≤ (s.val[j]'hj).val ∧ (s.val[j]'hj).val ≠ 0x7f) ∧
+      (∀ j, (h1 : j + 1 < s.val.length) → j < st.1.val →
+        ¬IsBadNamePair (s.val[j]'(by omega)) (s.val[j + 1]'h1)) ∧
+      (∀ j, (h2 : j + 2 < s.val.length) → j < st.1.val →
+        ¬IsBadNameTriple (s.val[j]'(by omega)) (s.val[j + 1]'(by omega)) (s.val[j + 2]'h2)))
+  · rintro ⟨idx, cur_hns⟩ ⟨hle, h_hns, h_ctrl, h_pair, h_tri⟩
+    dsimp only at hle h_hns h_ctrl h_pair h_tri
+    unfold protocol.is_valid_member_name_bytes_loop.body
+    step as ⟨n, hn⟩
+    by_cases hlt : idx < n
+    · simp only [hlt, ↓reduceIte]
+      have hidx_lt_n : idx.val < n.val := hlt
+      have hidx : idx.val < s.val.length := by omega
+      step as ⟨b, _, hb⟩
+      have hget : s.val[idx.val]'hidx = b := hb.symm
+      by_cases hlt32 : b < 32#u8
+      · simp only [hlt32, ↓reduceIte, WP.spec_ok]
+        have hb32 : b.val < 0x20 := by scalar_tac
+        constructor
+        · intro h; cases h
+        · rintro ⟨_, hsafe, _, _⟩
+          have := (hsafe b (hget ▸ List.getElem_mem hidx)).1; omega
+      · simp only [hlt32, ↓reduceIte]
+        have hb_ge32 : 0x20 ≤ b.val := by scalar_tac
+        by_cases hdel : b = 127#u8
+        · simp only [hdel, ↓reduceIte, WP.spec_ok]
+          have hb7f : b.val = 0x7f := by rw [hdel]; rfl
+          constructor
+          · intro h; cases h
+          · rintro ⟨_, hsafe, _, _⟩
+            exact False.elim ((hsafe b (hget ▸ List.getElem_mem hidx)).2 hb7f)
+        · simp only [hdel, ↓reduceIte]
+          have hb_ne7f : b.val ≠ 0x7f := by
+            intro h; apply hdel; apply UScalar.eq_of_val_eq; exact h
+          have hstep_hns :
+              (if b != 32#u8 then ok true else ok cur_hns) ⦃ hns1 =>
+                hns1 = true ↔ ∃ j, ∃ (hj : j < s.val.length), j < idx.val + 1 ∧ (s.val[j]'hj).val ≠ 0x20 ⦄ := by
+            by_cases hne32 : (b != 32#u8) = true
+            · simp only [hne32, ↓reduceIte, WP.spec_ok]
+              have hb_ne20 : b.val ≠ 0x20 := by simp only [bne_iff_ne] at hne32; intro h; apply hne32; apply UScalar.eq_of_val_eq; exact h
+              exact ⟨fun _ => ⟨idx.val, hidx, by omega, by rw [hget]; exact hb_ne20⟩, fun _ => trivial⟩
+            · simp only [hne32, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+              have hb_eq20 : b.val = 0x20 := by simpa [bne_iff_ne] using hne32
+              constructor
+              · intro ht
+                obtain ⟨j, hj, hji, hne⟩ := h_hns.mp ht
+                exact ⟨j, hj, by omega, hne⟩
+              · rintro ⟨j, hj, hji, hne⟩
+                apply h_hns.mpr
+                by_cases heq : j = idx.val
+                · subst heq; rw [hget] at hne; exact absurd hb_eq20 hne
+                · exact ⟨j, hj, by omega, hne⟩
+          apply WP.spec_bind hstep_hns
+          intro hns1 hhns1
+          step as ⟨idx1, hidx1⟩
+          have hcont_ok :
+              (∀ (h1 : idx.val + 1 < s.val.length), ¬IsBadNamePair (s.val[idx.val]'hidx) (s.val[idx.val + 1]'h1)) →
+              (∀ (h2 : idx.val + 2 < s.val.length), ¬IsBadNameTriple (s.val[idx.val]'hidx) (s.val[idx.val + 1]'(by omega)) (s.val[idx.val + 2]'h2)) →
+              idx1.val ≤ s.length ∧
+              (hns1 = true ↔ ∃ j, ∃ (hj : j < s.val.length), j < idx1.val ∧ (s.val[j]'hj).val ≠ 0x20) ∧
+              (∀ j, (hj : j < s.val.length) → j < idx1.val → 0x20 ≤ (s.val[j]'hj).val ∧ (s.val[j]'hj).val ≠ 0x7f) ∧
+              (∀ j, (h1 : j + 1 < s.val.length) → j < idx1.val → ¬IsBadNamePair (s.val[j]'(by omega)) (s.val[j + 1]'h1)) ∧
+              (∀ j, (h2 : j + 2 < s.val.length) → j < idx1.val → ¬IsBadNameTriple (s.val[j]'(by omega)) (s.val[j + 1]'(by omega)) (s.val[j + 2]'h2)) ∧
+              s.length - idx1.val < s.length - idx.val := by
+            intro hp_cur ht_cur
+            refine ⟨by omega, ?_, ?_, ?_, ?_, by omega⟩
+            · simpa [hidx1] using hhns1
+            · intro j hj hji
+              by_cases eq : j = idx.val
+              · subst eq; rw [hget]; exact ⟨hb_ge32, hb_ne7f⟩
+              · exact h_ctrl j hj (by omega)
+            · intro j h1 hji
+              by_cases eq : j = idx.val
+              · subst eq; exact hp_cur h1
+              · exact h_pair j h1 (by omega)
+            · intro j h2 hji
+              by_cases eq : j = idx.val
+              · subst eq; exact ht_cur h2
+              · exact h_tri j h2 (by omega)
+          by_cases h1lt : idx1 < n
+          · simp only [h1lt, ↓reduceIte]
+            have h1_lt_n : idx1.val < n.val := h1lt
+            have h1_lt : idx.val + 1 < s.val.length := by omega
+            step as ⟨b1, _, hb1⟩
+            have hget1 : s.val[idx.val + 1]'h1_lt = b1 := by rw [hb1]; congr 1; omega
+            apply WP.spec_bind (is_bad_name_pair_iff b b1)
+            intro bp hbp
+            cases bp with
+            | true =>
+              simp only [↓reduceIte, WP.spec_ok]
+              constructor
+              · intro h; cases h
+              · rintro ⟨_, _, hp_all, _⟩
+                exact False.elim (hp_all idx.val h1_lt (by rw [hget, hget1]; exact hbp.mp rfl))
+            | false =>
+              simp only [Bool.false_eq_true, ↓reduceIte]
+              have hp_cur : ∀ (h1 : idx.val + 1 < s.val.length), ¬IsBadNamePair (s.val[idx.val]'hidx) (s.val[idx.val + 1]'h1) := by
+                intro _; rw [hget, hget1]; intro hbad; exact Bool.false_ne_true (hbp.mpr hbad)
+              step as ⟨idx2, hidx2⟩
+              by_cases h2lt : idx2 < n
+              · simp only [h2lt, ↓reduceIte]
+                have h2_lt_n : idx2.val < n.val := h2lt
+                have h2_lt : idx.val + 2 < s.val.length := by omega
+                step as ⟨b1', _, hb1'⟩
+                step as ⟨b2, _, hb2⟩
+                have hget1' : s.val[idx.val + 1]'(by omega) = b1' := by rw [hb1']; congr 1; omega
+                have hget2 : s.val[idx.val + 2]'h2_lt = b2 := by rw [hb2]; congr 1; omega
+                apply WP.spec_bind (is_bad_name_triple_iff b b1' b2)
+                intro bt hbt
+                cases bt with
+                | true =>
+                  simp only [↓reduceIte, WP.spec_ok]
+                  constructor
+                  · intro h; cases h
+                  · rintro ⟨_, _, _, ht_all⟩
+                    exact False.elim (ht_all idx.val h2_lt (by rw [hget, hget1', hget2]; exact hbt.mp rfl))
+                | false =>
+                  simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+                  have ht_cur : ∀ (h2 : idx.val + 2 < s.val.length), ¬IsBadNameTriple (s.val[idx.val]'hidx) (s.val[idx.val + 1]'(by omega)) (s.val[idx.val + 2]'h2) := by
+                    intro _; rw [hget, hget1', hget2]; intro hbad; exact Bool.false_ne_true (hbt.mpr hbad)
+                  exact hcont_ok hp_cur ht_cur
+              · simp only [h2lt, ↓reduceIte, WP.spec_ok]
+                have h2_ge : ¬(idx.val + 2 < s.val.length) := by
+                  intro hlt2; apply h2lt; change idx2.val < n.val; omega
+                exact hcont_ok hp_cur (fun h2 => absurd h2 h2_ge)
+          · simp only [h1lt, ↓reduceIte]
+            have h1_ge : ¬(idx.val + 1 < s.val.length) := by
+              intro hlt1; apply h1lt; change idx1.val < n.val; omega
+            step as ⟨idx2, hidx2⟩
+            have h2_ge_u : ¬(idx2 < n) := by
+              intro hlt2; have : idx2.val < n.val := hlt2; exact h1_ge (by omega)
+            simp only [h2_ge_u, ↓reduceIte, WP.spec_ok]
+            exact hcont_ok (fun h1 => absurd h1 h1_ge) (fun h2 => absurd (by omega) h1_ge)
+    · simp only [hlt, ↓reduceIte, WP.spec_ok]
+      have heq : idx.val = s.val.length := by
+        by_contra hne; apply hlt; change idx.val < n.val; omega
+      constructor
+      · intro ht
+        obtain ⟨j, hj, _, hne⟩ := h_hns.mp ht
+        refine ⟨⟨s.val[j]'hj, List.getElem_mem hj, hne⟩, ?_, ?_, ?_⟩
+        · intro b hb; obtain ⟨k, hk, rfl⟩ := List.mem_iff_getElem.mp hb; exact h_ctrl k hk (by omega)
+        · intro j h1; exact h_pair j h1 (by omega)
+        · intro j h2; exact h_tri j h2 (by omega)
+      · rintro ⟨⟨b, hb, hne⟩, _, _, _⟩
+        obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.mp hb
+        exact h_hns.mpr ⟨j, hj, by omega, hne⟩
+  · exact ⟨hi, hinv⟩
+
+-- Exact iff soundness of extracted `protocol::is_valid_member_name_bytes`.
+theorem is_valid_member_name_bytes_iff (s : Slice Std.U8) :
+    protocol.is_valid_member_name_bytes s ⦃ r =>
+      r = true ↔ (0 < s.length ∧ s.length ≤ 128 ∧ SafeNameBytes s.val) ⦄ := by
+  unfold protocol.is_valid_member_name_bytes core.slice.Slice.is_empty
+  step as ⟨n, hn⟩
+  by_cases he : n = 0#usize
+  · simp only [he, decide_true, ↓reduceIte, WP.spec_ok]
+    have hz : s.length = 0 := by rw [← hn, he]; rfl
+    simp [hz]
+  · simp only [he, decide_false, Bool.false_eq_true, ↓reduceIte]
+    have hpos : 0 < s.length := by
+      have hne0 : n.val ≠ 0 := by intro hz; apply he; cases n; congr; apply BitVec.eq_of_toNat_eq; exact hz
+      scalar_tac
+    step as ⟨n2, hn2⟩
+    by_cases hgt : n2 > protocol.MAX_MEMBER_NAME_BYTES
+    · simp only [hgt, ↓reduceIte, WP.spec_ok]
+      have hmax : protocol.MAX_MEMBER_NAME_BYTES.val = 128 := by simp [protocol.MAX_MEMBER_NAME_BYTES]
+      have hng : ¬(s.length ≤ 128) := by scalar_tac
+      simp [hng]
+    · simp only [hgt, ↓reduceIte]
+      have hmax : protocol.MAX_MEMBER_NAME_BYTES.val = 128 := by simp [protocol.MAX_MEMBER_NAME_BYTES]
+      have hle128 : s.length ≤ 128 := by scalar_tac
+      apply WP.spec_mono (is_valid_member_name_bytes_loop_spec s 0#usize false hle128 (by scalar_tac)
+        ⟨by simp, fun _ _ hj => by have : (0#usize : Std.Usize).val = 0 := rfl; omega,
+         fun _ _ hj => by have : (0#usize : Std.Usize).val = 0 := rfl; omega,
+         fun _ _ hj => by have : (0#usize : Std.Usize).val = 0 := rfl; omega⟩)
+      intro r hr
+      simp [hpos, hle128, hr]
+
+-- Direct corollary: any accepted display name is bounded and free of ESC, CR, LF, NUL, DEL, 8-bit CSI, and Bidi RLO.
+theorem valid_member_name_no_terminal_spoof (s : Slice Std.U8) :
+    protocol.is_valid_member_name_bytes s ⦃ r =>
+      r = true →
+        s.length ≤ 128 ∧
+        (∀ b ∈ s.val, b.val ≠ 0x1b ∧ b.val ≠ 0x0d ∧ b.val ≠ 0x0a ∧ b.val ≠ 0x00 ∧ b.val ≠ 0x7f) ∧
+        (∀ j, (h1 : j + 1 < s.val.length) →
+          ¬((s.val[j]'(by omega)).val = 0xc2 ∧ (s.val[j + 1]'h1).val = 0x9b)) ∧
+        (∀ j, (h2 : j + 2 < s.val.length) →
+          ¬((s.val[j]'(by omega)).val = 0xe2 ∧ (s.val[j + 1]'(by omega)).val = 0x80 ∧ (s.val[j + 2]'h2).val = 0xae)) ⦄ := by
+  apply WP.spec_mono (is_valid_member_name_bytes_iff s)
+  intro r hr ht
+  obtain ⟨_, hle, _, hctrl, hpair, htri⟩ := hr.mp ht
+  refine ⟨hle, fun b hb => ?_, fun j h1 hcsi => ?_, fun j h2 hrlo => ?_⟩
+  · obtain ⟨hge, hne7f⟩ := hctrl b hb; omega
+  · exact hpair j h1 (Or.inl ⟨hcsi.1, by omega, by omega⟩)
+  · exact htri j h2 ⟨hrlo.1, Or.inl ⟨hrlo.2.1, Or.inr (Or.inr ⟨by omega, by omega⟩)⟩⟩
+
 end Primitives

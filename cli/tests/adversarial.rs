@@ -2196,3 +2196,76 @@ fn protected_floor_survives_refresh_and_fresh_checkout() {
     }
     assert_eq!(git(&alice, &["rev-parse", "HEAD"]), old);
 }
+
+#[test]
+fn poisoned_pending_requests_and_spoofed_credentials() {
+    let tmp = TempDir::new().unwrap();
+    let (bare, alice) = setup_repo(tmp.path());
+
+    // Malicious display names (ANSI ESC, CR, LF, 8-bit C1 CSI, Bidi RLO, blank, >128B) fail closed.
+    let attacker = tmp.path().join("attacker");
+    git(tmp.path(), &["clone", &bare.to_string_lossy(), "attacker"]);
+    let too_long = "a".repeat(129);
+    for bad_name in [
+        "Bob\x1b[2J",
+        "Bob\rFAKE",
+        "Bob\nFAKE",
+        "Bob\u{009b}31m",
+        "Bob\u{202e}ecila",
+        "   ",
+        "",
+        too_long.as_str(),
+    ] {
+        assert!(
+            mlsgit_try(&attacker, &["join", "--name", bad_name]).is_err(),
+            "bad name {bad_name:?} must be rejected"
+        );
+    }
+
+    // Valid UTF-8 display name succeeds and pushes welcome/<bob_id>.
+    let bob = tmp.path().join("bob");
+    git(tmp.path(), &["clone", &bare.to_string_lossy(), "bob"]);
+    git(&bob, &["config", "user.name", "Bob"]);
+    git(&bob, &["config", "user.email", "bob@test"]);
+    mlsgit(&bob, &["join", "--name", "José 日本語"]);
+    let bob_id = read_member_id(&bob);
+    let bob_kp = std::fs::read(bob.join(format!(".mlsgit/pending/{bob_id}.kp"))).unwrap();
+    git(&bob, &["push", "-u", "origin", &format!("welcome/{bob_id}")]);
+
+    // Poison bare remote with 3 hostile welcome/* branches: garbage .kp, 32 KiB .kp bomb, mismatched member_id.
+    let push_poison_ref = |id: &str, bytes: &[u8]| {
+        let blob = git_stdin(&bare, &["hash-object", "-w", "--stdin"], bytes);
+        let pending = git_stdin(&bare, &["mktree"], format!("100644 blob {blob}\t{id}.kp\n").as_bytes());
+        let dot_mls = git_stdin(&bare, &["mktree"], format!("040000 tree {pending}\tpending\n").as_bytes());
+        let root_tree = git_stdin(&bare, &["mktree"], format!("040000 tree {dot_mls}\t.mlsgit\n").as_bytes());
+        let commit = Command::new("git")
+            .args(["commit-tree", &root_tree, "-m", "poisoned pending"])
+            .current_dir(&bare)
+            .env("GIT_AUTHOR_NAME", "Troll")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "Troll")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .unwrap();
+        let sha = String::from_utf8(commit.stdout).unwrap().trim().to_string();
+        git(&bare, &["update-ref", &format!("refs/heads/welcome/{id}"), &sha]);
+    };
+    push_poison_ref("troll-bad", b"not a valid tls keypackage");
+    push_poison_ref("troll-big", &vec![b'X'; 32_768]);
+    push_poison_ref("wrong-id", &bob_kp);
+
+    // `mlsgit ls` MUST NOT be DoSed by poisoned branches; it skips them and lists Bob cleanly.
+    let ls_json: serde_json::Value = serde_json::from_str(&mlsgit(&alice, &["ls", "--json"])).unwrap();
+    let pending = ls_json["pending"].as_array().unwrap();
+    assert_eq!(pending.len(), 1, "only legitimate Bob must appear: {pending:?}");
+    assert_eq!(pending[0]["member_id"], bob_id);
+    assert_eq!(pending[0]["name"], "José 日本語");
+
+    // Welcoming any poisoned ID fails closed, while welcoming Bob succeeds cleanly.
+    for bad in ["troll-bad", "troll-big", "wrong-id", "../escape"] {
+        assert!(mlsgit_try(&alice, &["welcome", bad]).is_err(), "{bad} must fail");
+    }
+    mlsgit(&alice, &["welcome", &bob_id]);
+    mlsgit(&bob, &["join"]);
+    mlsgit(&bob, &["verify"]);
+}

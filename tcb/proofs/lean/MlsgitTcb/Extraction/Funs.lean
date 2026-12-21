@@ -2653,6 +2653,300 @@ def protocol.first_line_span
   let end1 ← protocol.first_line_span_loop2 raw start1 «end»
   ok (start1, end1)
 
+/-- [mlsgit_tcb::protocol::MAX_MEMBER_ID_BYTES]
+    Source: 'tcb/src/protocol.rs', lines 816:0-816:42
+    Visibility: public -/
+@[global_simps, irreducible]
+def protocol.MAX_MEMBER_ID_BYTES : Std.Usize := 64#usize
+
+/-- [mlsgit_tcb::protocol::MAX_MEMBER_NAME_BYTES]
+    Source: 'tcb/src/protocol.rs', lines 817:0-817:45
+    Visibility: public -/
+@[global_simps, irreducible]
+def protocol.MAX_MEMBER_NAME_BYTES : Std.Usize := 128#usize
+
+/-- [mlsgit_tcb::protocol::is_member_id_byte]:
+    Source: 'tcb/src/protocol.rs', lines 820:0-826:1 -/
+def protocol.is_member_id_byte (b : Std.U8) : RustM Bool := do
+  if b >= 97#u8
+  then
+    if b <= 122#u8
+    then ok true
+    else
+      if b >= 65#u8
+      then
+        if b <= 90#u8
+        then ok true
+        else
+          if b >= 48#u8
+          then
+            if b <= 57#u8
+            then ok true
+            else
+              if b = 45#u8
+              then ok true
+              else if b = 95#u8
+                   then ok true
+                   else ok false
+          else
+            if b = 45#u8
+            then ok true
+            else if b = 95#u8
+                 then ok true
+                 else ok false
+      else
+        if b >= 48#u8
+        then
+          if b <= 57#u8
+          then ok true
+          else
+            if b = 45#u8
+            then ok true
+            else if b = 95#u8
+                 then ok true
+                 else ok false
+        else
+          if b = 45#u8
+          then ok true
+          else if b = 95#u8
+               then ok true
+               else ok false
+  else
+    if b >= 65#u8
+    then
+      if b <= 90#u8
+      then ok true
+      else
+        if b >= 48#u8
+        then
+          if b <= 57#u8
+          then ok true
+          else
+            if b = 45#u8
+            then ok true
+            else if b = 95#u8
+                 then ok true
+                 else ok false
+        else
+          if b = 45#u8
+          then ok true
+          else if b = 95#u8
+               then ok true
+               else ok false
+    else
+      if b >= 48#u8
+      then
+        if b <= 57#u8
+        then ok true
+        else
+          if b = 45#u8
+          then ok true
+          else if b = 95#u8
+               then ok true
+               else ok false
+      else
+        if b = 45#u8
+        then ok true
+        else if b = 95#u8
+             then ok true
+             else ok false
+
+/-- [mlsgit_tcb::protocol::is_bad_name_pair]:
+    Source: 'tcb/src/protocol.rs', lines 828:0-832:1 -/
+def protocol.is_bad_name_pair (b0 : Std.U8) (b1 : Std.U8) : RustM Bool := do
+  if b0 = 194#u8
+  then
+    if b1 >= 128#u8
+    then
+      if b1 <= 159#u8
+      then ok true
+      else
+        if b0 = 216#u8
+        then if b1 = 156#u8
+             then ok true
+             else ok false
+        else ok false
+    else
+      if b0 = 216#u8
+      then if b1 = 156#u8
+           then ok true
+           else ok false
+      else ok false
+  else
+    if b0 = 216#u8
+    then if b1 = 156#u8
+         then ok true
+         else ok false
+    else ok false
+
+/-- [mlsgit_tcb::protocol::is_bad_name_triple]:
+    Source: 'tcb/src/protocol.rs', lines 834:0-839:1 -/
+def protocol.is_bad_name_triple
+  (b0 : Std.U8) (b1 : Std.U8) (b2 : Std.U8) : RustM Bool := do
+  if b0 != 226#u8
+  then ok false
+  else
+    if b1 = 128#u8
+    then
+      if b2 = 142#u8
+      then ok true
+      else
+        if b2 = 143#u8
+        then ok true
+        else
+          if b2 >= 168#u8
+          then
+            if b2 <= 174#u8
+            then ok true
+            else
+              if b1 = 129#u8
+              then
+                if b2 >= 166#u8
+                then if b2 <= 169#u8
+                     then ok true
+                     else ok false
+                else ok false
+              else ok false
+          else
+            if b1 = 129#u8
+            then
+              if b2 >= 166#u8
+              then if b2 <= 169#u8
+                   then ok true
+                   else ok false
+              else ok false
+            else ok false
+    else
+      if b1 = 129#u8
+      then
+        if b2 >= 166#u8
+        then if b2 <= 169#u8
+             then ok true
+             else ok false
+        else ok false
+      else ok false
+
+/-- [mlsgit_tcb::protocol::is_valid_member_id_bytes]: loop body 0:
+    Source: 'tcb/src/protocol.rs', lines 845:4-850:1
+    Visibility: public -/
+@[rust_loop_body]
+def protocol.is_valid_member_id_bytes_loop.body
+  (id : Slice Std.U8) (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize Bool)
+  := do
+  let i1 ← core.slice.Slice.len id
+  if i < i1
+  then
+    let i2 ← Slice.index_usize id i
+    let b ← protocol.is_member_id_byte i2
+    if b
+    then let i3 ← i + 1#usize
+         ok (cont i3)
+    else ok (done false)
+  else ok (done true)
+
+/-- [mlsgit_tcb::protocol::is_valid_member_id_bytes]: loop 0:
+    Source: 'tcb/src/protocol.rs', lines 845:4-850:1
+    Visibility: public -/
+@[rust_loop]
+def protocol.is_valid_member_id_bytes_loop
+  (id : Slice Std.U8) (i : Std.Usize) : RustM Bool := do
+  loop
+    (fun i1 => protocol.is_valid_member_id_bytes_loop.body id i1)
+    i
+
+/-- [mlsgit_tcb::protocol::is_valid_member_id_bytes]:
+    Source: 'tcb/src/protocol.rs', lines 842:0-850:1
+    Visibility: public -/
+def protocol.is_valid_member_id_bytes (id : Slice Std.U8) : RustM Bool := do
+  let b ← core.slice.Slice.is_empty id
+  if b
+  then ok false
+  else
+    let i ← core.slice.Slice.len id
+    if i > protocol.MAX_MEMBER_ID_BYTES
+    then ok false
+    else protocol.is_valid_member_id_bytes_loop id 0#usize
+
+/-- [mlsgit_tcb::protocol::is_valid_member_name_bytes]: loop body 0:
+    Source: 'tcb/src/protocol.rs', lines 858:4-867:1
+    Visibility: public -/
+@[rust_loop_body]
+def protocol.is_valid_member_name_bytes_loop.body
+  («name» : Slice Std.U8) (i : Std.Usize) (has_non_space : Bool) :
+  RustM (ControlFlow (Std.Usize × Bool) Bool)
+  := do
+  let i1 ← core.slice.Slice.len «name»
+  if i < i1
+  then
+    let b ← Slice.index_usize «name» i
+    if b < 32#u8
+    then ok (done false)
+    else
+      if b = 127#u8
+      then ok (done false)
+      else
+        let has_non_space1 ← if b != 32#u8
+                               then ok true
+                               else ok has_non_space
+        let i2 ← i + 1#usize
+        if i2 < i1
+        then
+          let i3 ← Slice.index_usize «name» i2
+          let b1 ← protocol.is_bad_name_pair b i3
+          if b1
+          then ok (done false)
+          else
+            let i4 ← i + 2#usize
+            if i4 < i1
+            then
+              let i5 ← Slice.index_usize «name» i2
+              let i6 ← Slice.index_usize «name» i4
+              let b2 ← protocol.is_bad_name_triple b i5 i6
+              if b2
+              then ok (done false)
+              else ok (cont (i2, has_non_space1))
+            else ok (cont (i2, has_non_space1))
+        else
+          let i3 ← i + 2#usize
+          if i3 < i1
+          then
+            let i4 ← Slice.index_usize «name» i2
+            let i5 ← Slice.index_usize «name» i3
+            let b1 ← protocol.is_bad_name_triple b i4 i5
+            if b1
+            then ok (done false)
+            else ok (cont (i2, has_non_space1))
+          else ok (cont (i2, has_non_space1))
+  else ok (done has_non_space)
+
+/-- [mlsgit_tcb::protocol::is_valid_member_name_bytes]: loop 0:
+    Source: 'tcb/src/protocol.rs', lines 858:4-867:1
+    Visibility: public -/
+@[rust_loop]
+def protocol.is_valid_member_name_bytes_loop
+  («name» : Slice Std.U8) (i : Std.Usize) (has_non_space : Bool) :
+  RustM Bool
+  := do
+  loop
+    (fun (i1, has_non_space1) => protocol.is_valid_member_name_bytes_loop.body
+      «name» i1 has_non_space1)
+    (i, has_non_space)
+
+/-- [mlsgit_tcb::protocol::is_valid_member_name_bytes]:
+    Source: 'tcb/src/protocol.rs', lines 854:0-867:1
+    Visibility: public -/
+def protocol.is_valid_member_name_bytes
+  («name» : Slice Std.U8) : RustM Bool := do
+  let b ← core.slice.Slice.is_empty «name»
+  if b
+  then ok false
+  else
+    let i ← core.slice.Slice.len «name»
+    if i > protocol.MAX_MEMBER_NAME_BYTES
+    then ok false
+    else protocol.is_valid_member_name_bytes_loop «name» 0#usize false
+
 /-- [mlsgit_tcb::seal::{mlsgit_tcb::seal::LeafKind}::tag]:
     Source: 'tcb/src/seal.rs', lines 29:4-34:5 -/
 def seal.LeafKind.tag (self : seal.LeafKind) : RustM Std.U8 := do

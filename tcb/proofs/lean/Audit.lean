@@ -43,7 +43,9 @@ run_cmd do
   IO.println s!"Roots: {roots.length}; not referenced: {roots.filter (!all.contains ·)}"
   for n in [``Wire.confidentiality, ``Floor.wire_confidentiality, ``Fidelity.single_layer_preserved,
             ``Fidelity.review_equals_checkout, ``Fidelity.first_line_span_invariant, ``Floor.extracted_floor_step,
-            ``MlsgitTcb.Verification.verify_box_chain_retired_anchored_to_live_tip, ``Git.Workflow.no_extra_loss, ``DeviceLoss.replace,
+            ``MlsgitTcb.Verification.verify_box_chain_retired_anchored_to_live_tip,
+            ``Primitives.is_valid_member_id_bytes_iff, ``Primitives.valid_member_name_no_terminal_spoof,
+            ``Git.Workflow.no_extra_loss, ``DeviceLoss.replace,
             ``Publication.linearizable, ``Transport.transaction, ``CatchUp.Batch.restart,
             ``Recovery.converges, ``Live.transparent, ``Roster.all_epochs, ``Disaster.git_equivalence] do
     let deps := reachable env [n]
