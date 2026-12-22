@@ -151,24 +151,14 @@ pub fn status(root: &Path, json: bool) -> anyhow::Result<()> {
             }
             s.member_id = Some(identity.member_id.clone());
             s.name = Some(identity.name.clone());
-            s.fingerprint = Some(
-                identity
-                    .public_key_bytes()
-                    .map(|b| crate::crypto::short_fingerprint(&b))
-                    .unwrap_or_else(|_| "unknown".to_string()),
-            );
-            if identity.group_id.is_empty() {
-                s.status = "pending";
-            } else if let Some(ev) = identity.evicted_at_epoch {
-                s.status = "removed";
-                s.epoch = Some(ev);
-            } else if paths.attaching().try_exists()? || !paths.gpg_wrapper().exists() {
-                s.status = "detached";
-            } else {
+            s.fingerprint = Some(identity.public_key_bytes().map(|b| crate::crypto::short_fingerprint(&b)).unwrap_or_else(|_| "unknown".into()));
+            if identity.group_id.is_empty() { s.status = "pending"; }
+            else if let Some(ev) = identity.evicted_at_epoch { s.status = "removed"; s.epoch = Some(ev); }
+            else if paths.attaching().try_exists()? || !paths.gpg_wrapper().exists() { s.status = "detached"; }
+            else {
                 let sk = keychain::resolve_storage_key(&identity)?;
-                let gid = config.group_id_bytes()?;
                 let provider = SqliteProvider::open_readonly_memory(&paths.mls_sqlite(), &sk)?;
-                let group = mls::load_group(&provider, &gid)?;
+                let group = mls::load_group(&provider, &config.group_id_bytes()?)?;
                 s.status = "active";
                 s.epoch = Some(group.epoch().as_u64());
                 s.epoch_authenticator = Some(crate::crypto::hex_encode(&mls::tree_hash(&group)));
@@ -176,36 +166,22 @@ pub fn status(root: &Path, json: bool) -> anyhow::Result<()> {
             }
         }
     }
-    if json {
-        println!("{}", serde_json::to_string(&s)?);
-        return Ok(());
-    }
+    if json { println!("{}", serde_json::to_string(&s)?); return Ok(()); }
     match s.status {
         "uninitialized" => println!("Not an mlsgit repository (run `mlsgit init --name <name>` to initialize)."),
-        "not_member" => {
-            println!("Group ID: {}", s.group_id.as_deref().unwrap_or(""));
-            println!("Status:   not a member on this machine\n  Next:   run `mlsgit join --name <your-name>` to request access");
-        }
+        "not_member" => println!("Group ID: {}\nStatus:   not a member on this machine\n  Next:   run `mlsgit join --name <your-name>` to request access", s.group_id.as_deref().unwrap_or("")),
         "active" => {
             println!("Group ID:  {}", s.group_id.as_deref().unwrap_or(""));
-            if let Some(ref g) = s.genesis_oid { println!("Genesis:   {}", g); }
-            println!("Member:    {} ({})", s.name.as_deref().unwrap_or(""), s.member_id.as_deref().unwrap_or(""));
-            println!("Key fp:    {}", s.fingerprint.as_deref().unwrap_or(""));
-            println!("Status:    active (OS Keychain)");
+            if let Some(ref g) = s.genesis_oid { println!("Genesis:   {g}"); }
             let (ep, rep) = (s.epoch.unwrap_or(0), s.repo_epoch.unwrap_or(0));
-            println!("Epoch:     {} (repo on disk: {})", ep, rep);
             let auth = s.epoch_authenticator.as_deref().unwrap_or("");
-            println!("Auth hash: {}", &auth[..32.min(auth.len())]);
-            println!("Members:   {}", s.members.unwrap_or(0));
-            if rep > ep {
-                println!("  Next:    run `mlsgit sync` (or `git pull`) to apply newer epochs");
-            }
+            println!("Member:    {} ({})\nKey fp:    {}\nStatus:    active (OS Keychain)\nEpoch:     {ep} (repo on disk: {rep})\nAuth hash: {}\nMembers:   {}",
+                s.name.as_deref().unwrap_or(""), s.member_id.as_deref().unwrap_or(""), s.fingerprint.as_deref().unwrap_or(""), &auth[..32.min(auth.len())], s.members.unwrap_or(0));
+            if rep > ep { println!("  Next:    run `mlsgit sync` (or `git pull`) to apply newer epochs"); }
         }
         st => {
             let mid = s.member_id.as_deref().unwrap_or("");
-            println!("Group ID: {}", s.group_id.as_deref().unwrap_or(""));
-            println!("Member:   {} ({})", s.name.as_deref().unwrap_or(""), mid);
-            println!("Key fp:   {}", s.fingerprint.as_deref().unwrap_or(""));
+            println!("Group ID: {}\nMember:   {} ({mid})\nKey fp:   {}", s.group_id.as_deref().unwrap_or(""), s.name.as_deref().unwrap_or(""), s.fingerprint.as_deref().unwrap_or(""));
             match st {
                 "pending" => println!("Status:   pending join (KeyPackage on welcome/{mid})\n  Next:   push welcome/{mid}, ask a member to run `mlsgit welcome {mid}`, then run `mlsgit join`"),
                 "removed" => println!("Status:   REMOVED from group at epoch {}", s.epoch.unwrap_or(0)),
@@ -388,8 +364,8 @@ pub struct UnboxedMessage {
     pub sender_active: bool,
     pub epoch: u64,
     pub context: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prev: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prev: Vec<String>,
     pub plaintext_b64: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plaintext: Option<String>,
@@ -398,7 +374,7 @@ pub struct UnboxedMessage {
 }
 
 pub fn box_message_chained(
-    root: &Path, context: &str, prev: Option<&str>, plaintext: &[u8],
+    root: &Path, context: &str, prev: &[String], plaintext: &[u8],
 ) -> anyhow::Result<String> {
     let st = super::RepoSession::open(root)?;
     let (ctx, history) = crate::filter::verified(&st)?;
@@ -419,14 +395,16 @@ pub fn unbox_message(root: &Path, expected_context: Option<&str>, envelope_bytes
     Ok(unbox_chain(root, expected_context, &[envelope_bytes])?.remove(0))
 }
 
-/// Verify and decrypt a SHA-256 `prev`-linked chain of `box` envelopes (oldest first, live tip last).
-/// Retired-key envelopes are accepted only as hash-chained ancestors of a live-key tip.
+/// Verify and decrypt an anchored SHA-256 `prev`-set DAG of `box` envelopes (any input order).
+/// Retired-key envelopes are accepted only if reachable from at least one live-key envelope.
 pub fn unbox_chain(root: &Path, expected_context: Option<&str>, envelopes: &[&[u8]]) -> anyhow::Result<Vec<UnboxedMessage>> {
+    use std::collections::{BTreeSet, HashMap};
     let ctx = crate::filter::load_context(&MlsGitPaths::new(root))?;
     let gid_b64 = B64.encode(&ctx.group_id);
-    let (mut parsed, mut links) = (Vec::with_capacity(envelopes.len()), Vec::with_capacity(envelopes.len()));
+    let n = envelopes.len();
+    let (mut parsed, mut raw_nodes, mut by_hash) = (Vec::with_capacity(n), Vec::with_capacity(n), HashMap::with_capacity(n));
     let mut chain_ctx = expected_context.map(ToString::to_string);
-    for &raw in envelopes {
+    for (idx, &raw) in envelopes.iter().enumerate() {
         let env = box_env::validate_structure(raw, PROTOCOL_VERSION, &gid_b64, None)?;
         let expected = chain_ctx.get_or_insert_with(|| env.context.clone());
         let context_matches = env.context == *expected;
@@ -438,29 +416,59 @@ pub fn unbox_chain(root: &Path, expected_context: Option<&str>, envelopes: &[&[u
             }
             None => (String::new(), false, false),
         };
-        let (has_prev, prev_hash) = env.prev.as_deref()
-            .and_then(|s| crate::aead::parse_hex_32(s.as_bytes()).ok())
-            .map_or((false, [0u8; 32]), |h| (true, h));
-        links.push(crate::protocol::BoxChainLink {
-            epoch: env.epoch, key_is_live, sig_valid, context_matches, has_prev, prev_hash,
-            self_hash: Sha256::digest(raw).into(),
-        });
+        let self_hash: [u8; 32] = Sha256::digest(raw).into();
+        anyhow::ensure!(by_hash.insert(self_hash, idx).is_none(), "duplicate envelope in box DAG");
+        raw_nodes.push(crate::protocol::BoxDagNode { epoch: env.epoch, key_is_live, sig_valid, context_matches, self_hash });
         parsed.push((env, sender_name, key_is_live));
     }
-    crate::protocol::verify_box_chain_decision(
-        &links, ctx.epoch, ctx.evicted_at.is_some(), ctx.evicted_at.unwrap_or(0),
+    let (mut indeg, mut children, mut raw_edges) = (vec![0usize; n], vec![Vec::new(); n], Vec::new());
+    for (child, (env, _, _)) in parsed.iter().enumerate() {
+        for h in &env.prev {
+            let prev_hash = crate::aead::parse_hex_32(h.as_bytes()).map_err(anyhow::Error::msg)?;
+            if let Some(&parent) = by_hash.get(&prev_hash) {
+                anyhow::ensure!(parent != child, "self-referential prev hash in box DAG");
+                indeg[child] += 1;
+                children[parent].push(child);
+                raw_edges.push((child, parent, prev_hash));
+            }
+        }
+    }
+    let mut ready: BTreeSet<usize> = (0..n).filter(|&i| indeg[i] == 0).collect();
+    let mut order = Vec::with_capacity(n);
+    while let Some(u) = ready.pop_first() {
+        order.push(u);
+        for &v in &children[u] {
+            indeg[v] -= 1;
+            if indeg[v] == 0 { ready.insert(v); }
+        }
+    }
+    anyhow::ensure!(order.len() == n, "cycle detected in box prev DAG");
+    let mut pos = vec![0usize; n];
+    for (topo, &orig) in order.iter().enumerate() { pos[orig] = topo; }
+    let nodes: Vec<_> = order.iter().map(|&orig| raw_nodes[orig]).collect();
+    let mut edges: Vec<_> = raw_edges.into_iter()
+        .map(|(c, p, prev_hash)| crate::protocol::BoxDagEdge { child: pos[c], parent: pos[p], prev_hash })
+        .collect();
+    edges.sort_by(|a, b| b.child.cmp(&a.child));
+    crate::protocol::verify_box_dag_decision(
+        &nodes, &edges, ctx.epoch, ctx.evicted_at.is_some(), ctx.evicted_at.unwrap_or(0),
     )
     .map_err(|code| match code {
-        1 => anyhow::anyhow!("empty box envelope chain"),
+        1 => anyhow::anyhow!("empty box envelope DAG"),
         2 => anyhow::Error::from(mls::EvictedError(ctx.evicted_at.unwrap_or(0))),
         3 => anyhow::anyhow!("envelope claims future epoch"),
         4 => anyhow::anyhow!("envelope context mismatch"),
         5 => anyhow::anyhow!("envelope Ed25519 signature verification FAILED"),
-        6 => anyhow::anyhow!("box chain epochs must be non-decreasing"),
-        7 => anyhow::anyhow!("box chain broken: prev hash does not match SHA-256 of previous envelope"),
-        _ => anyhow::anyhow!("box envelope key was removed or rotated; retired-key envelopes require an anchored --chain ending at a live-key envelope"),
+        6 => anyhow::anyhow!("invalid topological ordering in box DAG"),
+        7 => anyhow::anyhow!("box DAG epochs must be non-decreasing along prev edges"),
+        8 => anyhow::anyhow!("box DAG prev hash mismatch"),
+        _ => anyhow::anyhow!("box envelope key was removed or rotated; retired-key envelopes must be anchored under a live-key envelope in --chain"),
     })?;
-    parsed.into_iter().map(|(env, name, active)| decrypt_verified(&ctx, env, name, active)).collect()
+    let mut slots: Vec<Option<_>> = parsed.into_iter().map(Some).collect();
+    order.into_iter().map(|orig| {
+        let (env, name, active) = slots[orig].take().unwrap();
+        decrypt_verified(&ctx, env, name, active)
+    }).collect()
 }
 
 /// Reusable O(1)-loaded session for Layer-5 commit log decryption & seal badge checking.

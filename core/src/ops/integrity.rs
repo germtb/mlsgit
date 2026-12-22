@@ -1049,7 +1049,7 @@ fn message_forms_require_the_same_authenticated_epoch() -> anyhow::Result<()> {
         &[2; 32],
         super::hooks::COMMIT_MSG_CONTEXT,
         "a",
-        None,
+        &[],
         b"message",
         |p| mls::sign_bytes(&keys, p),
     )?;

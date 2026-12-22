@@ -1184,115 +1184,208 @@ def protocol.verify_unbox_decision
           else ok (core.result.Result.Err 4#u8)
       else ok (core.result.Result.Err 3#u8)
 
-/-- [mlsgit_tcb::protocol::verify_box_chain_decision]: loop body 0:
-    Source: 'tcb/src/protocol.rs', lines 163:4-178:1
+/-- [mlsgit_tcb::protocol::propagate_anchor]:
+    Source: 'tcb/src/protocol.rs', lines 162:0-164:1 -/
+def protocol.propagate_anchor
+  (anchored : Slice Bool) (child : Std.Usize) (parent : Std.Usize) :
+  RustM (Slice Bool)
+  := do
+  let b ← Slice.index_usize anchored child
+  if b
+  then Slice.update anchored parent true
+  else ok anchored
+
+/-- [mlsgit_tcb::protocol::verify_box_dag_decision]: loop body 0:
+    Source: 'tcb/src/protocol.rs', lines 174:4-181:5
     Visibility: public -/
 @[rust_loop_body]
-def protocol.verify_box_chain_decision_loop.body
-  (links : Slice protocol.BoxChainLink) (live_epoch : Std.U64)
-  (has_evicted_at : Bool) (evicted_at : Std.U64) (i : Std.Usize) :
-  RustM (ControlFlow Std.Usize (core.result.Result Std.Usize Std.U8))
+def protocol.verify_box_dag_decision_loop0.body
+  (nodes : Slice protocol.BoxDagNode) (live_epoch : Std.U64)
+  (has_evicted_at : Bool) (evicted_at : Std.U64)
+  (anchored : alloc.vec.Vec Bool) (i : Std.Usize) (err : Std.U8) :
+  RustM (ControlFlow ((alloc.vec.Vec Bool) × Std.Usize × Std.U8)
+    ((alloc.vec.Vec Bool) × Std.U8))
   := do
-  let i1 ← core.slice.Slice.len links
+  let i1 ← core.slice.Slice.len nodes
   if i < i1
   then
-    let cur ← Slice.index_usize links i
-    if has_evicted_at
+    if err = 0#u8
     then
-      if cur.epoch >= evicted_at
-      then ok (done (core.result.Result.Err 2#u8))
+      let cur ← Slice.index_usize nodes i
+      if has_evicted_at
+      then
+        if cur.epoch >= evicted_at
+        then ok (cont (anchored, i, 2#u8))
+        else
+          if cur.epoch > live_epoch
+          then ok (cont (anchored, i, 3#u8))
+          else
+            if cur.context_matches
+            then
+              if cur.sig_valid
+              then
+                let anchored1 ← alloc.vec.Vec.push anchored cur.key_is_live
+                let i2 ← i + 1#usize
+                ok (cont (anchored1, i2, err))
+              else ok (cont (anchored, i, 5#u8))
+            else ok (cont (anchored, i, 4#u8))
       else
         if cur.epoch > live_epoch
-        then ok (done (core.result.Result.Err 3#u8))
+        then ok (cont (anchored, i, 3#u8))
         else
           if cur.context_matches
           then
             if cur.sig_valid
             then
-              if i > 0#usize
-              then
-                let i2 ← i - 1#usize
-                let prev ← Slice.index_usize links i2
-                if cur.epoch < prev.epoch
-                then ok (done (core.result.Result.Err 6#u8))
-                else
-                  if cur.has_prev
-                  then
-                    let b ← protocol.bytes_eq_32 cur.prev_hash prev.self_hash
-                    if b
-                    then let i3 ← i + 1#usize
-                         ok (cont i3)
-                    else ok (done (core.result.Result.Err 7#u8))
-                  else ok (done (core.result.Result.Err 7#u8))
-              else let i2 ← i + 1#usize
-                   ok (cont i2)
-            else ok (done (core.result.Result.Err 5#u8))
-          else ok (done (core.result.Result.Err 4#u8))
-    else
-      if cur.epoch > live_epoch
-      then ok (done (core.result.Result.Err 3#u8))
-      else
-        if cur.context_matches
-        then
-          if cur.sig_valid
-          then
-            if i > 0#usize
-            then
-              let i2 ← i - 1#usize
-              let prev ← Slice.index_usize links i2
-              if cur.epoch < prev.epoch
-              then ok (done (core.result.Result.Err 6#u8))
-              else
-                if cur.has_prev
-                then
-                  let b ← protocol.bytes_eq_32 cur.prev_hash prev.self_hash
-                  if b
-                  then let i3 ← i + 1#usize
-                       ok (cont i3)
-                  else ok (done (core.result.Result.Err 7#u8))
-                else ok (done (core.result.Result.Err 7#u8))
-            else let i2 ← i + 1#usize
-                 ok (cont i2)
-          else ok (done (core.result.Result.Err 5#u8))
-        else ok (done (core.result.Result.Err 4#u8))
-  else
-    let i2 ← i1 - 1#usize
-    let bcl ← Slice.index_usize links i2
-    if bcl.key_is_live
-    then ok (done (core.result.Result.Ok i1))
-    else ok (done (core.result.Result.Err 8#u8))
+              let anchored1 ← alloc.vec.Vec.push anchored cur.key_is_live
+              let i2 ← i + 1#usize
+              ok (cont (anchored1, i2, err))
+            else ok (cont (anchored, i, 5#u8))
+          else ok (cont (anchored, i, 4#u8))
+    else ok (done (anchored, err))
+  else ok (done (anchored, err))
 
-/-- [mlsgit_tcb::protocol::verify_box_chain_decision]: loop 0:
-    Source: 'tcb/src/protocol.rs', lines 163:4-178:1
+/-- [mlsgit_tcb::protocol::verify_box_dag_decision]: loop 0:
+    Source: 'tcb/src/protocol.rs', lines 174:4-181:5
     Visibility: public -/
 @[rust_loop]
-def protocol.verify_box_chain_decision_loop
-  (links : Slice protocol.BoxChainLink) (live_epoch : Std.U64)
-  (has_evicted_at : Bool) (evicted_at : Std.U64) (i : Std.Usize) :
-  RustM (core.result.Result Std.Usize Std.U8)
+def protocol.verify_box_dag_decision_loop0
+  (nodes : Slice protocol.BoxDagNode) (live_epoch : Std.U64)
+  (has_evicted_at : Bool) (evicted_at : Std.U64)
+  (anchored : alloc.vec.Vec Bool) (i : Std.Usize) (err : Std.U8) :
+  RustM ((alloc.vec.Vec Bool) × Std.U8)
   := do
   loop
-    (fun i1 => protocol.verify_box_chain_decision_loop.body links live_epoch
-      has_evicted_at evicted_at i1)
-    i
+    (fun (anchored1, i1, err1) => protocol.verify_box_dag_decision_loop0.body
+      nodes live_epoch has_evicted_at evicted_at anchored1 i1 err1)
+    (anchored, i, err)
 
-/-- [mlsgit_tcb::protocol::verify_box_chain_decision]:
-    Source: 'tcb/src/protocol.rs', lines 158:0-178:1
+/-- [mlsgit_tcb::protocol::verify_box_dag_decision]: loop body 1:
+    Source: 'tcb/src/protocol.rs', lines 184:4-190:5
     Visibility: public -/
-def protocol.verify_box_chain_decision
-  (links : Slice protocol.BoxChainLink) (live_epoch : Std.U64)
-  (has_evicted_at : Bool) (evicted_at : Std.U64) :
+@[rust_loop_body]
+def protocol.verify_box_dag_decision_loop1.body
+  (nodes : Slice protocol.BoxDagNode) (edges : Slice protocol.BoxDagEdge)
+  (anchored : alloc.vec.Vec Bool) (err : Std.U8) (k : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec Bool) × Std.U8 × Std.Usize)
+    ((alloc.vec.Vec Bool) × Std.U8))
+  := do
+  let i ← core.slice.Slice.len edges
+  if k < i
+  then
+    if err = 0#u8
+    then
+      let e ← Slice.index_usize edges k
+      let i1 ← core.slice.Slice.len nodes
+      if e.child >= i1
+      then ok (cont (anchored, 6#u8, k))
+      else
+        if e.parent >= e.child
+        then ok (cont (anchored, 6#u8, k))
+        else
+          let bdn ← Slice.index_usize nodes e.child
+          let bdn1 ← Slice.index_usize nodes e.parent
+          if bdn.epoch < bdn1.epoch
+          then ok (cont (anchored, 7#u8, k))
+          else
+            let b ← protocol.bytes_eq_32 e.prev_hash bdn1.self_hash
+            if b
+            then
+              let (s, deref_mut_back) ←
+                alloc.vec.Vec.Insts.CoreOpsDerefDerefMutSlice.deref_mut
+                  anchored
+              let s1 ← protocol.propagate_anchor s e.child e.parent
+              let k1 ← k + 1#usize
+              let anchored1 := deref_mut_back s1
+              ok (cont (anchored1, err, k1))
+            else ok (cont (anchored, 8#u8, k))
+    else ok (done (anchored, err))
+  else ok (done (anchored, err))
+
+/-- [mlsgit_tcb::protocol::verify_box_dag_decision]: loop 1:
+    Source: 'tcb/src/protocol.rs', lines 184:4-190:5
+    Visibility: public -/
+@[rust_loop]
+def protocol.verify_box_dag_decision_loop1
+  (nodes : Slice protocol.BoxDagNode) (edges : Slice protocol.BoxDagEdge)
+  (anchored : alloc.vec.Vec Bool) (err : Std.U8) (k : Std.Usize) :
+  RustM ((alloc.vec.Vec Bool) × Std.U8)
+  := do
+  loop
+    (fun (anchored1, err1, k1) => protocol.verify_box_dag_decision_loop1.body
+      nodes edges anchored1 err1 k1)
+    (anchored, err, k)
+
+/-- [mlsgit_tcb::protocol::verify_box_dag_decision]: loop body 2:
+    Source: 'tcb/src/protocol.rs', lines 193:4-195:5
+    Visibility: public -/
+@[rust_loop_body]
+def protocol.verify_box_dag_decision_loop2.body
+  (anchored : alloc.vec.Vec Bool) (err : Std.U8) (j : Std.Usize) :
+  RustM (ControlFlow (Std.U8 × Std.Usize) Std.U8)
+  := do
+  let i ← alloc.vec.Vec.len anchored
+  if j < i
+  then
+    if err = 0#u8
+    then
+      let b ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) anchored j
+      if b
+      then let j1 ← j + 1#usize
+           ok (cont (err, j1))
+      else ok (cont (9#u8, j))
+    else ok (done err)
+  else ok (done err)
+
+/-- [mlsgit_tcb::protocol::verify_box_dag_decision]: loop 2:
+    Source: 'tcb/src/protocol.rs', lines 193:4-195:5
+    Visibility: public -/
+@[rust_loop]
+def protocol.verify_box_dag_decision_loop2
+  (anchored : alloc.vec.Vec Bool) (err : Std.U8) (j : Std.Usize) :
+  RustM Std.U8
+  := do
+  loop
+    (fun (err1, j1) => protocol.verify_box_dag_decision_loop2.body anchored
+      err1 j1)
+    (err, j)
+
+/-- [mlsgit_tcb::protocol::verify_box_dag_decision]:
+    Source: 'tcb/src/protocol.rs', lines 168:0-198:1
+    Visibility: public -/
+def protocol.verify_box_dag_decision
+  (nodes : Slice protocol.BoxDagNode) (edges : Slice protocol.BoxDagEdge)
+  (live_epoch : Std.U64) (has_evicted_at : Bool) (evicted_at : Std.U64) :
   RustM (core.result.Result Std.Usize Std.U8)
   := do
-  let b ← core.slice.Slice.is_empty links
+  let b ← core.slice.Slice.is_empty nodes
   if b
   then ok (core.result.Result.Err 1#u8)
   else
-    protocol.verify_box_chain_decision_loop links live_epoch has_evicted_at
-      evicted_at 0#usize
+    let anchored ← alloc.vec.Vec.new Bool
+    let (anchored1, err) ←
+      protocol.verify_box_dag_decision_loop0 nodes live_epoch has_evicted_at
+        evicted_at anchored 0#usize 0#u8
+    if err != 0#u8
+    then ok (core.result.Result.Err err)
+    else
+      let (anchored2, err1) ←
+        protocol.verify_box_dag_decision_loop1 nodes edges anchored1 err
+          0#usize
+      if err1 != 0#u8
+      then ok (core.result.Result.Err err1)
+      else
+        let err2 ←
+          protocol.verify_box_dag_decision_loop2 anchored2 err1 0#usize
+        if err2 != 0#u8
+        then ok (core.result.Result.Err err2)
+        else let i ← core.slice.Slice.len nodes
+             ok (core.result.Result.Ok i)
 
 /-- [mlsgit_tcb::protocol::unwrap_ladder_decision]: loop body 0:
-    Source: 'tcb/src/protocol.rs', lines 193:4-201:5
+    Source: 'tcb/src/protocol.rs', lines 213:4-221:5
     Visibility: public -/
 @[rust_loop_body]
 def protocol.unwrap_ladder_decision_loop.body
@@ -1317,7 +1410,7 @@ def protocol.unwrap_ladder_decision_loop.body
   else ok (done accepted)
 
 /-- [mlsgit_tcb::protocol::unwrap_ladder_decision]: loop 0:
-    Source: 'tcb/src/protocol.rs', lines 193:4-201:5
+    Source: 'tcb/src/protocol.rs', lines 213:4-221:5
     Visibility: public -/
 @[rust_loop]
 def protocol.unwrap_ladder_decision_loop
@@ -1330,7 +1423,7 @@ def protocol.unwrap_ladder_decision_loop
     accepted
 
 /-- [mlsgit_tcb::protocol::unwrap_ladder_decision]:
-    Source: 'tcb/src/protocol.rs', lines 191:0-203:1
+    Source: 'tcb/src/protocol.rs', lines 211:0-223:1
     Visibility: public -/
 @[reducible]
 def protocol.unwrap_ladder_decision
@@ -1338,7 +1431,7 @@ def protocol.unwrap_ladder_decision
   protocol.unwrap_ladder_decision_loop rungs 0#usize
 
 /-- [mlsgit_tcb::protocol::verify_join_decision]:
-    Source: 'tcb/src/protocol.rs', lines 207:0-229:1
+    Source: 'tcb/src/protocol.rs', lines 227:0-249:1
     Visibility: public -/
 def protocol.verify_join_decision
   (welcomed_epoch : Std.U64) (group_epoch : Std.U64)
@@ -1365,7 +1458,7 @@ def protocol.verify_join_decision
     else ok (core.result.Result.Err 2#u8)
 
 /-- [mlsgit_tcb::protocol::has_duplicate_after]: loop body 0:
-    Source: 'tcb/src/protocol.rs', lines 233:4-240:1 -/
+    Source: 'tcb/src/protocol.rs', lines 253:4-260:1 -/
 @[rust_loop_body]
 def protocol.has_duplicate_after_loop.body
   (member_id_hashes : Slice (Array Std.U8 32#usize)) (i : Std.Usize)
@@ -1385,7 +1478,7 @@ def protocol.has_duplicate_after_loop.body
   else ok (done false)
 
 /-- [mlsgit_tcb::protocol::has_duplicate_after]: loop 0:
-    Source: 'tcb/src/protocol.rs', lines 233:4-240:1 -/
+    Source: 'tcb/src/protocol.rs', lines 253:4-260:1 -/
 @[rust_loop]
 def protocol.has_duplicate_after_loop
   (member_id_hashes : Slice (Array Std.U8 32#usize)) (i : Std.Usize)
@@ -1397,7 +1490,7 @@ def protocol.has_duplicate_after_loop
     j
 
 /-- [mlsgit_tcb::protocol::has_duplicate_after]:
-    Source: 'tcb/src/protocol.rs', lines 231:0-240:1 -/
+    Source: 'tcb/src/protocol.rs', lines 251:0-260:1 -/
 def protocol.has_duplicate_after
   (member_id_hashes : Slice (Array Std.U8 32#usize)) (i : Std.Usize) :
   RustM Bool
@@ -1406,7 +1499,7 @@ def protocol.has_duplicate_after
   protocol.has_duplicate_after_loop member_id_hashes i j
 
 /-- [mlsgit_tcb::protocol::validate_roster_unique]: loop body 0:
-    Source: 'tcb/src/protocol.rs', lines 246:4-253:1
+    Source: 'tcb/src/protocol.rs', lines 266:4-273:1
     Visibility: public -/
 @[rust_loop_body]
 def protocol.validate_roster_unique_loop.body
@@ -1424,7 +1517,7 @@ def protocol.validate_roster_unique_loop.body
   else ok (done true)
 
 /-- [mlsgit_tcb::protocol::validate_roster_unique]: loop 0:
-    Source: 'tcb/src/protocol.rs', lines 246:4-253:1
+    Source: 'tcb/src/protocol.rs', lines 266:4-273:1
     Visibility: public -/
 @[rust_loop]
 def protocol.validate_roster_unique_loop
@@ -1436,7 +1529,7 @@ def protocol.validate_roster_unique_loop
     i
 
 /-- [mlsgit_tcb::protocol::validate_roster_unique]:
-    Source: 'tcb/src/protocol.rs', lines 244:0-253:1
+    Source: 'tcb/src/protocol.rs', lines 264:0-273:1
     Visibility: public -/
 @[reducible]
 def protocol.validate_roster_unique
@@ -1444,7 +1537,7 @@ def protocol.validate_roster_unique
   protocol.validate_roster_unique_loop member_id_hashes 0#usize
 
 /-- [mlsgit_tcb::protocol::publication_step]:
-    Source: 'tcb/src/protocol.rs', lines 256:0-267:1
+    Source: 'tcb/src/protocol.rs', lines 276:0-287:1
     Visibility: public -/
 def protocol.publication_step
   (parent : Array Std.U8 32#usize) (expected_parent : Array Std.U8 32#usize)
@@ -1470,7 +1563,7 @@ def protocol.publication_step
   else ok false
 
 /-- [mlsgit_tcb::protocol::verify_outgoing_epochs_decision]: loop body 0:
-    Source: 'tcb/src/protocol.rs', lines 285:4-292:1
+    Source: 'tcb/src/protocol.rs', lines 305:4-312:1
     Visibility: public -/
 @[rust_loop_body]
 def protocol.verify_outgoing_epochs_decision_loop0.body
@@ -1489,7 +1582,7 @@ def protocol.verify_outgoing_epochs_decision_loop0.body
   else ok (done (core.result.Result.Ok ()))
 
 /-- [mlsgit_tcb::protocol::verify_outgoing_epochs_decision]: loop 0:
-    Source: 'tcb/src/protocol.rs', lines 285:4-292:1
+    Source: 'tcb/src/protocol.rs', lines 305:4-312:1
     Visibility: public -/
 @[rust_loop]
 def protocol.verify_outgoing_epochs_decision_loop0
@@ -1503,7 +1596,7 @@ def protocol.verify_outgoing_epochs_decision_loop0
     i
 
 /-- [mlsgit_tcb::protocol::verify_outgoing_epochs_decision]: loop body 1:
-    Source: 'tcb/src/protocol.rs', lines 285:4-292:1
+    Source: 'tcb/src/protocol.rs', lines 305:4-312:1
     Visibility: public -/
 @[rust_loop_body]
 def protocol.verify_outgoing_epochs_decision_loop1.body
@@ -1522,7 +1615,7 @@ def protocol.verify_outgoing_epochs_decision_loop1.body
   else ok (done (core.result.Result.Ok ()))
 
 /-- [mlsgit_tcb::protocol::verify_outgoing_epochs_decision]: loop 1:
-    Source: 'tcb/src/protocol.rs', lines 285:4-292:1
+    Source: 'tcb/src/protocol.rs', lines 305:4-312:1
     Visibility: public -/
 @[rust_loop]
 def protocol.verify_outgoing_epochs_decision_loop1
@@ -1536,7 +1629,7 @@ def protocol.verify_outgoing_epochs_decision_loop1
     i
 
 /-- [mlsgit_tcb::protocol::verify_outgoing_epochs_decision]:
-    Source: 'tcb/src/protocol.rs', lines 271:0-292:1
+    Source: 'tcb/src/protocol.rs', lines 291:0-312:1
     Visibility: public -/
 def protocol.verify_outgoing_epochs_decision
   (required_epoch : Std.U64) (seal_epoch : Std.U64) (has_msg_epoch : Bool)
@@ -1558,7 +1651,7 @@ def protocol.verify_outgoing_epochs_decision
         changed_blob_epochs 0#usize
 
 /-- [mlsgit_tcb::protocol::decide_recovery_action]:
-    Source: 'tcb/src/protocol.rs', lines 308:0-335:1
+    Source: 'tcb/src/protocol.rs', lines 328:0-355:1
     Visibility: public -/
 def protocol.decide_recovery_action
   (db_ahead : Bool) (refs_differ : Bool) (local_in_remote : Bool)
@@ -1587,7 +1680,7 @@ def protocol.decide_recovery_action
       else ok protocol.RecoveryDecision.CommitAndClear
 
 /-- [mlsgit_tcb::protocol::merge_decryptable_epochs]: loop body 0:
-    Source: 'tcb/src/protocol.rs', lines 354:4-367:5
+    Source: 'tcb/src/protocol.rs', lines 374:4-387:5
     Visibility: public -/
 @[rust_loop_body]
 def protocol.merge_decryptable_epochs_loop.body
@@ -1617,7 +1710,7 @@ def protocol.merge_decryptable_epochs_loop.body
   else ok (done out)
 
 /-- [mlsgit_tcb::protocol::merge_decryptable_epochs]: loop 0:
-    Source: 'tcb/src/protocol.rs', lines 354:4-367:5
+    Source: 'tcb/src/protocol.rs', lines 374:4-387:5
     Visibility: public -/
 @[rust_loop]
 def protocol.merge_decryptable_epochs_loop
@@ -1631,7 +1724,7 @@ def protocol.merge_decryptable_epochs_loop
     (out, i)
 
 /-- [mlsgit_tcb::protocol::merge_decryptable_epochs]:
-    Source: 'tcb/src/protocol.rs', lines 346:0-369:1
+    Source: 'tcb/src/protocol.rs', lines 366:0-389:1
     Visibility: public -/
 def protocol.merge_decryptable_epochs
   (known_before : Slice Bool) (newly_unwrapped : Slice Bool) :
@@ -1647,7 +1740,7 @@ def protocol.merge_decryptable_epochs
     0#usize
 
 /-- [mlsgit_tcb::protocol::check_epoch_tree_canonical]: loop body 0:
-    Source: 'tcb/src/protocol.rs', lines 385:4-420:1
+    Source: 'tcb/src/protocol.rs', lines 405:4-440:1
     Visibility: public -/
 @[rust_loop_body]
 def protocol.check_epoch_tree_canonical_loop.body
@@ -1709,7 +1802,7 @@ def protocol.check_epoch_tree_canonical_loop.body
     else ok (done false)
 
 /-- [mlsgit_tcb::protocol::check_epoch_tree_canonical]: loop 0:
-    Source: 'tcb/src/protocol.rs', lines 385:4-420:1
+    Source: 'tcb/src/protocol.rs', lines 405:4-440:1
     Visibility: public -/
 @[rust_loop]
 def protocol.check_epoch_tree_canonical_loop
@@ -1725,7 +1818,7 @@ def protocol.check_epoch_tree_canonical_loop
     (seen_meta, seen_commit, seen_prev, seen_welcome, i)
 
 /-- [mlsgit_tcb::protocol::check_epoch_tree_canonical]:
-    Source: 'tcb/src/protocol.rs', lines 375:0-420:1
+    Source: 'tcb/src/protocol.rs', lines 395:0-440:1
     Visibility: public -/
 @[reducible]
 def protocol.check_epoch_tree_canonical
@@ -1737,7 +1830,7 @@ def protocol.check_epoch_tree_canonical
     false false false 0#usize
 
 /-- [mlsgit_tcb::protocol::push_bytes]: loop body 0:
-    Source: 'tcb/src/protocol.rs', lines 424:4-427:5 -/
+    Source: 'tcb/src/protocol.rs', lines 444:4-447:5 -/
 @[rust_loop_body]
 def protocol.push_bytes_loop.body
   (src : Slice Std.U8) (out : alloc.vec.Vec Std.U8) (i : Std.Usize) :
@@ -1754,7 +1847,7 @@ def protocol.push_bytes_loop.body
   else ok (done out)
 
 /-- [mlsgit_tcb::protocol::push_bytes]: loop 0:
-    Source: 'tcb/src/protocol.rs', lines 424:4-427:5 -/
+    Source: 'tcb/src/protocol.rs', lines 444:4-447:5 -/
 @[rust_loop]
 def protocol.push_bytes_loop
   (out : alloc.vec.Vec Std.U8) (src : Slice Std.U8) (i : Std.Usize) :
@@ -1765,7 +1858,7 @@ def protocol.push_bytes_loop
     (out, i)
 
 /-- [mlsgit_tcb::protocol::push_bytes]:
-    Source: 'tcb/src/protocol.rs', lines 422:0-428:1 -/
+    Source: 'tcb/src/protocol.rs', lines 442:0-448:1 -/
 @[reducible]
 def protocol.push_bytes
   (out : alloc.vec.Vec Std.U8) (src : Slice Std.U8) :
@@ -1774,7 +1867,7 @@ def protocol.push_bytes
   protocol.push_bytes_loop out src 0#usize
 
 /-- [mlsgit_tcb::protocol::canonical_epoch_commit_bytes]:
-    Source: 'tcb/src/protocol.rs', lines 433:0-455:1
+    Source: 'tcb/src/protocol.rs', lines 453:0-475:1
     Visibility: public -/
 def protocol.canonical_epoch_commit_bytes
   (tree_oid : Slice Std.U8) (has_parent : Bool) (parent_oid : Slice Std.U8)
@@ -1820,7 +1913,7 @@ def protocol.canonical_epoch_commit_bytes
   alloc.vec.Vec.push out6 10#u8
 
 /-- [mlsgit_tcb::protocol::validate_key_never_resurrected]: loop body 0:
-    Source: 'tcb/src/protocol.rs', lines 465:4-477:5
+    Source: 'tcb/src/protocol.rs', lines 485:4-497:5
     Visibility: public -/
 @[rust_loop_body]
 def protocol.validate_key_never_resurrected_loop.body
@@ -1852,7 +1945,7 @@ def protocol.validate_key_never_resurrected_loop.body
   else ok (done state)
 
 /-- [mlsgit_tcb::protocol::validate_key_never_resurrected]: loop 0:
-    Source: 'tcb/src/protocol.rs', lines 465:4-477:5
+    Source: 'tcb/src/protocol.rs', lines 485:4-497:5
     Visibility: public -/
 @[rust_loop]
 def protocol.validate_key_never_resurrected_loop
@@ -1865,7 +1958,7 @@ def protocol.validate_key_never_resurrected_loop
     (state, i)
 
 /-- [mlsgit_tcb::protocol::validate_key_never_resurrected]:
-    Source: 'tcb/src/protocol.rs', lines 461:0-479:1
+    Source: 'tcb/src/protocol.rs', lines 481:0-499:1
     Visibility: public -/
 def protocol.validate_key_never_resurrected
   (present_in_epoch : Slice Bool) : RustM Bool := do
@@ -1874,7 +1967,7 @@ def protocol.validate_key_never_resurrected
   ok (state != 3#u8)
 
 /-- [mlsgit_tcb::protocol::walk_import]: loop body 0:
-    Source: 'tcb/src/protocol.rs', lines 495:4-507:1
+    Source: 'tcb/src/protocol.rs', lines 515:4-527:1
     Visibility: public -/
 @[rust_loop_body]
 def protocol.walk_import_loop.body
@@ -1900,7 +1993,7 @@ def protocol.walk_import_loop.body
       | core.result.Result.Err e => ok (done (core.result.Result.Err e, graph))
 
 /-- [mlsgit_tcb::protocol::walk_import]: loop 0:
-    Source: 'tcb/src/protocol.rs', lines 495:4-507:1
+    Source: 'tcb/src/protocol.rs', lines 515:4-527:1
     Visibility: public -/
 @[rust_loop]
 def protocol.walk_import_loop
@@ -1914,7 +2007,7 @@ def protocol.walk_import_loop
     (pending, graph)
 
 /-- [mlsgit_tcb::protocol::walk_import]:
-    Source: 'tcb/src/protocol.rs', lines 489:0-507:1
+    Source: 'tcb/src/protocol.rs', lines 509:0-527:1
     Visibility: public -/
 def protocol.walk_import
   {Id : Type _} {Error : Type _} {G : Type _} (ImportGraphInst :
@@ -1926,7 +2019,7 @@ def protocol.walk_import
   protocol.walk_import_loop ImportGraphInst pending1 graph
 
 /-- [mlsgit_tcb::protocol::same_bytes]: loop body 0:
-    Source: 'tcb/src/protocol.rs', lines 515:4-522:1
+    Source: 'tcb/src/protocol.rs', lines 535:4-542:1
     Visibility: public -/
 @[rust_loop_body]
 def protocol.same_bytes_loop.body
@@ -1945,7 +2038,7 @@ def protocol.same_bytes_loop.body
   else ok (done true)
 
 /-- [mlsgit_tcb::protocol::same_bytes]: loop 0:
-    Source: 'tcb/src/protocol.rs', lines 515:4-522:1
+    Source: 'tcb/src/protocol.rs', lines 535:4-542:1
     Visibility: public -/
 @[rust_loop]
 def protocol.same_bytes_loop
@@ -1955,7 +2048,7 @@ def protocol.same_bytes_loop
     i
 
 /-- [mlsgit_tcb::protocol::same_bytes]:
-    Source: 'tcb/src/protocol.rs', lines 510:0-522:1
+    Source: 'tcb/src/protocol.rs', lines 530:0-542:1
     Visibility: public -/
 def protocol.same_bytes
   (a : Slice Std.U8) (b : Slice Std.U8) : RustM Bool := do
@@ -1966,7 +2059,7 @@ def protocol.same_bytes
   else protocol.same_bytes_loop a b 0#usize
 
 /-- [mlsgit_tcb::protocol::valid_translation]:
-    Source: 'tcb/src/protocol.rs', lines 525:0-530:1
+    Source: 'tcb/src/protocol.rs', lines 545:0-550:1
     Visibility: public -/
 def protocol.valid_translation
   (old : Slice Std.U8) (ops : Slice delta.EditOp) (intended : Slice Std.U8) :
@@ -1980,7 +2073,7 @@ def protocol.valid_translation
   | core.result.Result.Err _ => ok false
 
 /-- [mlsgit_tcb::protocol::common_prefix]: loop body 0:
-    Source: 'tcb/src/protocol.rs', lines 535:4-537:5
+    Source: 'tcb/src/protocol.rs', lines 555:4-557:5
     Visibility: public -/
 @[rust_loop_body]
 def protocol.common_prefix_loop.body
@@ -1998,7 +2091,7 @@ def protocol.common_prefix_loop.body
   else ok (done i)
 
 /-- [mlsgit_tcb::protocol::common_prefix]: loop 0:
-    Source: 'tcb/src/protocol.rs', lines 535:4-537:5
+    Source: 'tcb/src/protocol.rs', lines 555:4-557:5
     Visibility: public -/
 @[rust_loop]
 def protocol.common_prefix_loop
@@ -2008,14 +2101,14 @@ def protocol.common_prefix_loop
     i
 
 /-- [mlsgit_tcb::protocol::common_prefix]:
-    Source: 'tcb/src/protocol.rs', lines 533:0-539:1
+    Source: 'tcb/src/protocol.rs', lines 553:0-559:1
     Visibility: public -/
 @[reducible]
 def protocol.common_prefix («matches» : Slice Bool) : RustM Std.Usize := do
   protocol.common_prefix_loop «matches» 0#usize
 
 /-- [mlsgit_tcb::protocol::archive_offset]:
-    Source: 'tcb/src/protocol.rs', lines 542:0-547:1
+    Source: 'tcb/src/protocol.rs', lines 562:0-567:1
     Visibility: public -/
 def protocol.archive_offset
   (len : Std.Usize) (epoch : Std.U64) :
@@ -2035,7 +2128,7 @@ def protocol.archive_offset
       ok (core.option.Option.Some i4)
 
 /-- [mlsgit_tcb::protocol::worktree_action]:
-    Source: 'tcb/src/protocol.rs', lines 558:0-565:1
+    Source: 'tcb/src/protocol.rs', lines 578:0-585:1
     Visibility: public -/
 def protocol.worktree_action
   (pending : Bool) (disk : Slice Std.U8) (raw : Slice Std.U8)
@@ -2055,7 +2148,7 @@ def protocol.worktree_action
       else ok protocol.WorktreeAction.Encrypt
 
 /-- [mlsgit_tcb::protocol::append_new_epochs]: loop body 0:
-    Source: 'tcb/src/protocol.rs', lines 571:4-576:5
+    Source: 'tcb/src/protocol.rs', lines 591:4-596:5
     Visibility: public -/
 @[rust_loop_body]
 def protocol.append_new_epochs_loop0.body
@@ -2074,7 +2167,7 @@ def protocol.append_new_epochs_loop0.body
   else ok (done start)
 
 /-- [mlsgit_tcb::protocol::append_new_epochs]: loop 0:
-    Source: 'tcb/src/protocol.rs', lines 571:4-576:5
+    Source: 'tcb/src/protocol.rs', lines 591:4-596:5
     Visibility: public -/
 @[rust_loop]
 def protocol.append_new_epochs_loop0
@@ -2087,7 +2180,7 @@ def protocol.append_new_epochs_loop0
     (start, i)
 
 /-- [mlsgit_tcb::protocol::append_new_epochs]: loop body 1:
-    Source: 'tcb/src/protocol.rs', lines 577:4-580:5
+    Source: 'tcb/src/protocol.rs', lines 597:4-600:5
     Visibility: public -/
 @[rust_loop_body]
 def protocol.append_new_epochs_loop1.body
@@ -2105,7 +2198,7 @@ def protocol.append_new_epochs_loop1.body
   else ok (done out)
 
 /-- [mlsgit_tcb::protocol::append_new_epochs]: loop 1:
-    Source: 'tcb/src/protocol.rs', lines 577:4-580:5
+    Source: 'tcb/src/protocol.rs', lines 597:4-600:5
     Visibility: public -/
 @[rust_loop]
 def protocol.append_new_epochs_loop1
@@ -2118,7 +2211,7 @@ def protocol.append_new_epochs_loop1
     (out, start)
 
 /-- [mlsgit_tcb::protocol::append_new_epochs]:
-    Source: 'tcb/src/protocol.rs', lines 568:0-581:1
+    Source: 'tcb/src/protocol.rs', lines 588:0-601:1
     Visibility: public -/
 def protocol.append_new_epochs
   (out : alloc.vec.Vec Std.U64) (epochs : Slice Std.U64)
@@ -2129,7 +2222,7 @@ def protocol.append_new_epochs
   protocol.append_new_epochs_loop1 out epochs start
 
 /-- [mlsgit_tcb::protocol::append_archive_key]: loop body 0:
-    Source: 'tcb/src/protocol.rs', lines 599:4-602:5
+    Source: 'tcb/src/protocol.rs', lines 619:4-622:5
     Visibility: public -/
 @[rust_loop_body]
 def protocol.append_archive_key_loop.body
@@ -2146,7 +2239,7 @@ def protocol.append_archive_key_loop.body
   else ok (done body)
 
 /-- [mlsgit_tcb::protocol::append_archive_key]: loop 0:
-    Source: 'tcb/src/protocol.rs', lines 599:4-602:5
+    Source: 'tcb/src/protocol.rs', lines 619:4-622:5
     Visibility: public -/
 @[rust_loop]
 def protocol.append_archive_key_loop
@@ -2158,7 +2251,7 @@ def protocol.append_archive_key_loop
     (body, i)
 
 /-- [mlsgit_tcb::protocol::append_archive_key]:
-    Source: 'tcb/src/protocol.rs', lines 584:0-604:1
+    Source: 'tcb/src/protocol.rs', lines 604:0-624:1
     Visibility: public -/
 def protocol.append_archive_key
   (body : alloc.vec.Vec Std.U8) (epoch : Std.U64) (secret : Slice Std.U8)
@@ -2196,7 +2289,7 @@ def protocol.append_archive_key
             else ok (false, body)
 
 /-- [mlsgit_tcb::protocol::checked_epoch]:
-    Source: 'tcb/src/protocol.rs', lines 608:0-638:1
+    Source: 'tcb/src/protocol.rs', lines 628:0-658:1
     Visibility: public -/
 def protocol.checked_epoch
   (path : Slice Std.U8) (expected : Slice Std.U8) (seq : Std.U64)
@@ -2245,7 +2338,7 @@ def protocol.checked_epoch
   else ok core.option.Option.None
 
 /-- [mlsgit_tcb::protocol::publication_evidence]:
-    Source: 'tcb/src/protocol.rs', lines 642:0-658:1
+    Source: 'tcb/src/protocol.rs', lines 662:0-678:1
     Visibility: public -/
 def protocol.publication_evidence
   (group : Slice Std.U8) (expected : Slice Std.U8) (signer : Slice Std.U8)
@@ -2273,7 +2366,7 @@ def protocol.publication_evidence
   else ok false
 
 /-- [mlsgit_tcb::protocol::finalize]:
-    Source: 'tcb/src/protocol.rs', lines 668:0-679:1
+    Source: 'tcb/src/protocol.rs', lines 688:0-699:1
     Visibility: public -/
 def protocol.finalize
   {E : Type _} {F : Type _} (FinalizeInst : protocol.Finalize F E) (io : F) :
@@ -2293,7 +2386,7 @@ def protocol.finalize
   | core.result.Result.Err _ => ok (r, io1)
 
 /-- [mlsgit_tcb::protocol::merge_choice]:
-    Source: 'tcb/src/protocol.rs', lines 688:0-696:1
+    Source: 'tcb/src/protocol.rs', lines 708:0-716:1
     Visibility: public -/
 def protocol.merge_choice
   (base : Slice Std.U8) (present : Bool) (ours : Slice Std.U8)
@@ -2327,7 +2420,7 @@ def protocol.merge_choice
       else ok protocol.MergeChoice.Both
 
 /-- [mlsgit_tcb::protocol::push_plan]:
-    Source: 'tcb/src/protocol.rs', lines 712:0-744:1
+    Source: 'tcb/src/protocol.rs', lines 732:0-764:1
     Visibility: public -/
 def protocol.push_plan
   {R : Type _} {I : Type _} (log : R) (epoch : R) (parent : I) (tip : I)
@@ -2405,7 +2498,7 @@ def protocol.push_plan
         })
 
 /-- [mlsgit_tcb::protocol::reuse_content]:
-    Source: 'tcb/src/protocol.rs', lines 747:0-758:1
+    Source: 'tcb/src/protocol.rs', lines 767:0-778:1
     Visibility: public -/
 def protocol.reuse_content
   (path : Slice Std.U8) (checked_path : Slice Std.U8)
@@ -2422,7 +2515,7 @@ def protocol.reuse_content
   else ok false
 
 /-- [mlsgit_tcb::protocol::radix_slot]:
-    Source: 'tcb/src/protocol.rs', lines 761:0-766:1
+    Source: 'tcb/src/protocol.rs', lines 781:0-786:1
     Visibility: public -/
 def protocol.radix_slot
   (min : Std.Usize) (bit : Std.Usize) :
@@ -2441,7 +2534,7 @@ def protocol.radix_slot
       ok (core.option.Option.Some (i, i2, i3))
 
 /-- [mlsgit_tcb::protocol::untouched]:
-    Source: 'tcb/src/protocol.rs', lines 769:0-773:1
+    Source: 'tcb/src/protocol.rs', lines 789:0-793:1
     Visibility: public -/
 def protocol.untouched
   (current : Slice Std.U8) (previous : Slice Std.U8) (parent : Slice Std.U8) :
@@ -2454,7 +2547,7 @@ def protocol.untouched
   else ok false
 
 /-- [mlsgit_tcb::protocol::catch_up]: loop body 0:
-    Source: 'tcb/src/protocol.rs', lines 782:4-792:1
+    Source: 'tcb/src/protocol.rs', lines 802:4-812:1
     Visibility: public -/
 @[rust_loop_body]
 def protocol.catch_up_loop.body
@@ -2478,7 +2571,7 @@ def protocol.catch_up_loop.body
     ok (done (r, store1))
 
 /-- [mlsgit_tcb::protocol::catch_up]: loop 0:
-    Source: 'tcb/src/protocol.rs', lines 782:4-792:1
+    Source: 'tcb/src/protocol.rs', lines 802:4-812:1
     Visibility: public -/
 @[rust_loop]
 def protocol.catch_up_loop
@@ -2492,7 +2585,7 @@ def protocol.catch_up_loop
     (store, live)
 
 /-- [mlsgit_tcb::protocol::catch_up]:
-    Source: 'tcb/src/protocol.rs', lines 781:0-792:1
+    Source: 'tcb/src/protocol.rs', lines 801:0-812:1
     Visibility: public -/
 @[reducible]
 def protocol.catch_up
@@ -2503,7 +2596,7 @@ def protocol.catch_up
   protocol.catch_up_loop EpochStoreInst store live tip
 
 /-- [mlsgit_tcb::protocol::next_freshness_floor]:
-    Source: 'tcb/src/protocol.rs', lines 795:0-797:1
+    Source: 'tcb/src/protocol.rs', lines 815:0-817:1
     Visibility: public -/
 def protocol.next_freshness_floor
   (prev : Std.U64) (epoch : Std.U64) (addition_only : Bool) :
@@ -2516,7 +2609,7 @@ def protocol.next_freshness_floor
        else ok epoch
 
 /-- [mlsgit_tcb::protocol::is_ascii_ws]:
-    Source: 'tcb/src/protocol.rs', lines 799:0-802:1 -/
+    Source: 'tcb/src/protocol.rs', lines 819:0-822:1 -/
 def protocol.is_ascii_ws (b : Std.U8) : RustM Bool := do
   if b = 32#u8
   then ok true
@@ -2534,7 +2627,7 @@ def protocol.is_ascii_ws (b : Std.U8) : RustM Bool := do
              else ok false
 
 /-- [mlsgit_tcb::protocol::first_line_span]: loop body 0:
-    Source: 'tcb/src/protocol.rs', lines 809:4-809:62
+    Source: 'tcb/src/protocol.rs', lines 829:4-829:62
     Visibility: public -/
 @[rust_loop_body]
 def protocol.first_line_span_loop0.body
@@ -2552,7 +2645,7 @@ def protocol.first_line_span_loop0.body
   else ok (done start)
 
 /-- [mlsgit_tcb::protocol::first_line_span]: loop 0:
-    Source: 'tcb/src/protocol.rs', lines 809:4-809:62
+    Source: 'tcb/src/protocol.rs', lines 829:4-829:62
     Visibility: public -/
 @[rust_loop]
 def protocol.first_line_span_loop0
@@ -2564,7 +2657,7 @@ def protocol.first_line_span_loop0
     start
 
 /-- [mlsgit_tcb::protocol::first_line_span]: loop body 1:
-    Source: 'tcb/src/protocol.rs', lines 811:4-811:73
+    Source: 'tcb/src/protocol.rs', lines 831:4-831:73
     Visibility: public -/
 @[rust_loop_body]
 def protocol.first_line_span_loop1.body
@@ -2584,7 +2677,7 @@ def protocol.first_line_span_loop1.body
   else ok (done «end»)
 
 /-- [mlsgit_tcb::protocol::first_line_span]: loop 1:
-    Source: 'tcb/src/protocol.rs', lines 811:4-811:73
+    Source: 'tcb/src/protocol.rs', lines 831:4-831:73
     Visibility: public -/
 @[rust_loop]
 def protocol.first_line_span_loop1
@@ -2596,7 +2689,7 @@ def protocol.first_line_span_loop1
     «end»
 
 /-- [mlsgit_tcb::protocol::first_line_span]: loop body 2:
-    Source: 'tcb/src/protocol.rs', lines 812:4-812:64
+    Source: 'tcb/src/protocol.rs', lines 832:4-832:64
     Visibility: public -/
 @[rust_loop_body]
 def protocol.first_line_span_loop2.body
@@ -2614,7 +2707,7 @@ def protocol.first_line_span_loop2.body
   else ok (done «end»)
 
 /-- [mlsgit_tcb::protocol::first_line_span]: loop 2:
-    Source: 'tcb/src/protocol.rs', lines 812:4-812:64
+    Source: 'tcb/src/protocol.rs', lines 832:4-832:64
     Visibility: public -/
 @[rust_loop]
 def protocol.first_line_span_loop2
@@ -2626,7 +2719,7 @@ def protocol.first_line_span_loop2
     «end»
 
 /-- [mlsgit_tcb::protocol::first_line_span]:
-    Source: 'tcb/src/protocol.rs', lines 805:0-814:1
+    Source: 'tcb/src/protocol.rs', lines 825:0-834:1
     Visibility: public -/
 def protocol.first_line_span
   (raw : Slice Std.U8) : RustM (Std.Usize × Std.Usize) := do
@@ -2654,19 +2747,19 @@ def protocol.first_line_span
   ok (start1, end1)
 
 /-- [mlsgit_tcb::protocol::MAX_MEMBER_ID_BYTES]
-    Source: 'tcb/src/protocol.rs', lines 816:0-816:42
+    Source: 'tcb/src/protocol.rs', lines 836:0-836:42
     Visibility: public -/
 @[global_simps, irreducible]
 def protocol.MAX_MEMBER_ID_BYTES : Std.Usize := 64#usize
 
 /-- [mlsgit_tcb::protocol::MAX_MEMBER_NAME_BYTES]
-    Source: 'tcb/src/protocol.rs', lines 817:0-817:45
+    Source: 'tcb/src/protocol.rs', lines 837:0-837:45
     Visibility: public -/
 @[global_simps, irreducible]
 def protocol.MAX_MEMBER_NAME_BYTES : Std.Usize := 128#usize
 
 /-- [mlsgit_tcb::protocol::is_member_id_byte]:
-    Source: 'tcb/src/protocol.rs', lines 821:0-827:1 -/
+    Source: 'tcb/src/protocol.rs', lines 841:0-847:1 -/
 def protocol.is_member_id_byte (b : Std.U8) : RustM Bool := do
   if b >= 97#u8
   then
@@ -2752,7 +2845,7 @@ def protocol.is_member_id_byte (b : Std.U8) : RustM Bool := do
              else ok false
 
 /-- [mlsgit_tcb::protocol::is_bad_name_pair]:
-    Source: 'tcb/src/protocol.rs', lines 829:0-833:1 -/
+    Source: 'tcb/src/protocol.rs', lines 849:0-853:1 -/
 def protocol.is_bad_name_pair (b0 : Std.U8) (b1 : Std.U8) : RustM Bool := do
   if b0 = 194#u8
   then
@@ -2780,7 +2873,7 @@ def protocol.is_bad_name_pair (b0 : Std.U8) (b1 : Std.U8) : RustM Bool := do
     else ok false
 
 /-- [mlsgit_tcb::protocol::is_bad_name_triple]:
-    Source: 'tcb/src/protocol.rs', lines 835:0-840:1 -/
+    Source: 'tcb/src/protocol.rs', lines 855:0-860:1 -/
 def protocol.is_bad_name_triple
   (b0 : Std.U8) (b1 : Std.U8) (b2 : Std.U8) : RustM Bool := do
   if b0 != 226#u8
@@ -2827,7 +2920,7 @@ def protocol.is_bad_name_triple
       else ok false
 
 /-- [mlsgit_tcb::protocol::is_valid_member_id_bytes]: loop body 0:
-    Source: 'tcb/src/protocol.rs', lines 846:4-851:1
+    Source: 'tcb/src/protocol.rs', lines 866:4-871:1
     Visibility: public -/
 @[rust_loop_body]
 def protocol.is_valid_member_id_bytes_loop.body
@@ -2846,7 +2939,7 @@ def protocol.is_valid_member_id_bytes_loop.body
   else ok (done true)
 
 /-- [mlsgit_tcb::protocol::is_valid_member_id_bytes]: loop 0:
-    Source: 'tcb/src/protocol.rs', lines 846:4-851:1
+    Source: 'tcb/src/protocol.rs', lines 866:4-871:1
     Visibility: public -/
 @[rust_loop]
 def protocol.is_valid_member_id_bytes_loop
@@ -2856,7 +2949,7 @@ def protocol.is_valid_member_id_bytes_loop
     i
 
 /-- [mlsgit_tcb::protocol::is_valid_member_id_bytes]:
-    Source: 'tcb/src/protocol.rs', lines 843:0-851:1
+    Source: 'tcb/src/protocol.rs', lines 863:0-871:1
     Visibility: public -/
 def protocol.is_valid_member_id_bytes (id : Slice Std.U8) : RustM Bool := do
   let b ← core.slice.Slice.is_empty id
@@ -2869,7 +2962,7 @@ def protocol.is_valid_member_id_bytes (id : Slice Std.U8) : RustM Bool := do
     else protocol.is_valid_member_id_bytes_loop id 0#usize
 
 /-- [mlsgit_tcb::protocol::is_valid_member_name_bytes]: loop body 0:
-    Source: 'tcb/src/protocol.rs', lines 859:4-868:1
+    Source: 'tcb/src/protocol.rs', lines 879:4-888:1
     Visibility: public -/
 @[rust_loop_body]
 def protocol.is_valid_member_name_bytes_loop.body
@@ -2921,7 +3014,7 @@ def protocol.is_valid_member_name_bytes_loop.body
   else ok (done has_non_space)
 
 /-- [mlsgit_tcb::protocol::is_valid_member_name_bytes]: loop 0:
-    Source: 'tcb/src/protocol.rs', lines 859:4-868:1
+    Source: 'tcb/src/protocol.rs', lines 879:4-888:1
     Visibility: public -/
 @[rust_loop]
 def protocol.is_valid_member_name_bytes_loop
@@ -2934,7 +3027,7 @@ def protocol.is_valid_member_name_bytes_loop
     (i, has_non_space)
 
 /-- [mlsgit_tcb::protocol::is_valid_member_name_bytes]:
-    Source: 'tcb/src/protocol.rs', lines 855:0-868:1
+    Source: 'tcb/src/protocol.rs', lines 875:0-888:1
     Visibility: public -/
 def protocol.is_valid_member_name_bytes
   («name» : Slice Std.U8) : RustM Bool := do
@@ -2948,7 +3041,7 @@ def protocol.is_valid_member_name_bytes
     else protocol.is_valid_member_name_bytes_loop «name» 0#usize false
 
 /-- [mlsgit_tcb::protocol::sanitize_terminal_line]: loop body 0:
-    Source: 'tcb/src/protocol.rs', lines 875:4-893:5
+    Source: 'tcb/src/protocol.rs', lines 895:4-913:5
     Visibility: public -/
 @[rust_loop_body]
 def protocol.sanitize_terminal_line_loop.body
@@ -3023,7 +3116,7 @@ def protocol.sanitize_terminal_line_loop.body
   else ok (done out)
 
 /-- [mlsgit_tcb::protocol::sanitize_terminal_line]: loop 0:
-    Source: 'tcb/src/protocol.rs', lines 875:4-893:5
+    Source: 'tcb/src/protocol.rs', lines 895:4-913:5
     Visibility: public -/
 @[rust_loop]
 def protocol.sanitize_terminal_line_loop
@@ -3035,7 +3128,7 @@ def protocol.sanitize_terminal_line_loop
     (out, i)
 
 /-- [mlsgit_tcb::protocol::sanitize_terminal_line]:
-    Source: 'tcb/src/protocol.rs', lines 872:0-895:1
+    Source: 'tcb/src/protocol.rs', lines 892:0-915:1
     Visibility: public -/
 def protocol.sanitize_terminal_line
   (input : Slice Std.U8) : RustM (alloc.vec.Vec Std.U8) := do

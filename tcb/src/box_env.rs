@@ -27,8 +27,8 @@ pub struct BoxEnvelope {
     pub sender_id: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pad: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prev: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prev: Vec<String>,
     pub nonce: String,
     pub ct: String,
     pub sig: String,
@@ -156,18 +156,19 @@ pub fn box_aad_bytes(
     aad
 }
 
-/// Strict tuple-injective AAD with unconditional 1-byte flags for both `pad` and `prev`.
+fn valid_prev_hash(s: &str) -> bool {
+    s.len() == 64 && crate::seal::is_valid_git_oid_bytes(s.as_bytes())
+}
+
+/// Strict tuple-injective AAD with unconditional 1-byte flags for both `pad` and canonical `prev` set.
 pub fn box_aad(
-    group_id: &[u8],
-    epoch: u64,
-    context: &str,
-    sender_id: &str,
-    pad: bool,
-    prev: Option<&str>,
+    group_id: &[u8], epoch: u64, context: &str, sender_id: &str, pad: bool, prev: &[String],
 ) -> Vec<u8> {
-    match prev {
-        Some(p) => box_aad_bytes(group_id, epoch, context.as_bytes(), sender_id.as_bytes(), pad, true, p.as_bytes()),
-        None => box_aad_bytes(group_id, epoch, context.as_bytes(), sender_id.as_bytes(), pad, false, &[]),
+    if prev.is_empty() {
+        box_aad_bytes(group_id, epoch, context.as_bytes(), sender_id.as_bytes(), pad, false, &[])
+    } else {
+        let joined = prev.join(",");
+        box_aad_bytes(group_id, epoch, context.as_bytes(), sender_id.as_bytes(), pad, true, joined.as_bytes())
     }
 }
 
@@ -182,80 +183,59 @@ pub fn box_sig_payload(aad: &[u8], nonce: &[u8], ct: &[u8]) -> Vec<u8> {
 
 /// Structurally validate a serialized `BoxEnvelope` without needing decryption keys.
 pub fn validate_structure(
-    bytes: &[u8],
-    expected_version: u32,
-    expected_group_id: &str,
-    expected_sender_id: Option<&str>,
+    bytes: &[u8], expected_version: u32, expected_group_id: &str, expected_sender_id: Option<&str>,
 ) -> anyhow::Result<BoxEnvelope> {
     let env: BoxEnvelope = serde_json::from_slice(bytes)
-        .map_err(|e| anyhow::anyhow!("not a valid mlsgit box envelope: {}", e))?;
-    if bytes != serde_json::to_vec(&env)? {
-        anyhow::bail!("non-canonical mlsgit box envelope JSON (possible malleability)");
-    }
-    if env.v != expected_version || env.group_id != expected_group_id {
-        anyhow::bail!("box envelope version or group_id mismatch");
-    }
+        .map_err(|e| anyhow::anyhow!("not a valid mlsgit box envelope: {e}"))?;
+    anyhow::ensure!(bytes == serde_json::to_vec(&env)?, "non-canonical mlsgit box envelope JSON (possible malleability)");
+    anyhow::ensure!(env.v == expected_version && env.group_id == expected_group_id, "box envelope version or group_id mismatch");
     if let Some(exp) = expected_sender_id {
-        if env.sender_id != exp {
-            anyhow::bail!("box sender '{}' does not match expected '{}'", env.sender_id, exp);
-        }
+        anyhow::ensure!(env.sender_id == exp, "box sender '{}' does not match expected '{exp}'", env.sender_id);
     }
-    let nonce = B64.decode(&env.nonce)?;
-    let ct = B64.decode(&env.ct)?;
-    let sig = B64.decode(&env.sig)?;
-    if nonce.len() != NONCE_SIZE || ct.len() < 16 || sig.len() != 64 || env.sender_id.is_empty() {
-        anyhow::bail!("malformed mlsgit box envelope fields");
-    }
+    anyhow::ensure!(
+        env.prev.iter().all(|h| valid_prev_hash(h)) && env.prev.windows(2).all(|w| w[0] < w[1]),
+        "box envelope prev must be a canonical sorted set of 64-char lowercase SHA-256 hex hashes"
+    );
+    let (nonce, ct, sig) = (B64.decode(&env.nonce)?, B64.decode(&env.ct)?, B64.decode(&env.sig)?);
+    anyhow::ensure!(nonce.len() == NONCE_SIZE && ct.len() >= 16 && sig.len() == 64 && !env.sender_id.is_empty(),
+        "malformed mlsgit box envelope fields");
     Ok(env)
 }
 
-/// Encrypt, pad, and Ed25519-sign `plaintext` into a JSON `BoxEnvelope`.
+/// Encrypt, pad, and Ed25519-sign `plaintext` into a JSON `BoxEnvelope` with a canonical `prev` hash set.
 #[allow(clippy::too_many_arguments)]
 pub fn seal_envelope(
-    version: u32,
-    group_id: &[u8],
-    group_id_b64: &str,
-    epoch: u64,
-    epoch_secret: &[u8],
-    context: &str,
-    sender_id: &str,
-    prev: Option<&str>,
-    plaintext: &[u8],
+    version: u32, group_id: &[u8], group_id_b64: &str, epoch: u64, epoch_secret: &[u8],
+    context: &str, sender_id: &str, prev: &[String], plaintext: &[u8],
     sign_fn: impl FnOnce(&[u8]) -> anyhow::Result<Vec<u8>>,
 ) -> anyhow::Result<String> {
+    let mut parents: Vec<String> = prev.iter().map(|h| h.trim().to_ascii_lowercase()).collect();
+    anyhow::ensure!(parents.iter().all(|h| valid_prev_hash(h)), "prev hash must be 64-char SHA-256 hex");
+    parents.sort();
+    parents.dedup();
     let key = derive_box_key(epoch_secret, group_id, context, sender_id, epoch);
-    let aad = box_aad(group_id, epoch, context, sender_id, true, prev);
+    let aad = box_aad(group_id, epoch, context, sender_id, true, &parents);
     let padded = pad_plaintext(plaintext)?;
     let (nonce, ct) = aead_encrypt(&key, &padded, &aad)?;
     let sig = sign_fn(&box_sig_payload(&aad, &nonce, &ct))?;
     Ok(serde_json::to_string(&BoxEnvelope {
-        v: version,
-        group_id: group_id_b64.to_string(),
-        epoch,
-        context: context.to_string(),
-        sender_id: sender_id.to_string(),
-        pad: true,
-        prev: prev.map(ToString::to_string),
-        nonce: B64.encode(nonce),
-        ct: B64.encode(&ct),
-        sig: B64.encode(&sig),
+        v: version, group_id: group_id_b64.to_string(), epoch, context: context.to_string(),
+        sender_id: sender_id.to_string(), pad: true, prev: parents,
+        nonce: B64.encode(nonce), ct: B64.encode(&ct), sig: B64.encode(&sig),
     })?)
 }
 
 /// Verify Ed25519 signature over `env` under `sender_sig_key`.
 pub fn verify_envelope_sig(env: &BoxEnvelope, group_id: &[u8], sender_sig_key: &[u8]) -> anyhow::Result<bool> {
-    let nonce = B64.decode(&env.nonce)?;
-    let ct = B64.decode(&env.ct)?;
-    let sig = B64.decode(&env.sig)?;
-    let aad = box_aad(group_id, env.epoch, &env.context, &env.sender_id, env.pad, env.prev.as_deref());
+    let (nonce, ct, sig) = (B64.decode(&env.nonce)?, B64.decode(&env.ct)?, B64.decode(&env.sig)?);
+    let aad = box_aad(group_id, env.epoch, &env.context, &env.sender_id, env.pad, &env.prev);
     verify_ed25519(sender_sig_key, &box_sig_payload(&aad, &nonce, &ct), &sig)
 }
 
 /// Decrypt and unpad an already signature-verified `BoxEnvelope`.
 pub fn decrypt_envelope(env: &BoxEnvelope, group_id: &[u8], epoch_secret: &[u8]) -> anyhow::Result<Vec<u8>> {
-    let nonce = B64.decode(&env.nonce)?;
-    let ct = B64.decode(&env.ct)?;
-    let aad = box_aad(group_id, env.epoch, &env.context, &env.sender_id, env.pad, env.prev.as_deref());
+    let (nonce, ct) = (B64.decode(&env.nonce)?, B64.decode(&env.ct)?);
+    let aad = box_aad(group_id, env.epoch, &env.context, &env.sender_id, env.pad, &env.prev);
     let key = derive_box_key(epoch_secret, group_id, &env.context, &env.sender_id, env.epoch);
     let decrypted = aead_decrypt(&key, &nonce, &ct, &aad)
         .map_err(|_| anyhow::anyhow!("envelope AEAD decryption failed"))?;

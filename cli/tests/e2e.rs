@@ -916,6 +916,21 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
     let bob_pr_env = mlsgit_stdin(&bob, &["box", "--context", "pr-comment-v1"], b"Bob's PR #2");
     assert!(bob_pr_env.status.success());
     let bob_pr_hash = sha256_hex(&bob_pr_env.stdout);
+    // Two concurrent replies both referencing `bob_pr_env` (forming a multi-parent DAG fork!).
+    let bob_fork_a = mlsgit_stdin(
+        &bob,
+        &["box", "--context", "pr-comment-v1", "--prev", &bob_pr_hash],
+        b"Bob concurrent reply A",
+    );
+    assert!(bob_fork_a.status.success());
+    let bob_fork_a_hash = sha256_hex(&bob_fork_a.stdout);
+    let bob_fork_b = mlsgit_stdin(
+        &bob,
+        &["box", "--context", "pr-comment-v1", "--prev", &bob_pr_hash],
+        b"Bob concurrent reply B",
+    );
+    assert!(bob_fork_b.status.success());
+    let bob_fork_b_hash = sha256_hex(&bob_fork_b.stdout);
     std::fs::write(bob.join("bob.txt"), "authored by bob before removal\n").unwrap();
     git(&bob, &["add", "bob.txt"]);
     git(&bob, &["commit", "-m", "bob commit"]);
@@ -938,9 +953,14 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
     mlsgit(&carol, &["join"]);
 
     mlsgit(&alice, &["remove", &bob_id]);
+    // One single live-key anchor node seals BOTH concurrent forks (passing unsorted + duplicate `--prev`
+    // to verify canonical sorting & deduplication into a set of hashes).
     let alice_anchor = mlsgit_stdin(
         &alice,
-        &["box", "--context", "pr-comment-v1", "--prev", &bob_pr_hash],
+        &[
+            "box", "--context", "pr-comment-v1",
+            "--prev", &bob_fork_b_hash, "--prev", &bob_fork_a_hash, "--prev", &bob_fork_b_hash,
+        ],
         b"anchor after removing bob",
     );
     assert!(alice_anchor.status.success());
@@ -972,10 +992,12 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
     .status
     .success());
 
-    // Anchored chain `[bob_pr_env, alice_anchor]` succeeds with sender_active = [false, true].
+    // Multi-parent DAG passed in SCRAMBLED reverse order succeeds cleanly and returns topological order!
     let mut chain_1 = Vec::new();
-    chain_1.extend_from_slice(&bob_pr_env.stdout);
     chain_1.extend_from_slice(&alice_anchor.stdout);
+    chain_1.extend_from_slice(&bob_fork_b.stdout);
+    chain_1.extend_from_slice(&bob_fork_a.stdout);
+    chain_1.extend_from_slice(&bob_pr_env.stdout);
     let carol_unbox = mlsgit_stdin(
         &carol,
         &["unbox", "--chain", "--context", "pr-comment-v1", "--json"],
@@ -983,18 +1005,24 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
     );
     assert!(
         carol_unbox.status.success(),
-        "Carol must unbox anchored chain containing Bob's historical PR: {}",
+        "Carol must unbox multi-parent anchored DAG in arbitrary order: {}",
         String::from_utf8_lossy(&carol_unbox.stderr)
     );
     let cu: serde_json::Value = serde_json::from_slice(&carol_unbox.stdout).unwrap();
     let arr = cu.as_array().unwrap();
-    assert_eq!(arr.len(), 2);
+    assert_eq!(arr.len(), 4);
     assert_eq!(arr[0]["sender_id"], bob_id);
     assert_eq!(arr[0]["sender_name"], "bob");
     assert_eq!(arr[0]["sender_active"], false);
     assert_eq!(arr[0]["plaintext"], "Bob's PR #2");
-    assert_eq!(arr[1]["sender_active"], true);
-    assert_eq!(arr[1]["plaintext"], "anchor after removing bob");
+    assert_eq!(arr[1]["sender_active"], false);
+    assert_eq!(arr[2]["sender_active"], false);
+    assert_eq!(arr[3]["sender_active"], true);
+    assert_eq!(arr[3]["plaintext"], "anchor after removing bob");
+    let anchor_prevs: Vec<&str> = arr[3]["prev"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    let mut expected_prevs = vec![bob_fork_a_hash.as_str(), bob_fork_b_hash.as_str()];
+    expected_prevs.sort();
+    assert_eq!(anchor_prevs, expected_prevs);
 
     // Cross-context anchor MUST be rejected even with matching `prev` hash.
     let mut cross_ctx = Vec::new();
@@ -1003,7 +1031,7 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
     assert!(!mlsgit_stdin(&carol, &["unbox", "--chain"], &cross_ctx).status.success());
 
     // Post-removal backdating attack: Bob still holds his old epoch-1 keys locally and forges a new
-    // epoch-1 envelope after removal. Every attempt (standalone, swapped into chain, or appended as tail) fails!
+    // epoch-1 envelope after removal. Every attempt (standalone, swapped, unanchored fork, or tail) fails!
     let bob_forged = mlsgit_stdin(&bob, &["box", "--context", "pr-comment-v1"], b"Bob's FORGED comment");
     assert!(bob_forged.status.success());
     assert!(!mlsgit_stdin(&carol, &["unbox", "--context", "pr-comment-v1"], &bob_forged.stdout)
@@ -1013,6 +1041,17 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
     swapped_chain.extend_from_slice(&bob_forged.stdout);
     swapped_chain.extend_from_slice(&alice_anchor.stdout);
     assert!(!mlsgit_stdin(&carol, &["unbox", "--chain", "--context", "pr-comment-v1"], &swapped_chain)
+        .status
+        .success());
+    let bob_forged_fork = mlsgit_stdin(
+        &bob,
+        &["box", "--context", "pr-comment-v1", "--prev", &bob_pr_hash],
+        b"Bob's FORGED concurrent fork",
+    );
+    assert!(bob_forged_fork.status.success());
+    let mut forked_dag = chain_1.clone();
+    forked_dag.extend_from_slice(&bob_forged_fork.stdout);
+    assert!(!mlsgit_stdin(&carol, &["unbox", "--chain", "--context", "pr-comment-v1"], &forked_dag)
         .status
         .success());
     let bob_forged_tail = mlsgit_stdin(
@@ -1079,11 +1118,13 @@ fn box_unbox_authenticated_envelopes_and_json_cli() {
     );
     let fu: serde_json::Value = serde_json::from_slice(&feat_unbox.stdout).unwrap();
     let farr = fu.as_array().unwrap();
-    assert_eq!(farr.len(), 3);
+    assert_eq!(farr.len(), 5);
     assert_eq!(farr[0]["plaintext"], "Bob's PR #2");
     assert_eq!(farr[0]["sender_active"], false);
     assert_eq!(farr[1]["sender_active"], false);
-    assert_eq!(farr[2]["sender_active"], true);
+    assert_eq!(farr[2]["sender_active"], false);
+    assert_eq!(farr[3]["sender_active"], false);
+    assert_eq!(farr[4]["sender_active"], true);
 }
 
 #[test]

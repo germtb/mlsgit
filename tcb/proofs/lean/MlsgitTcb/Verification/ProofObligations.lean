@@ -1543,262 +1543,485 @@ theorem verify_unbox_decision_soundness
             · simp only [↓reduceIte]; apply (WP.spec_ok _).mpr; simp [hle, hlt_ev]
           · simp only [↓reduceIte]; apply (WP.spec_ok _).mpr; simp [hle, hlt_ev]
 
-/-- Per-link invariant for an anchored SHA-256 `prev` hash-chained `box` stream at index `j`. -/
-def ValidBoxChainAt
-    (links : Slice protocol.BoxChainLink) (live_epoch : Std.U64)
+/-- Per-node authenticity invariant for a `box` DAG at index `j`. -/
+def ValidBoxDagNode
+    (nodes : Slice protocol.BoxDagNode) (live_epoch : Std.U64)
     (has_evicted_at : Bool) (evicted_at : Std.U64)
-    (j : Nat) (hj : j < links.length) : Prop :=
-  let s := links.val[j]'(by simpa [Slice.length] using hj)
+    (j : Nat) (hj : j < nodes.length) : Prop :=
+  let s := nodes.val[j]'(by simpa [Slice.length] using hj)
   (has_evicted_at = true → s.epoch.val < evicted_at.val) ∧
   s.epoch.val ≤ live_epoch.val ∧
   s.context_matches = true ∧
-  s.sig_valid = true ∧
-  (∀ (hpos : 0 < j),
-    let p := links.val[j - 1]'(by simpa [Slice.length] using (by omega : j - 1 < links.length))
-    p.epoch.val ≤ s.epoch.val ∧
-    s.has_prev = true ∧
-    s.prev_hash.val = p.self_hash.val)
+  s.sig_valid = true
 
-private theorem verify_box_chain_decision_loop_spec
-    (links : Slice protocol.BoxChainLink) (live_epoch : Std.U64)
+/-- Per-edge DAG invariant: acyclic (`parent < child < N`), epoch-monotonic, exact 32-byte SHA-256 `prev`. -/
+def ValidBoxDagEdge
+    (nodes : Slice protocol.BoxDagNode) (edges : Slice protocol.BoxDagEdge)
+    (k : Nat) (hk : k < edges.length) : Prop :=
+  let e := edges.val[k]'(by simpa [Slice.length] using hk)
+  e.child.val < nodes.length ∧
+  e.parent.val < e.child.val ∧
+  (∀ (hp : e.parent.val < nodes.length) (hc : e.child.val < nodes.length),
+    (nodes.val[e.parent.val]'(by simpa [Slice.length] using hp)).epoch.val ≤
+      (nodes.val[e.child.val]'(by simpa [Slice.length] using hc)).epoch.val ∧
+    e.prev_hash.val = (nodes.val[e.parent.val]'(by simpa [Slice.length] using hp)).self_hash.val)
+
+/-- Inductive anti-backdating reachability in a multi-parent SHA-256 `prev` DAG:
+    `ReachesLive nodes edges i` holds iff `i` is either a live-key node or has a directed path
+    of verified, acyclic, epoch-monotonic, exact 32-byte SHA-256 `prev` edges to a live-key node. -/
+inductive ReachesLive
+    (nodes : Slice protocol.BoxDagNode) (edges : Slice protocol.BoxDagEdge) : Nat → Prop where
+  | live (i : Nat) (hi : i < nodes.length) :
+      (nodes.val[i]'(by simpa [Slice.length] using hi)).key_is_live = true →
+      ReachesLive nodes edges i
+  | step (i c : Nat) (eIdx : Nat) (he : eIdx < edges.length)
+      (hp : (edges.val[eIdx]'(by simpa [Slice.length] using he)).parent.val = i)
+      (hc : (edges.val[eIdx]'(by simpa [Slice.length] using he)).child.val = c)
+      (hlt : i < c) (hclt : c < nodes.length) :
+      (nodes.val[i]'(by simpa [Slice.length] using (by omega : i < nodes.length))).epoch.val ≤
+        (nodes.val[c]'(by simpa [Slice.length] using hclt)).epoch.val →
+      (edges.val[eIdx]'(by simpa [Slice.length] using he)).prev_hash.val =
+        (nodes.val[i]'(by simpa [Slice.length] using (by omega : i < nodes.length))).self_hash.val →
+      ReachesLive nodes edges c →
+      ReachesLive nodes edges i
+
+private theorem vec_deref_mut_spec {T : Type _} (v : alloc.vec.Vec T) :
+    alloc.vec.Vec.Insts.CoreOpsDerefDerefMutSlice.deref_mut v ⦃ p =>
+      p.1 = v ∧ ∀ s', p.2 s' = s' ⦄ := by
+  unfold alloc.vec.Vec.Insts.CoreOpsDerefDerefMutSlice.deref_mut alloc.vec.Vec.as_mut_slice
+    rust_primitives.sequence.seq_to_slice_mut
+  apply WP.spec_bind ((WP.spec_ok (v, fun (s' : Slice T) => (s' : alloc.vec.Vec T))).mpr rfl)
+  rintro ⟨s, back⟩ h
+  cases h
+  exact (WP.spec_ok _).mpr ⟨rfl, fun _ => rfl⟩
+
+private theorem vec_index_bool_spec (v : alloc.vec.Vec Bool) (i : Std.Usize) (hi : i.val < v.length) :
+    alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+      (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) v i ⦃ b =>
+      v.val[i.val]? = some b ⦄ := by
+  have hget_m : core.Usize.Insts.CoreSliceIndexSliceIndexSliceT.get i v ⦃ o =>
+      ∃ b, o = core.option.Option.Some b ∧ v.val[i.val]? = some b ⦄ := by
+    unfold core.Usize.Insts.CoreSliceIndexSliceIndexSliceT.get
+    change (do let i_1 ← ok (Slice.len v); if i < i_1 then do let t ← Slice.index_usize v i; ok (core.option.Option.Some t) else ok core.option.Option.None) ⦃ _ => _ ⦄
+    apply WP.spec_bind ((WP.spec_ok (Slice.len v)).mpr rfl)
+    intro len hlen; subst hlen
+    have hlt : i < Slice.len v := by
+      have : (Slice.len v).val = v.length := by simp [Slice.len]
+      scalar_tac
+    simp only [hlt, ↓reduceIte]
+    have hidx_s : Slice.index_usize (v : Slice Bool) i ⦃ b => b = v.val[i.val]'(by simpa [Slice.length] using hi) ⦄ := by
+      let s : Slice Bool := v
+      have hs_lt : i.val < s.length := hi
+      change Slice.index_usize s i ⦃ b => b = s.val[i.val]'(by simpa [Slice.length] using hs_lt) ⦄
+      step as ⟨b, _, hb⟩
+      exact hb
+    apply WP.spec_bind hidx_s
+    intro b hb
+    exact (WP.spec_ok _).mpr ⟨b, rfl, by rw [List.getElem?_eq_getElem (by simpa [Slice.length] using hi), ← hb]⟩
+  unfold alloc.vec.Vec.Insts.CoreOpsIndexIndex.index alloc.vec.Vec.Insts.CoreOpsDerefDerefSlice.deref
+    alloc.vec.Vec.as_slice rust_primitives.sequence.seq_to_slice
+    core.Slice.Insts.CoreOpsIndexIndex.index core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+  apply WP.spec_bind ((WP.spec_ok (v : Slice Bool)).mpr rfl)
+  intro s hs; subst hs
+  apply WP.spec_bind hget_m
+  rintro o ⟨b, rfl, hb⟩
+  exact (WP.spec_ok _).mpr hb
+
+private theorem propagate_anchor_spec (s : Slice Bool) (child parent : Std.Usize)
+    (hc : child.val < s.length) (hp : parent.val < s.length) :
+    protocol.propagate_anchor s child parent ⦃ s' =>
+      s'.length = s.length ∧
+      ∀ (idx : Nat), s'.val[idx]? = some true →
+        s.val[idx]? = some true ∨ (idx = parent.val ∧ s.val[child.val]? = some true) ⦄ := by
+  unfold protocol.propagate_anchor
+  step as ⟨b, _, hb⟩
+  have hget_c : s.val[child.val]? = some b := by
+    rw [List.getElem?_eq_getElem (by simpa [Slice.length] using hc), ← hb]
+  cases b with
+  | false =>
+    simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+    exact ⟨trivial, fun _ h => Or.inl h⟩
+  | true =>
+    simp only [↓reduceIte]
+    step as ⟨s', _, hs'⟩
+    subst hs'
+    refine ⟨by simp, fun idx hval => ?_⟩
+    by_cases heq : idx = parent.val
+    · exact Or.inr ⟨heq, hget_c⟩
+    · left
+      have hne : parent.val ≠ idx := fun h => heq h.symm
+      have hval_eq : (s.set parent true).val = s.val.set parent.val true := by simp
+      rw [hval_eq, List.getElem?_set_ne hne] at hval; exact hval
+
+private theorem verify_box_dag_loop0_spec
+    (nodes : Slice protocol.BoxDagNode) (live_epoch : Std.U64)
     (has_evicted_at : Bool) (evicted_at : Std.U64)
-    (i : Std.Usize) (hnonempty : 0 < links.length) (hi_le : i.val ≤ links.length)
-    (hprev : ∀ (j : Nat), j < i.val → (hj : j < links.length) →
-      ValidBoxChainAt links live_epoch has_evicted_at evicted_at j hj) :
-    protocol.verify_box_chain_decision_loop links live_epoch has_evicted_at evicted_at i ⦃ r =>
-      ∀ count, r = core.result.Result.Ok count →
-        count.val = links.length ∧
-        (links.val[links.length - 1]'(by simpa [Slice.length] using (by omega : links.length - 1 < links.length))).key_is_live = true ∧
-        (∀ (j : Nat) (hj : j < links.length),
-          ValidBoxChainAt links live_epoch has_evicted_at evicted_at j hj) ⦄ := by
-  unfold protocol.verify_box_chain_decision_loop
+    (anchored : alloc.vec.Vec Bool) (i : Std.Usize) (err : Std.U8)
+    (hi : i.val ≤ nodes.length) (hlen : anchored.length = i.val)
+    (hprev : ∀ (j : Nat), j < i.val → (hj : j < nodes.length) →
+      ValidBoxDagNode nodes live_epoch has_evicted_at evicted_at j hj ∧
+      (anchored.val[j]? = some true →
+        (nodes.val[j]'(by simpa [Slice.length] using hj)).key_is_live = true)) :
+    protocol.verify_box_dag_decision_loop0 nodes live_epoch has_evicted_at evicted_at anchored i err ⦃ r =>
+      r.2 = 0#u8 →
+        r.1.length = nodes.length ∧
+        ∀ (j : Nat) (hj : j < nodes.length),
+          ValidBoxDagNode nodes live_epoch has_evicted_at evicted_at j hj ∧
+          (r.1.val[j]? = some true →
+            (nodes.val[j]'(by simpa [Slice.length] using hj)).key_is_live = true) ⦄ := by
+  unfold protocol.verify_box_dag_decision_loop0
   apply loop.spec_decr_nat
-    (measure := fun cur => links.length - cur.val)
-    (inv := fun cur =>
-      cur.val ≤ links.length ∧
-      ∀ (j : Nat), j < cur.val → (hj : j < links.length) →
-        ValidBoxChainAt links live_epoch has_evicted_at evicted_at j hj)
-  · intro cur ⟨hcur_le, hcur_prev⟩
-    unfold protocol.verify_box_chain_decision_loop.body
+    (measure := fun st => if st.2.2 = 0#u8 then nodes.length - st.2.1.val + 1 else 0)
+    (inv := fun st =>
+      st.2.1.val ≤ nodes.length ∧ st.1.length = st.2.1.val ∧
+      ∀ (j : Nat), j < st.2.1.val → (hj : j < nodes.length) →
+        ValidBoxDagNode nodes live_epoch has_evicted_at evicted_at j hj ∧
+        (st.1.val[j]? = some true →
+          (nodes.val[j]'(by simpa [Slice.length] using hj)).key_is_live = true))
+  · rintro ⟨cur_a, idx, cur_err⟩ ⟨hle, hlen_cur, hinv_cur⟩
+    dsimp only at hle hlen_cur hinv_cur
+    unfold protocol.verify_box_dag_decision_loop0.body
     step as ⟨n, hn⟩
-    by_cases hlt : cur < n
+    by_cases hlt : idx < n
     · simp only [hlt, ↓reduceIte]
-      have hcur_lt : cur.val < links.length := by scalar_tac
-      step as ⟨s, _, hs_eq⟩
-      have hs_at : links.val[cur.val]'(by simpa [Slice.length] using hcur_lt) = s := hs_eq.symm
-      have hstep_ok :
-          (has_evicted_at = true → s.epoch.val < evicted_at.val) →
-          s.epoch.val ≤ live_epoch.val →
-          s.context_matches = true →
-          s.sig_valid = true →
-          (∀ (hpos : 0 < cur.val),
-            let p := links.val[cur.val - 1]'(by simpa [Slice.length] using (by omega : cur.val - 1 < links.length))
-            p.epoch.val ≤ s.epoch.val ∧ s.has_prev = true ∧ s.prev_hash.val = p.self_hash.val) →
-          ∀ (cur1 : Std.Usize), cur1.val = cur.val + 1 →
-            cur1.val ≤ links.length ∧
-            (∀ (j : Nat), j < cur1.val → (hj : j < links.length) →
-              ValidBoxChainAt links live_epoch has_evicted_at evicted_at j hj) ∧
-            links.length - cur1.val < links.length - cur.val := by
-        intro hev hle hctx hsig hlink cur1 hcur1
-        refine ⟨by omega, fun j hj_lt hj => ?_, by omega⟩
-        by_cases heq : j = cur.val
-        · subst heq; unfold ValidBoxChainAt; dsimp only; rw [hs_at]; exact ⟨hev, hle, hctx, hsig, hlink⟩
-        · exact hcur_prev j (by omega) hj
-      cases has_evicted_at
-      · simp only [Bool.false_eq_true, ↓reduceIte]
-        by_cases hgt : s.epoch > live_epoch
-        · simp only [hgt, ↓reduceIte]; apply (WP.spec_ok _).mpr; intro _ h; cases h
-        · simp only [hgt, ↓reduceIte]
-          have hle : s.epoch.val ≤ live_epoch.val := by scalar_tac
-          cases hctx : s.context_matches
-          · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; intro _ h; cases h
-          · simp only [↓reduceIte]
-            cases hsig : s.sig_valid
-            · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; intro _ h; cases h
-            · simp only [↓reduceIte]
-              by_cases hpos : cur > 0#usize
-              · simp only [hpos, ↓reduceIte]
-                have hcur_pos : 0 < cur.val := by scalar_tac
-                step as ⟨prev_idx, hprev_idx⟩
-                step as ⟨prev, _, hprev_eq⟩
-                have hprev_at : links.val[cur.val - 1]'(by simpa [Slice.length] using (by omega : cur.val - 1 < links.length)) = prev := by
-                  rw [hprev_eq]; congr 1; omega
-                by_cases hlt_ep : s.epoch < prev.epoch
-                · simp only [hlt_ep, ↓reduceIte]; apply (WP.spec_ok _).mpr; intro _ h; cases h
-                · simp only [hlt_ep, ↓reduceIte]
-                  have hmono : prev.epoch.val ≤ s.epoch.val := by scalar_tac
-                  cases hhp : s.has_prev
-                  · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; intro _ h; cases h
-                  · simp only [↓reduceIte]
-                    step as ⟨beq, hbeq⟩
-                    cases beq
-                    · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; intro _ h; cases h
-                    · simp only [↓reduceIte]
-                      have hhash_eq : s.prev_hash.val = prev.self_hash.val := hbeq.mp rfl
-                      step as ⟨cur1, hcur1⟩
-                      exact hstep_ok (fun h => by cases h) hle hctx hsig
-                        (fun _ => by dsimp only; rw [hprev_at]; exact ⟨hmono, hhp, hhash_eq⟩) cur1 (by omega)
-              · simp only [hpos, ↓reduceIte]
-                have hcur_zero : cur.val = 0 := by scalar_tac
-                step as ⟨cur1, hcur1⟩
-                exact hstep_ok (fun h => by cases h) hle hctx hsig (fun hp => by omega) cur1 (by omega)
-      · simp only [↓reduceIte]
-        by_cases hev_ge : s.epoch >= evicted_at
-        · simp only [hev_ge, ↓reduceIte]; apply (WP.spec_ok _).mpr; intro _ h; cases h
-        · simp only [hev_ge, ↓reduceIte]
-          have hlt_ev : s.epoch.val < evicted_at.val := by scalar_tac
+      have hidx_lt : idx.val < nodes.length := by scalar_tac
+      by_cases herr0 : cur_err = 0#u8
+      · simp only [herr0, ↓reduceIte]
+        step as ⟨s, _, hs_eq⟩
+        have hs_at : nodes.val[idx.val]'(by simpa [Slice.length] using hidx_lt) = s := hs_eq.symm
+        have hpush_ok : cur_a.length + 1 ≤ Std.Usize.max := by
+          have hmax : nodes.length ≤ Std.Usize.max := nodes.property
+          omega
+        have hstep_ok :
+            (has_evicted_at = true → s.epoch.val < evicted_at.val) →
+            s.epoch.val ≤ live_epoch.val →
+            s.context_matches = true →
+            s.sig_valid = true →
+            ∀ (a1 : alloc.vec.Vec Bool), a1.length = cur_a.length + 1 → a1.val = cur_a.val ++ [s.key_is_live] →
+            ∀ (idx1 : Std.Usize), idx1.val = idx.val + 1 →
+              idx1.val ≤ nodes.length ∧ a1.length = idx1.val ∧
+              (∀ (j : Nat), j < idx1.val → (hj : j < nodes.length) →
+                ValidBoxDagNode nodes live_epoch has_evicted_at evicted_at j hj ∧
+                (a1.val[j]? = some true →
+                  (nodes.val[j]'(by simpa [Slice.length] using hj)).key_is_live = true)) ∧
+              (if (0#u8 : Std.U8) = 0#u8 then nodes.length - idx1.val + 1 else 0) <
+                (if (0#u8 : Std.U8) = 0#u8 then nodes.length - idx.val + 1 else 0) := by
+          intro hev hle_ep hctx hsig a1 ha1_len ha1_val idx1 hidx1
+          refine ⟨by omega, by omega, fun j hj_lt hj => ?_, by simp only [↓reduceIte]; omega⟩
+          have hlen_c : cur_a.val.length = idx.val := hlen_cur
+          by_cases heq : j = idx.val
+          · subst heq
+            refine ⟨?_, ?_⟩
+            · unfold ValidBoxDagNode; dsimp only; rw [hs_at]; exact ⟨hev, hle_ep, hctx, hsig⟩
+            · intro hat
+              have hlast : a1.val[idx.val]? = some s.key_is_live := by
+                rw [ha1_val, List.getElem?_append_right (by omega), hlen_c, Nat.sub_self]; rfl
+              rw [hlast] at hat; rw [hs_at]; exact Option.some.inj hat
+          · have hj_old : j < idx.val := by omega
+            have hprev_j := hinv_cur j hj_old hj
+            have hget_old : a1.val[j]? = cur_a.val[j]? := by
+              rw [ha1_val, List.getElem?_append_left (by omega)]
+            exact ⟨hprev_j.1, fun hat => hprev_j.2 (by simpa [hget_old] using hat)⟩
+        have hfail_ok : ∀ (code : Std.U8), code ≠ 0#u8 →
+            idx.val ≤ nodes.length ∧ cur_a.length = idx.val ∧
+            (∀ (j : Nat), j < idx.val → (hj : j < nodes.length) →
+              ValidBoxDagNode nodes live_epoch has_evicted_at evicted_at j hj ∧
+              (cur_a.val[j]? = some true →
+                (nodes.val[j]'(by simpa [Slice.length] using hj)).key_is_live = true)) ∧
+            (if code = 0#u8 then nodes.length - idx.val + 1 else 0) <
+              (if (0#u8 : Std.U8) = 0#u8 then nodes.length - idx.val + 1 else 0) := by
+          intro code hne; refine ⟨hle, hlen_cur, hinv_cur, ?_⟩; simp [hne]
+        cases has_evicted_at
+        · simp only [Bool.false_eq_true, ↓reduceIte]
           by_cases hgt : s.epoch > live_epoch
-          · simp only [hgt, ↓reduceIte]; apply (WP.spec_ok _).mpr; intro _ h; cases h
+          · simp only [hgt, ↓reduceIte, WP.spec_ok]; exact hfail_ok 3#u8 (by decide)
           · simp only [hgt, ↓reduceIte]
-            have hle : s.epoch.val ≤ live_epoch.val := by scalar_tac
             cases hctx : s.context_matches
-            · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; intro _ h; cases h
+            · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; exact hfail_ok 4#u8 (by decide)
             · simp only [↓reduceIte]
               cases hsig : s.sig_valid
-              · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; intro _ h; cases h
+              · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; exact hfail_ok 5#u8 (by decide)
               · simp only [↓reduceIte]
-                by_cases hpos : cur > 0#usize
-                · simp only [hpos, ↓reduceIte]
-                  have hcur_pos : 0 < cur.val := by scalar_tac
-                  step as ⟨prev_idx, hprev_idx⟩
-                  step as ⟨prev, _, hprev_eq⟩
-                  have hprev_at : links.val[cur.val - 1]'(by simpa [Slice.length] using (by omega : cur.val - 1 < links.length)) = prev := by
-                    rw [hprev_eq]; congr 1; omega
-                  by_cases hlt_ep : s.epoch < prev.epoch
-                  · simp only [hlt_ep, ↓reduceIte]; apply (WP.spec_ok _).mpr; intro _ h; cases h
-                  · simp only [hlt_ep, ↓reduceIte]
-                    have hmono : prev.epoch.val ≤ s.epoch.val := by scalar_tac
-                    cases hhp : s.has_prev
-                    · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; intro _ h; cases h
-                    · simp only [↓reduceIte]
-                      step as ⟨beq, hbeq⟩
-                      cases beq
-                      · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; intro _ h; cases h
-                      · simp only [↓reduceIte]
-                        have hhash_eq : s.prev_hash.val = prev.self_hash.val := hbeq.mp rfl
-                        step as ⟨cur1, hcur1⟩
-                        exact hstep_ok (fun _ => hlt_ev) hle hctx hsig
-                          (fun _ => by dsimp only; rw [hprev_at]; exact ⟨hmono, hhp, hhash_eq⟩) cur1 (by omega)
-                · simp only [hpos, ↓reduceIte]
-                  have hcur_zero : cur.val = 0 := by scalar_tac
-                  step as ⟨cur1, hcur1⟩
-                  exact hstep_ok (fun _ => hlt_ev) hle hctx hsig (fun hp => by omega) cur1 (by omega)
-    · simp only [hlt, ↓reduceIte]
-      have hcur_eq : cur.val = links.length := by scalar_tac
-      step as ⟨last_idx, hlast_idx⟩
-      step as ⟨bcl, _, hbcl_eq⟩
-      have hlast_idx_val : last_idx.val = links.length - 1 := by omega
-      have hbcl_at : links.val[links.length - 1]'(by simpa [Slice.length] using (by omega : links.length - 1 < links.length)) = bcl := by
-        rw [hbcl_eq]; congr 1; exact hlast_idx_val.symm
-      cases hlive : bcl.key_is_live
-      · simp only [Bool.false_eq_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; intro _ h; cases h
-      · simp only [↓reduceIte]
-        apply (WP.spec_ok _).mpr
-        intro count hok
-        have hceq : n = count := core.result.Result.Ok.inj hok
-        subst hceq
-        refine ⟨hn, ?_, fun j hj => hcur_prev j (by omega) hj⟩
-        rw [hbcl_at]; exact hlive
-  · exact ⟨hi_le, hprev⟩
+                step as ⟨a1, ha1_len, ha1_val⟩
+                step as ⟨idx1, hidx1⟩
+                exact hstep_ok (fun h => by cases h) (by scalar_tac) hctx hsig a1 ha1_len ha1_val idx1 (by omega)
+        · simp only [↓reduceIte]
+          by_cases hev_ge : s.epoch >= evicted_at
+          · simp only [hev_ge, ↓reduceIte, WP.spec_ok]; exact hfail_ok 2#u8 (by decide)
+          · simp only [hev_ge, ↓reduceIte]
+            by_cases hgt : s.epoch > live_epoch
+            · simp only [hgt, ↓reduceIte, WP.spec_ok]; exact hfail_ok 3#u8 (by decide)
+            · simp only [hgt, ↓reduceIte]
+              cases hctx : s.context_matches
+              · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; exact hfail_ok 4#u8 (by decide)
+              · simp only [↓reduceIte]
+                cases hsig : s.sig_valid
+                · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; exact hfail_ok 5#u8 (by decide)
+                · simp only [↓reduceIte]
+                  step as ⟨a1, ha1_len, ha1_val⟩
+                  step as ⟨idx1, hidx1⟩
+                  exact hstep_ok (fun _ => by scalar_tac) (by scalar_tac) hctx hsig a1 ha1_len ha1_val idx1 (by omega)
+      · simp only [herr0, ↓reduceIte, WP.spec_ok]; intro h; cases h
+    · simp only [hlt, ↓reduceIte, WP.spec_ok]
+      have hidx_eq : idx.val = nodes.length := by scalar_tac
+      intro _; exact ⟨by omega, fun j hj => hinv_cur j (by omega) hj⟩
+  · exact ⟨hi, hlen, hprev⟩
 
-/-- BIG PROTOCOL THEOREM 3B (Extracted `protocol::verify_box_chain_decision` anchored hash-chain soundness):
-    For ANY slice `links` of ANY unbounded length `N`, `Ok count` guarantees:
-    - `N > 0` and `count = N`,
-    - The tip `links[N - 1]` is signed by a LIVE key (`key_is_live = true`),
-    - EVERY link `j < N` has a valid signature, matching context, `epoch ≤ live_epoch`,
-      and (if evicted) `epoch < evicted_at`,
-    - EVERY adjacent pair `(j - 1, j)` has monotonic epochs (`epoch[j-1] ≤ epoch[j]`) and
-      EXACT 32-byte SHA-256 hash linkage (`prev_hash[j] = self_hash[j-1]`). -/
-theorem verify_box_chain_decision_soundness
-    (links : Slice protocol.BoxChainLink) (live_epoch : Std.U64)
-    (has_evicted_at : Bool) (evicted_at : Std.U64) :
-    protocol.verify_box_chain_decision links live_epoch has_evicted_at evicted_at ⦃ r =>
+private theorem verify_box_dag_loop1_spec
+    (nodes : Slice protocol.BoxDagNode) (edges : Slice protocol.BoxDagEdge)
+    (anchored : alloc.vec.Vec Bool) (err : Std.U8) (k : Std.Usize)
+    (hk : k.val ≤ edges.length) (hlen : anchored.length = nodes.length)
+    (hedges : ∀ (m : Nat), m < k.val → (hm : m < edges.length) → ValidBoxDagEdge nodes edges m hm)
+    (hreach : ∀ (j : Nat), j < nodes.length → anchored.val[j]? = some true → ReachesLive nodes edges j) :
+    protocol.verify_box_dag_decision_loop1 nodes edges anchored err k ⦃ r =>
+      r.2 = 0#u8 →
+        r.1.length = nodes.length ∧
+        (∀ (m : Nat) (hm : m < edges.length), ValidBoxDagEdge nodes edges m hm) ∧
+        (∀ (j : Nat), j < nodes.length → r.1.val[j]? = some true → ReachesLive nodes edges j) ⦄ := by
+  unfold protocol.verify_box_dag_decision_loop1
+  apply loop.spec_decr_nat
+    (measure := fun st => if st.2.1 = 0#u8 then edges.length - st.2.2.val + 1 else 0)
+    (inv := fun st =>
+      st.2.2.val ≤ edges.length ∧ st.1.length = nodes.length ∧
+      (∀ (m : Nat), m < st.2.2.val → (hm : m < edges.length) → ValidBoxDagEdge nodes edges m hm) ∧
+      (∀ (j : Nat), j < nodes.length → st.1.val[j]? = some true → ReachesLive nodes edges j))
+  · rintro ⟨cur_a, cur_err, idx⟩ ⟨hle, hlen_cur, hedges_cur, hreach_cur⟩
+    dsimp only at hle hlen_cur hedges_cur hreach_cur
+    unfold protocol.verify_box_dag_decision_loop1.body
+    step as ⟨ne, hne⟩
+    by_cases hlt : idx < ne
+    · simp only [hlt, ↓reduceIte]
+      have hidx_lt : idx.val < edges.length := by scalar_tac
+      by_cases herr0 : cur_err = 0#u8
+      · simp only [herr0, ↓reduceIte]
+        step as ⟨e, _, he_eq⟩
+        have he_at : edges.val[idx.val]'(by simpa [Slice.length] using hidx_lt) = e := he_eq.symm
+        step as ⟨nn, hnn⟩
+        have hfail_ok : ∀ (code : Std.U8), code ≠ 0#u8 →
+            idx.val ≤ edges.length ∧ cur_a.length = nodes.length ∧
+            (∀ (m : Nat), m < idx.val → (hm : m < edges.length) → ValidBoxDagEdge nodes edges m hm) ∧
+            (∀ (j : Nat), j < nodes.length → cur_a.val[j]? = some true → ReachesLive nodes edges j) ∧
+            (if code = 0#u8 then edges.length - idx.val + 1 else 0) <
+              (if (0#u8 : Std.U8) = 0#u8 then edges.length - idx.val + 1 else 0) := by
+          intro code hne_c; refine ⟨hle, hlen_cur, hedges_cur, hreach_cur, ?_⟩; simp [hne_c]
+        by_cases hchild_ge : e.child >= nn
+        · simp only [hchild_ge, ↓reduceIte, WP.spec_ok]; exact hfail_ok 6#u8 (by decide)
+        · simp only [hchild_ge, ↓reduceIte]
+          have hchild_lt : e.child.val < nodes.length := by scalar_tac
+          by_cases hpar_ge : e.parent >= e.child
+          · simp only [hpar_ge, ↓reduceIte, WP.spec_ok]; exact hfail_ok 6#u8 (by decide)
+          · simp only [hpar_ge, ↓reduceIte]
+            have hpar_lt_child : e.parent.val < e.child.val := by scalar_tac
+            have hpar_lt : e.parent.val < nodes.length := by omega
+            step as ⟨bdn_c, _, hc_eq⟩
+            step as ⟨bdn_p, _, hp_eq⟩
+            have hc_at : nodes.val[e.child.val]'(by simpa [Slice.length] using hchild_lt) = bdn_c := hc_eq.symm
+            have hp_at : nodes.val[e.parent.val]'(by simpa [Slice.length] using hpar_lt) = bdn_p := hp_eq.symm
+            by_cases hep_lt : bdn_c.epoch < bdn_p.epoch
+            · simp only [hep_lt, ↓reduceIte, WP.spec_ok]; exact hfail_ok 7#u8 (by decide)
+            · simp only [hep_lt, ↓reduceIte]
+              have hmono : bdn_p.epoch.val ≤ bdn_c.epoch.val := by scalar_tac
+              step as ⟨beq, hbeq⟩
+              cases beq
+              · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; exact hfail_ok 8#u8 (by decide)
+              · simp only [↓reduceIte]
+                have hhash_eq : e.prev_hash.val = bdn_p.self_hash.val := hbeq.mp rfl
+                apply WP.spec_bind (vec_deref_mut_spec cur_a)
+                rintro ⟨s_cur, back⟩ ⟨hs_eq, hback⟩
+                dsimp only at hs_eq hback
+                subst hs_eq
+                apply WP.spec_bind (propagate_anchor_spec s_cur e.child e.parent (by omega) (by omega))
+                rintro s1 ⟨hs1_len, hs1_spec⟩
+                step as ⟨idx1, hidx1⟩
+                rw [hback s1]
+                refine ⟨by omega, by omega, fun m hm_lt hm => ?_, fun j hj htrue => ?_, by simp only [↓reduceIte]; omega⟩
+                · by_cases heq_m : m = idx.val
+                  · subst heq_m
+                    unfold ValidBoxDagEdge; dsimp only; rw [he_at]
+                    exact ⟨hchild_lt, hpar_lt_child, fun _ _ => by rw [hp_at, hc_at]; exact ⟨hmono, hhash_eq⟩⟩
+                  · exact hedges_cur m (by omega) hm
+                · rcases hs1_spec j htrue with hold | ⟨heq_p, hchild_true⟩
+                  · exact hreach_cur j hj hold
+                  · subst heq_p
+                    have hreach_c : ReachesLive nodes edges e.child.val := hreach_cur e.child.val hchild_lt hchild_true
+                    exact ReachesLive.step e.parent.val e.child.val idx.val hidx_lt
+                      (by rw [he_at]) (by rw [he_at]) hpar_lt_child hchild_lt
+                      (by rw [hp_at, hc_at]; exact hmono)
+                      (by rw [he_at, hp_at]; exact hhash_eq)
+                      hreach_c
+      · simp only [herr0, ↓reduceIte, WP.spec_ok]; intro h; cases h
+    · simp only [hlt, ↓reduceIte, WP.spec_ok]
+      have hidx_eq : idx.val = edges.length := by scalar_tac
+      intro _; exact ⟨hlen_cur, fun m hm => hedges_cur m (by omega) hm, hreach_cur⟩
+  · exact ⟨hk, hlen, hedges, hreach⟩
+
+private theorem verify_box_dag_loop2_spec
+    (anchored : alloc.vec.Vec Bool) (err : Std.U8) (j : Std.Usize)
+    (hj : j.val ≤ anchored.length)
+    (hprev : ∀ (m : Nat), m < j.val → anchored.val[m]? = some true) :
+    protocol.verify_box_dag_decision_loop2 anchored err j ⦃ r =>
+      r = 0#u8 → ∀ (m : Nat), m < anchored.length → anchored.val[m]? = some true ⦄ := by
+  unfold protocol.verify_box_dag_decision_loop2
+  apply loop.spec_decr_nat
+    (measure := fun st => if st.1 = 0#u8 then anchored.length - st.2.val + 1 else 0)
+    (inv := fun st => st.2.val ≤ anchored.length ∧ ∀ (m : Nat), m < st.2.val → anchored.val[m]? = some true)
+  · rintro ⟨cur_err, idx⟩ ⟨hle, hprev_cur⟩
+    dsimp only at hle hprev_cur
+    unfold protocol.verify_box_dag_decision_loop2.body
+    step as ⟨n, hn⟩
+    by_cases hlt : idx < n
+    · simp only [hlt, ↓reduceIte]
+      have hidx_lt : idx.val < anchored.length := by scalar_tac
+      by_cases herr0 : cur_err = 0#u8
+      · simp only [herr0, ↓reduceIte]
+        apply WP.spec_bind (vec_index_bool_spec anchored idx hidx_lt)
+        intro b hget
+        cases b with
+        | true =>
+          simp only [↓reduceIte]
+          step as ⟨idx1, hidx1⟩
+          refine ⟨by omega, fun m hm => ?_, by simp only [↓reduceIte]; omega⟩
+          by_cases heq : m = idx.val
+          · subst heq; exact hget
+          · exact hprev_cur m (by omega)
+        | false =>
+          simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+          exact ⟨hle, hprev_cur, by simp only [↓reduceIte, show (9#u8 : Std.U8) ≠ 0#u8 by decide]; omega⟩
+      · simp only [herr0, ↓reduceIte, WP.spec_ok]; intro h; cases h
+    · simp only [hlt, ↓reduceIte, WP.spec_ok]
+      have hidx_eq : idx.val = anchored.length := by scalar_tac
+      intro _ m hm; exact hprev_cur m (by omega)
+  · exact ⟨hj, hprev⟩
+
+/-- BIG PROTOCOL THEOREM 3B (Extracted `protocol::verify_box_dag_decision` multi-parent DAG soundness):
+    For ANY non-empty DAG `(nodes, edges)`, `Ok count` guarantees:
+    - `0 < nodes.length` and `count = nodes.length`,
+    - EVERY node has a valid signature, matching context, `epoch ≤ live_epoch`, and (if evicted) `epoch < evicted_at`,
+    - EVERY edge is acyclic (`parent < child`), epoch-monotonic (`epoch[parent] ≤ epoch[child]`), and matches exact 32-byte SHA-256 `prev_hash = self_hash[parent]`,
+    - EVERY node `j < nodes.length` satisfies `ReachesLive nodes edges j` (reaches a live-key anchor along verified `prev` edges). -/
+theorem verify_box_dag_decision_soundness
+    (nodes : Slice protocol.BoxDagNode) (edges : Slice protocol.BoxDagEdge)
+    (live_epoch : Std.U64) (has_evicted_at : Bool) (evicted_at : Std.U64) :
+    protocol.verify_box_dag_decision nodes edges live_epoch has_evicted_at evicted_at ⦃ r =>
       ∀ count, r = core.result.Result.Ok count →
-        0 < links.length ∧
-        count.val = links.length ∧
-        (∀ (hpos : 0 < links.length),
-          (links.val[links.length - 1]'(by simpa [Slice.length] using (by omega : links.length - 1 < links.length))).key_is_live = true) ∧
-        (∀ (j : Nat) (hj : j < links.length),
-          ValidBoxChainAt links live_epoch has_evicted_at evicted_at j hj) ⦄ := by
-  unfold protocol.verify_box_chain_decision core.slice.Slice.is_empty
+        0 < nodes.length ∧
+        count.val = nodes.length ∧
+        (∀ (j : Nat) (hj : j < nodes.length), ValidBoxDagNode nodes live_epoch has_evicted_at evicted_at j hj) ∧
+        (∀ (k : Nat) (hk : k < edges.length), ValidBoxDagEdge nodes edges k hk) ∧
+        (∀ (j : Nat), j < nodes.length → ReachesLive nodes edges j) ⦄ := by
+  have hnew : alloc.vec.Vec.new Bool ⦃ v => v.val = [] ∧ v.length = 0 ⦄ := by
+    unfold alloc.vec.Vec.new rust_primitives.sequence.seq_empty
+    have h1 : (ok (Slice.new Bool) : RustM (rust_primitives.sequence.Seq Bool)) ⦃ s => s = Slice.new Bool ⦄ :=
+      (WP.spec_ok _).mpr rfl
+    apply WP.spec_bind h1; intro s hs; subst hs; exact (WP.spec_ok _).mpr ⟨rfl, rfl⟩
+  unfold protocol.verify_box_dag_decision core.slice.Slice.is_empty
   step as ⟨n, hn⟩
   by_cases he : n = 0#usize
-  · simp only [he, decide_true, ↓reduceIte]; apply (WP.spec_ok _).mpr; intro _ h; cases h
+  · simp only [he, decide_true, ↓reduceIte, WP.spec_ok]; intro _ h; cases h
   · simp only [he, decide_false, Bool.false_eq_true, ↓reduceIte]
-    have hnonempty : 0 < links.length := by
-      have hne0 : n.val ≠ 0 := by
-        intro hz; apply he
-        cases n; congr; apply BitVec.eq_of_toNat_eq; exact hz
+    have hnonempty : 0 < nodes.length := by
+      have hne0 : n.val ≠ 0 := by intro hz; apply he; cases n; congr; apply BitVec.eq_of_toNat_eq; exact hz
       scalar_tac
-    have hloop := verify_box_chain_decision_loop_spec links live_epoch has_evicted_at evicted_at 0#usize
-      hnonempty (by scalar_tac) (fun _ hj _ => by have : (0#usize : Std.Usize).val = 0 := rfl; omega)
-    step with hloop as ⟨r, hr⟩
-    exact ⟨hnonempty, (hr _ ‹_›).1, fun _ => (hr _ ‹_›).2.1, (hr _ ‹_›).2.2⟩
+    apply WP.spec_bind hnew
+    rintro a0 ⟨ha0_val, ha0_len⟩
+    apply WP.spec_bind (verify_box_dag_loop0_spec nodes live_epoch has_evicted_at evicted_at a0 0#usize 0#u8
+      (by scalar_tac) (by rw [ha0_len]; rfl) (fun _ hj _ => by have : (0#usize : Std.Usize).val = 0 := rfl; omega))
+    rintro ⟨a1, err1⟩ h1
+    by_cases herr1 : err1 = 0#u8
+    · subst herr1
+      obtain ⟨ha1_len, hnodes_ok⟩ := h1 rfl
+      change (do
+        let (anchored2, err1) ← protocol.verify_box_dag_decision_loop1 nodes edges a1 0#u8 0#usize
+        if err1 != 0#u8 then ok (core.result.Result.Err err1)
+        else do
+          let err2 ← protocol.verify_box_dag_decision_loop2 anchored2 err1 0#usize
+          if err2 != 0#u8 then ok (core.result.Result.Err err2)
+          else do let i ← core.slice.Slice.len nodes; ok (core.result.Result.Ok i)) ⦃ _ => _ ⦄
+      apply WP.spec_bind (verify_box_dag_loop1_spec nodes edges a1 0#u8 0#usize
+        (by scalar_tac) ha1_len
+        (fun _ hm _ => by have : (0#usize : Std.Usize).val = 0 := rfl; omega)
+        (fun j hj ht => ReachesLive.live j hj ((hnodes_ok j hj).2 ht)))
+      rintro ⟨a2, err2⟩ h2
+      by_cases herr2 : err2 = 0#u8
+      · subst herr2
+        obtain ⟨ha2_len, hedges_ok, hreach_ok⟩ := h2 rfl
+        change (do
+          let err2 ← protocol.verify_box_dag_decision_loop2 a2 0#u8 0#usize
+          if err2 != 0#u8 then ok (core.result.Result.Err err2)
+          else do let i ← core.slice.Slice.len nodes; ok (core.result.Result.Ok i)) ⦃ _ => _ ⦄
+        apply WP.spec_bind (verify_box_dag_loop2_spec a2 0#u8 0#usize
+          (by scalar_tac) (fun _ hm => by have : (0#usize : Std.Usize).val = 0 := rfl; omega))
+        intro err3 h3
+        split_ifs with he3
+        · apply (WP.spec_ok _).mpr; intro _ h; cases h
+        · have herr3 : err3 = 0#u8 := UScalar.eq_of_val_eq (by simpa [bne_iff_ne] using he3)
+          have hall_true := h3 herr3
+          step as ⟨n2, hn2⟩
+          intro count hok
+          have hceq : n2 = count := core.result.Result.Ok.inj hok
+          subst hceq
+          exact ⟨hnonempty, hn2, fun j hj => (hnodes_ok j hj).1, hedges_ok,
+            fun j hj => hreach_ok j hj (hall_true j (by rw [ha2_len]; exact hj))⟩
+      · change (if (err2 != 0#u8) = true then ok (core.result.Result.Err err2) else _) ⦃ _ => _ ⦄
+        have hne2 : (err2 != 0#u8) = true := by simp [bne_iff_ne, herr2]
+        simp only [hne2, ↓reduceIte, WP.spec_ok]; intro _ h; cases h
+    · change (if (err1 != 0#u8) = true then ok (core.result.Result.Err err1) else _) ⦃ _ => _ ⦄
+      have hne1 : (err1 != 0#u8) = true := by simp [bne_iff_ne, herr1]
+      simp only [hne1, ↓reduceIte, WP.spec_ok]; intro _ h; cases h
 
-/-- Corollary 3B.1: Single-envelope `unbox` (`links.length = 1`) NEVER accepts a retired/removed key. -/
-theorem verify_box_chain_single_requires_live_key
-    (links : Slice protocol.BoxChainLink) (live_epoch : Std.U64)
-    (has_evicted_at : Bool) (evicted_at : Std.U64)
-    (hlen : links.length = 1) :
-    protocol.verify_box_chain_decision links live_epoch has_evicted_at evicted_at ⦃ r =>
-      ∀ count, r = core.result.Result.Ok count →
-        (links.val[0]'(by simpa [Slice.length] using (by omega : 0 < links.length))).key_is_live = true ⦄ := by
-  step with verify_box_chain_decision_soundness links live_epoch has_evicted_at evicted_at as ⟨r, hr⟩
-  have htip := (hr _ ‹_›).2.2.1 (by omega)
-  simpa [hlen] using htip
+private theorem reaches_live_witness
+    (nodes : Slice protocol.BoxDagNode) (edges : Slice protocol.BoxDagEdge)
+    {i : Nat} (hr : ReachesLive nodes edges i) :
+    ∃ (k : Nat) (hk : k < nodes.length),
+      i ≤ k ∧
+      (nodes.val[k]'(by simpa [Slice.length] using hk)).key_is_live = true ∧
+      (∀ (hi : i < nodes.length),
+        (nodes.val[i]'(by simpa [Slice.length] using hi)).epoch.val ≤
+        (nodes.val[k]'(by simpa [Slice.length] using hk)).epoch.val) := by
+  induction hr with
+  | live i hi hlive =>
+    exact ⟨i, hi, Nat.le_refl _, hlive, fun _ => Nat.le_refl _⟩
+  | step i c eIdx he hp hc hlt hclt hmono hhash hrc ih =>
+    obtain ⟨k, hk, hck, hlive, hce⟩ := ih
+    exact ⟨k, hk, by omega, hlive, fun _ => Nat.le_trans hmono (hce hclt)⟩
 
-/-- Corollary 3B.2 (Anti-backdating anchor): Any accepted retired-key link `j` (`key_is_live = false`)
-    cannot be the tip (`j < links.length - 1`), has `epoch[j] ≤ epoch[tip]`, and is transitively
-    committed by exact 32-byte SHA-256 `prev` links to the live-key tip `links[links.length - 1]`. -/
-theorem verify_box_chain_retired_anchored_to_live_tip
-    (links : Slice protocol.BoxChainLink) (live_epoch : Std.U64)
-    (has_evicted_at : Bool) (evicted_at : Std.U64) :
-    protocol.verify_box_chain_decision links live_epoch has_evicted_at evicted_at ⦃ r =>
+/-- Corollary 3B.1: Single-envelope `unbox` (`nodes.length = 1`) NEVER accepts a retired/removed key. -/
+theorem verify_box_dag_single_requires_live_key
+    (nodes : Slice protocol.BoxDagNode) (edges : Slice protocol.BoxDagEdge)
+    (live_epoch : Std.U64) (has_evicted_at : Bool) (evicted_at : Std.U64)
+    (hlen : nodes.length = 1) :
+    protocol.verify_box_dag_decision nodes edges live_epoch has_evicted_at evicted_at ⦃ r =>
       ∀ count, r = core.result.Result.Ok count →
-        ∀ (j : Nat) (hj : j < links.length),
-          (links.val[j]'(by simpa [Slice.length] using hj)).key_is_live = false →
-          j + 1 < links.length ∧
-          (links.val[links.length - 1]'(by simpa [Slice.length] using (by omega : links.length - 1 < links.length))).key_is_live = true ∧
-          (links.val[j]'(by simpa [Slice.length] using hj)).epoch.val ≤
-            (links.val[links.length - 1]'(by simpa [Slice.length] using (by omega : links.length - 1 < links.length))).epoch.val ∧
-          (∀ (m : Nat) (hm : m < links.length), j < m →
-            let cur := links.val[m]'(by simpa [Slice.length] using hm)
-            let prev := links.val[m - 1]'(by simpa [Slice.length] using (by omega : m - 1 < links.length))
-            cur.has_prev = true ∧ cur.prev_hash.val = prev.self_hash.val) ⦄ := by
-  step with verify_box_chain_decision_soundness links live_epoch has_evicted_at evicted_at as ⟨r, hr⟩
+        (nodes.val[0]'(by simpa [Slice.length] using (by omega : 0 < nodes.length))).key_is_live = true ⦄ := by
+  step with verify_box_dag_decision_soundness nodes edges live_epoch has_evicted_at evicted_at as ⟨r, hr⟩
+  have hreach0 := (hr _ ‹_›).2.2.2.2 0 (by omega)
+  obtain ⟨k, hk, _, hlive, _⟩ := reaches_live_witness nodes edges hreach0
+  have hk0 : k = 0 := by omega
+  subst hk0; exact hlive
+
+/-- Corollary 3B.2 (Multi-parent DAG anti-backdating anchor): Any accepted retired-key node `j`
+    (`key_is_live = false`) reaches a strictly newer live-key anchor node `k > j` via verified,
+    epoch-monotonic, exact 32-byte SHA-256 `prev` edges with `epoch[j] ≤ epoch[k]`. -/
+theorem verify_box_dag_retired_anchored_to_live
+    (nodes : Slice protocol.BoxDagNode) (edges : Slice protocol.BoxDagEdge)
+    (live_epoch : Std.U64) (has_evicted_at : Bool) (evicted_at : Std.U64) :
+    protocol.verify_box_dag_decision nodes edges live_epoch has_evicted_at evicted_at ⦃ r =>
+      ∀ count, r = core.result.Result.Ok count →
+        ∀ (j : Nat) (hj : j < nodes.length),
+          (nodes.val[j]'(by simpa [Slice.length] using hj)).key_is_live = false →
+          ReachesLive nodes edges j ∧
+          ∃ (k : Nat) (hk : k < nodes.length),
+            j < k ∧
+            (nodes.val[k]'(by simpa [Slice.length] using hk)).key_is_live = true ∧
+            (nodes.val[j]'(by simpa [Slice.length] using hj)).epoch.val ≤
+              (nodes.val[k]'(by simpa [Slice.length] using hk)).epoch.val ⦄ := by
+  step with verify_box_dag_decision_soundness nodes edges live_epoch has_evicted_at evicted_at as ⟨r, hr⟩
   rename_i count hok j hj hret
-  obtain ⟨hpos, _, htip_fn, hall⟩ := hr count hok
-  have htip := htip_fn hpos
-  have hj_lt_last : j + 1 < links.length := by
-    by_contra hge
-    have heq : j = links.length - 1 := by omega
-    subst heq
-    rw [hret] at htip
-    cases htip
-  have hmono_range : ∀ (d : Nat) (hd : j + d < links.length),
-      (links.val[j]'(by simpa [Slice.length] using hj)).epoch.val ≤
-      (links.val[j + d]'(by simpa [Slice.length] using hd)).epoch.val := by
-    intro d
-    induction d with
-    | zero => intro _; exact Nat.le_refl _
-    | succ d ih =>
-      intro hd
-      have hprev_lt : j + d < links.length := by omega
-      have hnext_lt : j + d + 1 < links.length := by omega
-      have hstep := (hall (j + d + 1) hnext_lt).2.2.2.2 (by omega)
-      have hle_step : (links.val[j + d]'(by simpa [Slice.length] using hprev_lt)).epoch.val ≤
-          (links.val[j + (d + 1)]'(by simpa [Slice.length] using hd)).epoch.val := by
-        simpa [Nat.add_sub_cancel, Nat.add_assoc] using hstep.1
-      exact Nat.le_trans (ih hprev_lt) hle_step
-  have hle_tip : (links.val[j]'(by simpa [Slice.length] using hj)).epoch.val ≤
-      (links.val[links.length - 1]'(by simpa [Slice.length] using (by omega : links.length - 1 < links.length))).epoch.val := by
-    have hspec := hmono_range (links.length - 1 - j) (by omega)
-    have hidx : j + (links.length - 1 - j) = links.length - 1 := by omega
-    simpa [hidx] using hspec
-  refine ⟨hj_lt_last, htip, hle_tip, fun m hm hjm => ?_⟩
-  have hm_pos : 0 < m := by omega
-  have hlink := (hall m hm).2.2.2.2 hm_pos
-  exact ⟨hlink.2.1, hlink.2.2⟩
+  have hreach := (hr count hok).2.2.2.2 j hj
+  obtain ⟨k, hk, hjk, hlive, hepoch⟩ := reaches_live_witness nodes edges hreach
+  have hne : j ≠ k := by
+    intro heq; subst heq; rw [hret] at hlive; cases hlive
+  exact ⟨hreach, k, hk, by omega, hlive, hepoch hj⟩
 
 /-- Predicate: backward key-ladder rung `r` is verified via `prev_key.enc`,
     strictly checking ACTUAL 32-byte `secret_commitment` equality inside `tcb/`. -/

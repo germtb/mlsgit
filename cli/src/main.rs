@@ -40,16 +40,16 @@ enum Commands {
         /// Domain separation context (e.g. `pr-comment-v1`)
         #[arg(long, default_value = "default")]
         context: String,
-        /// Optional previous envelope hash for ordered stream chaining
+        /// Optional parent envelope SHA-256 hash(es) for DAG/stream chaining (repeatable)
         #[arg(long)]
-        prev: Option<String>,
+        prev: Vec<String>,
     },
     /// Verify sender signature against the MLS roster and decrypt `box` envelope(s) from stdin
     Unbox {
         /// Require the envelope's context to match this exact domain
         #[arg(long)]
         context: Option<String>,
-        /// Verify a newline-delimited SHA-256 `prev` hash chain ending at a live-key envelope (oldest first)
+        /// Verify a newline-delimited SHA-256 `prev` DAG/chain anchored by live-key envelope(s)
         #[arg(long)]
         chain: bool,
         /// Output verified metadata and plaintext as JSON instead of raw plaintext bytes
@@ -169,7 +169,7 @@ fn main() -> anyhow::Result<()> {
                 mlsgit_core::ops::session::box_message_chained(
                     &root,
                     &context,
-                    prev.as_deref(),
+                    &prev,
                     &buf
                 )?
             );

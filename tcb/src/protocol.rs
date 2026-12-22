@@ -141,40 +141,60 @@ pub fn verify_unbox_decision(
     Ok(UnboxAuth::HistoricalRetiredKey)
 }
 
-/// Inputs for one link in an anchored SHA-256 hash-chained `box` stream.
+/// Inputs for one node in an anchored SHA-256 `prev` DAG of `box` envelopes (topologically ordered).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BoxChainLink {
+pub struct BoxDagNode {
     pub epoch: u64,
     pub key_is_live: bool,
     pub sig_valid: bool,
     pub context_matches: bool,
-    pub has_prev: bool,
-    pub prev_hash: [u8; 32],
     pub self_hash: [u8; 32],
 }
 
-/// Pure anchored hash-chain `unbox` decision: retired-key envelopes are accepted ONLY as
-/// SHA-256 `prev`-linked ancestors of a live-key tip with non-decreasing epochs.
-pub fn verify_box_chain_decision(
-    links: &[BoxChainLink], live_epoch: u64, has_evicted_at: bool, evicted_at: u64,
+/// One resolved `prev` hash edge in a `box` DAG (`parent < child`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoxDagEdge {
+    pub child: usize,
+    pub parent: usize,
+    pub prev_hash: [u8; 32],
+}
+
+fn propagate_anchor(anchored: &mut [bool], child: usize, parent: usize) {
+    if anchored[child] { anchored[parent] = true; }
+}
+
+/// Pure anchored DAG `unbox` decision: accepts retired-key envelopes ONLY if every node reaches
+/// at least one live-key node along verified, epoch-monotonic, exact 32-byte SHA-256 `prev` edges.
+pub fn verify_box_dag_decision(
+    nodes: &[BoxDagNode], edges: &[BoxDagEdge], live_epoch: u64, has_evicted_at: bool, evicted_at: u64,
 ) -> Result<usize, u8> {
-    if links.is_empty() { return Err(1); }
-    let mut i: usize = 0;
-    while i < links.len() {
-        let cur = &links[i];
-        if has_evicted_at && cur.epoch >= evicted_at { return Err(2); }
-        if cur.epoch > live_epoch { return Err(3); }
-        if !cur.context_matches { return Err(4); }
-        if !cur.sig_valid { return Err(5); }
-        if i > 0 {
-            let prev = &links[i - 1];
-            if cur.epoch < prev.epoch { return Err(6); }
-            if !cur.has_prev || !bytes_eq_32(&cur.prev_hash, &prev.self_hash) { return Err(7); }
-        }
-        i += 1;
+    if nodes.is_empty() { return Err(1); }
+    let mut anchored = Vec::new();
+    let (mut i, mut err): (usize, u8) = (0, 0);
+    while i < nodes.len() && err == 0 {
+        let cur = &nodes[i];
+        if has_evicted_at && cur.epoch >= evicted_at { err = 2; }
+        else if cur.epoch > live_epoch { err = 3; }
+        else if !cur.context_matches { err = 4; }
+        else if !cur.sig_valid { err = 5; }
+        else { anchored.push(cur.key_is_live); i += 1; }
     }
-    if !links[links.len() - 1].key_is_live { return Err(8); }
-    Ok(links.len())
+    if err != 0 { return Err(err); }
+    let mut k: usize = 0;
+    while k < edges.len() && err == 0 {
+        let e = &edges[k];
+        if e.child >= nodes.len() || e.parent >= e.child { err = 6; }
+        else if nodes[e.child].epoch < nodes[e.parent].epoch { err = 7; }
+        else if !bytes_eq_32(&e.prev_hash, &nodes[e.parent].self_hash) { err = 8; }
+        else { propagate_anchor(&mut anchored, e.child, e.parent); k += 1; }
+    }
+    if err != 0 { return Err(err); }
+    let mut j: usize = 0;
+    while j < anchored.len() && err == 0 {
+        if !anchored[j] { err = 9; } else { j += 1; }
+    }
+    if err != 0 { return Err(err); }
+    Ok(nodes.len())
 }
 
 /// Outcome of attempting to unwrap a single backward `prev_key.enc` rung `E -> E-1`,

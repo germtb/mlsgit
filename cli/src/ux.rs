@@ -48,7 +48,7 @@ pub fn commit_msg(root: &Path, msg_file: &Path) -> anyhow::Result<()> {
     } else {
         trimmed.as_bytes().to_vec()
     };
-    let envelope = session::box_message_chained(root, COMMIT_MSG_CONTEXT, None, &plaintext_bytes)?;
+    let envelope = session::box_message_chained(root, COMMIT_MSG_CONTEXT, &[], &plaintext_bytes)?;
     std::fs::write(msg_file, format!("{}{}\n", COMMIT_MSG_PREFIX, envelope))?;
     Ok(())
 }

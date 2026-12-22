@@ -199,7 +199,7 @@ fn packed_history() -> Result<()> {
             &ctx.epoch_secret,
             hooks::COMMIT_MSG_CONTEXT,
             signer,
-            None,
+            &[],
             text.as_bytes(),
             |p| mls::sign_bytes(&keys, p),
         )?;

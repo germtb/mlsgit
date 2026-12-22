@@ -68,20 +68,26 @@ inductive protocol.UnboxAuth where
 | ActiveLiveKey : protocol.UnboxAuth
 | HistoricalRetiredKey : protocol.UnboxAuth
 
-/-- [mlsgit_tcb::protocol::BoxChainLink]
-    Source: 'tcb/src/protocol.rs', lines 146:0-154:1
+/-- [mlsgit_tcb::protocol::BoxDagNode]
+    Source: 'tcb/src/protocol.rs', lines 146:0-152:1
     Visibility: public -/
-structure protocol.BoxChainLink where
+structure protocol.BoxDagNode where
   epoch : Std.U64
   key_is_live : Bool
   sig_valid : Bool
   context_matches : Bool
-  has_prev : Bool
-  prev_hash : Array Std.U8 32#usize
   self_hash : Array Std.U8 32#usize
 
+/-- [mlsgit_tcb::protocol::BoxDagEdge]
+    Source: 'tcb/src/protocol.rs', lines 156:0-160:1
+    Visibility: public -/
+structure protocol.BoxDagEdge where
+  child : Std.Usize
+  parent : Std.Usize
+  prev_hash : Array Std.U8 32#usize
+
 /-- [mlsgit_tcb::protocol::LadderRungData]
-    Source: 'tcb/src/protocol.rs', lines 183:0-188:1
+    Source: 'tcb/src/protocol.rs', lines 203:0-208:1
     Visibility: public -/
 structure protocol.LadderRungData where
   decrypt_ok : Bool
@@ -90,7 +96,7 @@ structure protocol.LadderRungData where
   expected_commitment : Array Std.U8 32#usize
 
 /-- [mlsgit_tcb::protocol::RecoveryDecision]
-    Source: 'tcb/src/protocol.rs', lines 296:0-303:1
+    Source: 'tcb/src/protocol.rs', lines 316:0-323:1
     Visibility: public -/
 @[discriminant isize]
 inductive protocol.RecoveryDecision where
@@ -99,7 +105,7 @@ inductive protocol.RecoveryDecision where
 | KeepIndeterminate : protocol.RecoveryDecision
 
 /-- Trait declaration: [mlsgit_tcb::protocol::ImportGraph]
-    Source: 'tcb/src/protocol.rs', lines 482:0-486:1
+    Source: 'tcb/src/protocol.rs', lines 502:0-506:1
     Visibility: public -/
 structure protocol.ImportGraph (Self : Type _) (Id : Type _) (Error : Type _)
   where
@@ -108,7 +114,7 @@ structure protocol.ImportGraph (Self : Type _) (Id : Type _) (Error : Type _)
   mark : Self → Id → RustM Self
 
 /-- [mlsgit_tcb::protocol::WorktreeAction]
-    Source: 'tcb/src/protocol.rs', lines 551:0-556:1
+    Source: 'tcb/src/protocol.rs', lines 571:0-576:1
     Visibility: public -/
 @[discriminant isize]
 inductive protocol.WorktreeAction where
@@ -118,7 +124,7 @@ inductive protocol.WorktreeAction where
 | Conflict : protocol.WorktreeAction
 
 /-- Trait declaration: [mlsgit_tcb::protocol::Finalize]
-    Source: 'tcb/src/protocol.rs', lines 660:0-665:1
+    Source: 'tcb/src/protocol.rs', lines 680:0-685:1
     Visibility: public -/
 structure protocol.Finalize (Self : Type _) (E : Type _) where
   identity : Self → RustM ((core.result.Result Unit E) × Self)
@@ -127,7 +133,7 @@ structure protocol.Finalize (Self : Type _) (E : Type _) where
   clear : Self → RustM ((core.result.Result Unit E) × Self)
 
 /-- [mlsgit_tcb::protocol::MergeChoice]
-    Source: 'tcb/src/protocol.rs', lines 681:0-685:1
+    Source: 'tcb/src/protocol.rs', lines 701:0-705:1
     Visibility: public -/
 @[discriminant isize]
 inductive protocol.MergeChoice where
@@ -136,7 +142,7 @@ inductive protocol.MergeChoice where
 | Both : protocol.MergeChoice
 
 /-- [mlsgit_tcb::protocol::RefEdit]
-    Source: 'tcb/src/protocol.rs', lines 698:0-702:1
+    Source: 'tcb/src/protocol.rs', lines 718:0-722:1
     Visibility: public -/
 structure protocol.RefEdit (R : Type _) (I : Type _) where
   «name» : R
@@ -144,7 +150,7 @@ structure protocol.RefEdit (R : Type _) (I : Type _) where
   new : core.option.Option I
 
 /-- [mlsgit_tcb::protocol::PushPlan]
-    Source: 'tcb/src/protocol.rs', lines 704:0-708:1
+    Source: 'tcb/src/protocol.rs', lines 724:0-728:1
     Visibility: public -/
 structure protocol.PushPlan (R : Type _) (I : Type _) where
   log : protocol.RefEdit R I
@@ -152,7 +158,7 @@ structure protocol.PushPlan (R : Type _) (I : Type _) where
   genesis : core.option.Option (protocol.RefEdit R I)
 
 /-- Trait declaration: [mlsgit_tcb::protocol::EpochStore]
-    Source: 'tcb/src/protocol.rs', lines 775:0-778:1
+    Source: 'tcb/src/protocol.rs', lines 795:0-798:1
     Visibility: public -/
 structure protocol.EpochStore (Self : Type _) (E : Type _) where
   preserve : Self → Std.U64 → RustM ((core.result.Result Unit E) × Self)
