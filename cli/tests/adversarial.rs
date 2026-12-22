@@ -622,7 +622,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
 
         git(&carol, &["update-ref", "refs/mlsgit/epoch", &c0]);
         let (replayed_bob_kp, _) = mlsgit_core::mls::parse_key_package(&mal_p, &bob_kp_bytes).unwrap();
-        let (cm1, w1, _) = mlsgit_core::mls::add_member(&mal_p, &mut rogue, &mal_keys, replayed_bob_kp).unwrap();
+        let (cm1, w1, _) = mlsgit_core::mls::add_checked(&mal_p, &mut rogue, &mal_keys, &[replayed_bob_kp]).unwrap();
         let auth1 = mlsgit_core::mls::tree_hash(&rogue);
         let sec1 = mlsgit_core::mls::export_epoch_secret(&mal_p, &rogue).unwrap();
         let sc1 = mlsgit_tcb::archive::compute_secret_commitment(&sec1, &gid, 1);
@@ -648,7 +648,7 @@ fn attack_audit_breaks_1_1_through_1_4_and_section2_airlocks() {
         let c1 = mlsgit_core::epoch_log::write_epoch_commit(&carol, Some(&c0), &m1, Some(&cm1), Some(&w1), Some(&pk1)).unwrap();
 
         let (carol_kp, _) = mlsgit_core::mls::parse_key_package(&mal_p, &carol_kp_bytes).unwrap();
-        let (cm2, rogue_welcome, _) = mlsgit_core::mls::add_member(&mal_p, &mut rogue, &mal_keys, carol_kp).unwrap();
+        let (cm2, rogue_welcome, _) = mlsgit_core::mls::add_checked(&mal_p, &mut rogue, &mal_keys, &[carol_kp]).unwrap();
         let auth2 = mlsgit_core::mls::tree_hash(&rogue);
         let sec2 = mlsgit_core::mls::export_epoch_secret(&mal_p, &rogue).unwrap();
         let sc2 = mlsgit_tcb::archive::compute_secret_commitment(&sec2, &gid, 2);

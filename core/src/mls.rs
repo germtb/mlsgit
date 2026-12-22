@@ -416,22 +416,8 @@ pub(crate) fn inspect_key_package(kp_bytes: &[u8]) -> anyhow::Result<MemberCrede
     Ok(parse_key_package_with(&crypto, kp_bytes)?.1)
 }
 
-/// Add a member to the group (rejects duplicate member_ids). Returns (commit_tls_bytes, welcome_tls_bytes, new_epoch).
-pub fn add_member(
-    provider: &SqliteProvider,
-    group: &mut MlsGroup,
-    keys: &SignatureKeyPair,
-    kp: KeyPackage,
-) -> anyhow::Result<(Vec<u8>, Vec<u8>, u64)> {
-    let new_cred = MemberCredential::from_credential(kp.leaf_node().credential())?;
-    if roster(group)?.iter().any(|m| m.member_id == new_cred.member_id) {
-        anyhow::bail!("member_id '{}' is already present in the MLS roster", new_cred.member_id);
-    }
-    add_checked(provider, group, keys, &[kp])
-}
-
 // The CLI already checked the authenticated predecessor without enumerating OpenMLS.
-pub(crate) fn add_checked(provider: &SqliteProvider, group: &mut MlsGroup, keys: &SignatureKeyPair, packages: &[KeyPackage]) -> anyhow::Result<(Vec<u8>, Vec<u8>, u64)> {
+pub fn add_checked(provider: &SqliteProvider, group: &mut MlsGroup, keys: &SignatureKeyPair, packages: &[KeyPackage]) -> anyhow::Result<(Vec<u8>, Vec<u8>, u64)> {
     let (commit_out, welcome_out, _group_info) = group
         .add_members(provider, keys, packages)
         .map_err(|e| anyhow::anyhow!("MLS add_members failed: {}", e))?;
@@ -796,7 +782,7 @@ mod tests {
             let mut g = load_group(&p, &gid).unwrap();
             let (kp, cred) = parse_key_package(&p, &bob_kp_bytes).unwrap();
             assert_eq!(cred, bob_cred);
-            add_member(&p, &mut g, &k, kp).unwrap()
+            add_checked(&p, &mut g, &k, &[kp]).unwrap()
         };
         assert_eq!(e1, 1);
 

@@ -2,7 +2,7 @@ use proptest::prelude::*;
 
 use mlsgit_core::config::DELTA_SEPARATOR;
 use mlsgit_tcb::seal::{
-    compute_leaf, compute_merkle_root, parse_git_commit, seal_payload_v3, CommitSeal, LeafKind,
+    compute_leaf_with_mode, compute_merkle_root, parse_git_commit, seal_payload_v3, CommitSeal, LeafKind,
 };
 use mlsgit_tcb::delta;
 
@@ -171,8 +171,8 @@ proptest! {
         blob in proptest::collection::vec(any::<u8>(), 0..64),
     ) {
         // File vs Meta leaf with identical path & blob MUST produce distinct roots.
-        let r_file = compute_merkle_root(vec![compute_leaf(LeafKind::File, &b, &blob)]);
-        let r_meta = compute_merkle_root(vec![compute_leaf(LeafKind::Meta, &b, &blob)]);
+        let r_file = compute_merkle_root(vec![compute_leaf_with_mode(LeafKind::File, "100644", &b, &blob)]);
+        let r_meta = compute_merkle_root(vec![compute_leaf_with_mode(LeafKind::Meta, "100644", &b, &blob)]);
         prop_assert_ne!(r_file, r_meta);
 
         // Moving one byte from group_id into author_id changes seal_payload thanks to length prefixing.

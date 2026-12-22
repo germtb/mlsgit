@@ -63,10 +63,10 @@ fn members() -> Result<()> {
         let raw = generate_key_package(&requests, &key, &credential(n))?;
         let (kp, _) = parse_key_package(&p, &raw)?;
         if !matches!(n, 10 | 100 | 1000) {
-            add_member(&p, &mut g, &k, kp)?;
+            add_checked(&p, &mut g, &k, &[kp])?;
             continue;
         }
-        let (commit, welcome, _) = sample(n, "add", || add_member(&p, &mut g, &k, kp))?;
+        let (commit, welcome, _) = sample(n, "add", || add_checked(&p, &mut g, &k, &[kp]))?;
         ensure!(g.members().count() == n);
         eprintln!(
             "members={n} commit={} welcome={}",

@@ -21,7 +21,7 @@ for path in Path(".").glob("*/src/**/*.rs"):
             public += 1
 
 print(f"{lines} production Rust lines, {public} core pub free functions")
-if not 0 < lines <= 11183 or not 0 < public <= 57:
+if not 0 < lines <= 10650 or not 0 < public <= 56:
     raise SystemExit(
         "Review implementation size and public API before changing the baseline"
     )

@@ -1,32 +1,8 @@
 //! Append-only, epoch-bound slots. The publication index never holds decryption keys.
-use super::{Engine, MlsGitPaths, StorageKey, B64};
+use super::{MlsGitPaths, StorageKey};
 use anyhow::{ensure, Result};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 type Keys = std::collections::BTreeMap<u64, Vec<u8>>;
-
-const SECRETS_JOURNAL_MAGIC: &[u8; 5] = b"MLSK1";
-const SECRETS_JOURNAL_AAD: &[u8] = b"mlsgit-epoch-secrets-v1";
-
-fn secrets_journal_path(paths: &MlsGitPaths) -> std::path::PathBuf {
-    paths.state_dir().join("epoch_secrets.enc")
-}
-
-fn legacy_journal(paths: &MlsGitPaths, sk: &StorageKey) -> Result<Keys> {
-    let p = secrets_journal_path(paths);
-    if !p.try_exists()? {
-        return Ok(std::collections::BTreeMap::new());
-    }
-    let raw = std::fs::read(&p)?;
-    if raw.len() < 5 + 12 + 16 || &raw[..5] != SECRETS_JOURNAL_MAGIC {
-        anyhow::bail!("corrupted epoch_secrets.enc header");
-    }
-    let pt = crate::aead::aead_siv_decrypt(sk, &raw[5..17], &raw[17..], SECRETS_JOURNAL_AAD)
-        .map_err(|_| {
-            anyhow::anyhow!("failed to decrypt epoch_secrets.enc (wrong storage key or corruption)")
-        })?;
-    let encoded: std::collections::BTreeMap<u64, String> = serde_json::from_slice(&pt)?;
-    encoded.into_iter().map(|(ep, s)| Ok((ep, B64.decode(s.trim())?))).collect()
-}
 
 fn slots(paths: &MlsGitPaths) -> std::path::PathBuf {
     paths.state_dir().join("epoch_secrets.d")
@@ -41,10 +17,16 @@ fn open(dir: &std::path::Path, write: bool) -> Result<Option<Connection>> {
     if !file.try_exists()? {
         if !write { return Ok(None); }
         crate::paths::write_file_0600(&file, &[])?;
+    } else if !write && std::fs::metadata(&file)?.len() == 0 {
+        return Ok(None);
     }
-    let db = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA synchronous=EXTRA; PRAGMA journal_mode=DELETE;
-        CREATE TABLE IF NOT EXISTS slots(epoch INTEGER PRIMARY KEY, sealed BLOB NOT NULL);")?;
+    let flags = if write { OpenFlags::SQLITE_OPEN_READ_WRITE } else { OpenFlags::SQLITE_OPEN_READ_ONLY };
+    let db = Connection::open_with_flags(file, flags)?;
+    db.execute_batch("PRAGMA trusted_schema=OFF;")?;
+    if write {
+        db.execute_batch("PRAGMA synchronous=EXTRA; PRAGMA journal_mode=DELETE;
+            CREATE TABLE IF NOT EXISTS slots(epoch INTEGER PRIMARY KEY, sealed BLOB NOT NULL);")?;
+    }
     Ok(Some(db))
 }
 
@@ -74,7 +56,7 @@ pub(crate) fn journal_secret(paths: &MlsGitPaths, sk: &StorageKey, epoch: u64) -
 }
 
 pub fn load_epoch_secrets_journal(paths: &MlsGitPaths, sk: &StorageKey) -> Result<Keys> {
-    let mut all = legacy_journal(paths, sk)?;
+    let mut all = Keys::new();
     let dir = slots(paths);
     if !dir.try_exists()? {return Ok(all)}
     let mut add = |epoch, raw: Vec<u8>| -> Result<()> {
@@ -100,13 +82,12 @@ pub fn load_epoch_secrets_journal(paths: &MlsGitPaths, sk: &StorageKey) -> Resul
 
 // Keep singleton slots. Multiple additions share one durable SQLite transaction, never plaintext.
 pub fn persist_epoch_secrets_journal(paths: &MlsGitPaths, sk: &StorageKey, additions: &Keys) -> Result<()> {
-    let legacy = legacy_journal(paths, sk)?;
     let dir = slots(paths);
     let file = dir.join("batch.sqlite");
     let batch = additions.len() > 1;
     let db = open(&dir, batch)?;
     let tx = db.as_ref().filter(|_| batch).map(Connection::unchecked_transaction).transpose()?;
-    for (&epoch, secret) in legacy.iter().chain(additions) {
+    for (&epoch, secret) in additions {
         ensure!(secret.len() == 32, "invalid epoch secret");
         let path = dir.join(epoch.to_string());
         if let Some(old) = read(&dir, db.as_ref(), sk, epoch)? {
@@ -127,36 +108,19 @@ pub fn persist_epoch_secrets_journal(paths: &MlsGitPaths, sk: &StorageKey, addit
         io_step!(&file, "batch-durable", std::io::Result::Ok(()))?;
         crate::paths::sync_parent(&file)?;
     }
-    if !legacy.is_empty() {crate::paths::remove_durable(&secrets_journal_path(paths))?;}
     Ok(())
 }
 
 #[test]
-fn migration_survives_interruption_and_slots_cannot_be_swapped() -> anyhow::Result<()> {
-    use std::collections::BTreeMap;
+fn slots_cannot_be_swapped_or_overwritten() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let paths = MlsGitPaths::new(tmp.path());
     let key = StorageKey::new([9; 32]);
-    let first = vec![1; 32];
-    let second = vec![2; 32];
-    persist_epoch_secrets_journal(&paths, &key, &BTreeMap::from([(0, first.clone())]))?;
-    // Simulate death after copying only the first old slot.
-    let pt = serde_json::to_vec(&BTreeMap::from([
-        (0, B64.encode(&first)),
-        (1, B64.encode(&second)),
-    ]))?;
-    let (nonce, ct) = crate::aead::aead_siv_encrypt(&key, &pt, SECRETS_JOURNAL_AAD)?;
-    std::fs::write(
-        secrets_journal_path(&paths),
-        [&SECRETS_JOURNAL_MAGIC[..], &nonce, &ct].concat(),
-    )?;
-    persist_epoch_secrets_journal(&paths, &key, &BTreeMap::new())?;
-    assert!(!secrets_journal_path(&paths).exists());
-    assert_eq!(
-        load_epoch_secrets_journal(&paths, &key)?,
-        BTreeMap::from([(0, first), (1, second.clone())])
-    );
-    assert!(persist_epoch_secrets_journal(&paths, &key, &BTreeMap::from([(0, second)])).is_err());
+    let (first, second) = (vec![1; 32], vec![2; 32]);
+    persist_epoch_secrets_journal(&paths, &key, &Keys::from([(0, first.clone())]))?;
+    persist_epoch_secrets_journal(&paths, &key, &Keys::from([(1, second.clone())]))?;
+    assert_eq!(load_epoch_secrets_journal(&paths, &key)?, Keys::from([(0, first), (1, second.clone())]));
+    assert!(persist_epoch_secrets_journal(&paths, &key, &Keys::from([(0, second)])).is_err());
     std::fs::copy(slots(&paths).join("0"), slots(&paths).join("1"))?;
     assert!(journal_secret(&paths, &key, 1).is_err());
     assert!(load_epoch_secrets_journal(&paths, &key).is_err());
@@ -174,7 +138,7 @@ fn batch_conflict_rolls_back_earlier_insert_and_rows_are_epoch_bound() -> Result
     assert!(write(Keys::from([(1, vec![4; 32]), (2, vec![5; 32])])).is_err());
     assert!(journal_secret(&paths, &sk, 1)?.is_none());
     assert_eq!(load_epoch_secrets_journal(&paths, &sk)?.len(), 3);
-    let db = open(&slots(&paths), false)?.unwrap();
+    let db = open(&slots(&paths), true)?.unwrap();
     db.execute("UPDATE slots SET sealed=(SELECT sealed FROM slots WHERE epoch=3) WHERE epoch=2", [])?;
     assert!(journal_secret(&paths, &sk, 2).is_err());
     assert!(load_epoch_secrets_journal(&paths, &sk).is_err());

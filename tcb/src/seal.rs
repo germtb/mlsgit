@@ -91,17 +91,6 @@ pub fn leaf_from_digest(
     }
 }
 
-/// Compute domain-separated leaf hash (default mode-free helper for unit tests).
-pub fn compute_leaf(kind: LeafKind, path: &str, blob: &[u8]) -> MerkleLeaf {
-    let content_hash: [u8; 32] = Sha256::digest(blob).into();
-    let preimage = merkle_leaf_preimage(kind, path.as_bytes(), &content_hash);
-    MerkleLeaf {
-        kind,
-        path: path.to_string(),
-        hash: Sha256::digest(&preimage).into(),
-    }
-}
-
 /// One path-keyed trie. Duplicates and path-hash collisions are invalid.
 pub fn compute_merkle_root(leaves: Vec<MerkleLeaf>) -> String {
     let mut tree = crate::radix::Trie::default();

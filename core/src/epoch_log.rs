@@ -16,7 +16,7 @@ use openmls::prelude::MlsGroup;
 use openmls_basic_credential::SignatureKeyPair;
 
 use crate::archive::{
-    compute_secret_commitment, hash_meta_bytes, unwrap_prev_epoch_secrets,
+    compute_secret_commitment, hash_meta_bytes, unwrap_prev_epoch_secret, unwrap_prev_epoch_secrets,
     EpochKeyArchive, EpochMeta,
 };
 use crate::config::PROTOCOL_VERSION;
@@ -489,88 +489,60 @@ pub(crate) fn verify_epoch_signed_by_key(
 
 // --- Self-Healing Verifiable Backward Key Ladder (`prev_key.enc`) ---
 
+pub(crate) fn verify_prev_rung(
+    raw: &[u8], gid: &[u8], meta: &EpochMeta, prev: &EpochMeta, cur_secret: &[u8],
+) -> Option<Vec<u8>> {
+    let key = unwrap_prev_epoch_secret(raw, gid, meta.epoch, &prev.epoch_authenticator, cur_secret).ok()?;
+    (compute_secret_commitment(&key, gid, prev.epoch) == prev.secret_commitment).then_some(key)
+}
+
 pub(crate) fn unwrap_key_ladder_counted(
-    root: &Path,
-    chain: &[(String, EpochMeta)],
-    local_epoch: u64,
-    live_secret: Vec<u8>,
-    group_id: &[u8],
+    root: &Path, chain: &[(String, EpochMeta)], local_epoch: u64, live_secret: Vec<u8>, group_id: &[u8],
 ) -> anyhow::Result<(EpochKeyArchive, usize)> {
-    if (local_epoch as usize) >= chain.len() {
-        anyhow::bail!(
-            "MLS epoch {} exceeds refs/mlsgit/epoch chain length {}",
-            local_epoch,
-            chain.len()
-        );
-    }
+    anyhow::ensure!(
+        (local_epoch as usize) < chain.len(),
+        "MLS epoch {local_epoch} exceeds refs/mlsgit/epoch chain length {}", chain.len()
+    );
     let mut archive = EpochKeyArchive::with_secret(local_epoch, live_secret);
     for (_, m) in chain.iter().take((local_epoch as usize) + 1) {
         archive.rosters.insert(m.epoch, m.roster.clone());
     }
-
     let mut objects = git::ObjectReader::open(root)?;
-    // Walk backward `local_epoch -> 1`. Each rung `e` decrypts a canonical bundle of
-    // `(target_epoch, secret)` entries (always `e - 1`, plus any self-healing repair entries
-    // `< e - 1` packed by an honest member!). Every entry is checked against `chain[k].secret_commitment`
-    // before entering `archive`, so repaired epochs require zero trust in the repairer!
+    // Walk backward `local_epoch -> 1`, verifying every entry against `chain[k].secret_commitment`.
     for e in (1..=local_epoch as usize).rev() {
-        let Some(cur_secret) = archive.get(e as u64).map(|s| s.to_vec()) else {
-            continue;
-        };
-        let (oid_e, meta_e) = &chain[e];
-        let (_, meta_prev) = &chain[e - 1];
-        let Some(blob) = objects.blob(root, oid_e, "prev_key.enc")? else {
-            continue;
-        };
-        let Ok(entries) = unwrap_prev_epoch_secrets(
-            &blob,
-            group_id,
-            meta_e.epoch,
-            &meta_prev.epoch_authenticator,
-            &cur_secret,
-        ) else {
-            continue;
-        };
+        let Some(cur_secret) = archive.get(e as u64).map(|s| s.to_vec()) else { continue };
+        let ((oid_e, meta_e), (_, meta_prev)) = (&chain[e], &chain[e - 1]);
+        let Some(blob) = objects.blob(root, oid_e, "prev_key.enc")? else { continue };
+        let Ok(entries) = unwrap_prev_epoch_secrets(&blob, group_id, meta_e.epoch, &meta_prev.epoch_authenticator, &cur_secret) else { continue };
         for (target_ep, candidate_sec) in entries {
             let idx = target_ep as usize;
-            if idx >= e || archive.get(target_ep).is_some() {
-                continue;
-            }
-            let target_meta = &chain[idx].1;
-            let has_commitment = !target_meta.secret_commitment.is_empty();
-            let expected = to_arr_32(&target_meta.secret_commitment);
-            let computed = to_arr_32(&compute_secret_commitment(&candidate_sec, group_id, target_ep));
-            if !has_commitment || crate::protocol::bytes_eq_32(&computed, &expected) {
+            if idx >= e || archive.get(target_ep).is_some() { continue; }
+            let expected_c = &chain[idx].1.secret_commitment;
+            if expected_c.is_empty()
+                || crate::protocol::bytes_eq_32(&to_arr_32(&compute_secret_commitment(&candidate_sec, group_id, target_ep)), &to_arr_32(expected_c))
+            {
                 archive.insert(target_ep, candidate_sec);
             }
         }
     }
-
     objects.finish()?;
     // Evaluate final coverage via Lean-verified `unwrap_ladder_decision`.
-    let mut rungs = Vec::with_capacity(local_epoch as usize);
-    for e in (1..=local_epoch as usize).rev() {
+    let rungs: Vec<_> = (1..=local_epoch as usize).rev().map(|e| {
         let target_ep = (e - 1) as u64;
-        let meta_prev = &chain[e - 1].1;
-        let has_commitment = !meta_prev.secret_commitment.is_empty();
-        let expected_commitment = to_arr_32(&meta_prev.secret_commitment);
+        let expected = &chain[e - 1].1.secret_commitment;
         let (decrypt_ok, computed_commitment) = match archive.get(target_ep) {
             Some(s) => (true, to_arr_32(&compute_secret_commitment(s, group_id, target_ep))),
             None => (false, [0u8; 32]),
         };
-        rungs.push(crate::protocol::LadderRungData {
-            decrypt_ok,
-            has_commitment,
-            computed_commitment,
-            expected_commitment,
-        });
-    }
+        crate::protocol::LadderRungData {
+            decrypt_ok, has_commitment: !expected.is_empty(), computed_commitment, expected_commitment: to_arr_32(expected),
+        }
+    }).collect();
     let accepted = crate::protocol::unwrap_ladder_decision(&rungs);
     if accepted < rungs.len() {
         eprintln!(
-            "mlsgit warning: poisoned prev_key.enc at epoch {}; live epoch {} remains operational and next epoch advance will auto-heal from local journal",
-            local_epoch - (accepted as u64),
-            local_epoch
+            "mlsgit warning: poisoned prev_key.enc at epoch {}; live epoch {local_epoch} remains operational and next epoch advance will auto-heal from local journal",
+            local_epoch - (accepted as u64)
         );
     }
     Ok((archive, accepted))

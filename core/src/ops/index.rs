@@ -265,37 +265,22 @@ fn records(h: &History) -> impl Iterator<Item = (&Hash, Vec<u8>)> {
 // A verified immediate link extends complete coverage. A repair bundle after a gap
 // must prove coverage from scratch, not merely demonstrate local journal possession.
 fn ladder(root: &Path, sk: &StorageKey, h: &History) -> Result<bool> {
-    use crate::archive::{compute_secret_commitment, unwrap_prev_epoch_secret};
-    use crate::epoch_log::{journal_secret, unwrap_key_ladder_counted, verify_epoch_chain};
+    use crate::archive::compute_secret_commitment;
+    use crate::epoch_log::{journal_secret, unwrap_key_ladder_counted, verify_epoch_chain, verify_prev_rung};
     use base64::{engine::general_purpose::STANDARD as B64, Engine};
-    if h.epochs.len() < 2 {
-        return Ok(h.covered || h.epoch_meta.epoch == 0);
-    }
+    if h.epochs.len() < 2 { return Ok(h.covered || h.epoch_meta.epoch == 0); }
     let gid = B64.decode(&h.epoch_meta.group_id)?;
     let epoch = h.epoch_meta.epoch;
-    let mut secret =
-        journal_secret(&MlsGitPaths::new(root), sk, epoch)?.context("missing epoch slot")?;
-    ensure!(
-        compute_secret_commitment(&secret, &gid, epoch) == h.epoch_meta.secret_commitment,
-        "invalid epoch slot"
-    );
+    let mut secret = journal_secret(&MlsGitPaths::new(root), sk, epoch)?.context("missing epoch slot")?;
+    ensure!(compute_secret_commitment(&secret, &gid, epoch) == h.epoch_meta.secret_commitment, "invalid epoch slot");
     if !h.covered && h.epochs[0].1.epoch != 0 {
         let chain = verify_epoch_chain(root, &h.epoch_oid, &gid, Some(&h.index.genesis))?;
         return Ok(unwrap_key_ladder_counted(root, &chain, epoch, secret, &gid)?.1 as u64 == epoch);
     }
     let mut objects = crate::git::ObjectReader::open(root)?;
     for pair in h.epochs.windows(2).rev() {
-        let prev = &pair[0].1;
-        let (id, m) = &pair[1];
-        let raw = objects.blob(root, id, "prev_key.enc")?.context("missing ladder link")?;
-        let Ok(key) =
-            unwrap_prev_epoch_secret(&raw, &gid, m.epoch, &prev.epoch_authenticator, &secret)
-        else {
-            return Ok(false);
-        };
-        if compute_secret_commitment(&key, &gid, prev.epoch) != prev.secret_commitment {
-            return Ok(false);
-        }
+        let raw = objects.blob(root, &pair[1].0, "prev_key.enc")?.context("missing ladder link")?;
+        let Some(key) = verify_prev_rung(&raw, &gid, &pair[1].1, &pair[0].1, &secret) else { return Ok(false); };
         secret = key;
     }
     objects.finish()?;
@@ -376,15 +361,9 @@ pub(crate) fn current(
         return Ok(None);
     }
     // Losing the disposable index must not force every historical key to open.
-    // Legacy migration and enrollment still need the full journal transaction.
     let h = match load(&p.root, &sess.storage_key, &sess.config.genesis_oid) {
         Ok(h) => h,
-        Err(_)
-            if p.attaching().try_exists()?
-                || p.state_dir().join("epoch_secrets.enc").try_exists()? =>
-        {
-            return Ok(None)
-        }
+        Err(_) if p.attaching().try_exists()? => return Ok(None),
         Err(_) => super::publication::pinned(sess, None)?,
     };
     if h.epoch_oid != epoch {

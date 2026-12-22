@@ -268,210 +268,89 @@ fn commit_request(root: &Path, paths: &MlsGitPaths, member_id: &str, name: &str,
     Ok(())
 }
 
-fn join_phase2(
-    root: &Path,
-    paths: &MlsGitPaths,
-    mut identity: LocalIdentity,
-    expect_member_fp: Option<&str>,
-) -> anyhow::Result<()> {
-    // Guard against silently discarding uncommitted edits during checkout attachment.
-    if !git::git_run(root, &["status", "--porcelain", "--untracked-files=no"])?
-        .trim()
-        .is_empty()
-    {
-        anyhow::bail!(
-            "working tree has uncommitted changes; commit or stash them before completing `mlsgit join`"
-        );
-    }
+fn join_phase2(root: &Path, paths: &MlsGitPaths, mut identity: LocalIdentity, expect_member_fp: Option<&str>) -> anyhow::Result<()> {
+    ensure!(
+        git::git_run(root, &["status", "--porcelain", "--untracked-files=no"])?.trim().is_empty(),
+        "working tree has uncommitted changes; commit or stash them before completing `mlsgit join`"
+    );
     let member_id = identity.member_id.clone();
-    let welcome_branch = format!("welcome/{}", member_id);
-
+    let welcome_branch = format!("welcome/{member_id}");
     let config = RepoConfig::read(&paths.config_toml())?;
     let config_gid = config.group_id_bytes()?;
-
     if super::has_origin(root) {
         git::git_run(root, &["fetch", "--prune", "origin"])?;
         super::publication::refresh(root, &super::publication::origin(root)?, true)?;
     }
-
     let genesis = Some(config.genesis_oid.as_str()).filter(|s| !s.is_empty());
-    let (welcomed_epoch, welcome_bytes) =
-        epoch_log::find_welcome_for_member(root, &config_gid, genesis, &member_id)?;
+    let (welcomed_epoch, welcome_bytes) = epoch_log::find_welcome_for_member(root, &config_gid, genesis, &member_id)?;
     let storage_key = keychain::resolve_storage_key(&identity)?;
 
     let lock = crate::paths::SyncLock::exclusive(&paths.sync_lock())?;
     let db_bak = paths.state_dir().join("mls.sqlite.join.bak");
-    // Preserve an existing `mls.sqlite.join.bak` if a prior `join_phase2` was SIGKILLed after
-    // flushing `mls.sqlite` and before writing `identity.toml` (never overwrite with consumed KP DB!).
+    // Preserve an existing `mls.sqlite.join.bak` after SIGKILL before `identity.toml` write.
     if db_bak.try_exists()? {
         epoch_log::atomic_copy_0600(&db_bak, &paths.mls_sqlite())?;
-        if paths.attaching().try_exists()? {
-            crate::paths::remove_durable(&paths.attaching())?;
-        }
+        if paths.attaching().try_exists()? { crate::paths::remove_durable(&paths.attaching())?; }
     } else {
         epoch_log::atomic_copy_0600(&paths.mls_sqlite(), &db_bak)?;
     }
     let restore_join_bak = || {
-        if epoch_log::atomic_copy_0600(&db_bak, &paths.mls_sqlite()).is_ok() {
-            let _ = std::fs::remove_file(&db_bak);
-        }
+        if epoch_log::atomic_copy_0600(&db_bak, &paths.mls_sqlite()).is_ok() { let _ = std::fs::remove_file(&db_bak); }
     };
-    let provider = SqliteProvider::open_locked(&paths.mls_sqlite(), &storage_key, &lock)?;
-    let (mut group, welcome_sender) = match mls::join_from_welcome(&provider, &welcome_bytes) {
-        Ok(v) => v,
-        Err(e) => {
-            drop(provider);
-            restore_join_bak();
-            return Err(e);
-        }
-    };
-
-    // Pin `--expect-member-fp` strictly against the authenticated `welcome_sender` who signed GroupInfo.
-    if let Some(expected_fp) = expect_member_fp {
-        let sender_fp = short_fingerprint(&welcome_sender.signature_key);
-        if !sender_fp.eq_ignore_ascii_case(expected_fp.trim()) {
-            drop(group);
-            drop(provider);
-            restore_join_bak();
-            anyhow::bail!(
-                "Welcome rejected: GroupInfo was signed by '{}' ({}, fp {}), expected welcomer fp '{}'",
-                welcome_sender.name,
-                welcome_sender.member_id,
-                sender_fp,
-                expected_fp
-            );
-        }
-    } else {
-        eprintln!(
-            "mlsgit warning: --expect-member-fp omitted (TOFU); verify welcomer '{}' fp {} out-of-band",
-            welcome_sender.name,
-            short_fingerprint(&welcome_sender.signature_key)
-        );
-    }
-    if group.group_id().as_slice() != config_gid.as_slice() {
-        drop(group);
-        drop(provider);
-        restore_join_bak();
-        anyhow::bail!("Welcome group_id does not match .mlsgit/config.toml");
-    }
-
-    // Step 1: Verify Welcome sender & genesis anti-hijack BEFORE advancing OpenMLS.
-    let group_epoch_at_welcome = group.epoch().as_u64();
-    let welcome_auth_res = (|| -> anyhow::Result<(bool, [u8; 32], [u8; 32])> {
-        let tip = epoch_log::latest_epoch_ref(root)
-            .ok_or_else(|| anyhow::anyhow!("missing refs/mlsgit/epoch"))?;
-        let chain = epoch_log::verify_epoch_chain(root, &tip, &config_gid, genesis)?;
-        let welcome_sender_signed_meta = epoch_log::verify_epoch_signed_by_key(
-            root,
-            &chain,
-            welcomed_epoch,
-            &config_gid,
-            &welcome_sender.member_id,
-            &welcome_sender.signature_key,
-        )
-        .unwrap_or(false);
-        let chain_genesis_hash: [u8; 32] = chain
-            .first()
-            .map(|(oid, _)| mlsgit_tcb::archive::hash_meta_bytes(oid.as_bytes()))
-            .and_then(|v| v.try_into().ok())
-            .unwrap_or([0u8; 32]);
-        let config_genesis_hash: [u8; 32] =
-            mlsgit_tcb::archive::hash_meta_bytes(config.genesis_oid.as_bytes())
-                .try_into()
-                .unwrap_or([0u8; 32]);
-        if group_epoch_at_welcome != welcomed_epoch {
-            anyhow::bail!(
-                "Welcome epoch {} does not match refs/mlsgit/epoch commit epoch {}",
-                group_epoch_at_welcome,
-                welcomed_epoch
-            );
-        }
-        if !welcome_sender_signed_meta {
-            anyhow::bail!("Join rejected: refs/mlsgit/epoch commit was NOT signed by the authenticated Welcome sender (possible server hijack!)");
-        }
-        if config.genesis_oid.is_empty()
-            || !crate::protocol::bytes_eq_32(&chain_genesis_hash, &config_genesis_hash)
-        {
-            anyhow::bail!("Join rejected: refs/mlsgit/epoch genesis does not match .mlsgit/config.toml genesis_oid");
-        }
-        Ok((welcome_sender_signed_meta, chain_genesis_hash, config_genesis_hash))
-    })();
-    let (welcome_sender_signed_meta, chain_genesis_hash, config_genesis_hash) = match welcome_auth_res {
-        Ok(v) => v,
-        Err(err) => {
-            drop(group);
-            drop(provider);
-            restore_join_bak();
-            return Err(err);
-        }
-    };
-    // Step 2: Advance along any subsequent epochs AFTER `welcomed_epoch` BEFORE checking full
-    // ladder coverage — so a self-healing repair commit pushed at `welcomed_epoch + 1` heals a
-    // poisoned historical `prev_key.enc` for this joiner too!
-    let resolved = match epoch_log::sync_and_resolve_archive(
-        root,
-        paths,
-        &storage_key,
-        &provider,
-        &mut group,
-        &config_gid,
-        genesis,
-    ) {
-        Ok(v) => v,
-        Err(err) => {
-            drop(group);
-            drop(provider);
-            restore_join_bak();
-            return Err(err);
-        }
-    };
-    let ladder_check_res = (|| -> anyhow::Result<&str> {
-        let (tip, meta) = resolved.chain.last().ok_or_else(|| anyhow::anyhow!("missing MLS epoch"))?;
-        anyhow::ensure!(epoch_log::latest_epoch_ref(root).as_ref() == Some(tip), "epoch advanced during join; retry");
-        if let Err(code) = crate::protocol::verify_join_decision(
-            meta.epoch,
-            group.epoch().as_u64(),
-            welcome_sender_signed_meta,
-            !config.genesis_oid.is_empty(),
-            &chain_genesis_hash,
-            &config_genesis_hash,
-            resolved.public_rungs as u64,
-        ) {
-            let reason = match code {
+    let check_join = |wel_ep, grp_ep, signed, c_gen: &[u8; 32], cfg_gen: &[u8; 32], rungs| -> anyhow::Result<()> {
+        crate::protocol::verify_join_decision(wel_ep, grp_ep, signed, !config.genesis_oid.is_empty(), c_gen, cfg_gen, rungs)
+            .map_err(|code| anyhow::anyhow!("Join rejected: {}", match code {
                 1 => "Welcome epoch does not match refs/mlsgit/epoch commit",
                 2 => "refs/mlsgit/epoch commit was NOT signed by the authenticated Welcome sender (possible server hijack!)",
                 3 => "refs/mlsgit/epoch genesis does not match .mlsgit/config.toml genesis_oid",
                 _ => "incomplete or poisoned prev_key.enc backward ladder during join",
-            };
-            anyhow::bail!("Join rejected: {}", reason);
-        }
-        Ok(tip)
-    })();
-    let tip = match ladder_check_res {
-        Ok(tip) => tip,
-        Err(err) => {
-            drop(group);
-            drop(provider);
-            restore_join_bak();
-            return Err(err);
-        }
+            }))
     };
 
-    let epoch = group.epoch().as_u64();
-    let member_count = group.members().count();
-    let main_branch = git::get_main_branch(root)?;
-    let remote_main = format!("refs/remotes/origin/{main_branch}");
+    let (epoch, member_count) = (|| -> anyhow::Result<(u64, usize)> {
+        let provider = SqliteProvider::open_locked(&paths.mls_sqlite(), &storage_key, &lock)?;
+        let (mut group, welcome_sender) = mls::join_from_welcome(&provider, &welcome_bytes)?;
+        let sender_fp = short_fingerprint(&welcome_sender.signature_key);
+        if let Some(expected_fp) = expect_member_fp {
+            ensure!(
+                sender_fp.eq_ignore_ascii_case(expected_fp.trim()),
+                "Welcome rejected: GroupInfo was signed by '{}' ({}, fp {sender_fp}), expected welcomer fp '{expected_fp}'",
+                welcome_sender.name, welcome_sender.member_id
+            );
+        } else {
+            eprintln!("mlsgit warning: --expect-member-fp omitted (TOFU); verify welcomer '{}' fp {sender_fp} out-of-band", welcome_sender.name);
+        }
+        ensure!(group.group_id().as_slice() == config_gid.as_slice(), "Welcome group_id does not match .mlsgit/config.toml");
 
-    // Keep `db_bak` and previous `identity` intact until `origin/<main>` verification succeeds
-    // so any verification error restores the unconsumed KeyPackage cleanly for retry!
+        let tip0 = epoch_log::latest_epoch_ref(root).ok_or_else(|| anyhow::anyhow!("missing refs/mlsgit/epoch"))?;
+        let chain = epoch_log::verify_epoch_chain(root, &tip0, &config_gid, genesis)?;
+        let signed_meta = epoch_log::verify_epoch_signed_by_key(
+            root, &chain, welcomed_epoch, &config_gid, &welcome_sender.member_id, &welcome_sender.signature_key,
+        ).unwrap_or(false);
+        let chain_gen: [u8; 32] = chain.first()
+            .and_then(|(oid, _)| mlsgit_tcb::archive::hash_meta_bytes(oid.as_bytes()).try_into().ok())
+            .unwrap_or([0u8; 32]);
+        let cfg_gen: [u8; 32] = mlsgit_tcb::archive::hash_meta_bytes(config.genesis_oid.as_bytes())
+            .try_into().unwrap_or([0u8; 32]);
+        // Step 1: Verify Welcome sender & genesis BEFORE advancing OpenMLS.
+        let ep0 = group.epoch().as_u64();
+        check_join(welcomed_epoch, ep0, signed_meta, &chain_gen, &cfg_gen, ep0)?;
+        // Step 2: Advance along subsequent epochs so repair commits heal poisoned ladders before check.
+        let resolved = epoch_log::sync_and_resolve_archive(root, paths, &storage_key, &provider, &mut group, &config_gid, genesis)?;
+        let (tip, meta) = resolved.chain.last().ok_or_else(|| anyhow::anyhow!("missing MLS epoch"))?;
+        ensure!(epoch_log::latest_epoch_ref(root).as_ref() == Some(tip), "epoch advanced during join; retry");
+        let ep = group.epoch().as_u64();
+        check_join(meta.epoch, ep, signed_meta, &chain_gen, &cfg_gen, resolved.public_rungs as u64)?;
+        provider.flush_live(&group, tip)?;
+        Ok((ep, group.members().count()))
+    })().inspect_err(|_| restore_join_bak())?;
+    drop(lock);
+
+    let main_branch = git::get_main_branch(root)?;
+    let target = epoch_log::resolve_ref(root, &format!("refs/remotes/origin/{main_branch}"))
+        .ok_or_else(|| anyhow::anyhow!("missing published default branch"))?;
     identity.group_id = config.group_id.clone();
     identity.genesis_oid = config.genesis_oid.clone();
-    provider.flush_live(&group, tip)?;
-    drop(group);
-    drop(provider);
-    drop(lock);
-    let target = epoch_log::resolve_ref(root, &remote_main)
-        .ok_or_else(|| anyhow::anyhow!("missing published default branch"))?;
     super::session::record_attachment(paths, &main_branch, &target)?;
     let name = format!("refs/heads/{main_branch}");
     let candidate = super::RepoSession { paths: paths.clone(), config, group_id: config_gid, identity: identity.clone(), storage_key };
@@ -488,16 +367,9 @@ fn join_phase2(
         .context("joined MLS group; checkout incomplete, run `mlsgit sync` to retry")?;
 
     let _ = git::git_run(root, &["branch", "-D", &welcome_branch]);
-    if super::has_origin(root) {
-        git::delete_remote_branch(root, &welcome_branch);
-    }
-
+    if super::has_origin(root) { git::delete_remote_branch(root, &welcome_branch); }
     super::integrity::verify(root)?;
-
-    println!("Successfully joined group!");
-    println!("  Member ID: {}", member_id);
-    println!("  Epoch:     {}", epoch);
-    println!("  Members:   {}", member_count);
+    println!("Successfully joined group!\n  Member ID: {member_id}\n  Epoch:     {epoch}\n  Members:   {member_count}");
     Ok(())
 }
 

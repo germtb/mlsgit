@@ -44,50 +44,40 @@ pub(crate) fn verified(sess: &crate::ops::RepoSession) -> anyhow::Result<(Filter
     Ok((ctx, crate::ops::publication::pinned(sess, loaded)?))
 }
 
+impl FilterContext {
+    fn from_indexed(
+        sess: &crate::ops::RepoSession, index: crate::ops::index::Index, epoch: u64, epoch_secret: Zeroizing<Vec<u8>>,
+    ) -> Self {
+        Self {
+            group_id: sess.group_id.clone(), epoch, epoch_secret, archive: Default::default(),
+            indexed: Some((index, sess.paths.clone(), sess.storage_key.clone())),
+            compaction_threshold: sess.config.compaction_threshold, evicted_at: None,
+        }
+    }
+}
+
 fn snapshot(sess: &crate::ops::RepoSession, keep: bool) -> anyhow::Result<(FilterContext, Option<crate::ops::publication::History>)> {
     let paths = &sess.paths;
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(paths.sync_lock())?;
+    let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(paths.sync_lock())?;
     lock.lock_shared()?;
     if let Some((h, epoch_secret)) = crate::ops::index::current(sess)? {
         let epoch = h.epoch_meta.epoch;
         let (index, loaded) = if keep { (h.index.clone(), Some(h)) } else { (h.index, None) };
-        return Ok((FilterContext {
-            group_id: sess.group_id.clone(),
-            epoch,
-            epoch_secret,
-            archive: Default::default(),
-            indexed: Some((index, paths.clone(), sess.storage_key.clone())),
-            compaction_threshold: sess.config.compaction_threshold,
-            evicted_at: None,
-        }, loaded));
+        return Ok((FilterContext::from_indexed(sess, index, epoch, epoch_secret), loaded));
     }
     drop(lock);
     let (provider, group, identity, archive) =
         epoch_log::sync_locked(paths, &sess.storage_key, &sess.group_id, sess.genesis(), true)?;
     let epoch = group.epoch().as_u64();
     let epoch_secret = Zeroizing::new(mls::export_epoch_secret(&provider, &group)?);
-
     Ok((FilterContext {
-        group_id: sess.group_id.clone(),
-        epoch,
-        epoch_secret,
-        archive,
-        indexed: None,
-        compaction_threshold: sess.config.compaction_threshold,
-        evicted_at: identity.evicted_at_epoch,
+        group_id: sess.group_id.clone(), epoch, epoch_secret, archive, indexed: None,
+        compaction_threshold: sess.config.compaction_threshold, evicted_at: identity.evicted_at_epoch,
     }, None))
 }
 
 /// Promote a verified private candidate only against its unchanged device and publication.
-pub(crate) fn incoming(
-    sess: &crate::ops::RepoSession,
-    h: &mut crate::ops::publication::History,
-) -> anyhow::Result<FilterContext> {
+pub(crate) fn incoming(sess: &crate::ops::RepoSession, h: &mut crate::ops::publication::History) -> anyhow::Result<FilterContext> {
     let Some(mut batch) = h.prepared.take() else { return load_session(sess) };
     let Some((&live, first)) = batch.keys.first_key_value() else { return load_session(sess) };
     if (h.covered || h.epochs.first().is_some_and(|(_, m)| m.epoch == 0))
@@ -100,15 +90,14 @@ pub(crate) fn incoming(
             && !p.state_dir().join("mls.sqlite.sync.bak").try_exists()?
             && !crate::recovery::has_pending(p)?
             && epoch_log::resolve_ref(&p.root, epoch_log::EPOCH_REF).as_ref() == Some(oid)
-            && epoch_log::resolve_ref(&p.root, epoch_log::REMOTE_EPOCH_REF).as_ref()
-                == Some(&h.epoch_oid)
-            && epoch_log::resolve_ref(&p.root, crate::ops::publication::LOG).as_ref()
-                == Some(&h.view.tip)
+            && epoch_log::resolve_ref(&p.root, epoch_log::REMOTE_EPOCH_REF).as_ref() == Some(&h.epoch_oid)
+            && epoch_log::resolve_ref(&p.root, crate::ops::publication::LOG).as_ref() == Some(&h.view.tip)
         {
-            let sk = &sess.storage_key;
-            let gid = &sess.group_id;
-            anyhow::ensure!(batch.provider.unchanged(&p.mls_sqlite(), sk)? && LocalIdentity::read(&p.identity_toml())? == sess.identity,
-                "MLS state advanced; retry");
+            let (sk, gid) = (&sess.storage_key, &sess.group_id);
+            anyhow::ensure!(
+                batch.provider.unchanged(&p.mls_sqlite(), sk)? && LocalIdentity::read(&p.identity_toml())? == sess.identity,
+                "MLS state advanced; retry"
+            );
             let epoch_secret = Zeroizing::new(mls::export_epoch_secret(&batch.provider, &batch.group)?);
             epoch_log::check_epoch(&batch.group, &h.epoch_meta, &epoch_secret, gid)?;
             if !h.covered {
@@ -120,19 +109,8 @@ pub(crate) fn incoming(
                 epoch_log::persist_epoch_secrets_journal(p, sk, &batch.keys)?;
                 batch.provider.install(&batch.group, &h.epoch_oid)
             })?;
-            git::git_run(
-                &p.root,
-                &["update-ref", epoch_log::EPOCH_REF, &h.epoch_oid, oid],
-            )?;
-            return Ok(FilterContext {
-                group_id: gid.clone(),
-                epoch: h.epoch_meta.epoch,
-                epoch_secret,
-                archive: Default::default(),
-                indexed: Some((h.index.clone(), p.clone(), sk.clone())),
-                compaction_threshold: sess.config.compaction_threshold,
-                evicted_at: None,
-            });
+            git::git_run(&p.root, &["update-ref", epoch_log::EPOCH_REF, &h.epoch_oid, oid])?;
+            return Ok(FilterContext::from_indexed(sess, h.index.clone(), h.epoch_meta.epoch, epoch_secret));
         }
     }
     load_session(sess)
@@ -289,15 +267,8 @@ fn clean_with_ctx(
                 }
             }
             fresh()?;
-            // Never append a new-path delta to an old-path base.
-            if renamed {
-                return Ok(delta::encrypt_full(plaintext, &ctx.epoch_secret, &ctx.group_id, file_path, ctx.epoch)?.into_bytes());
-            }
-            // Break-1 defense: if the index blob contains any pre-current-epoch block from an
-            // unpushed local commit (not yet on origin/*), compact to a fresh `ctx.epoch` base block
-            // instead of appending an epoch-E delta onto an unpushed epoch-(E-1) base!
-            let has_stale_block = epochs.iter().any(|&e| e < ctx.epoch);
-            if has_stale_block && !reader.published(&paths.root)? {
+            // Never append a new-path delta to an old-path base, or append onto an unpublished stale base.
+            if renamed || (epochs.iter().any(|&e| e < ctx.epoch) && !reader.published(&paths.root)?) {
                 return Ok(delta::encrypt_full(plaintext, &ctx.epoch_secret, &ctx.group_id, file_path, ctx.epoch)?.into_bytes());
             }
             if let Ok(old_ct_str) = std::str::from_utf8(&index_ct) {
