@@ -2265,6 +2265,56 @@ fn poisoned_pending_requests_and_spoofed_credentials() {
     for bad in ["troll-bad", "troll-big", "wrong-id", "../escape"] {
         assert!(mlsgit_try(&alice, &["welcome", bad]).is_err(), "{bad} must fail");
     }
+    // `verify_welcome_commit` directly rejects oversized, mismatched, subpath, and bad-subject requests.
+    for bad_ref in ["refs/heads/welcome/troll-bad", "refs/heads/welcome/troll-big", "refs/heads/welcome/wrong-id"] {
+        assert!(mlsgit_core::ops::hooks::verify_welcome_commit(&bare, bad_ref).is_err(), "{bad_ref} must fail");
+    }
+    // Finding #2: `Roster::next` rejects spoofed names/IDs at the TCB layer.
+    for (mid, name) in [("ok-id", "Bob\x1b[31m"), ("ok-id", "Bob\u{202e}x"), ("../bad", "Alice")] {
+        let bad = mlsgit_tcb::archive::ArchivedMember {
+            member_id: mid.into(), name: name.into(), signature_key: vec![7; 32],
+        };
+        assert!(mlsgit_tcb::roster::Roster::next(None, mid, mlsgit_tcb::roster::Change::Put(vec![bad])).is_err());
+    }
+    // Finding #5: `RepoConfig::parse_bytes` rejects unknown fields, wrong group_id size, and bad genesis_oid.
+    let good_cfg = std::fs::read_to_string(alice.join(".mlsgit/config.toml")).unwrap();
+    assert!(mlsgit_core::config::RepoConfig::parse_bytes(format!("{good_cfg}\nextra = 1\n").as_bytes()).is_err());
+    assert!(mlsgit_core::config::RepoConfig::parse_bytes(
+        b"version = 1\ngroup_id = \"AAAA\"\ncipher_suite = 77\ncompaction_threshold = 20\n"
+    ).is_err());
+    assert!(mlsgit_core::config::RepoConfig::parse_bytes(
+        b"version = 1\ngroup_id = \"AAAAAAAAAAAAAAAAAAAAAA==\"\ncipher_suite = 77\ncompaction_threshold = 20\ngenesis_oid = \"not-hex\"\n"
+    ).is_err());
+
+    // Finding #3: `mlsgit log` scrubs ANSI/CR/C1-CSI/Bidi from commit messages & authors, and
+    // is immune to `\x1e`/`\x1f` delimiter spoofing.
+    std::fs::write(alice.join("logtest.txt"), "hello\n").unwrap();
+    git(&alice, &["add", "logtest.txt"]);
+    git(&alice, &["commit", "-m", "ok \x1eFAKE\x1f \x1b[2K\r\u{009b}31m\u{202e}spoof"]);
+    // Also create one unsigned commit with ANSI escape in Git author name.
+    std::fs::write(alice.join("unsigned.txt"), "x\n").unwrap();
+    git(&alice, &["add", "unsigned.txt"]);
+    let raw_out = Command::new("git")
+        .args(["commit", "--no-gpg-sign", "--no-verify", "-m", "plain \x1b[2K\r\u{202e}"])
+        .current_dir(&alice)
+        .env("MLSGIT_HOME", user_home(&alice))
+        .env("MLSGIT_MOCK_KEYCHAIN_DIR", tmp.path().join(".mock-keychain"))
+        .env("GIT_AUTHOR_NAME", "Evil\x1b[2K\u{202e}Author")
+        .env("GIT_AUTHOR_EMAIL", "e@e")
+        .env("GIT_COMMITTER_NAME", "Evil")
+        .env("GIT_COMMITTER_EMAIL", "e@e")
+        .output()
+        .unwrap();
+    assert!(raw_out.status.success(), "{}", String::from_utf8_lossy(&raw_out.stderr));
+    for args in [&["log", "-n", "2"][..], &["log", "--oneline", "-n", "2"]] {
+        let log_out = mlsgit(&alice, args);
+        assert!(!log_out.contains('\x1b') && !log_out.contains('\r') && !log_out.contains('\u{009b}') && !log_out.contains('\u{202e}'),
+            "unsanitized control chars in {args:?}: {log_out:?}");
+        assert!(log_out.contains("[UNVERIFIED SEAL]"), "badge missing in {args:?}: {log_out}");
+    }
+    assert_eq!(mlsgit(&alice, &["log", "-n", "2"]).matches("\ncommit ").count() + 1, 2);
+
+    git(&alice, &["reset", "--hard", "HEAD~2"]);
     mlsgit(&alice, &["welcome", &bob_id]);
     mlsgit(&bob, &["join"]);
     mlsgit(&bob, &["verify"]);

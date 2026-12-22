@@ -60,52 +60,32 @@ pub fn post_checkout(root: &Path, args: &[String]) -> anyhow::Result<()> {
     super::integrity::verify_revision(root, "HEAD", false, false)
 }
 
-/// Verify that a commit on `welcome/*` ONLY adds valid TLS `.mlsgit/pending/*.kp` files with a standard
-/// single-line join subject, and (if a joined member is verifying) that its parent is verified.
+/// Verify that a commit on `welcome/*` ONLY adds one valid TLS `.mlsgit/pending/<id>.kp` file with a
+/// clean single-line join subject, and (if a joined member is verifying) that its parent is verified.
 pub fn verify_welcome_commit(root: &Path, rev: &str) -> anyhow::Result<()> {
     let sha = git::git_run(root, &["rev-parse", "--verify", rev])?.trim().to_string();
+    let short = &sha[..8.min(sha.len())];
     let raw_commit = git::cat_file_commit(root, &sha)?;
-    let msg = raw_commit
-        .windows(2)
-        .position(|w| w == b"\n\n")
-        .and_then(|pos| std::str::from_utf8(&raw_commit[pos + 2..]).ok())
-        .unwrap_or("")
-        .trim();
-    if msg.contains('\n') || !msg.starts_with("mlsgit: join request for ") {
-        anyhow::bail!(
-            "welcome branch commit {} has invalid commit message (expected single-line 'mlsgit: join request for <name>')",
-            &sha[..8.min(sha.len())]
-        );
-    }
-    let changed = git::git_run(
-        root,
-        &["diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--root", &sha],
-    )?;
-    let paths: Vec<&str> = changed.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
-    if paths.is_empty() {
-        anyhow::bail!(
-            "welcome branch commit {} modifies no files (empty commit rejected)",
-            &sha[..8.min(sha.len())]
-        );
-    }
-    for path in paths {
-        if !(path.starts_with(".mlsgit/pending/") && path.ends_with(".kp")) {
-            anyhow::bail!(
-                "welcome branch may only modify .mlsgit/pending/*.kp, found '{}' in {}",
-                path,
-                &sha[..8.min(sha.len())]
-            );
-        }
-        let kp_blob = git::show_rev_blob(root, &sha, path)?;
-        crate::mls::inspect_key_package(&kp_blob).map_err(|e| {
-            anyhow::anyhow!(
-                "invalid MLS KeyPackage '{}' in {} ({})",
-                path,
-                &sha[..8.min(sha.len())],
-                e
-            )
-        })?;
-    }
+    let msg = raw_commit.windows(2).position(|w| w == b"\n\n")
+        .and_then(|pos| std::str::from_utf8(&raw_commit[pos + 2..]).ok()).unwrap_or("").trim();
+    let req_name = msg.strip_prefix("mlsgit: join request for ")
+        .filter(|n| crate::protocol::is_valid_member_name_bytes(n.as_bytes()))
+        .ok_or_else(|| anyhow::anyhow!("welcome branch commit {short} has invalid commit message"))?;
+    let _ = req_name;
+    let changed = git::git_run_bytes(root, &["diff-tree", "--no-commit-id", "--name-only", "-z", "-r", "-m", "--root", &sha])?;
+    let paths: Vec<&str> = changed.split(|&b| b == 0).filter(|s| !s.is_empty())
+        .map(|s| std::str::from_utf8(s).map_err(|_| anyhow::anyhow!("non-UTF-8 path in {short}")))
+        .collect::<anyhow::Result<_>>()?;
+    anyhow::ensure!(paths.len() == 1, "welcome branch commit {short} must modify exactly one .mlsgit/pending/<id>.kp file");
+    let path = paths[0];
+    let id = path.strip_prefix(".mlsgit/pending/").and_then(|s| s.strip_suffix(".kp"))
+        .filter(|id| crate::protocol::is_valid_member_id_bytes(id.as_bytes()))
+        .ok_or_else(|| anyhow::anyhow!("welcome branch may only modify .mlsgit/pending/<id>.kp, found '{path}' in {short}"))?;
+    let size: u64 = git::git_run(root, &["cat-file", "-s", &format!("{sha}:{path}")])?.trim().parse()?;
+    anyhow::ensure!(size > 0 && size <= crate::protocol::MAX_KEY_PACKAGE_BYTES as u64, "KeyPackage '{path}' in {short} exceeds size limit");
+    let kp_blob = git::show_rev_blob(root, &sha, path)?;
+    let cred = crate::mls::inspect_key_package(&kp_blob).map_err(|e| anyhow::anyhow!("invalid MLS KeyPackage '{path}' in {short} ({e})"))?;
+    anyhow::ensure!(cred.member_id == id, "KeyPackage member_id mismatch in '{path}' ({short})");
     // Bug #3 fix: for active joined members, REQUIRE at least one parent AND verify EVERY parent
     // has `.mlsgit/config.toml` and passes `verify_revision` (blocks configless unsigned parent `P`!).
     let mpaths = MlsGitPaths::new(root);
@@ -113,19 +93,13 @@ pub fn verify_welcome_commit(root: &Path, rev: &str) -> anyhow::Result<()> {
         if let Ok(id) = crate::config::LocalIdentity::read(&mpaths.identity_toml()) {
             if !id.group_id.is_empty() {
                 let parents = git::commit_parents(root, &sha)?;
-                if parents.is_empty() {
-                    anyhow::bail!(
-                        "welcome branch commit {} has no authenticated parent (orphan welcome commit rejected)",
-                        &sha[..8.min(sha.len())]
-                    );
-                }
+                anyhow::ensure!(!parents.is_empty(), "welcome branch commit {short} has no authenticated parent (orphan welcome commit rejected)");
                 for parent in parents {
-                    if git::show_rev_blob(root, &parent, ".mlsgit/config.toml").is_err() {
-                        anyhow::bail!(
-                            "welcome branch parent {} is missing .mlsgit/config.toml (unauthenticated parent rejected)",
-                            &parent[..8.min(parent.len())]
-                        );
-                    }
+                    anyhow::ensure!(
+                        git::show_rev_blob(root, &parent, ".mlsgit/config.toml").is_ok(),
+                        "welcome branch parent {} is missing .mlsgit/config.toml (unauthenticated parent rejected)",
+                        &parent[..8.min(parent.len())]
+                    );
                     super::integrity::verify_revision(root, &parent, false, false)?;
                 }
             }

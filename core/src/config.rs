@@ -11,6 +11,7 @@ const REPO_VERSION: u32 = 1;
 
 /// Tracked repository configuration (.mlsgit/config.toml).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RepoConfig {
     pub version: u32,
     pub group_id: String,
@@ -51,6 +52,11 @@ impl RepoConfig {
                 MLS_CIPHERSUITE_ID
             );
         }
+        anyhow::ensure!(self.group_id_bytes()?.len() == 16, "invalid group_id length in .mlsgit/config.toml");
+        anyhow::ensure!(
+            self.genesis_oid.is_empty() || crate::seal::is_valid_git_oid_bytes(self.genesis_oid.as_bytes()),
+            "invalid genesis_oid in .mlsgit/config.toml"
+        );
         Ok(self)
     }
 

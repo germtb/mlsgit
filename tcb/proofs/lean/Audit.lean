@@ -45,6 +45,7 @@ run_cmd do
             ``Fidelity.review_equals_checkout, ``Fidelity.first_line_span_invariant, ``Floor.extracted_floor_step,
             ``MlsgitTcb.Verification.verify_box_chain_retired_anchored_to_live_tip,
             ``Primitives.is_valid_member_id_bytes_iff, ``Primitives.valid_member_name_no_terminal_spoof,
+            ``Primitives.sanitize_terminal_line_sound,
             ``Git.Workflow.no_extra_loss, ``DeviceLoss.replace,
             ``Publication.linearizable, ``Transport.transaction, ``CatchUp.Batch.restart,
             ``Recovery.converges, ``Live.transparent, ``Roster.all_epochs, ``Disaster.git_equivalence] do

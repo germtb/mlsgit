@@ -816,6 +816,7 @@ pub fn first_line_span(raw: &[u8]) -> (usize, usize) {
 pub const MAX_MEMBER_ID_BYTES: usize = 64;
 pub const MAX_MEMBER_NAME_BYTES: usize = 128;
 pub const MAX_KEY_PACKAGE_BYTES: usize = 16_384;
+pub const MAX_WIRE_OBJECT_BYTES: usize = 128 * 1024 * 1024;
 
 fn is_member_id_byte(b: u8) -> bool {
     if b >= b'a' && b <= b'z' { return true; }
@@ -864,4 +865,31 @@ pub fn is_valid_member_name_bytes(name: &[u8]) -> bool {
         i += 1;
     }
     has_non_space
+}
+
+/// Pure terminal-line sanitizer: maps `\t` to `' '` and replaces ASCII C0/DEL, UTF-8 C1 controls
+/// (incl. 8-bit CSI), and Unicode Bidi/line-separator sequences with `'?'` (`0x3f`).
+pub fn sanitize_terminal_line(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    while i < input.len() {
+        let b = input[i];
+        if b == b'\t' {
+            out.push(b' ');
+            i += 1;
+        } else if b < 0x20 || b == 0x7f {
+            out.push(b'?');
+            i += 1;
+        } else if i + 1 < input.len() && is_bad_name_pair(b, input[i + 1]) {
+            out.push(b'?');
+            i += 2;
+        } else if i + 2 < input.len() && is_bad_name_triple(b, input[i + 1], input[i + 2]) {
+            out.push(b'?');
+            i += 3;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    out
 }

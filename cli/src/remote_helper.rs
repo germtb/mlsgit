@@ -155,11 +155,10 @@ fn handle_list(
     for line in rows.lines() {
         let (value, name) = line.split_once('\t').context("invalid advertisement")?;
         if let Some(target) = value.strip_prefix("ref: ") {
-            ensure!(
-                name == "HEAD" && target.starts_with("refs/heads/"),
-                "invalid symbolic ref"
-            );
-            head = Some(target);
+            if name == "HEAD" {
+                ensure!(target.starts_with("refs/heads/"), "invalid symbolic HEAD");
+                head = Some(target);
+            }
         } else {
             ensure!(
                 git::is_valid_git_oid_bytes(value.as_bytes()),

@@ -53,6 +53,10 @@ pub fn commit_msg(root: &Path, msg_file: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn clean_line(s: &str) -> String {
+    String::from_utf8_lossy(&mlsgit_tcb::protocol::sanitize_terminal_line(s.as_bytes())).into_owned()
+}
+
 /// Interactive rebase sequence editor: decrypts `mlsgit:box:...` subjects in git's rebase todo list,
 /// flagging commits whose `CommitSeal` fails verification.
 pub fn rebase_todo(root: &Path, todo_file: &Path) -> anyhow::Result<()> {
@@ -70,12 +74,10 @@ pub fn rebase_todo(root: &Path, todo_file: &Path) -> anyhow::Result<()> {
                 .as_ref()
                 .and_then(|s| s.unbox_commit_msg(root, env_str.as_bytes()).ok())
                 .and_then(|m| m.plaintext)
-                .map(|p| p.lines().next().unwrap_or("").to_string());
+                .map(|p| clean_line(p.split(['\n', '\r']).next().unwrap_or("")));
             if let Some(subj) = decoded {
                 rewritten.push_str(prefix);
-                if !seal_ok {
-                    rewritten.push_str("[UNVERIFIED SEAL] ");
-                }
+                if !seal_ok { rewritten.push_str("[UNVERIFIED SEAL] "); }
                 rewritten.push_str(&subj);
                 rewritten.push('\n');
                 continue;
@@ -90,40 +92,29 @@ pub fn rebase_todo(root: &Path, todo_file: &Path) -> anyhow::Result<()> {
         .or_else(|_| std::env::var("VISUAL"))
         .or_else(|_| std::env::var("EDITOR"))
         .unwrap_or_else(|_| "vi".to_string());
-    if editor == "true" || editor == ":" {
-        return Ok(());
-    }
+    if editor == "true" || editor == ":" { return Ok(()); }
     let status = std::process::Command::new("sh")
-        .args([
-            "-c",
-            &format!("{} \"$1\"", editor),
-            "mlsgit-rebase-editor",
-            &todo_file.to_string_lossy(),
-        ])
+        .args(["-c", &format!("{} \"$1\"", editor), "mlsgit-rebase-editor", &todo_file.to_string_lossy()])
         .status()?;
-    if !status.success() {
-        anyhow::bail!("rebase editor '{}' exited with {}", editor, status);
-    }
+    if !status.success() { anyhow::bail!("rebase editor '{}' exited with {}", editor, status); }
     Ok(())
 }
 
 /// Print commit history with `mlsgit:box:...` commit messages transparently decrypted & seal-checked.
 pub fn log(root: &Path, args: &[String]) -> anyhow::Result<()> {
     let oneline = args.iter().any(|a| a == "--oneline");
-    let mut git_args: Vec<&str> = vec!["log", "--format=%H%x1f%an%x1f%ad%x1f%B%x1e"];
+    let mut git_args: Vec<&str> = vec!["log", "-z", "--format=%H%n%an%n%ad%n%B"];
     for a in args {
-        if a != "--oneline" {
-            git_args.push(a.as_str());
-        }
+        if a != "--oneline" { git_args.push(a.as_str()); }
     }
     let out = git::git_run(root, &git_args)?;
     let loaded = CommitLogSession::open(root).ok();
 
-    for rec in out.split('\x1e').filter(|s| !s.trim().is_empty()) {
-        let mut fields = rec.trim_start_matches('\n').splitn(4, '\x1f');
+    for rec in out.split('\0').filter(|s| !s.is_empty()) {
+        let mut fields = rec.splitn(4, '\n');
         let sha = fields.next().unwrap_or("");
-        let git_author = fields.next().unwrap_or("");
-        let date = fields.next().unwrap_or("");
+        let git_author = clean_line(fields.next().unwrap_or(""));
+        let date = clean_line(fields.next().unwrap_or(""));
         let raw_msg = fields.next().unwrap_or("").trim();
 
         let (display_author, display_msg, seal_badge) =
@@ -131,50 +122,34 @@ pub fn log(root: &Path, args: &[String]) -> anyhow::Result<()> {
                 match &loaded {
                     Some(sess) => match sess.unbox_commit_msg(root, env.trim().as_bytes()) {
                         Ok(m) => {
-                            let seal_ok =
-                                sess.verify_seal_only(root, sha, Some((&m.sender_id, m.epoch)));
+                            let seal_ok = sess.verify_seal_only(root, sha, Some((&m.sender_id, m.epoch)));
                             let badge = if seal_ok { "" } else { "[UNVERIFIED SEAL] " };
                             (
                                 format!(
                                     "{} ({}){}",
-                                    m.sender_name,
+                                    clean_line(&m.sender_name),
                                     &m.sender_id[..8.min(m.sender_id.len())],
                                     if seal_ok { "" } else { " [UNVERIFIED SEAL]" }
                                 ),
-                                m.plaintext
-                                    .unwrap_or_else(|| "<binary commit message>".to_string()),
+                                m.plaintext.unwrap_or_else(|| "<binary commit message>".to_string()),
                                 badge,
                             )
                         }
-                        Err(e) => (
-                            git_author.to_string(),
-                            format!("<unable to decrypt: {}>", e),
-                            "[UNVERIFIED] ",
-                        ),
+                        Err(e) => (git_author, format!("<unable to decrypt: {e}>"), "[UNVERIFIED] "),
                     },
-                    None => (
-                        git_author.to_string(),
-                        "<unable to decrypt: no local MLS state>".to_string(),
-                        "",
-                    ),
+                    None => (git_author, "<unable to decrypt: no local MLS state>".to_string(), ""),
                 }
             } else {
-                let seal_ok = loaded
-                    .as_ref()
-                    .is_some_and(|sess| sess.verify_seal_only(root, sha, None));
+                let seal_ok = loaded.as_ref().is_some_and(|sess| sess.verify_seal_only(root, sha, None));
                 if seal_ok {
-                    (git_author.to_string(), raw_msg.to_string(), "")
+                    (git_author, raw_msg.to_string(), "")
                 } else {
-                    (
-                        format!("{} [UNVERIFIED SEAL]", git_author),
-                        raw_msg.to_string(),
-                        "[UNVERIFIED SEAL] ",
-                    )
+                    (format!("{git_author} [UNVERIFIED SEAL]"), raw_msg.to_string(), "[UNVERIFIED SEAL] ")
                 }
             };
 
         if oneline {
-            let subj = display_msg.lines().next().unwrap_or("");
+            let subj = clean_line(display_msg.split(['\n', '\r']).next().unwrap_or(""));
             println!("{} {}{}", &sha[..7.min(sha.len())], seal_badge, subj);
         } else {
             println!("commit {}", sha);
@@ -182,7 +157,7 @@ pub fn log(root: &Path, args: &[String]) -> anyhow::Result<()> {
             println!("Date:   {}", date);
             println!();
             for line in display_msg.lines() {
-                println!("    {}", line);
+                println!("    {}", clean_line(line));
             }
             println!();
         }

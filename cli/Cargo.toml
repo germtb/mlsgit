@@ -9,13 +9,13 @@ fs-faults = ["mlsgit-core/fs-faults"]
 [dependencies]
 mlsgit-core = { path = "../core" }
 mlsgit-recovery = { path = "../recovery" }
+mlsgit-tcb = { path = "../tcb" }
 tempfile = "3"
 clap = { version = "4", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
 
 [dev-dependencies]
-mlsgit-tcb = { path = "../tcb" }
 base64 = "0.22"
 toml = "0.8"
 zeroize = "1"

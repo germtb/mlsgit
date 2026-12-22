@@ -77,7 +77,12 @@ impl Roster {
                 );
                 for m in ms {
                     let own = m.member_id == author;
-                    ensure!(m.signature_key.len() == 32 && !m.member_id.is_empty(), "invalid member");
+                    ensure!(
+                        m.signature_key.len() == 32
+                            && crate::protocol::is_valid_member_id_bytes(m.member_id.as_bytes())
+                            && crate::protocol::is_valid_member_name_bytes(m.name.as_bytes()),
+                        "invalid member"
+                    );
                     ensure!(!own || ms.len() == 1, "rotation must be standalone");
                     let raw = serde_json::to_vec(m)?;
                     let hash = Sha256::digest(&raw).into();

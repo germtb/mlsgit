@@ -657,4 +657,263 @@ theorem valid_member_name_no_terminal_spoof (s : Slice Std.U8) :
   · exact hpair j h1 (Or.inl ⟨hcsi.1, by omega, by omega⟩)
   · exact htri j h2 ⟨hrlo.1, Or.inl ⟨hrlo.2.1, Or.inr (Or.inr ⟨by omega, by omega⟩)⟩⟩
 
+def SanitizedTerminalBytes (xs : List Std.U8) : Prop :=
+  (∀ b ∈ xs, 0x20 ≤ b.val ∧ b.val ≠ 0x7f) ∧
+  (∀ j, (h1 : j + 1 < xs.length) → ¬IsBadNamePair (xs[j]'(by omega)) (xs[j + 1]'h1)) ∧
+  (∀ j, (h2 : j + 2 < xs.length) → ¬IsBadNameTriple (xs[j]'(by omega)) (xs[j + 1]'(by omega)) (xs[j + 2]'h2))
+
+private def SanitizeTailInv (inp : List Std.U8) (out : List Std.U8) (idx : Nat) : Prop :=
+  (∀ (h1 : 0 < out.length),
+    (out[out.length - 1]'(by omega)).val < 0x80 ∨
+    (0 < idx ∧
+      ∃ (hp : idx - 1 < inp.length),
+        out[out.length - 1]'(by omega) = inp[idx - 1]'hp ∧
+        (∀ (hn : idx < inp.length), ¬IsBadNamePair (inp[idx - 1]'hp) (inp[idx]'hn)) ∧
+        (∀ (hn2 : idx + 1 < inp.length), ¬IsBadNameTriple (inp[idx - 1]'hp) (inp[idx]'(by omega)) (inp[idx + 1]'hn2)))) ∧
+  (∀ (h2 : 1 < out.length),
+    (out[out.length - 2]'(by omega)).val < 0x80 ∨
+    (out[out.length - 1]'(by omega)).val < 0x80 ∨
+    (1 < idx ∧
+      ∃ (hp2 : idx - 2 < inp.length) (hp1 : idx - 1 < inp.length),
+        out[out.length - 2]'(by omega) = inp[idx - 2]'hp2 ∧
+        out[out.length - 1]'(by omega) = inp[idx - 1]'hp1 ∧
+        (∀ (hn : idx < inp.length), ¬IsBadNameTriple (inp[idx - 2]'hp2) (inp[idx - 1]'hp1) (inp[idx]'hn))))
+
+private theorem sanitize_push_ascii_preserves
+    (inp out : List Std.U8) (idx' : Nat) (c : Std.U8)
+    (hc_lo : 0x20 ≤ c.val) (hc_hi : c.val < 0x7f)
+    (hsan : SanitizedTerminalBytes out) :
+    SanitizedTerminalBytes (out ++ [c]) ∧ SanitizeTailInv inp (out ++ [c]) idx' := by
+  obtain ⟨hctrl, hpair, htri⟩ := hsan
+  have hlen : (out ++ [c]).length = out.length + 1 := by simp
+  refine ⟨⟨?_, ?_, ?_⟩, ⟨?_, ?_⟩⟩
+  · intro x hx
+    rcases List.mem_append.mp hx with ho | hs
+    · exact hctrl x ho
+    · simp only [List.mem_singleton] at hs; subst hs; omega
+  · intro j h1
+    by_cases hlt : j + 1 < out.length
+    · rw [List.getElem_append_left (by omega), List.getElem_append_left hlt]
+      exact hpair j hlt
+    · have hj : j = out.length - 1 := by omega
+      have hj1 : j + 1 = out.length := by omega
+      have hlast : (out ++ [c])[j + 1]'h1 = c := by simp [hj1]
+      rw [hlast]; unfold IsBadNamePair; omega
+  · intro j h2
+    by_cases hlt : j + 2 < out.length
+    · rw [List.getElem_append_left (by omega), List.getElem_append_left (by omega), List.getElem_append_left hlt]
+      exact htri j hlt
+    · have hj2 : j + 2 = out.length := by omega
+      have hlast : (out ++ [c])[j + 2]'h2 = c := by simp [hj2]
+      rw [hlast]; unfold IsBadNameTriple; omega
+  · intro _
+    left
+    have hlast : (out ++ [c])[(out ++ [c]).length - 1]'(by omega) = c := by simp
+    rw [hlast]; omega
+  · intro _
+    right; left
+    have hlast : (out ++ [c])[(out ++ [c]).length - 1]'(by omega) = c := by simp
+    rw [hlast]; omega
+
+private theorem sanitize_push_copy_preserves
+    (inp out : List Std.U8) (idx : Nat) (hidx : idx < inp.length)
+    (hb_ge : 0x20 ≤ (inp[idx]'hidx).val) (hb_ne : (inp[idx]'hidx).val ≠ 0x7f)
+    (hnp : ∀ (h1 : idx + 1 < inp.length), ¬IsBadNamePair (inp[idx]'hidx) (inp[idx + 1]'h1))
+    (hnt : ∀ (h2 : idx + 2 < inp.length), ¬IsBadNameTriple (inp[idx]'hidx) (inp[idx + 1]'(by omega)) (inp[idx + 2]'h2))
+    (hsan : SanitizedTerminalBytes out) (htail : SanitizeTailInv inp out idx) :
+    SanitizedTerminalBytes (out ++ [inp[idx]'hidx]) ∧ SanitizeTailInv inp (out ++ [inp[idx]'hidx]) (idx + 1) := by
+  set b := inp[idx]'hidx
+  obtain ⟨hctrl, hpair, htri⟩ := hsan
+  obtain ⟨ht1, ht2⟩ := htail
+  have hlen : (out ++ [b]).length = out.length + 1 := by simp
+  refine ⟨⟨?_, ?_, ?_⟩, ⟨?_, ?_⟩⟩
+  · intro x hx
+    rcases List.mem_append.mp hx with ho | hs
+    · exact hctrl x ho
+    · simp only [List.mem_singleton] at hs; subst hs; exact ⟨hb_ge, hb_ne⟩
+  · intro j h1
+    by_cases hlt : j + 1 < out.length
+    · rw [List.getElem_append_left (by omega), List.getElem_append_left hlt]
+      exact hpair j hlt
+    · have hj : j = out.length - 1 := by omega
+      have hpos : 0 < out.length := by omega
+      have h0 : (out ++ [b])[j]'(by omega) = out[out.length - 1]'(by omega) := by
+        rw [List.getElem_append_left (by omega)]; congr 1
+      have h1e : (out ++ [b])[j + 1]'h1 = b := by
+        have : j + 1 = out.length := by omega
+        simp [this]
+      rw [h0, h1e]
+      rcases ht1 hpos with hlt80 | ⟨_, hp, heq, hnp_prev, _⟩
+      · unfold IsBadNamePair; omega
+      · rw [heq]; exact hnp_prev hidx
+  · intro j h2
+    by_cases hlt : j + 2 < out.length
+    · rw [List.getElem_append_left (by omega), List.getElem_append_left (by omega), List.getElem_append_left hlt]
+      exact htri j hlt
+    · have hj : j = out.length - 2 := by omega
+      have h1gt : 1 < out.length := by omega
+      have h0 : (out ++ [b])[j]'(by omega) = out[out.length - 2]'(by omega) := by
+        rw [List.getElem_append_left (by omega)]; congr 1
+      have h1e : (out ++ [b])[j + 1]'(by omega) = out[out.length - 1]'(by omega) := by
+        rw [List.getElem_append_left (by omega)]; congr 1; omega
+      have h2e : (out ++ [b])[j + 2]'h2 = b := by
+        have : j + 2 = out.length := by omega
+        simp [this]
+      rw [h0, h1e, h2e]
+      rcases ht2 h1gt with hlt80 | hlt80 | ⟨_, hp2, hp1, heq2, heq1, hnt_prev⟩
+      · unfold IsBadNameTriple; omega
+      · unfold IsBadNameTriple; omega
+      · rw [heq2, heq1]; exact hnt_prev hidx
+  · intro _
+    right
+    refine ⟨by omega, by omega, ?_, ?_, ?_⟩
+    · have hlast : (out ++ [b])[(out ++ [b]).length - 1]'(by omega) = b := by simp
+      rw [hlast]; change inp[idx]'hidx = inp[idx + 1 - 1]'(by omega); congr 1
+    · intro hn; exact hnp hn
+    · intro hn2; exact hnt hn2
+  · intro h2
+    have hpos : 0 < out.length := by omega
+    have hprev_elem : (out ++ [b])[(out ++ [b]).length - 2]'(by omega) = out[out.length - 1]'(by omega) := by
+      have : (out ++ [b]).length - 2 = out.length - 1 := by omega
+      simp only [this]; rw [List.getElem_append_left (by omega)]
+    have hlast_elem : (out ++ [b])[(out ++ [b]).length - 1]'(by omega) = b := by simp
+    rcases ht1 hpos with hlt80 | ⟨hidx_pos, hp, heq, _, hnt_prev⟩
+    · left; rw [hprev_elem]; exact hlt80
+    · right; right
+      have hp2 : idx + 1 - 2 < inp.length := by omega
+      have hp1 : idx + 1 - 1 < inp.length := by omega
+      refine ⟨by omega, hp2, hp1, ?_, ?_, ?_⟩
+      · rw [hprev_elem, heq]; congr 1
+      · rw [hlast_elem]; change inp[idx]'hidx = inp[idx + 1 - 1]'hp1; congr 1
+      · intro hn; exact hnt_prev hn
+
+private theorem sanitize_terminal_line_loop_spec
+    (input : Slice Std.U8) (out : alloc.vec.Vec Std.U8) (i : Std.Usize)
+    (hcap : input.length + 3 ≤ Std.Usize.max)
+    (hi : i.val ≤ input.length) (hout_le : out.length ≤ i.val)
+    (hsan : SanitizedTerminalBytes out.val) (htail : SanitizeTailInv input.val out.val i.val) :
+    protocol.sanitize_terminal_line_loop input out i ⦃ r =>
+      r.length ≤ input.length ∧ SanitizedTerminalBytes r.val ⦄ := by
+  have hslen : input.val.length = input.length := rfl
+  unfold protocol.sanitize_terminal_line_loop
+  apply loop.spec_decr_nat
+    (measure := fun st => input.length - st.2.val)
+    (inv := fun st =>
+      st.2.val ≤ input.length ∧ st.1.length ≤ st.2.val ∧
+      SanitizedTerminalBytes st.1.val ∧ SanitizeTailInv input.val st.1.val st.2.val)
+  · rintro ⟨cur_out, idx⟩ ⟨hle, hout_cur, hsan_cur, htail_cur⟩
+    dsimp only at hle hout_cur hsan_cur htail_cur
+    unfold protocol.sanitize_terminal_line_loop.body
+    step as ⟨n, hn⟩
+    by_cases hlt : idx < n
+    · simp only [hlt, ↓reduceIte]
+      have hidx_lt_n : idx.val < n.val := hlt
+      have hidx : idx.val < input.val.length := by omega
+      have hpush_ok : cur_out.length + 1 ≤ Std.Usize.max := by omega
+      step as ⟨b, _, hb⟩
+      have hget : input.val[idx.val]'hidx = b := hb.symm
+      by_cases htab : b = 9#u8
+      · simp only [htab, ↓reduceIte]
+        step as ⟨out1, hout1_len, hout1_val⟩
+        step as ⟨idx1, hidx1⟩
+        have ⟨hs', ht'⟩ := sanitize_push_ascii_preserves input.val cur_out.val idx1.val 32#u8 (by decide) (by decide) hsan_cur
+        exact ⟨by omega, by omega, by rw [hout1_val]; exact hs', by rw [hout1_val]; exact ht', by omega⟩
+      · simp only [htab, ↓reduceIte]
+        by_cases hlt32 : b < 32#u8
+        · simp only [hlt32, ↓reduceIte]
+          step as ⟨out1, hout1_len, hout1_val⟩
+          step as ⟨idx1, hidx1⟩
+          have ⟨hs', ht'⟩ := sanitize_push_ascii_preserves input.val cur_out.val idx1.val 63#u8 (by decide) (by decide) hsan_cur
+          exact ⟨by omega, by omega, by rw [hout1_val]; exact hs', by rw [hout1_val]; exact ht', by omega⟩
+        · simp only [hlt32, ↓reduceIte]
+          have hb_ge32 : 0x20 ≤ b.val := by scalar_tac
+          by_cases hdel : b = 127#u8
+          · simp only [hdel, ↓reduceIte]
+            step as ⟨out1, hout1_len, hout1_val⟩
+            step as ⟨idx1, hidx1⟩
+            have ⟨hs', ht'⟩ := sanitize_push_ascii_preserves input.val cur_out.val idx1.val 63#u8 (by decide) (by decide) hsan_cur
+            exact ⟨by omega, by omega, by rw [hout1_val]; exact hs', by rw [hout1_val]; exact ht', by omega⟩
+          · simp only [hdel, ↓reduceIte]
+            have hb_ne7f : b.val ≠ 0x7f := by intro h; apply hdel; apply UScalar.eq_of_val_eq; exact h
+            step as ⟨idx1, hidx1⟩
+            by_cases h1lt : idx1 < n
+            · simp only [h1lt, ↓reduceIte]
+              have h1_lt_n : idx1.val < n.val := h1lt
+              have h1_lt : idx.val + 1 < input.val.length := by omega
+              step as ⟨b1, _, hb1⟩
+              have hget1 : input.val[idx.val + 1]'h1_lt = b1 := by rw [hb1]; congr 1; omega
+              apply WP.spec_bind (is_bad_name_pair_iff b b1)
+              intro bp hbp
+              cases bp with
+              | true =>
+                simp only [↓reduceIte]
+                step as ⟨out1, hout1_len, hout1_val⟩
+                step as ⟨idx2, hidx2⟩
+                have ⟨hs', ht'⟩ := sanitize_push_ascii_preserves input.val cur_out.val idx2.val 63#u8 (by decide) (by decide) hsan_cur
+                exact ⟨by omega, by omega, by rw [hout1_val]; exact hs', by rw [hout1_val]; exact ht', by omega⟩
+              | false =>
+                simp only [Bool.false_eq_true, ↓reduceIte]
+                have hnp : ∀ (h1 : idx.val + 1 < input.val.length), ¬IsBadNamePair (input.val[idx.val]'hidx) (input.val[idx.val + 1]'h1) := by
+                  intro _; rw [hget, hget1]; intro hbad; exact Bool.false_ne_true (hbp.mpr hbad)
+                step as ⟨idx2, hidx2⟩
+                by_cases h2lt : idx2 < n
+                · simp only [h2lt, ↓reduceIte]
+                  have h2_lt_n : idx2.val < n.val := h2lt
+                  have h2_lt : idx.val + 2 < input.val.length := by omega
+                  step as ⟨b1', _, hb1'⟩
+                  step as ⟨b2, _, hb2⟩
+                  have hget1' : input.val[idx.val + 1]'(by omega) = b1' := by rw [hb1']; congr 1; omega
+                  have hget2 : input.val[idx.val + 2]'h2_lt = b2 := by rw [hb2]; congr 1; omega
+                  apply WP.spec_bind (is_bad_name_triple_iff b b1' b2)
+                  intro bt hbt
+                  cases bt with
+                  | true =>
+                    simp only [↓reduceIte]
+                    step as ⟨out1, hout1_len, hout1_val⟩
+                    step as ⟨idx3, hidx3⟩
+                    have ⟨hs', ht'⟩ := sanitize_push_ascii_preserves input.val cur_out.val idx3.val 63#u8 (by decide) (by decide) hsan_cur
+                    exact ⟨by omega, by omega, by rw [hout1_val]; exact hs', by rw [hout1_val]; exact ht', by omega⟩
+                  | false =>
+                    simp only [Bool.false_eq_true, ↓reduceIte]
+                    have hnt : ∀ (h2 : idx.val + 2 < input.val.length), ¬IsBadNameTriple (input.val[idx.val]'hidx) (input.val[idx.val + 1]'(by omega)) (input.val[idx.val + 2]'h2) := by
+                      intro _; rw [hget, hget1', hget2]; intro hbad; exact Bool.false_ne_true (hbt.mpr hbad)
+                    step as ⟨out1, hout1_len, hout1_val⟩
+                    have ⟨hs', ht'⟩ := sanitize_push_copy_preserves input.val cur_out.val idx.val hidx (by rw [hget]; exact hb_ge32) (by rw [hget]; exact hb_ne7f) hnp hnt hsan_cur htail_cur
+                    exact ⟨by omega, by omega, by rw [hout1_val, ← hget]; exact hs', by rw [hout1_val, ← hget, hidx1]; exact ht', by omega⟩
+                · simp only [h2lt, ↓reduceIte]
+                  have h2_ge : ¬(idx.val + 2 < input.val.length) := by intro h; apply h2lt; change idx2.val < n.val; omega
+                  step as ⟨out1, hout1_len, hout1_val⟩
+                  have ⟨hs', ht'⟩ := sanitize_push_copy_preserves input.val cur_out.val idx.val hidx (by rw [hget]; exact hb_ge32) (by rw [hget]; exact hb_ne7f) hnp (fun h2 => absurd h2 h2_ge) hsan_cur htail_cur
+                  exact ⟨by omega, by omega, by rw [hout1_val, ← hget]; exact hs', by rw [hout1_val, ← hget, hidx1]; exact ht', by omega⟩
+            · simp only [h1lt, ↓reduceIte]
+              have h1_ge : ¬(idx.val + 1 < input.val.length) := by intro h; apply h1lt; change idx1.val < n.val; omega
+              step as ⟨idx2, hidx2⟩
+              have h2_ge_u : ¬(idx2 < n) := by intro h; have : idx2.val < n.val := h; exact h1_ge (by omega)
+              simp only [h2_ge_u, ↓reduceIte]
+              step as ⟨out1, hout1_len, hout1_val⟩
+              have ⟨hs', ht'⟩ := sanitize_push_copy_preserves input.val cur_out.val idx.val hidx (by rw [hget]; exact hb_ge32) (by rw [hget]; exact hb_ne7f) (fun h1 => absurd h1 h1_ge) (fun h2 => absurd (by omega) h1_ge) hsan_cur htail_cur
+              exact ⟨by omega, by omega, by rw [hout1_val, ← hget]; exact hs', by rw [hout1_val, ← hget, hidx1]; exact ht', by omega⟩
+    · simp only [hlt, ↓reduceIte, WP.spec_ok]
+      exact ⟨by omega, hsan_cur⟩
+  · exact ⟨hi, hout_le, hsan, htail⟩
+
+-- Soundness of extracted `protocol::sanitize_terminal_line`: never amplifies length and strips every
+-- ASCII C0/DEL byte, UTF-8 C1 control (incl. 8-bit CSI), and Unicode Bidi/line-separator sequence.
+theorem sanitize_terminal_line_sound (input : Slice Std.U8) (hcap : input.length + 3 ≤ Std.Usize.max) :
+    protocol.sanitize_terminal_line input ⦃ r =>
+      r.length ≤ input.length ∧ SanitizedTerminalBytes r.val ⦄ := by
+  have hnew : alloc.vec.Vec.new Std.U8 ⦃ v => v.val = [] ∧ v.length = 0 ⦄ := by
+    unfold alloc.vec.Vec.new rust_primitives.sequence.seq_empty
+    have h1 : (ok (Slice.new Std.U8) : RustM (rust_primitives.sequence.Seq Std.U8)) ⦃ s => s = Slice.new Std.U8 ⦄ :=
+      (WP.spec_ok _).mpr rfl
+    apply WP.spec_bind h1; intro s hs; subst hs; exact (WP.spec_ok _).mpr ⟨rfl, rfl⟩
+  unfold protocol.sanitize_terminal_line
+  apply WP.spec_bind hnew
+  rintro out0 ⟨he, hl⟩
+  have hsan0 : SanitizedTerminalBytes out0.val := by
+    rw [he]; refine ⟨by simp, fun _ h => by simp at h, fun _ h => by simp at h⟩
+  have htail0 : SanitizeTailInv input.val out0.val 0 := by
+    rw [he]; exact ⟨fun h => by simp at h, fun h => by simp at h⟩
+  exact sanitize_terminal_line_loop_spec input out0 0#usize hcap (by scalar_tac) (by omega) hsan0 htail0
+
 end Primitives

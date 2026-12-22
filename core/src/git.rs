@@ -357,6 +357,10 @@ impl ObjectReader {
             crate::seal::is_valid_git_oid_bytes(oid.as_bytes()) && fields.next().is_none(),
             "invalid batch header"
         );
+        anyhow::ensure!(
+            size <= crate::protocol::MAX_WIRE_OBJECT_BYTES as u64,
+            "git object {oid} size {size} exceeds wire limit"
+        );
         let mut data = Vec::new();
         let n = (&mut self.output).take(size).read_to_end(&mut data)?;
         let mut lf = [0];

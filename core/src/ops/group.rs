@@ -615,7 +615,7 @@ pub fn update(root: &Path) -> anyhow::Result<()> {
                 extra: fp,
             })
         })?;
-    println!("Rotated HPKE leaf key and Ed25519 signing key (full PCS)");
+    println!("Rotated HPKE leaf key and Ed25519 signing key (dual-key MLS rotation)");
     println!("  New epoch:   {}", new_epoch);
     println!("  New key fp:  {}", new_fp);
     Ok(())

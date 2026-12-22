@@ -2666,7 +2666,7 @@ def protocol.MAX_MEMBER_ID_BYTES : Std.Usize := 64#usize
 def protocol.MAX_MEMBER_NAME_BYTES : Std.Usize := 128#usize
 
 /-- [mlsgit_tcb::protocol::is_member_id_byte]:
-    Source: 'tcb/src/protocol.rs', lines 820:0-826:1 -/
+    Source: 'tcb/src/protocol.rs', lines 821:0-827:1 -/
 def protocol.is_member_id_byte (b : Std.U8) : RustM Bool := do
   if b >= 97#u8
   then
@@ -2752,7 +2752,7 @@ def protocol.is_member_id_byte (b : Std.U8) : RustM Bool := do
              else ok false
 
 /-- [mlsgit_tcb::protocol::is_bad_name_pair]:
-    Source: 'tcb/src/protocol.rs', lines 828:0-832:1 -/
+    Source: 'tcb/src/protocol.rs', lines 829:0-833:1 -/
 def protocol.is_bad_name_pair (b0 : Std.U8) (b1 : Std.U8) : RustM Bool := do
   if b0 = 194#u8
   then
@@ -2780,7 +2780,7 @@ def protocol.is_bad_name_pair (b0 : Std.U8) (b1 : Std.U8) : RustM Bool := do
     else ok false
 
 /-- [mlsgit_tcb::protocol::is_bad_name_triple]:
-    Source: 'tcb/src/protocol.rs', lines 834:0-839:1 -/
+    Source: 'tcb/src/protocol.rs', lines 835:0-840:1 -/
 def protocol.is_bad_name_triple
   (b0 : Std.U8) (b1 : Std.U8) (b2 : Std.U8) : RustM Bool := do
   if b0 != 226#u8
@@ -2827,7 +2827,7 @@ def protocol.is_bad_name_triple
       else ok false
 
 /-- [mlsgit_tcb::protocol::is_valid_member_id_bytes]: loop body 0:
-    Source: 'tcb/src/protocol.rs', lines 845:4-850:1
+    Source: 'tcb/src/protocol.rs', lines 846:4-851:1
     Visibility: public -/
 @[rust_loop_body]
 def protocol.is_valid_member_id_bytes_loop.body
@@ -2846,7 +2846,7 @@ def protocol.is_valid_member_id_bytes_loop.body
   else ok (done true)
 
 /-- [mlsgit_tcb::protocol::is_valid_member_id_bytes]: loop 0:
-    Source: 'tcb/src/protocol.rs', lines 845:4-850:1
+    Source: 'tcb/src/protocol.rs', lines 846:4-851:1
     Visibility: public -/
 @[rust_loop]
 def protocol.is_valid_member_id_bytes_loop
@@ -2856,7 +2856,7 @@ def protocol.is_valid_member_id_bytes_loop
     i
 
 /-- [mlsgit_tcb::protocol::is_valid_member_id_bytes]:
-    Source: 'tcb/src/protocol.rs', lines 842:0-850:1
+    Source: 'tcb/src/protocol.rs', lines 843:0-851:1
     Visibility: public -/
 def protocol.is_valid_member_id_bytes (id : Slice Std.U8) : RustM Bool := do
   let b ← core.slice.Slice.is_empty id
@@ -2869,7 +2869,7 @@ def protocol.is_valid_member_id_bytes (id : Slice Std.U8) : RustM Bool := do
     else protocol.is_valid_member_id_bytes_loop id 0#usize
 
 /-- [mlsgit_tcb::protocol::is_valid_member_name_bytes]: loop body 0:
-    Source: 'tcb/src/protocol.rs', lines 858:4-867:1
+    Source: 'tcb/src/protocol.rs', lines 859:4-868:1
     Visibility: public -/
 @[rust_loop_body]
 def protocol.is_valid_member_name_bytes_loop.body
@@ -2921,7 +2921,7 @@ def protocol.is_valid_member_name_bytes_loop.body
   else ok (done has_non_space)
 
 /-- [mlsgit_tcb::protocol::is_valid_member_name_bytes]: loop 0:
-    Source: 'tcb/src/protocol.rs', lines 858:4-867:1
+    Source: 'tcb/src/protocol.rs', lines 859:4-868:1
     Visibility: public -/
 @[rust_loop]
 def protocol.is_valid_member_name_bytes_loop
@@ -2934,7 +2934,7 @@ def protocol.is_valid_member_name_bytes_loop
     (i, has_non_space)
 
 /-- [mlsgit_tcb::protocol::is_valid_member_name_bytes]:
-    Source: 'tcb/src/protocol.rs', lines 854:0-867:1
+    Source: 'tcb/src/protocol.rs', lines 855:0-868:1
     Visibility: public -/
 def protocol.is_valid_member_name_bytes
   («name» : Slice Std.U8) : RustM Bool := do
@@ -2946,6 +2946,101 @@ def protocol.is_valid_member_name_bytes
     if i > protocol.MAX_MEMBER_NAME_BYTES
     then ok false
     else protocol.is_valid_member_name_bytes_loop «name» 0#usize false
+
+/-- [mlsgit_tcb::protocol::sanitize_terminal_line]: loop body 0:
+    Source: 'tcb/src/protocol.rs', lines 875:4-893:5
+    Visibility: public -/
+@[rust_loop_body]
+def protocol.sanitize_terminal_line_loop.body
+  (input : Slice Std.U8) (out : alloc.vec.Vec Std.U8) (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec Std.U8) × Std.Usize) (alloc.vec.Vec
+    Std.U8))
+  := do
+  let i1 ← core.slice.Slice.len input
+  if i < i1
+  then
+    let b ← Slice.index_usize input i
+    if b = 9#u8
+    then
+      let out1 ← alloc.vec.Vec.push out 32#u8
+      let i2 ← i + 1#usize
+      ok (cont (out1, i2))
+    else
+      if b < 32#u8
+      then
+        let out1 ← alloc.vec.Vec.push out 63#u8
+        let i2 ← i + 1#usize
+        ok (cont (out1, i2))
+      else
+        if b = 127#u8
+        then
+          let out1 ← alloc.vec.Vec.push out 63#u8
+          let i2 ← i + 1#usize
+          ok (cont (out1, i2))
+        else
+          let i2 ← i + 1#usize
+          if i2 < i1
+          then
+            let i3 ← Slice.index_usize input i2
+            let b1 ← protocol.is_bad_name_pair b i3
+            if b1
+            then
+              let out1 ← alloc.vec.Vec.push out 63#u8
+              let i4 ← i + 2#usize
+              ok (cont (out1, i4))
+            else
+              let i4 ← i + 2#usize
+              if i4 < i1
+              then
+                let i5 ← Slice.index_usize input i2
+                let i6 ← Slice.index_usize input i4
+                let b2 ← protocol.is_bad_name_triple b i5 i6
+                if b2
+                then
+                  let out1 ← alloc.vec.Vec.push out 63#u8
+                  let i7 ← i + 3#usize
+                  ok (cont (out1, i7))
+                else let out1 ← alloc.vec.Vec.push out b
+                     ok (cont (out1, i2))
+              else let out1 ← alloc.vec.Vec.push out b
+                   ok (cont (out1, i2))
+          else
+            let i3 ← i + 2#usize
+            if i3 < i1
+            then
+              let i4 ← Slice.index_usize input i2
+              let i5 ← Slice.index_usize input i3
+              let b1 ← protocol.is_bad_name_triple b i4 i5
+              if b1
+              then
+                let out1 ← alloc.vec.Vec.push out 63#u8
+                let i6 ← i + 3#usize
+                ok (cont (out1, i6))
+              else let out1 ← alloc.vec.Vec.push out b
+                   ok (cont (out1, i2))
+            else let out1 ← alloc.vec.Vec.push out b
+                 ok (cont (out1, i2))
+  else ok (done out)
+
+/-- [mlsgit_tcb::protocol::sanitize_terminal_line]: loop 0:
+    Source: 'tcb/src/protocol.rs', lines 875:4-893:5
+    Visibility: public -/
+@[rust_loop]
+def protocol.sanitize_terminal_line_loop
+  (input : Slice Std.U8) (out : alloc.vec.Vec Std.U8) (i : Std.Usize) :
+  RustM (alloc.vec.Vec Std.U8)
+  := do
+  loop
+    (fun (out1, i1) => protocol.sanitize_terminal_line_loop.body input out1 i1)
+    (out, i)
+
+/-- [mlsgit_tcb::protocol::sanitize_terminal_line]:
+    Source: 'tcb/src/protocol.rs', lines 872:0-895:1
+    Visibility: public -/
+def protocol.sanitize_terminal_line
+  (input : Slice Std.U8) : RustM (alloc.vec.Vec Std.U8) := do
+  let out ← alloc.vec.Vec.new Std.U8
+  protocol.sanitize_terminal_line_loop input out 0#usize
 
 /-- [mlsgit_tcb::seal::{mlsgit_tcb::seal::LeafKind}::tag]:
     Source: 'tcb/src/seal.rs', lines 29:4-34:5 -/

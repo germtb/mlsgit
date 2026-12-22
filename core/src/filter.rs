@@ -517,12 +517,18 @@ pub fn run_process(
                 blob_id = Some(val.to_owned());
             }
         }
-        let mut content = Vec::new();
+        let (mut content, mut oversized) = (Vec::new(), false);
         while let Some(chunk) = read_pkt_line(reader)? {
-            content.extend_from_slice(&chunk);
+            if oversized || content.len().saturating_add(chunk.len()) > crate::protocol::MAX_WIRE_OBJECT_BYTES {
+                oversized = true;
+                content.clear();
+            } else {
+                content.extend_from_slice(&chunk);
+            }
         }
 
         let res = (|| -> anyhow::Result<Vec<u8>> {
+            anyhow::ensure!(!oversized, "file '{pathname}' exceeds maximum wire size");
             if command == "smudge" && is_unjoined_clone(paths)? {
                 return Ok(content.clone());
             }
